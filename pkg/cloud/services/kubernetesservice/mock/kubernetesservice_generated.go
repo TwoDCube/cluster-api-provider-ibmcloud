@@ -231,3 +231,17 @@ func (mr *MockKubernetesServiceMockRecorder) ResizeWorkerPool(ctx, clusterID, po
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ResizeWorkerPool", reflect.TypeOf((*MockKubernetesService)(nil).ResizeWorkerPool), ctx, clusterID, poolID, sizePerZone)
 }
+
+// UpdateControlPlaneVersion mocks base method.
+func (m *MockKubernetesService) UpdateControlPlaneVersion(ctx context.Context, clusterID, version string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateControlPlaneVersion", ctx, clusterID, version)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// UpdateControlPlaneVersion indicates an expected call of UpdateControlPlaneVersion.
+func (mr *MockKubernetesServiceMockRecorder) UpdateControlPlaneVersion(ctx, clusterID, version any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateControlPlaneVersion", reflect.TypeOf((*MockKubernetesService)(nil).UpdateControlPlaneVersion), ctx, clusterID, version)
+}

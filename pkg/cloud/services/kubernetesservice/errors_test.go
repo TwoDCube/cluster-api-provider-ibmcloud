@@ -109,6 +109,11 @@ func TestClassify(t *testing.T) {
 			expected: ClassAutoscaled,
 		},
 		{name: "429 on ResizeWorkerPool", op: OpResizeWorkerPool, err: apiError(OpResizeWorkerPool, http.StatusTooManyRequests, ""), expected: ClassRateLimited},
+
+		{name: "UpdateControlPlaneVersion 409 is VersionUpdateAlreadyRequested", op: OpUpdateControlPlaneVersion, err: apiError(OpUpdateControlPlaneVersion, http.StatusConflict, ""), expected: ClassVersionUpdateAlreadyRequested},
+		{name: "UpdateControlPlaneVersion 403 is VersionSkipNotAllowed", op: OpUpdateControlPlaneVersion, err: apiError(OpUpdateControlPlaneVersion, http.StatusForbidden, ""), expected: ClassVersionSkipNotAllowed},
+		{name: "UpdateControlPlaneVersion 404 is NotFound", op: OpUpdateControlPlaneVersion, err: apiError(OpUpdateControlPlaneVersion, http.StatusNotFound, ""), expected: ClassNotFound},
+		{name: "409 on CreateCluster is not VersionUpdateAlreadyRequested", op: OpCreateCluster, err: apiError(OpCreateCluster, http.StatusConflict, ""), expected: ClassUnknown},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
