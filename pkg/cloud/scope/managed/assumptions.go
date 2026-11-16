@@ -715,3 +715,40 @@ const (
 // resizeWorkerPool removes exactly the predicted victims, and whether a cordon changes IBM's ranking; default
 // ScaleDownPredictThenResize; fallback: ScaleDownResizeOnly.
 const ScaleDownMode = ScaleDownPredictThenResize
+
+// Control plane minor update.
+
+// UpdateRequestVersion returns the version CAPIBM sends to updateMaster for the next minor: "1.37" for Kubernetes and
+// "4.22_openshift" for OpenShift. Not yet verified against IBM Cloud: whether updateMaster accepts a minor-only
+// version; fallback: the newest patch of that minor from getVersions. An unknown distribution returns "", which
+// kubernetesservice.UpdateControlPlaneVersion rejects before sending anything.
+//
+// Parameters:
+//   - d: the control plane's spec.distribution.
+//   - minor: the minor to update to (the observed minor's Next()).
+func UpdateRequestVersion(d controlplanev1.Distribution, minor ibmversion.Minor) string {
+	return ibmMinorVersion(d, minor)
+}
+
+// VersionUpdatePendingGrace is how long after an updateMaster request CAPIBM sends no second one while IBM does not
+// show the update pending yet (UpgradePending). Not yet verified against IBM Cloud: the lag before IBM shows
+// " (pending)"; default 5 minutes; fallback: longer.
+const VersionUpdatePendingGrace = 5 * time.Minute
+
+// VersionUpdateRetryAfter is the first wait before CAPIBM requests a control plane update again after IBM returned the
+// control plane to the old minor; it doubles with every attempt up to VersionUpdateRetryMax (UpgradeFailed).
+// Not yet verified against IBM Cloud: the state after a failed update; default 1 hour; fallback: adjust.
+const VersionUpdateRetryAfter = time.Hour
+
+// VersionUpdateRetryMax caps the doubling of VersionUpdateRetryAfter. Not yet verified against IBM Cloud: default
+// 24 hours; fallback: adjust.
+const VersionUpdateRetryMax = 24 * time.Hour
+
+// VersionUpdateBlockedStates returns the cluster states in which CAPIBM sends no updateMaster (BlockedByClusterState).
+// unsupported and update_canceled are not in it: in both IBM says the control plane must be updated.
+// Not yet verified against IBM Cloud: the update and failure states; fallback: adjust the list.
+func VersionUpdateBlockedStates() []string {
+	return []string{"requested", "deploying", clusterStateUpdating, "update_failed", clusterStateScaledDown,
+		clusterStateUnavailable, "critical", "deleting", "deleted", "aborted", "delete_failed", "deploy_failed",
+		"create_failed"}
+}
