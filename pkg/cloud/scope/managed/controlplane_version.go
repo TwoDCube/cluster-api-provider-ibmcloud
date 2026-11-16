@@ -52,6 +52,10 @@ import (
 //   - The decision's RecheckAt (the end of the pending grace, or the retry time a message names) goes to the controller
 //     through ControlPlaneVersionRequeueAfter, which requeues no later than it: a refused or failed request is sent
 //     again at that time without a spec change or a manual trigger.
+//   - A call for an input that IBM answers definitively after a raise of spec.version (a 403, 400 or 404 to
+//     ListVersions or ListWorkers) sets VersionUpToDate=False with PermissionDenied or IBMAPIError
+//     (controlPlaneInputFailure), so the condition no longer says the control plane runs the minor the spec asks for;
+//     the call is made again at the next poll.
 //
 // The step runs only for an initialized control plane: until then IBM is still creating the control plane at
 // spec.version. It does not run in a reconcile in which IBM answered a call of the access steps with 429
@@ -154,11 +158,13 @@ func (s *ControlPlaneScope) controlPlaneInput(c *kubernetesservice.Cluster) Cont
 // decideControlPlane runs DecideControlPlaneAction and fetches the inputs it asks for, each followed by a fresh
 // decision: the offered versions through the VersionsCache, then the workers through one ListWorkers. It writes the
 // answers into in, so that a decision after the request sees them. ok is false when the step ends without a decision:
-// an input call failed (failed says how to go on), or DecideControlPlaneAction rejected its input (logged; the step
-// then waits for the next steady poll, because IBM's masterKubeVersion is what does not parse, and only a parser change
-// helps: the forms IBM reports during a control plane update are not yet verified against IBM Cloud). Neither writes a
-// condition, so the VersionUpToDate of an earlier reconcile stays in place; controlPlaneCallFailed names the known
-// limitation that follows.
+//
+//   - An input call failed; failed says how to go on, and a definitive answer has set VersionUpToDate
+//     (controlPlaneInputFailed).
+//   - DecideControlPlaneAction rejected its input: one of CAPIBM's own (spec.version,
+//     status.versionUpdateRequest.version) does not parse, which the webhooks and this step's own writes prevent. It is
+//     logged and nothing is written; the step waits for the next steady poll. A masterKubeVersion of IBM's that does
+//     not parse is no error: the decision reports it as VersionUpToDate=Unknown.
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -172,13 +178,13 @@ func (s *ControlPlaneScope) decideControlPlane(ctx context.Context, in *ControlP
 		}
 		switch {
 		case action.NeedsOfferedVersions && in.Offered == nil:
-			versions, failed, ok := s.controlPlaneOfferedVersions(ctx)
+			versions, failed, ok := s.controlPlaneOfferedVersions(ctx, *in)
 			if !ok {
 				return ControlPlaneAction{}, failed, false
 			}
 			in.Offered = versions
 		case action.NeedsWorkers && !in.WorkersListed:
-			workers, failed, ok := s.controlPlaneWorkers(ctx, in.Cluster.ID)
+			workers, failed, ok := s.controlPlaneWorkers(ctx, *in)
 			if !ok {
 				return ControlPlaneAction{}, failed, false
 			}
@@ -196,11 +202,12 @@ func (s *ControlPlaneScope) decideControlPlane(ctx context.Context, in *ControlP
 
 // controlPlaneOfferedVersions returns IBM's offered versions through the VersionsCache of the identity and region, so
 // that IBM is asked at most once per cache lifetime whatever the number of control planes. ok is false when the list
-// failed; failed then says how to go on (controlPlaneCallFailed).
+// failed; failed then says how to go on (controlPlaneInputFailed).
 //
 // Parameters:
 //   - ctx is the reconcile context.
-func (s *ControlPlaneScope) controlPlaneOfferedVersions(ctx context.Context) (*kubernetesservice.Versions, controlPlaneVersionStep, bool) {
+//   - in is the input of the decision that asked for the versions.
+func (s *ControlPlaneScope) controlPlaneOfferedVersions(ctx context.Context, in ControlPlaneVersionInput) (*kubernetesservice.Versions, controlPlaneVersionStep, bool) {
 	clients, err := s.ibm(ctx)
 	if err != nil {
 		return nil, controlPlaneVersionStep{outcome: Transient(err)}, false
@@ -208,7 +215,7 @@ func (s *ControlPlaneScope) controlPlaneOfferedVersions(ctx context.Context) (*k
 	region := s.InfraCluster.Spec.Region
 	versions, err := s.params.VersionsCache.Get(ctx, clients.identity.Key, region, clients.kubernetes.ListVersions)
 	if err != nil {
-		return nil, controlPlaneVersionStep{outcome: s.controlPlaneCallFailed(ctx, &controlPlaneCallError{identity: clients.identity,
+		return nil, controlPlaneVersionStep{outcome: s.controlPlaneInputFailed(ctx, in, &controlPlaneCallError{identity: clients.identity,
 			op: kubernetesservice.OpListVersions, action: "listing the versions IBM Cloud offers in region " + region, err: err})}, false
 	}
 	return versions, controlPlaneVersionStep{}, true
@@ -216,22 +223,42 @@ func (s *ControlPlaneScope) controlPlaneOfferedVersions(ctx context.Context) (*k
 
 // controlPlaneWorkers lists every worker of the cluster with one ListWorkers call, for the worker skew guard of
 // DecideControlPlaneAction row 9. ok is false when the list failed; failed then says how to go on
-// (controlPlaneCallFailed).
+// (controlPlaneInputFailed).
 //
 // Parameters:
 //   - ctx is the reconcile context.
-//   - clusterID is the IBM cluster ID.
-func (s *ControlPlaneScope) controlPlaneWorkers(ctx context.Context, clusterID string) ([]kubernetesservice.Worker, controlPlaneVersionStep, bool) {
+//   - in is the input of the decision that asked for the workers; in.Cluster.ID is the IBM cluster ID.
+func (s *ControlPlaneScope) controlPlaneWorkers(ctx context.Context, in ControlPlaneVersionInput) ([]kubernetesservice.Worker, controlPlaneVersionStep, bool) {
 	clients, err := s.ibm(ctx)
 	if err != nil {
 		return nil, controlPlaneVersionStep{outcome: Transient(err)}, false
 	}
+	clusterID := in.Cluster.ID
 	workers, err := clients.kubernetes.ListWorkers(ctx, clusterID)
 	if err != nil {
-		return nil, controlPlaneVersionStep{outcome: s.controlPlaneCallFailed(ctx, &controlPlaneCallError{identity: clients.identity,
+		return nil, controlPlaneVersionStep{outcome: s.controlPlaneInputFailed(ctx, in, &controlPlaneCallError{identity: clients.identity,
 			op: kubernetesservice.OpListWorkers, action: "listing the workers of IBM cluster " + clusterID, err: err})}, false
 	}
 	return workers, controlPlaneVersionStep{}, true
+}
+
+// controlPlaneInputFailed reports a failed call for an input of DecideControlPlaneAction (ListVersions, ListWorkers)
+// and returns how to go on. A definitive answer after a raise of spec.version sets VersionUpToDate from
+// controlPlaneInputFailure first, so that the condition no longer says the control plane runs the minor the spec asks
+// for; controlPlaneCallFailed then logs IBM's whole answer and gives the outcome, whose reason is that condition's. The
+// condition's message is the same for the same failure, whatever IBM's incident ID, so a repeated failure writes no
+// status. Every other answer leaves the condition as it is (controlPlaneInputFailure).
+//
+// Parameters:
+//   - ctx carries the reconcile's logger.
+//   - in is the input of the decision that asked for the call.
+//   - callErr is the failed call.
+func (s *ControlPlaneScope) controlPlaneInputFailed(ctx context.Context, in ControlPlaneVersionInput, callErr *controlPlaneCallError) Outcome {
+	class := kubernetesservice.Classify(callErr.op, callErr.err)
+	if condition, ok := controlPlaneInputFailure(in, class, callErr.action, callErr.err, callErr.identity.Description); ok {
+		conditions.Set(s.ControlPlane, condition)
+	}
+	return s.controlPlaneCallFailed(ctx, callErr)
 }
 
 // requestVersionUpdate is DecideControlPlaneAction row 12: it records the request (status.versionUpdateRequest,
@@ -342,8 +369,8 @@ func (s *ControlPlaneScope) applyControlPlaneAction(action ControlPlaneAction) {
 // named intervals of outcome.go): versionUpdatePoll while IBM shows an update or a request awaits it (row 1, row 10);
 // Done for an up-to-date control plane; Terminal for what only a human fixes (a spec IBM cannot reach, rows 6-8, and a
 // kept refusal); the CA rotation poll while a rotation blocks the update (row 4); the steady interval for the other
-// holds (rows 5, 9 and 11), which change on IBM's schedule. RecheckAt, which the controller applies as well, brings a
-// retry time forward.
+// holds (rows 5, 9 and 11) and for a control plane version that does not parse (Unknown), which change on IBM's
+// schedule. RecheckAt, which the controller applies as well, brings a retry time forward.
 //
 // Parameters:
 //   - action is DecideControlPlaneAction's answer; RequestUpdate is false.
@@ -370,46 +397,42 @@ func controlPlaneWaitOutcome(action ControlPlaneAction) Outcome {
 	}
 }
 
-// controlPlaneCallFailed reports a failed IBM call of the control plane version step (ListVersions, ListWorkers, or an
-// UpdateControlPlaneVersion answer VersionUpdateCallOutcome leaves to the caller) and returns how to go on, by the
-// class that kubernetesservice.Classify gives it. It writes no condition: the step's conditions report the update, not
-// the call, and IBMClusterProvisioned, which reports the calls of the binding, was set True by the GetCluster of this
-// reconcile, so flipping it here would move its transition time on every reconcile. The reasons:
+// controlPlaneCallFailed returns how to go on after a failed IBM call of the control plane version step (ListVersions,
+// ListWorkers, or an UpdateControlPlaneVersion answer VersionUpdateCallOutcome leaves to the caller), by the class that
+// kubernetesservice.Classify gives it. It writes no condition itself: controlPlaneInputFailed sets VersionUpToDate for
+// a failed input call before it calls this, the grace and backoff rows report a failed UpdateControlPlaneVersion, and
+// IBMClusterProvisioned, which reports the calls of the binding, was set True by the GetCluster of this reconcile, so
+// flipping it here would move its transition time on every reconcile. The outcome's reason is VersionUpToDate's. The
+// classes:
 //
 //   - 401: only this identity's authenticator is rebuilt; the next attempt follows at the steady interval, about 5
 //     minutes later.
 //   - 429: the rate-limit backoff.
 //   - 5xx, timeouts, connection errors and anything unknown: the error is returned, for controller-runtime's backoff.
-//   - Every other answer (403, 400, 404) is definitive for now: it is logged with IBM's whole answer, incident ID
-//     included, and the step asks for terminalRecheck. The controller merges that with the flow's requeue
+//   - Every definitive answer (controlPlaneCallDefinitive: 403, 400, 404) is logged with IBM's whole answer, incident
+//     ID included, and the step asks for terminalRecheck. The controller merges that with the flow's requeue
 //     (resultWithControlPlaneVersion), so the step in fact runs again at the next poll of the control plane, usually
 //     the 5 m steady poll, and no later than RecheckAt when the decision named one: a failed ListVersions or
 //     ListWorkers is then made again. An UpdateControlPlaneVersion answer of this kind is not sent again then; the
 //     grace and backoff rows hold it, because status.versionUpdateRequest records the attempt.
-//
-// Known limitation: because a failed ListVersions or ListWorkers writes nothing, the VersionUpToDate of an
-// earlier reconcile stays as it is until the call succeeds, at every poll. After a raise of spec.version
-// that is a True/UpToDate whose message still says the control plane runs the minor the spec asks for; only its
-// observedGeneration, older than metadata.generation, and the controller log show that it is stale. A
-// VersionUpToDate reason for a failed input call would need a new API constant and its documentation.
 //
 // Parameters:
 //   - ctx carries the reconcile's logger.
 //   - callErr is the failed call.
 func (s *ControlPlaneScope) controlPlaneCallFailed(ctx context.Context, callErr *controlPlaneCallError) Outcome {
 	reason := conditions.GetReason(s.ControlPlane, controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateCondition)
-	switch kubernetesservice.Classify(callErr.op, callErr.err) {
-	case kubernetesservice.ClassUnauthorized:
+	switch class := kubernetesservice.Classify(callErr.op, callErr.err); {
+	case class == kubernetesservice.ClassUnauthorized:
 		s.params.ClientBuilder.InvalidateAuthenticator(callErr.identity.Key)
 		logIBMRefusal(ctx, callErr)
 		return NotDone(IntervalSteadyState, reason)
-	case kubernetesservice.ClassRateLimited:
+	case class == kubernetesservice.ClassRateLimited:
 		return RateLimited(kubernetesservice.RateLimitBackoff(callErr.err))
-	case kubernetesservice.ClassTransient, kubernetesservice.ClassUnknown:
-		return Transient(callErr)
-	default:
+	case controlPlaneCallDefinitive(class):
 		logIBMRefusal(ctx, callErr)
 		return NotDone(IntervalTerminalRecheck, reason)
+	default:
+		return Transient(callErr)
 	}
 }
 

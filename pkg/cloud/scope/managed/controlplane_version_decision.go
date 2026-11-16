@@ -41,14 +41,18 @@ import (
 // retry, instead of reporting an update IBM never took. The inputs that may cost a call, the offered versions
 // (VersionsCache) and the worker listing, are asked for only when a row needs them, so that a reconcile that requests
 // nothing makes no IBM call beyond GetCluster. Every version named in a condition comes from masterKubeVersion or
-// targetVersion through ibmversion.Version.WithoutPending, so IBM's " (pending)" marker never reaches status.
+// targetVersion through ibmversion.Version.WithoutPending, so IBM's " (pending)" marker never reaches status. Two
+// answers keep VersionUpToDate from claiming more than CAPIBM knows: a masterKubeVersion that does not parse is
+// Unknown, and controlPlaneInputFailure reports a call for an input that IBM refused after a raise of spec.version,
+// where the condition of the old minor no longer holds.
 
 // controlPlaneEndOfSupportNotice is how long before IBM's versionEOS the VersionUpToDate message mentions the end of
 // support; a CAPIBM choice, not an IBM fact.
 const controlPlaneEndOfSupportNotice = 45 * 24 * time.Hour
 
 // controlPlanePermissionDeniedReason is the VersionUpToDate reason of an UpdateControlPlaneVersion 403: the credentials
-// lack the Kubernetes Service role.
+// lack the Kubernetes Service role. A 403 to a call for an input of the decision (controlPlaneInputFailure) has it too;
+// only the message tells them apart (versionUpdateDeniedPrefix).
 const controlPlanePermissionDeniedReason = controlplanev1.IBMCloudManagedControlPlaneVersionUpToDatePermissionDeniedReason
 
 // controlPlaneMaxWorkerSkew returns how many minors IBM lets workers run behind the control plane: 2 for Kubernetes
@@ -150,10 +154,12 @@ type ControlPlaneAction struct {
 	UpdatePending bool
 
 	// UpToDate is the VersionUpToDate condition (type, status, reason, message; the caller sets it with
-	// util/conditions, which keeps the transition time).
+	// util/conditions, which keeps the transition time). It is Unknown with the reason UnparsableVersion when IBM's
+	// masterKubeVersion does not parse; no other field is set then.
 	UpToDate metav1.Condition
 
-	// RollingOut is the RollingOut contract condition.
+	// RollingOut is the RollingOut contract condition. Its Type is empty, and the caller leaves the condition as it is,
+	// when the decision does not know whether a control plane update is in progress (an unparsable masterKubeVersion).
 	RollingOut metav1.Condition
 
 	// RecheckAt is when the decision may change without any watched change: the end of VersionUpdatePendingGrace
@@ -173,6 +179,9 @@ type controlPlaneVersions struct {
 	marked bool
 	// observed is the control plane's minor, parsed from masterKubeVersion.
 	observed ibmversion.Minor
+	// controlPlaneParsed is true when masterKubeVersion parsed; controlPlane, marked and observed are meaningful only
+	// then.
+	controlPlaneParsed bool
 	// requested is the minor of status.versionUpdateRequest.version; meaningful only when requestedOK.
 	requested ibmversion.Minor
 	// requestedOK is true when status.versionUpdateRequest names a version.
@@ -182,6 +191,11 @@ type controlPlaneVersions struct {
 // DecideControlPlaneAction decides the control plane minor update by the rows below, in this order (the code and its
 // tests cite the row numbers; the refusal row and row 9 are out of numeric order on purpose, see below):
 //
+//   - IBM's masterKubeVersion does not parse (IBM's form of masterKubeVersion during an update is not yet verified
+//     against IBM Cloud, so a form the parser does not know is possible): CAPIBM cannot tell which minor the control
+//     plane runs, so VersionUpToDate is Unknown with the reason UnparsableVersion and the version IBM reported,
+//     nothing is requested, and RollingOut is left as it is. A True of an earlier reconcile would claim a minor CAPIBM
+//     no longer knows.
 //   - Row 1. IBM shows an update (IsVersionUpdatePending: " (pending)", state updating, or targetVersion above the
 //     control plane, including a patch IBM applies on its own): wait, RollingOut=True VersionUpdateInProgress naming
 //     the target.
@@ -214,12 +228,15 @@ type controlPlaneVersions struct {
 // Parameters:
 //   - in: the observation; see ControlPlaneVersionInput.
 //
-// It returns an error naming the field when in is invalid, and when IBM's masterKubeVersion does not parse (IBM's form
-// of masterKubeVersion during an update is not yet verified against IBM Cloud); no IBM call is then made.
+// It returns an error naming the field when in is invalid: a missing input, or a spec.version or
+// status.versionUpdateRequest.version that does not parse; no IBM call is then made.
 func DecideControlPlaneAction(in ControlPlaneVersionInput) (ControlPlaneAction, error) {
 	v, err := in.parse()
 	if err != nil {
 		return ControlPlaneAction{}, err
+	}
+	if !v.controlPlaneParsed {
+		return ControlPlaneAction{UpToDate: in.unparsableControlPlaneCondition(v)}, nil
 	}
 	if IsVersionUpdatePending(in.Cluster) {
 		return in.decidePending(v), nil
@@ -257,7 +274,10 @@ func DecideControlPlaneAction(in ControlPlaneVersionInput) (ControlPlaneAction, 
 	return in.decideUpdate(v, action), nil
 }
 
-// parse validates in and parses its versions.
+// parse validates in and parses its versions. CAPIBM's own inputs (spec.version, status.versionUpdateRequest) are
+// validated first and fail with an error. IBM's masterKubeVersion is parsed last: when it does not parse, the result
+// has controlPlaneParsed false and no error, because that is IBM's answer, which DecideControlPlaneAction reports as a
+// condition.
 func (in ControlPlaneVersionInput) parse() (controlPlaneVersions, error) {
 	switch {
 	case bindingClusterType(in.Distribution) == "":
@@ -277,12 +297,7 @@ func (in ControlPlaneVersionInput) parse() (controlPlaneVersions, error) {
 	if err != nil {
 		return controlPlaneVersions{}, fmt.Errorf("ControlPlaneVersionInput.DesiredVersion (spec.version): %w", err)
 	}
-	controlPlane, err := ibmversion.Parse(in.Cluster.ControlPlaneKubeVersion)
-	if err != nil {
-		return controlPlaneVersions{}, fmt.Errorf("IBM reports masterKubeVersion %q for cluster %s, which CAPIBM cannot parse, "+
-			"so it requests no control plane update: %w", in.Cluster.ControlPlaneKubeVersion, in.Cluster.ID, err)
-	}
-	v := controlPlaneVersions{desired: desired, controlPlane: controlPlane.WithoutPending(), marked: controlPlane.Pending, observed: controlPlane.MinorVersion()}
+	v := controlPlaneVersions{desired: desired}
 	if in.VersionUpdateRequest.Version != "" {
 		requested, err := ibmversion.Parse(in.VersionUpdateRequest.Version)
 		if err != nil {
@@ -290,7 +305,27 @@ func (in ControlPlaneVersionInput) parse() (controlPlaneVersions, error) {
 		}
 		v.requested, v.requestedOK = requested.MinorVersion(), true
 	}
+	if controlPlane, err := ibmversion.Parse(in.Cluster.ControlPlaneKubeVersion); err == nil {
+		v.controlPlane, v.marked, v.observed, v.controlPlaneParsed = controlPlane.WithoutPending(), controlPlane.Pending, controlPlane.MinorVersion(), true
+	}
 	return v, nil
+}
+
+// unparsableControlPlaneCondition returns VersionUpToDate=Unknown for a masterKubeVersion that does not parse. The
+// message quotes IBM's value, which stays the same while IBM reports it, so a repeated reconcile writes the same
+// condition and no status; the parse error itself is left out, since it only restates the value.
+//
+// Parameters:
+//   - v: the parsed versions; controlPlaneParsed is false.
+func (in ControlPlaneVersionInput) unparsableControlPlaneCondition(v controlPlaneVersions) metav1.Condition {
+	return metav1.Condition{
+		Type:   controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateCondition,
+		Status: metav1.ConditionUnknown,
+		Reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUnparsableVersionReason,
+		Message: fmt.Sprintf("IBM reports control plane version %q for IBM cluster %s, which CAPIBM cannot parse, so it cannot tell "+
+			"whether the control plane runs spec.version %s; CAPIBM requests no control plane update until IBM reports a "+
+			"version it can parse", in.Cluster.ControlPlaneKubeVersion, in.Cluster.ID, v.desired),
+	}
 }
 
 // upToDateCondition returns VersionUpToDate=True for a control plane on the minor of spec.version (row 3).
@@ -501,17 +536,44 @@ func (in ControlPlaneVersionInput) holdRequest(v controlPlaneVersions, action Co
 // generation: a False condition with a Reason that VersionUpdateCallOutcome sets for a Terminal answer. ok is false
 // otherwise. The caller has checked that status.versionUpdateRequest is for the desired version, the version that
 // answer refused.
+//
+// A PermissionDenied counts only when its message starts with versionUpdateDeniedPrefix of that version: a 403 to the
+// ListVersions call of this step has the same reason (controlPlaneInputFailure), and taking it for IBM's refusal of
+// UpdateControlPlaneVersion would keep its message, which names a listing that may work again by now, until the retry
+// time, instead of rows 10 and 11. The message is the record because status has no field for IBM's answer, as with the
+// removal runner's refusalRecord.
 func (in ControlPlaneVersionInput) refusal() (metav1.Condition, bool) {
 	c := in.CurrentUpToDate
 	if c == nil || c.Status != metav1.ConditionFalse || c.ObservedGeneration != in.Generation {
 		return metav1.Condition{}, false
 	}
 	switch c.Reason {
-	case controlPlanePermissionDeniedReason, controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason:
+	case controlPlanePermissionDeniedReason:
+		if !strings.HasPrefix(c.Message, versionUpdateDeniedPrefix(in.VersionUpdateRequest.Version)) {
+			return metav1.Condition{}, false
+		}
+		return *c, true
+	case controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason:
 		return *c, true
 	default:
 		return metav1.Condition{}, false
 	}
+}
+
+// keptVersionSkip reports whether CurrentUpToDate records IBM's version-skip refusal (ClassVersionSkipNotAllowed, whose
+// IBM error code is not yet verified against IBM Cloud) of the request that status.versionUpdateRequest records for the
+// desired minor: the record the refusal row keeps until the spec changes (holdRequest). The version check is the one
+// decideUpdate makes before it asks refusal; it also tells IBM's refusal apart from row 7's own VersionSkipNotAllowed,
+// which is written for a desired minor CAPIBM never requests. It is pure.
+//
+// Parameters:
+//   - v: the parsed versions; controlPlaneParsed is true.
+func (in ControlPlaneVersionInput) keptVersionSkip(v controlPlaneVersions) bool {
+	if in.VersionUpdateRequest.Version != UpdateRequestVersion(in.Distribution, v.desired) {
+		return false
+	}
+	refusal, ok := in.refusal()
+	return ok && refusal.Reason == controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason
 }
 
 // controlPlaneRetryTime returns when CAPIBM requests the update of a status.versionUpdateRequest again while the
@@ -642,8 +704,8 @@ type VersionUpdateCallResult struct {
 	Class kubernetesservice.ErrorClass
 
 	// Handled is false when the caller applies its common error handling for Class (Transient, RateLimited,
-	// Unauthorized with InvalidateAuthenticator, BadRequest); status.versionUpdateRequest already records the attempt,
-	// so the retry follows the grace and backoff rows of DecideControlPlaneAction.
+	// Unauthorized with InvalidateAuthenticator, BadRequest, NotFound); status.versionUpdateRequest already records the
+	// attempt, so the retry follows the grace and backoff rows of DecideControlPlaneAction.
 	Handled bool
 
 	// Accepted is true when IBM took the request (204) or already had it (409, ClassVersionUpdateAlreadyRequested):
@@ -651,10 +713,12 @@ type VersionUpdateCallResult struct {
 	Accepted bool
 
 	// Terminal is true when a human must act (ClassPermissionDenied, ClassVersionSkipNotAllowed): the caller sets
-	// VersionUpToDate=False with Reason and Message, in place of the UpgradePending of ControlPlaneAction.UpToDate, and
-	// rechecks at terminalRecheck. On the next reconciles DecideControlPlaneAction reads that condition back
-	// (ControlPlaneVersionInput.CurrentUpToDate) and keeps it: a missing role until the retry time the Message names, a
-	// version skip until the spec changes.
+	// VersionUpToDate=False with Reason and Message in place of the UpgradePending of ControlPlaneAction.UpToDate, and
+	// decides again with the request on record. From then on the refusal row of DecideControlPlaneAction reads that
+	// condition back (ControlPlaneVersionInput.CurrentUpToDate) and keeps it, with no call: a missing role until the
+	// retry time the Message names, which the decision returns as ControlPlaneAction.RecheckAt, so that the control
+	// plane is requeued no later than that time and requests the update again then; a version skip until the spec
+	// changes, looked at again at the control plane's own polls.
 	Terminal bool
 
 	// Reason is the VersionUpToDate reason of a Terminal answer: PermissionDenied for a missing role,
@@ -721,11 +785,10 @@ func versionUpdateOutcome(class kubernetesservice.ErrorClass, err error, request
 		result.Message = fmt.Sprintf("IBM already has the control plane update to %s; waiting for it to start", version)
 	case kubernetesservice.ClassPermissionDenied:
 		result.Terminal, result.Reason = true, controlPlanePermissionDeniedReason
-		result.Message = fmt.Sprintf("IBM Cloud Kubernetes Service refused the control plane update to %s with HTTP 403%s: the "+
-			"credentials of %s need the Administrator platform role and the Manager service role of Kubernetes Service "+
-			"on the cluster's resource group. CAPIBM requests one minor at a time, so this is not IBM's refusal to skip "+
-			"versions; CAPIBM requests the update again at %s", version, controlPlaneIBMReference(err), identityDescription,
-			bindingTime(controlPlaneRetryTime(request)))
+		result.Message = versionUpdateDeniedPrefix(version) + fmt.Sprintf("%s: the credentials of %s need the Administrator "+
+			"platform role and the Manager service role of Kubernetes Service on the cluster's resource group. CAPIBM "+
+			"requests one minor at a time, so this is not IBM's refusal to skip versions; CAPIBM requests the update "+
+			"again at %s", controlPlaneIBMReference(err), identityDescription, bindingTime(controlPlaneRetryTime(request)))
 	case kubernetesservice.ClassVersionSkipNotAllowed:
 		result.Terminal = true
 		result.Reason = controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason
@@ -736,6 +799,100 @@ func versionUpdateOutcome(class kubernetesservice.ErrorClass, err error, request
 		result.Handled = false
 	}
 	return result
+}
+
+// versionUpdateDeniedPrefix returns the start of the PermissionDenied message of IBM's 403 to UpdateControlPlaneVersion
+// for version (versionUpdateOutcome). It is the record of that refusal, which the refusal row reads
+// (ControlPlaneVersionInput.refusal):
+// a 403 to a call for an input of the decision has the same reason but another message (controlPlaneInputFailure).
+//
+// Parameters:
+//   - version: the version UpdateControlPlaneVersion was sent, status.versionUpdateRequest.version.
+func versionUpdateDeniedPrefix(version string) string {
+	return fmt.Sprintf("IBM Cloud Kubernetes Service refused the control plane update to %s with HTTP 403", version)
+}
+
+// controlPlaneCallDefinitive reports whether IBM's answer of class to a call of the control plane version step is one
+// that a retry with backoff does not fix (a 403, 400 or 404, or a request kubernetesservice refused to send), so that
+// it is reported and looked at again at the next poll. The other classes are retried by their own handling
+// (ControlPlaneScope.controlPlaneCallFailed): 401 with a rebuilt authenticator, 429 after Retry-After, and 5xx, network
+// errors and unclassified answers with controller-runtime's backoff. ClassNone is no failure. It is the single rule for
+// both controlPlaneCallFailed and controlPlaneInputFailure, so the condition and the requeue always agree.
+//
+// Parameters:
+//   - class: kubernetesservice.Classify of the call's error.
+func controlPlaneCallDefinitive(class kubernetesservice.ErrorClass) bool {
+	switch class {
+	case kubernetesservice.ClassNone, kubernetesservice.ClassUnauthorized, kubernetesservice.ClassRateLimited,
+		kubernetesservice.ClassTransient, kubernetesservice.ClassUnknown:
+		return false
+	default:
+		return true
+	}
+}
+
+// controlPlaneInputFailure returns the VersionUpToDate condition for a call that fetched an input of
+// DecideControlPlaneAction (ListVersions for NeedsOfferedVersions, ListWorkers for NeedsWorkers) and failed with a
+// definitive answer (controlPlaneCallDefinitive), and true. DecideControlPlaneAction asks for these inputs only after a
+// raise of spec.version, when the condition of an earlier reconcile may still be the True of the old minor ("the
+// control plane runs ... as spec.version asks"), which would stay until the call succeeds. A 403 is
+// PermissionDenied, named like the UpdateControlPlaneVersion 403: the call, the Kubernetes Service roles (the
+// Administrator platform role and the Manager service role) and the identity by its Description. Every other definitive
+// answer (400, 404, a request kubernetesservice refused to send) is IBMAPIError. The messages carry IBM's HTTP status
+// and error code only, never the incident ID or IBM's description (controlPlaneIBMReference), and no time, so the same
+// failure writes the same condition on every reconcile and no status; the caller logs IBM's whole answer. It is pure.
+//
+// It returns false, and the caller writes no condition, for:
+//   - an answer that its own handling retries soon (401, 429, 5xx, network errors, unclassified answers): such a blip
+//     says nothing about the update, and a condition written for it would flap;
+//   - a desired minor equal to the observed one: row 3's condition is still accurate. DecideControlPlaneAction asks for
+//     no input then; the check keeps the condition right should that ever change;
+//   - an input that DecideControlPlaneAction itself rejects or reports (parse);
+//   - IBM's version-skip refusal of the request on record, which the refusal row keeps until the spec changes
+//     (keptVersionSkip). The version listing comes before that row (row 8), so a failed listing would otherwise replace
+//     the record: once the listing worked again, the refusal row would no longer find it, and row 11 would send
+//     UpdateControlPlaneVersion once more at its retry time, only for IBM to refuse it again. The failure is still
+//     logged (controlPlaneCallFailed), and the call is made again at the next poll.
+//
+// A kept PermissionDenied refusal of UpdateControlPlaneVersion, by contrast, is replaced, and the condition then names
+// the input call that fails now: the refusal row keeps that record only until the retry time of row 11, and once the
+// listing works again rows 10 and 11 hold the request until that same time, so losing the record costs no
+// UpdateControlPlaneVersion.
+//
+// Parameters:
+//   - in: the input of the decision that asked for the call.
+//   - class: kubernetesservice.Classify of the call's error.
+//   - action: what the call did, for example "listing the workers of IBM cluster <id>".
+//   - err: the call's error, for IBM's HTTP status and code.
+//   - identityDescription: credentials.Identity.Description of the identity the call used, for example "the CAPIBM
+//     controller identity".
+func controlPlaneInputFailure(in ControlPlaneVersionInput, class kubernetesservice.ErrorClass, action string, err error,
+	identityDescription string,
+) (metav1.Condition, bool) {
+	if !controlPlaneCallDefinitive(class) {
+		return metav1.Condition{}, false
+	}
+	v, parseErr := in.parse()
+	if parseErr != nil || !v.controlPlaneParsed || v.desired == v.observed || in.keptVersionSkip(v) {
+		return metav1.Condition{}, false
+	}
+	const retry = "CAPIBM tries again at the next poll of the control plane"
+	reference := controlPlaneIBMReference(err)
+	switch status := cpIBMStatus(err); {
+	case class == kubernetesservice.ClassPermissionDenied:
+		return controlPlaneCondition(controlPlanePermissionDeniedReason, fmt.Sprintf("IBM Cloud Kubernetes Service refused %s with "+
+			"HTTP 403%s, so the control plane update to %s waits: the credentials of %s need %s on the cluster's resource group; %s",
+			action, reference, v.desired, identityDescription, cpKubernetesServiceRoles, retry)), true
+	case status != 0:
+		return controlPlaneCondition(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
+			fmt.Sprintf("IBM Cloud Kubernetes Service refused %s with HTTP %d%s, so the control plane update to %s waits; %s, and "+
+				"the controller log has IBM's description", action, status, reference, v.desired, retry)), true
+	default:
+		// A request that kubernetesservice refused to send (ErrInvalidRequest) has no HTTP status.
+		return controlPlaneCondition(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
+			fmt.Sprintf("CAPIBM could not complete %s, so the control plane update to %s waits; %s, and the controller log names "+
+				"the cause", action, v.desired, retry)), true
+	}
 }
 
 // controlPlaneIBMReference returns " (IBM code <c>)" for an IBM answer that carries a code, else "": the same form as
