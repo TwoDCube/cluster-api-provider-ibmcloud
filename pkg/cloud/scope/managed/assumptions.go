@@ -18,6 +18,7 @@ package managed
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -189,6 +190,21 @@ func IsControlPlaneReady(c *kubernetesservice.Cluster) bool {
 		c.ControlPlaneState == "deployed" &&
 		strings.HasPrefix(strings.TrimSpace(c.ControlPlaneStatus), "Ready") &&
 		c.ControlPlaneURL != ""
+}
+
+// UnhealthyControlPlaneHealth returns the masterHealth values that make the control plane unavailable (Available=False)
+// and block control plane updates. Not yet verified against IBM Cloud: IBM documents masterHealth as error, normal,
+// unavailable or unsupported; "" right after the control plane became Ready (observed on IBM Cloud) is not unhealthy,
+// and unsupported means end of support, which VersionUpToDate reports; fallback: adjust the list once a control plane
+// update has been observed.
+func UnhealthyControlPlaneHealth() []string {
+	return []string{"error", "unavailable"}
+}
+
+// IsControlPlaneUnhealthy reports whether a cluster's masterHealth is in UnhealthyControlPlaneHealth; nil is not
+// unhealthy: the caller has no cluster to judge. Not yet verified against IBM Cloud (see UnhealthyControlPlaneHealth).
+func IsControlPlaneUnhealthy(c *kubernetesservice.Cluster) bool {
+	return c != nil && slices.Contains(UnhealthyControlPlaneHealth(), c.ControlPlaneHealth)
 }
 
 // ClearIntentErrorCodes returns the IBM error codes that prove a createCluster attempt created nothing, whatever the
