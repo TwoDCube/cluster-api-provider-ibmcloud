@@ -48,10 +48,8 @@ import (
 const controlPlaneEndOfSupportNotice = 45 * 24 * time.Hour
 
 // controlPlanePermissionDeniedReason is the VersionUpToDate reason of an UpdateControlPlaneVersion 403: the credentials
-// lack the Kubernetes Service role. The API package has no VersionUpToDate PermissionDenied reason yet; once
-// controlplanev1.IBMCloudManagedControlPlaneVersionUpToDatePermissionDeniedReason is added, it replaces this
-// literal.
-const controlPlanePermissionDeniedReason = "PermissionDenied"
+// lack the Kubernetes Service role.
+const controlPlanePermissionDeniedReason = controlplanev1.IBMCloudManagedControlPlaneVersionUpToDatePermissionDeniedReason
 
 // controlPlaneMaxWorkerSkew returns how many minors IBM lets workers run behind the control plane: 2 for Kubernetes
 // (IKS worker nodes may be up to two minors behind the control plane) and 1 for OpenShift (ROKS: one minor), so a

@@ -186,8 +186,9 @@ const (
 	// flight at IBM.
 	IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason = "UpgradePending"
 
-	// IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason surfaces when IBM returned the control plane to the
-	// old minor after an update; the message names the retry time.
+	// IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason surfaces when a requested minor update has not
+	// taken effect (the control plane is still on the old minor and IBM shows no update in progress); the message names
+	// the retry time.
 	IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason = "UpgradeFailed"
 
 	// IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason surfaces when spec.version is
@@ -213,6 +214,11 @@ const (
 	// IBMCloudManagedControlPlaneVersionUpToDateBlockedByClusterStateReason surfaces while the IBM cluster state
 	// blocks control plane updates.
 	IBMCloudManagedControlPlaneVersionUpToDateBlockedByClusterStateReason = "BlockedByClusterState"
+
+	// IBMCloudManagedControlPlaneVersionUpToDatePermissionDeniedReason surfaces when IBM refused updateMaster with
+	// HTTP 403: the credentials lack the Kubernetes Service role (CAPIBM never requests more than one minor step, so a 403
+	// is not a version-skip refusal); the update is requested again on the retry backoff.
+	IBMCloudManagedControlPlaneVersionUpToDatePermissionDeniedReason = "PermissionDenied"
 )
 
 // RollingOut is the CAPI contract condition that CAPI aggregates into the Cluster's RollingOut.
