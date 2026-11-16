@@ -204,6 +204,18 @@ const (
 	// requested minor.
 	IBMCloudManagedControlPlaneVersionUpToDateVersionNotAvailableReason = "VersionNotAvailable"
 
+	// IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason surfaces when, after a raise of
+	// spec.version, IBM refused a call that the update needs before it can be requested (listing the offered
+	// versions or the workers) with an answer that a retry with backoff does not fix, such as HTTP 400 or 404 (HTTP 403
+	// is PermissionDenied). The message names the call and IBM's error code; the call is made again at the next poll of
+	// the control plane.
+	IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason = "IBMAPIError"
+
+	// IBMCloudManagedControlPlaneVersionUpToDateUnparsableVersionReason surfaces, with status Unknown, when
+	// IBM reports a control plane version that CAPIBM cannot parse: whether the control plane runs spec.version is not
+	// known, and no control plane update is requested until IBM reports a version CAPIBM can parse.
+	IBMCloudManagedControlPlaneVersionUpToDateUnparsableVersionReason = "UnparsableVersion"
+
 	// IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason surfaces while a CA rotation blocks the
 	// update.
 	IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason = "BlockedByCARotation"

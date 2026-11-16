@@ -130,6 +130,8 @@ func TestConditionCatalogueIsValid(t *testing.T) {
 				controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason,
 				controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateDowngradeNotAllowedReason,
 				controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionNotAvailableReason,
+				controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
+				controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUnparsableVersionReason,
 				controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
 				controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByWorkerSkewReason,
 				controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByClusterStateReason,
