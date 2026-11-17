@@ -42,7 +42,7 @@ CAPIBM makes no IBM call and writes nothing to the workload cluster.
 | | False | `EndpointUnreachable` | "The management cluster cannot reach <url> (...); private-only clusters need private connectivity" |
 | | Unknown | `CARotationInProgress` | IBM rotates the cluster CA; checked every minute |
 | | False | `UserProvidedSecretInvalid` | a user-provided Secret lacks the `cluster.x-k8s.io/cluster-name` label or a non-empty `value` key |
-| `VersionUpToDate` | True | `UpToDate` | the control plane runs the minor of `spec.version`, whatever patch; an end of support within 45 days is mentioned |
+| `VersionUpToDate` | True | `UpToDate` | the control plane runs the minor of `spec.version`, whatever patch; an end of support within 45 days is mentioned; while IBM offers newer minors (`status.controlPlaneVersion.available`) the message ends with "update available: IBM offers <minors>; raise spec.version to update", which never makes the condition `False` |
 | | False | `UpgradePending` | a requested minor update is in flight at IBM |
 | | False | `UpgradeFailed` | the requested update has not taken effect and IBM shows no update in progress; the message names the retry time. Also after a refused `updateMaster` whose `PermissionDenied` a failed listing (below) replaced, with the same retry time |
 | | False | `VersionSkipNotAllowed` | `spec.version` is more than one minor above the control plane |
@@ -167,6 +167,7 @@ Events: `WorkerPoolAdopted`, `DrainStarted`, `DrainCompleted`, `NodeUncordoned`,
 | `clusterID`, `clusterCRN` | the bound IBM cluster |
 | `state`, `controlPlaneState`, `controlPlaneHealth` | IBM's cluster state and control plane tokens (IBM's free text is never stored) |
 | `controlPlaneVersion.current`, `controlPlaneVersion.target`, `controlPlaneVersion.endOfSupport` | IBM's control plane version, target version and end of service |
+| `controlPlaneVersion.available` | the minors newer than the control plane's that IBM offers for the distribution, ascending, for example `["1.37", "1.38"]` (the `Upgrades` column of `kubectl get ibmcmcp -o wide`); information only, CAPIBM requests none of them; read from IBM at most once an hour per set of credentials and region, and kept when IBM cannot be asked |
 | `versions[0].version`, `version` | the Kubernetes version the API server reports (contract fields) |
 | `initialization.controlPlaneInitialized`, `externalManagedControlPlane` | contract fields |
 | `createIntent` | create attempts whose outcome is not known yet; lets a lost create answer be told apart from a foreign cluster |
