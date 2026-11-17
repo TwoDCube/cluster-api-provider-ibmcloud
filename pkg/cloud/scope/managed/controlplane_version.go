@@ -19,6 +19,7 @@ package managed
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -39,8 +40,13 @@ import (
 //
 //   - The inputs that cost a call are fetched only when the decision asks for them: IBM's offered versions through the
 //     VersionsCache, keyed by identity and region (NeedsOfferedVersions), and the workers through one ListWorkers
-//     (NeedsWorkers), each followed by a fresh decision. A reconcile that requests nothing therefore makes no call
-//     beyond the control plane's GetCluster.
+//     (NeedsWorkers), each followed by a fresh decision.
+//   - After the decision, the newer minors IBM offers go to status.controlPlaneVersion.available and into the True
+//     VersionUpToDate message (reconcileAvailableVersions). They are informational and never make the control plane
+//     outdated. They need the offered versions on every run, which the VersionsCache answers: IBM is asked at most once
+//     an hour per identity and region, and a failed listing at most once per VersionsFailureHold, or after a 429 once
+//     IBM's Retry-After is over. A reconcile that requests nothing therefore makes GetCluster and, about once an hour,
+//     ListVersions.
 //   - A request first writes status.versionUpdateRequest with VersionUpToDate=False/UpgradePending and RollingOut=True
 //     in a direct status patch (PersistFunc). Only when that write succeeded is UpdateControlPlaneVersion sent, so that
 //     every request IBM may have received is on record and the grace and backoff rows hold the next one.
@@ -117,7 +123,8 @@ func (s *ControlPlaneScope) reconcileControlPlaneVersion(ctx context.Context, c 
 	s.controlPlaneStep = s.controlPlaneVersion(ctx, c)
 }
 
-// controlPlaneVersion decides the control plane update, writes the decision, and makes the request when it says so.
+// controlPlaneVersion decides the control plane update, reports the newer minors IBM offers
+// (reconcileAvailableVersions), writes the decision, and makes the request when it says so.
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -127,6 +134,14 @@ func (s *ControlPlaneScope) controlPlaneVersion(ctx context.Context, c *kubernet
 	action, failed, ok := s.decideControlPlane(ctx, &in)
 	if !ok {
 		return failed
+	}
+	if s.reconcileAvailableVersions(ctx, &in) && action.UpToDate.Status == metav1.ConditionTrue {
+		// The True message names the newer minors (ControlPlaneVersionInput.Available), which have just changed. The
+		// input is the one decided a moment ago, so the decision does not fail, and a True needs no input that costs a
+		// call.
+		if decided, err := DecideControlPlaneAction(in); err == nil {
+			action = decided
+		}
 	}
 	if action.RequestUpdate {
 		return s.requestVersionUpdate(ctx, in, action)
@@ -151,8 +166,59 @@ func (s *ControlPlaneScope) controlPlaneInput(c *kubernetesservice.Cluster) Cont
 		VersionUpdateRequest: cp.Status.VersionUpdateRequest,
 		CurrentUpToDate:      controlPlaneConditionCopy(cp, controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateCondition),
 		Generation:           cp.Generation,
+		Available:            cp.Status.ControlPlaneVersion.Available,
 		Now:                  s.now().Time,
 	}
+}
+
+// reconcileAvailableVersions sets status.controlPlaneVersion.available to the minors newer than the control plane's
+// that IBM offers for its distribution (newerOfferedMinors), sets in.Available to the same list for the True
+// VersionUpToDate message, and reports whether the list changed; status is written only on a change. It runs
+// after the decision and uses the offered versions the decision fetched (in.Offered), or else lists them through the
+// VersionsCache (listOfferedVersions), so that a step lists at most once.
+//
+// The list never changes VersionUpToDate. A listing that fails here is logged and changes nothing else: the list
+// keeps its last value, without the minors the control plane has reached since (keptNewerMinors), and the VersionsCache
+// holds the failure for VersionsFailureHold (a 429 for IBM's Retry-After), so that an IBM outage is not called on every
+// reconcile. A failed listing that the decision itself needs, after a raise of spec.version, ends the step
+// before this runs (controlPlaneInputFailed), and the list keeps its value then too. Nothing is done when IBM's control
+// plane version does not parse: the decision reports that as Unknown, and the minors newer than an unknown one are
+// unknown.
+//
+// Parameters:
+//   - ctx is the reconcile context.
+//   - in is the decided input; Available is set on it.
+func (s *ControlPlaneScope) reconcileAvailableVersions(ctx context.Context, in *ControlPlaneVersionInput) bool {
+	v, err := in.parse()
+	if err != nil || !v.controlPlaneParsed {
+		return false
+	}
+	status := &s.ControlPlane.Status
+	offered := in.Offered
+	if offered == nil {
+		versions, callErr, err := s.listOfferedVersions(ctx)
+		switch {
+		case err != nil:
+			ctrl.LoggerFrom(ctx).Info("CAPIBM cannot list the versions IBM Cloud offers, so status.controlPlaneVersion.available "+
+				"keeps its last value", "problem", err.Error())
+		case callErr != nil:
+			ctrl.LoggerFrom(ctx).Info("IBM Cloud did not list the versions it offers, so status.controlPlaneVersion.available "+
+				"keeps its last value", "call", callErr.action, "error", callErr.err.Error())
+		}
+		offered = versions
+	}
+	var available []string
+	if offered != nil {
+		available = newerOfferedMinors(in.Distribution, v.observed, offered)
+	} else {
+		available = keptNewerMinors(status.ControlPlaneVersion.Available, v.observed)
+	}
+	in.Available = available
+	if slices.Equal(status.ControlPlaneVersion.Available, available) {
+		return false
+	}
+	status.ControlPlaneVersion.Available = available
+	return true
 }
 
 // decideControlPlane runs DecideControlPlaneAction and fetches the inputs it asks for, each followed by a fresh
@@ -208,17 +274,42 @@ func (s *ControlPlaneScope) decideControlPlane(ctx context.Context, in *ControlP
 //   - ctx is the reconcile context.
 //   - in is the input of the decision that asked for the versions.
 func (s *ControlPlaneScope) controlPlaneOfferedVersions(ctx context.Context, in ControlPlaneVersionInput) (*kubernetesservice.Versions, controlPlaneVersionStep, bool) {
+	versions, callErr, err := s.listOfferedVersions(ctx)
+	switch {
+	case err != nil:
+		return nil, controlPlaneVersionStep{outcome: Transient(err)}, false
+	case callErr != nil:
+		return nil, controlPlaneVersionStep{outcome: s.controlPlaneInputFailed(ctx, in, callErr)}, false
+	default:
+		return versions, controlPlaneVersionStep{}, true
+	}
+}
+
+// listOfferedVersions lists IBM's offered versions through the VersionsCache of the identity and region. It returns
+// the versions, or the failed listing (callErr), or err when the IBM clients cannot be built.
+//
+// TODO: this lists what IBM offers for new clusters (/versions), and the control plane version step takes the control
+// plane's next minor in it as the only update. IBM is developing a per-cluster upgrade-path endpoint (GraphQL,
+// currently https://containers.cloud.ibm.com/unsafe/graphql), because after OpenShift 4.22 a control plane can move to
+// 4.23 or to 5.0, so the upgrades form a graph and the next version is no longer "the next minor in /versions". Once it
+// is stable, list the versions this cluster can move to there, for the update and for
+// status.controlPlaneVersion.available; it is also the way to see a control plane patch that IBM offers but has not
+// applied (see the TODO on ibmversion.Minor.Next).
+//
+// Parameters:
+//   - ctx is the reconcile context.
+func (s *ControlPlaneScope) listOfferedVersions(ctx context.Context) (*kubernetesservice.Versions, *controlPlaneCallError, error) {
 	clients, err := s.ibm(ctx)
 	if err != nil {
-		return nil, controlPlaneVersionStep{outcome: Transient(err)}, false
+		return nil, nil, err
 	}
 	region := s.InfraCluster.Spec.Region
 	versions, err := s.params.VersionsCache.Get(ctx, clients.identity.Key, region, clients.kubernetes.ListVersions)
 	if err != nil {
-		return nil, controlPlaneVersionStep{outcome: s.controlPlaneInputFailed(ctx, in, &controlPlaneCallError{identity: clients.identity,
-			op: kubernetesservice.OpListVersions, action: "listing the versions IBM Cloud offers in region " + region, err: err})}, false
+		return nil, &controlPlaneCallError{identity: clients.identity, op: kubernetesservice.OpListVersions,
+			action: "listing the versions IBM Cloud offers in region " + region, err: err}, nil
 	}
-	return versions, controlPlaneVersionStep{}, true
+	return versions, nil, nil
 }
 
 // controlPlaneWorkers lists every worker of the cluster with one ListWorkers call, for the worker skew guard of

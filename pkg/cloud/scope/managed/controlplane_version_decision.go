@@ -39,12 +39,16 @@ import (
 // call, so the refusal outlives the reconcile that made the call only in the condition the caller wrote from that
 // answer: DecideControlPlaneAction reads it back (ControlPlaneVersionInput.CurrentUpToDate) and keeps it until the
 // retry, instead of reporting an update IBM never took. The inputs that may cost a call, the offered versions
-// (VersionsCache) and the worker listing, are asked for only when a row needs them, so that a reconcile that requests
-// nothing makes no IBM call beyond GetCluster. Every version named in a condition comes from masterKubeVersion or
-// targetVersion through ibmversion.Version.WithoutPending, so IBM's " (pending)" marker never reaches status. Two
-// answers keep VersionUpToDate from claiming more than CAPIBM knows: a masterKubeVersion that does not parse is
-// Unknown, and controlPlaneInputFailure reports a call for an input that IBM refused after a raise of spec.version,
-// where the condition of the old minor no longer holds.
+// (VersionsCache) and the worker listing, are asked for only when a row needs them; the worker listing is therefore
+// made only right before a request. (The caller reads the offered versions on every run anyway, for the newer minors in
+// status; the VersionsCache asks IBM for them at most once an hour per identity and region.) Every version named in a
+// condition comes from masterKubeVersion or targetVersion through ibmversion.Version.WithoutPending, so IBM's "
+// (pending)" marker never reaches status. Two answers keep VersionUpToDate from claiming more than CAPIBM knows: a
+// masterKubeVersion that does not parse is Unknown, and controlPlaneInputFailure reports a call for an input that IBM
+// refused after a raise of spec.version, where the condition of the old minor no longer holds. A newer minor that IBM
+// offers never makes the control plane outdated: the True condition only names it (ControlPlaneVersionInput.Available,
+// status.controlPlaneVersion.available), because the control plane runs what the spec asks for and only the user
+// decides when to raise it.
 
 // controlPlaneEndOfSupportNotice is how long before IBM's versionEOS the VersionUpToDate message mentions the end of
 // support; a CAPIBM choice, not an IBM fact.
@@ -113,6 +117,11 @@ type ControlPlaneVersionInput struct {
 	// WorkersListed is true when Workers holds the answer of a ListWorkers call (an empty list then means no workers).
 	WorkersListed bool
 
+	// Available is status.controlPlaneVersion.available as this reconcile leaves it: the minors newer than the control
+	// plane's that IBM offers for the distribution (newerOfferedMinors). The True VersionUpToDate message names them,
+	// so that an available update is visible while the condition stays True; nil or empty names nothing. Optional.
+	Available []string
+
 	// Now is the caller's clock reading. Required.
 	Now time.Time
 }
@@ -127,7 +136,7 @@ type ControlPlaneAction struct {
 	// NeedsWorkers is true when the decision would request the update and WorkersListed is false: the caller lists the
 	// workers (one ListWorkers call), sets Workers and WorkersListed, and decides again. No other field is set then. It
 	// is never set for a minor IBM does not offer, or for a request that waits out its grace, backoff or refusal, so
-	// those reconciles make no IBM call beyond GetCluster.
+	// those reconciles make no ListWorkers call.
 	NeedsWorkers bool
 
 	// RequestUpdate is true when the caller requests the update: first a direct status patch of
@@ -345,6 +354,10 @@ func (in ControlPlaneVersionInput) upToDateCondition(v controlPlaneVersions) met
 // 7): DowngradeNotAllowed below the control plane's minor, VersionSkipNotAllowed more than one minor above it. ok is
 // false for the control plane's minor and its next minor.
 //
+// TODO: the skip rule (row 7) and its message assume that the control plane's next version is its next minor. After
+// OpenShift 4.22 a control plane can move to 4.23 or to 5.0; once IBM's per-cluster upgrade-path endpoint is stable,
+// accept every version it lists for the cluster and name those in the message (see the TODO on ibmversion.Minor.Next).
+//
 // Parameters:
 //   - v: the parsed versions.
 func (in ControlPlaneVersionInput) specProblem(v controlPlaneVersions) (metav1.Condition, bool) {
@@ -365,32 +378,138 @@ func (in ControlPlaneVersionInput) specProblem(v controlPlaneVersions) (metav1.C
 	}
 }
 
-// upToDateMessage is the message of VersionUpToDate=True: the IBM version the control plane runs, and, when it applies,
-// that IBM no longer supports the minor (state unsupported) or ends its support within 45 days.
+// upToDateMessage is the message of VersionUpToDate=True: the IBM version the control plane runs, and, when they apply,
+// that IBM no longer supports the minor (state unsupported) or ends its support within 45 days (supportNote), and the
+// newer minors IBM offers (availableNote).
 //
 // Parameters:
 //   - v: the parsed versions.
 func (in ControlPlaneVersionInput) upToDateMessage(v controlPlaneVersions) string {
-	message := fmt.Sprintf("the control plane runs %s, minor %s as spec.version asks; IBM applies control plane patches "+
-		"itself", v.controlPlane, v.observed)
+	return fmt.Sprintf("the control plane runs %s, minor %s as spec.version asks; IBM applies control plane patches itself",
+		v.controlPlane, v.observed) + in.supportNote(v) + availableNote(in.Available)
+}
+
+// supportNote returns the part of the True VersionUpToDate message about the end of IBM's support of the control
+// plane's minor: that IBM no longer supports it (state unsupported), or the end of support when it is less than 45 days
+// away or cannot be parsed; "" otherwise.
+//
+// TODO: both notes name the control plane's next minor as the version to update to. After OpenShift 4.22 a control
+// plane can move to 4.23 or to 5.0; once IBM's per-cluster upgrade-path endpoint is stable, name the versions it lists
+// for the cluster (see the TODO on ibmversion.Minor.Next).
+//
+// Parameters:
+//   - v: the parsed versions.
+func (in ControlPlaneVersionInput) supportNote(v controlPlaneVersions) string {
 	if in.Cluster.State == clusterStateUnsupported {
-		return message + fmt.Sprintf("; IBM no longer supports %s: upgrade one minor at a time, starting with "+
+		return fmt.Sprintf("; IBM no longer supports %s: upgrade one minor at a time, starting with "+
 			"spec.version %s", v.observed, v.observed.Next())
 	}
 	eos := in.Cluster.VersionEOS
 	if eos == "" {
-		return message
+		return ""
 	}
 	end, err := ParseCreatedDate(eos)
 	switch {
 	case err != nil:
-		return message + fmt.Sprintf("; IBM reports the end of support of %s as %s", v.observed, eos)
+		return fmt.Sprintf("; IBM reports the end of support of %s as %s", v.observed, eos)
 	case end.Before(in.Now.Add(controlPlaneEndOfSupportNotice)):
-		return message + fmt.Sprintf("; IBM ends support for %s on %s, so plan the update to %s", v.observed,
+		return fmt.Sprintf("; IBM ends support for %s on %s, so plan the update to %s", v.observed,
 			end.UTC().Format(time.DateOnly), v.observed.Next())
 	default:
-		return message
+		return ""
 	}
+}
+
+// availableNote returns the part of the True VersionUpToDate message that names the newer minors IBM offers
+// (status.controlPlaneVersion.available), or "" when there are none. It only informs: the condition stays True because
+// the control plane runs the minor the spec asks for, and the control plane changes only when the user raises
+// spec.version.
+//
+// Parameters:
+//   - available: the newer minors, MAJOR.MINOR in ascending order (ControlPlaneVersionInput.Available).
+func availableNote(available []string) string {
+	if len(available) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("; update available: IBM offers %s; raise spec.version to update",
+		strings.Join(available, ", "))
+}
+
+// maxAvailableVersions is the MaxItems bound of status.controlPlaneVersion.available. IBM offers about
+// five minors per distribution, so the bound is never reached in practice; should it be, the nearest minors are kept,
+// because an upgrade starts with them.
+const maxAvailableVersions = 16
+
+// maxAvailableVersionLength is the items MaxLength bound of status.controlPlaneVersion.available. A minor
+// whose MAJOR.MINOR is longer is left out, because the API server would refuse the whole status write for it.
+const maxAvailableVersionLength = 8
+
+// newerOfferedMinors returns the minors that IBM offers for distribution d above the control plane's minor, MAJOR.MINOR
+// in ascending order and each once, for status.controlPlaneVersion.available. Only the list of the control plane's
+// distribution counts (Kubernetes minors for IKS, OpenShift minors for ROKS), and a minor is newer when Minor.Compare
+// puts it above the control plane's, so a new major counts too. It is pure.
+//
+// TODO: the list is every newer minor of IBM's /versions list, which is what IBM offers for new clusters. Once IBM's
+// per-cluster upgrade-path endpoint is stable, list the versions it offers this cluster instead (after OpenShift 4.22
+// both 4.23 and 5.0), and also report a control plane patch that IBM offers but has not applied (see the TODO on
+// ibmversion.Minor.Next).
+//
+// Parameters:
+//   - d: spec.distribution.
+//   - controlPlane: the control plane's minor.
+//   - offered: IBM's offered versions; nil gives nil.
+func newerOfferedMinors(d controlplanev1.Distribution, controlPlane ibmversion.Minor, offered *kubernetesservice.Versions) []string {
+	if offered == nil {
+		return nil
+	}
+	in := ControlPlaneVersionInput{Distribution: d, Offered: offered}
+	var newer []ibmversion.Minor
+	for _, version := range in.offeredVersions() {
+		if minor := (ibmversion.Minor{Major: version.Major, Minor: version.Minor}); minor.Compare(controlPlane) > 0 {
+			newer = append(newer, minor)
+		}
+	}
+	return availableMinorNames(newer)
+}
+
+// keptNewerMinors returns the entries of an earlier status.controlPlaneVersion.available that are still above the
+// control plane's minor, in the same form as newerOfferedMinors. It is the list a reconcile keeps when IBM cannot be
+// asked: the last answer, without the minors the control plane has reached since, which are no longer an update. An
+// entry that does not parse is dropped; only CAPIBM writes the field. It is pure.
+//
+// Parameters:
+//   - kept: status.controlPlaneVersion.available as the reconcile read it.
+//   - controlPlane: the control plane's minor.
+func keptNewerMinors(kept []string, controlPlane ibmversion.Minor) []string {
+	var newer []ibmversion.Minor
+	for _, entry := range kept {
+		if minor, err := ibmversion.ParseMinor(entry); err == nil && minor.Compare(controlPlane) > 0 {
+			newer = append(newer, minor)
+		}
+	}
+	return availableMinorNames(newer)
+}
+
+// availableMinorNames sorts minors in ascending order, drops duplicates and names that the API bounds would refuse
+// (maxAvailableVersionLength), and returns at most maxAvailableVersions of them, the lowest
+// first, as MAJOR.MINOR; nil when none is left.
+//
+// Parameters:
+//   - minors: the minors to name; the slice is sorted in place.
+func availableMinorNames(minors []ibmversion.Minor) []string {
+	slices.SortFunc(minors, ibmversion.Minor.Compare)
+	var names []string
+	for _, minor := range slices.Compact(minors) {
+		name := minor.String()
+		if len(name) > maxAvailableVersionLength {
+			continue
+		}
+		names = append(names, name)
+		if len(names) == maxAvailableVersions {
+			break
+		}
+	}
+	return names
 }
 
 // decidePending decides row 1: IBM shows a control plane update, so CAPIBM waits and reports it.
@@ -629,6 +748,11 @@ func (in ControlPlaneVersionInput) offeredMinors() string {
 // target, or whose version does not parse (fail safe: CAPIBM cannot show they are close enough). Deleted workers and
 // workers without an actual version yet (provisioning) are left out.
 //
+// TODO: the lowest allowed minor is counted back within the target's major, which assumes that versions follow each
+// other minor by minor. A control plane update from OpenShift 4.22 to 5.0 would find every 4.x worker skewed. Once
+// IBM's per-cluster upgrade-path endpoint is stable, take the allowed worker versions from IBM's upgrade graph (see the
+// TODO on ibmversion.Minor.Next).
+//
 // Parameters:
 //   - target: the minor the control plane would be updated to.
 func (in ControlPlaneVersionInput) skewedWorkers(target ibmversion.Minor) []string {
@@ -765,6 +889,11 @@ func VersionUpdateCallOutcome(err error, request controlplanev1.VersionUpdateReq
 // versionUpdateOutcome builds VersionUpdateCallOutcome's answer for a class. It takes the class as a parameter so that
 // the tests can show the VersionSkipNotAllowed row, which Classify returns only once IBM's error code for the skip
 // refusal is recorded (it is not yet verified against IBM Cloud).
+//
+// TODO: both refusal messages assume that the control plane's next version is its next minor ("CAPIBM requests one
+// minor at a time", "set spec.version to the control plane's next minor"). After OpenShift 4.22 a control plane can
+// move to 4.23 or to 5.0; once IBM's per-cluster upgrade-path endpoint is stable, name the versions it lists for the
+// cluster (see the TODO on ibmversion.Minor.Next).
 //
 // Parameters:
 //   - class: the class of IBM's answer.
