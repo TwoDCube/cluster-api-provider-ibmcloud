@@ -157,13 +157,14 @@ func (r *IBMCloudManagedControlPlaneReconciler) Reconcile(ctx context.Context, r
 
 // reconcileNormal binds the control plane to its IBM cluster, reports the cluster, keeps its kubeconfig verified and
 // its control plane on spec.version, then requeues at the interval the scope chose, or at steadyStatePoll when
-// nothing is in progress, merged with the control plane version step's (resultWithControlPlaneVersion) and no later
-// than the kubeconfig deadline (requeueAtKubeconfigDeadline). scope is this reconcile's scope.
+// nothing is in progress, merged with the control plane version step's and no later than the kubeconfig deadline,
+// unless IBM rate limited a call: resultWithControlPlaneVersion composes all of it, so that no deadline brings the next
+// reconcile before IBM's Retry-After. scope is this reconcile's scope.
 func (r *IBMCloudManagedControlPlaneReconciler) reconcileNormal(ctx context.Context, scope *managedscope.ControlPlaneScope) (ctrl.Result, error) {
 	outcome := scope.ReconcileNormal(ctx)
 	logControlPlaneTerminal(ctx, outcome)
-	result, err := resultWithControlPlaneVersion(ctx, outcome, scope.ControlPlaneVersionOutcome(), scope.ControlPlaneVersionRequeueAfter())
-	return requeueAtKubeconfigDeadline(result, err, scope.KubeconfigRequeueAfter())
+	return resultWithControlPlaneVersion(ctx, outcome, scope.ControlPlaneVersionOutcome(), scope.ControlPlaneVersionRequeueAfter(),
+		scope.KubeconfigRequeueAfter())
 }
 
 // scopeParams returns the reconciler's dependencies as the scope's parameters.
