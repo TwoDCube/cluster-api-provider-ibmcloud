@@ -212,7 +212,7 @@ The kinds `IBMCloudManagedControlPlane` (`controlplane.cluster.x-k8s.io`), `IBMC
   **Cluster API v1.14.1 or later** (CAPIBM's ClusterCache for managed clusters relies on a fix released in v1.14.1).
 - Cluster API's `MachinePool` feature must be enabled (Beta, on by default).
 - The workload cluster versions are IBM's: the IKS Kubernetes minors and the OpenShift minors that IBM Cloud offers.
-  OpenShift 4.22 and clusters with a private-only master endpoint are not verified yet.
+  Clusters with a private-only master endpoint are not verified yet.
 - `v1alpha1` stays for one to two minor CAPIBM releases, during which the IKS and ROKS end-to-end presubmit and
   periodic jobs keep passing, IBM uses the feature internally, and external users give feedback. The promotion target
   is `v1beta1`, with conversion.
