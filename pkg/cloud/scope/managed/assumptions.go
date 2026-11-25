@@ -37,12 +37,14 @@ import (
 
 // This file holds every fact about IBM's API that only a live probe can settle, in one place, so that a reviewer sees
 // which IBM behaviour CAPIBM relies on and what changes when IBM behaves differently, together with the Cluster API
-// parity values of the drain. Each declaration says where its value comes from, in one of three forms that
+// parity values of the drain. Each declaration says where its value comes from, in one of four forms that
 // TestAssumptionsCiteTheirSource checks:
 //
 //   - "Observed on IBM Cloud": confirmed by the live probes of 2026-11-16 against IKS 1.36 and ROKS 4.21 clusters on
 //     VPC, and of 2026-11-17 against a private-only IKS 1.36 cluster managed from inside its VPC; the comment states
 //     what was observed;
+//   - "Confirmed by the IKS API team": IBM's IKS/ROKS API team confirmed the behaviour (answers of 2026-11-23); the
+//     comment states what was confirmed, and a value the live probes also observed cites both;
 //   - "Not yet verified against IBM Cloud": still open; the comment names the default and the fallback, and switching
 //     to the fallback is a one-line change here plus its test;
 //   - "CAPI parity": the value Cluster API v1.14.0 uses for the same step; the comment cites the line.

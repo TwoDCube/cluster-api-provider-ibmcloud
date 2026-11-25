@@ -43,7 +43,8 @@ import (
 // live check is a deliberate one-line change that also changes a test.
 
 // TestAssumptionsCiteTheirSource enforces the rule of assumptions.go that every top-level declaration says where its
-// value comes from: observed on IBM Cloud, not yet verified against IBM Cloud, or CAPI parity.
+// value comes from: observed on IBM Cloud, confirmed by the IKS API team, not yet verified against IBM Cloud, or CAPI
+// parity.
 func TestAssumptionsCiteTheirSource(t *testing.T) {
 	g := NewWithT(t)
 
@@ -68,6 +69,9 @@ const Cited = 1
 
 // Uncited has no source.
 const Uncited = 2
+
+// ConfirmedCited was confirmed by IBM. Confirmed by the IKS API team.
+const ConfirmedCited = 6
 
 const (
 	// GroupedCited is open. Not yet verified against IBM Cloud.
@@ -105,7 +109,8 @@ func undocumented() {}
 // source. A grouped declaration (const ( ... )) is checked per name: each one needs its own doc or line comment,
 // because a group comment would hide which value a later edit changed.
 func uncitedDeclarations(fset *token.FileSet, file *ast.File) []string {
-	marker := regexp.MustCompile(`[Oo]bserved on IBM Cloud|[Nn]ot yet verified against IBM Cloud|CAPI parity`)
+	marker := regexp.MustCompile(`[Oo]bserved on IBM Cloud|[Cc]onfirmed by the IKS API team|` +
+		`[Nn]ot yet verified against IBM Cloud|CAPI parity`)
 	var uncited []string
 	check := func(names []string, pos token.Pos, comments ...*ast.CommentGroup) {
 		var text strings.Builder
