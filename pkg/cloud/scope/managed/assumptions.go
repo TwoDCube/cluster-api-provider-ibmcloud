@@ -817,8 +817,17 @@ func ReportedKubernetesVersion(current, probe string, rolling bool) string {
 // credential-identity-agnostic: it never compares the certificate's subject or the SelfSubjectReview username with
 // whoever CAPIBM currently acts as, because such a comparison would fail after a key rotation, on a clusterctl move
 // target that runs with other credentials, and after any later change of identity.
-// Not yet verified against IBM Cloud: whether IBM's admin certificate passes the access review; fallback: also
-// require IBM's admin group ibm-admins in Groups (observed on IBM Cloud), still without any look at the username.
+// Confirmed by the IKS API team (2026-11-23): IBM's admin certificate is cluster-admin by design. Observed on IBM Cloud
+// 2026-11-18, IKS 1.36 in eu-de: on the clusterctl move target of the e2e lane, the access review of the moved admin
+// certificate was allowed and the target re-adopted the cluster without an IBM write. Observed on IBM Cloud 2026-11-26
+// (ROKS 4.22, eu-de, public and private-only): this access review with IBM's admin certificate was allowed on the
+// public control plane from outside IBM Cloud and on the private-only control plane from inside its VPC, through IBM's
+// generated ClusterRoleBinding ibm-admin, which binds cluster-admin to User subjects of the IAM identity that fetched
+// the certificate (KubeCert#<IAM ID> and IAM#<IAM ID>); no binding named the group ibm-admins. The certificate's groups
+// are ibm-admins and system:authenticated on both distributions (observed on IBM Cloud 2026-11-16), but the proof does
+// not require ibm-admins: the access review answers exactly the question the proof asks, and on ROKS 4.22 the group
+// did not even grant the answer, so requiring it as well would add no proof and would refuse a cluster-admin client
+// certificate without that group that a user put into the Secret.
 //
 // Parameters:
 //   - r: the result of workloadprobe.Prober.Probe for the candidate's kubeconfig, built from the Secret's user entry
