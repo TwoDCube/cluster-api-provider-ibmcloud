@@ -873,6 +873,21 @@ func TestProvesOwnership(t *testing.T) {
 			want:   true,
 		},
 		{
+			// The ROKS 4.22 shape observed on IBM Cloud (2026-11-26): the API server reports Kubernetes 1.35, and IBM's
+			// ClusterRoleBinding ibm-admin allows the review for the certificate's user, from outside IBM Cloud on the
+			// public master and from inside the VPC on a private-only one.
+			name:   "roks_admin_certificate_allowed_through_its_user_proves_ownership",
+			result: workloadprobe.Result{Username: "KubeCert#<synthetic-iam-id>", Groups: ibmAdmins, GitVersion: "v1.35.8", ClusterAdmin: true},
+			want:   true,
+		},
+		{
+			// The proof reads the access review only: the ibm-admins group is not a second proof (on ROKS 4.22 no RBAC
+			// binding even names it), so a cluster-admin client certificate without that group proves ownership as well.
+			name:   "cluster_admin_without_the_ibm_admins_group_proves_ownership",
+			result: workloadprobe.Result{Groups: []string{"system:authenticated"}, GitVersion: "v1.36.5+IKS", ClusterAdmin: true},
+			want:   true,
+		},
+		{
 			name:   "denied access review does not prove ownership even with the ibm-admins group",
 			result: workloadprobe.Result{Username: "KubeCert#<synthetic-iam-id>", Groups: ibmAdmins, GitVersion: "v1.34.9", ClusterAdmin: false},
 			want:   false,
