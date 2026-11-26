@@ -286,11 +286,16 @@ func TestCreateVersion(t *testing.T) {
 	}
 }
 
-func TestMinWorkersPerZoneAtCreate(t *testing.T) {
+// TestMinWorkersAtCreate pins the create minimums: 1 worker per zone for both distributions, and in total 1 on IKS and
+// 2 on OpenShift (an OpenShift minimum that counts in total, not per zone, as the IKS API team confirmed).
+func TestMinWorkersAtCreate(t *testing.T) {
 	g := NewWithT(t)
 	g.Expect(MinWorkersPerZoneAtCreate(controlplanev1.DistributionKubernetes)).To(BeEquivalentTo(1))
-	g.Expect(MinWorkersPerZoneAtCreate(controlplanev1.DistributionOpenShift)).To(BeEquivalentTo(2))
-	g.Expect(MinWorkersPerZoneAtCreate("Other")).To(BeEquivalentTo(2), "an unknown distribution gets the stricter value")
+	g.Expect(MinWorkersPerZoneAtCreate(controlplanev1.DistributionOpenShift)).To(BeEquivalentTo(1))
+	g.Expect(MinWorkersPerZoneAtCreate("Other")).To(BeEquivalentTo(1))
+	g.Expect(MinWorkersAtCreate(controlplanev1.DistributionKubernetes)).To(BeEquivalentTo(1))
+	g.Expect(MinWorkersAtCreate(controlplanev1.DistributionOpenShift)).To(BeEquivalentTo(2))
+	g.Expect(MinWorkersAtCreate("Other")).To(BeEquivalentTo(2), "an unknown distribution gets the stricter value")
 }
 
 func TestIsControlPlaneReady(t *testing.T) {
@@ -358,7 +363,10 @@ func TestCreateDecisionPoints(t *testing.T) {
 	// The initial pool's name needs no constant: the pool sent in createCluster is the one with spec.creation
 	// WithCluster, under its own spec.poolName, and IBM was observed to honour a custom pool name.
 	g.Expect(ROKSWorkerOperatingSystem).To(BeEmpty())
-	g.Expect(ClearIntentErrorCodes()).To(Equal([]string{"E0007", "A0656"}))
+	// E0007 is resolved like a lost create, never cleared: IBM also answers it while CAPIBM's own earlier create of
+	// the name is in flight (confirmed by the IKS API team).
+	g.Expect(ClearIntentErrorCodes()).To(Equal([]string{"A0656"}))
+	g.Expect(ClearIntentErrorCodes()).NotTo(ContainElement("E0007"))
 	g.Expect(ClearIntentStatusCodes()).To(Equal([]int{400, 401, 403, 422}))
 }
 

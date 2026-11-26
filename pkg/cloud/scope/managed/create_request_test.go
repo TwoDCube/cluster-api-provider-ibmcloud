@@ -172,7 +172,7 @@ func TestBuildCreateClusterRequestGuards(t *testing.T) {
 			want:   []string{"MachinePool dev-iks-default spec.replicas=4 is not a positive multiple of the 3 zone(s) of IBMCloudManagedMachinePool dev-iks-default; use 3 or 6"}},
 		{name: "ROKS replicas not divisible suggest at least the minimum", objs: createRequestROKS,
 			mutate: func(o createRequestObjects) { o.mp.Spec.Replicas = ptr.To[int32](4) },
-			want:   []string{"spec.replicas=4 is not a positive multiple of the 3 zone(s)", "use 6 or 9"}},
+			want:   []string{"spec.replicas=4 is not a positive multiple of the 3 zone(s)", "use 3 or 6"}},
 		{name: "zero replicas", objs: createRequestIKS,
 			mutate: func(o createRequestObjects) { o.mp.Spec.Replicas = ptr.To[int32](0) },
 			want:   []string{"spec.replicas=0 is not a positive multiple", "use 3 or 6"}},
@@ -181,9 +181,31 @@ func TestBuildCreateClusterRequestGuards(t *testing.T) {
 			want:   []string{"MachinePool dev-iks-default has no spec.replicas"}},
 		{name: "IKS one worker per zone is enough", objs: createRequestIKS,
 			mutate: func(o createRequestObjects) { o.mp.Spec.Replicas = ptr.To[int32](3) }},
-		{name: "ROKS needs two workers per zone at create", objs: createRequestROKS,
-			mutate: func(o createRequestObjects) { o.mp.Spec.Replicas = ptr.To[int32](3) },
-			want:   []string{"spec.replicas=3 gives 1 worker(s) per zone in 3 zone(s); IBM needs at least 2 per zone for a new OpenShift cluster, so set spec.replicas to at least 6"}},
+		// OpenShift needs 2 workers in total at create, not 2 per zone (confirmed by the IKS API team).
+		{name: "ROKS one worker per zone in three zones is enough", objs: createRequestROKS,
+			mutate: func(o createRequestObjects) { o.mp.Spec.Replicas = ptr.To[int32](3) }},
+		{name: "ROKS one worker per zone in two zones is enough", objs: createRequestROKS,
+			mutate: func(o createRequestObjects) {
+				o.pool.Spec.Zones = o.pool.Spec.Zones[:2]
+				o.mp.Spec.Replicas = ptr.To[int32](2)
+			}},
+		{name: "ROKS needs two workers in total in a single zone", objs: createRequestROKS,
+			mutate: func(o createRequestObjects) {
+				o.pool.Spec.Zones = o.pool.Spec.Zones[:1]
+				o.mp.Spec.Replicas = ptr.To[int32](1)
+			},
+			want: []string{"MachinePool dev-iks-default spec.replicas=1 gives 1 worker(s) per zone in 1 zone(s); a new " +
+				"OpenShift cluster needs at least 1 worker(s) per zone and 2 in total, so set spec.replicas to at least 2"}},
+		{name: "ROKS two workers in a single zone are enough", objs: createRequestROKS,
+			mutate: func(o createRequestObjects) {
+				o.pool.Spec.Zones = o.pool.Spec.Zones[:1]
+				o.mp.Spec.Replicas = ptr.To[int32](2)
+			}},
+		{name: "IKS one worker in a single zone is enough", objs: createRequestIKS,
+			mutate: func(o createRequestObjects) {
+				o.pool.Spec.Zones = o.pool.Spec.Zones[:1]
+				o.mp.Spec.Replicas = ptr.To[int32](1)
+			}},
 		{name: "pool zone not in the InfraCluster", objs: createRequestIKS,
 			mutate: func(o createRequestObjects) { o.pool.Spec.Zones[2].Name = "eu-de-4" },
 			want:   []string{"lists zone eu-de-4 in spec.zones, which IBMCloudManagedCluster dev-iks does not list"}},

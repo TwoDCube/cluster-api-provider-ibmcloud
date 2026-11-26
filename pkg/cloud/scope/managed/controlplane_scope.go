@@ -304,8 +304,10 @@ func (s *ControlPlaneScope) observe(ctx context.Context, decision BindingDecisio
 	observed, err := ObserveCluster(c)
 	observed.ApplyTo(&cp.Status)
 	if err != nil {
-		// The other fields are valid; the value that was left out is named, because the forms IBM reports during a
-		// control plane update are not yet verified against IBM Cloud and the parser may need to learn one.
+		// The other fields are valid; the value that was left out is named, so that a form IBM introduces later (the
+		// form of a control plane patch IBM applies on its own is not yet verified against IBM Cloud) is seen and the
+		// parser can learn it. The form of a requested control plane update, "<actual> --> <desired> (pending)", was
+		// observed on IBM Cloud (IKS e2e lane, 2026-11-17 and 2026-11-18) and parses.
 		ctrl.LoggerFrom(ctx).Info("IBM reported a cluster value that CAPIBM does not record", "problem", err.Error())
 	}
 
@@ -361,9 +363,6 @@ func (s *ControlPlaneScope) reportControlPlane(c *kubernetesservice.Cluster) Out
 		// IBM Cloud showed a usable control plane 16-25 minutes after the create; poll at the provisioning cadence
 		// until then.
 		return NotDone(IntervalClusterProvisioning, reason)
-	case IsControlPlaneUnhealthy(c):
-		s.setAvailable(reason, fmt.Sprintf("IBM reports the control plane health of cluster %s as %s", c.ID, c.ControlPlaneHealth))
-		return Done()
 	default:
 		s.setAvailable(controlplanev1.IBMCloudManagedControlPlaneAvailableWaitingForIBMClusterReason,
 			fmt.Sprintf("The control plane of IBM cluster %s is ready; the control plane becomes available once CAPIBM has verified its "+
@@ -1103,8 +1102,11 @@ func (s *ControlPlaneScope) created(name string, result *kubernetesservice.Creat
 
 // createFailed handles a create request IBM did not accept. An answer that proves nothing was created
 // (ClearIntentErrorCodes, ClearIntentStatusCodes, or a request that was never sent) takes the attempt out of the intent
-// and, unless it is E0007, holds the next create request (holdCreates); any other answer (429, 5xx, timeout) makes its
-// outcome unknown, and DecideBinding rows 3, 6 and 9 resolve it. IBM's description and incident ID go to the
+// and holds the next create request (holdCreates); any other answer (429, 5xx, timeout) makes its outcome unknown, and
+// DecideBinding rows 3, 6 and 9 resolve it. E0007 (the name exists) is neither: the attempt itself created nothing and
+// leaves the intent, but the earlier attempts of unknown outcome stay, because IBM also answers E0007 while CAPIBM's own
+// earlier create of the name is still in flight (Confirmed by the IKS API team, 2026-11-23), and afterNameExists then
+// resolves the name like a lost create. IBM's description and incident ID go to the
 // controller log; status keeps CAPIBM's text with IBM's code only, so that it does not change with every answer.
 //
 // Parameters:
@@ -1114,15 +1116,20 @@ func (s *ControlPlaneScope) created(name string, result *kubernetesservice.Creat
 //   - err is CreateCluster's error.
 func (s *ControlPlaneScope) createFailed(ctx context.Context, clients *controlPlaneClients, name string, err error) Outcome {
 	cp := s.ControlPlane
+	class := kubernetesservice.Classify(kubernetesservice.OpCreateCluster, err)
 	createdNothing := cpCreatedNothing(err)
-	if createdNothing {
+	switch {
+	case class == kubernetesservice.ClassClusterNameExists:
+		// This attempt created nothing (a refused create leaves nothing behind), so it leaves the intent; the earlier
+		// attempts of unknown outcome, one of which may hold the name, stay on record for afterNameExists.
 		cp.Status.CreateIntent = cpClearAttempt(cp.Status.CreateIntent)
-	} else {
+	case createdNothing:
+		cp.Status.CreateIntent = cpClearAttempt(cp.Status.CreateIntent)
+	default:
 		cp.Status.CreateIntent = cpFoldInFlight(cp.Status.CreateIntent)
 	}
 	ctrl.LoggerFrom(ctx).Info("IBM Cloud did not accept the create request", "ibmCluster", name, "error", err.Error())
 
-	class := kubernetesservice.Classify(kubernetesservice.OpCreateCluster, err)
 	if hold, ok := cpCreateHoldFor(class); ok && createdNothing {
 		// A definitive refusal: the same request would be refused again, so the next one waits for the recheck that the
 		// outcome below schedules (about 15 minutes later, 5 after a 401), never in a hot loop.
@@ -1150,12 +1157,22 @@ func (s *ControlPlaneScope) createFailed(ctx context.Context, clients *controlPl
 }
 
 // afterNameExists decides again after IBM answered E0007 (a cluster with the name exists): this attempt created
-// nothing and has left the intent, so DecideBinding tests a found cluster against the earlier attempts of unknown
-// outcome only; without one it is ClusterNameConflict (row 7), even when another namespace or management cluster
-// created it seconds ago. A lookup that still finds nothing is ClusterNameConflict as well: IBM cluster names are
-// unique in the account, and the lookup, scoped to the resource group, may not see a cluster of another resource
-// group that holds the name (not yet verified against IBM Cloud). A new create would only be refused again, so the
-// next one is held like any other definitive refusal (holdCreates).
+// nothing and has left the intent, so DecideBinding resolves the name like a lost create, against the earlier attempts
+// of unknown outcome: a found cluster that IBM created within their window is bound (row 6), any other found cluster is
+// ClusterNameConflict (row 7), even when another namespace or management cluster created it seconds ago. A lookup that
+// still finds nothing depends on those earlier attempts:
+//   - with one on record, the name is most likely held by CAPIBM's own create, which IBM accepted but does not list
+//     yet: IBM refuses a second create of a name while the first is in flight, documents no maximum delay before it
+//     lists a new cluster, and during an incident may keep a create queued indefinitely (Confirmed by the IKS API team,
+//     2026-11-23). CAPIBM never forgets that attempt: it reports IBMClusterProvisioned=False Creating with what it
+//     knows and what to do if the cluster never appears, keeps looking the name up, and binds the cluster once IBM
+//     lists it. It asks IBM again only after the hold: a create of a name IBM holds creates nothing (it is refused
+//     with E0007 again), and one that IBM accepts means that the earlier request was dropped and the name was free;
+//   - without one, nothing of CAPIBM's can hold the name, so it is ClusterNameConflict: IBM cluster names are unique in
+//     the account, and the lookup, scoped to the resource group, does not see a cluster of another resource group
+//     that holds the name.
+//
+// Either way the next create is held like any other definitive refusal (holdCreates), never sent in a hot loop.
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -1168,6 +1185,12 @@ func (s *ControlPlaneScope) afterNameExists(ctx context.Context, clients *contro
 	}
 	if decision.Action == BindingCreate {
 		s.holdCreates(CreateRefusalHold)
+		if first, last, own := (BindingInput{Intent: s.ControlPlane.Status.CreateIntent, Name: name}).unknownOutcomeWindow(); own {
+			reason := controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCreatingReason
+			s.setProvisioned(metav1.ConditionFalse, reason, cpNameHeldMessage(name, s.InfraCluster.Spec.ResourceGroup.ID, first, last))
+			s.setAvailableWaiting()
+			return NotDone(IntervalTerminalRecheck, reason)
+		}
 		return s.notProvisioned(controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedClusterNameConflictReason,
 			fmt.Sprintf("IBM Cloud refused to create cluster %s because a cluster with that name already exists (E0007), but "+
 				"CAPIBM finds none in resource group %s, so it may be in another resource group of the account and CAPIBM cannot "+
@@ -1176,6 +1199,34 @@ func (s *ControlPlaneScope) afterNameExists(ctx context.Context, clients *contro
 				"this Cluster)", name, s.InfraCluster.Spec.ResourceGroup.ID))
 	}
 	return s.actOnBinding(ctx, decision, name)
+}
+
+// cpNameHeldPrefix starts cpNameHeldMessage; cpCreateHold tells that Creating condition apart by it from the Creating
+// that a create request writes before it is sent.
+const cpNameHeldPrefix = "IBM Cloud refused a new create request for cluster "
+
+// cpNameHeldMessage is the IBMClusterProvisioned=False Creating message after IBM answered E0007 to a create while it
+// lists no cluster of the name in the resource group and the intent records earlier attempts of unknown outcome
+// (afterNameExists). It names the attempts' times, so the message stays the same from one refused create to the next.
+//
+// Parameters:
+//   - name is the effective IBM cluster name.
+//   - resourceGroupID is the resource group the lookup used.
+//   - first, last are the bounds of the attempts of unknown outcome.
+func cpNameHeldMessage(name, resourceGroupID string, first, last time.Time) string {
+	sent := "at " + bindingTime(first)
+	if !last.Equal(first) {
+		sent = fmt.Sprintf("between %s and %s", bindingTime(first), bindingTime(last))
+	}
+	return fmt.Sprintf(cpNameHeldPrefix+"%s because a cluster with that name exists "+
+		"(E0007), but lists no cluster of that name in resource group %s. IBM refuses a second create of a name while the "+
+		"first one is in flight, so the name is most likely held by the create request CAPIBM sent %s, which IBM "+
+		"accepted but does not list yet: IBM documents no maximum delay, and during an IBM incident a create can stay "+
+		"queued. CAPIBM keeps that request on record, binds the cluster as soon as IBM lists it, and asks IBM again about "+
+		"every 15 minutes (a create of a name IBM holds creates nothing). If no cluster appears, check the IBM Cloud "+
+		"status page and open an IBM support case naming cluster %s and that time; if a cluster of another resource group "+
+		"holds the name, delete this Cluster and create it again with a different spec.ibmCloudClusterName", name,
+		resourceGroupID, sent, name)
 }
 
 // createRefusedMessage is the InvalidConfiguration message of a create request that IBM refused with 400 or 422, or
@@ -1244,13 +1295,18 @@ func cpInfrastructureKeyDeniedMessage(name, region, resourceGroupID, identity, r
 
 // cpCreatedNothing reports whether a CreateCluster error proves that no cluster was created: IBM's code or status says
 // so (ClearIntentErrorCodes, ClearIntentStatusCodes), or the request never reached IBM (CAPIBM's request validation,
-// or IAM refusing the credentials). err is CreateCluster's error.
+// or IAM refusing the credentials). It is false for E0007 whatever the status: that answer proves only that this
+// attempt created nothing, not that no create of CAPIBM's holds the name, and createFailed handles it itself. err is
+// CreateCluster's error.
 func cpCreatedNothing(err error) bool {
 	if errors.Is(err, kubernetesservice.ErrInvalidRequest) || errors.Is(err, kubernetesservice.ErrCredentialsRejected) {
 		return true
 	}
 	var apiErr *kubernetesservice.APIError
 	if !errors.As(err, &apiErr) {
+		return false
+	}
+	if kubernetesservice.Classify(kubernetesservice.OpCreateCluster, err) == kubernetesservice.ClassClusterNameExists {
 		return false
 	}
 	return slices.Contains(ClearIntentErrorCodes(), apiErr.Code) || slices.Contains(ClearIntentStatusCodes(), apiErr.StatusCode)
@@ -1373,7 +1429,8 @@ func cpNonCriticalEventMessage(name, clusterID, incidentID string, item kubernet
 // CreateRefusalHold (cpCreateHold ignores a later time).
 const (
 	// CreateRefusalHold is how long a Terminal create refusal (A0656, 403, 400, 422, E0007 with no cluster found)
-	// holds the next create request. It is shorter than terminalRecheck (15 minutes, internal/controllers/managed
+	// holds the next create request. An E0007 that CAPIBM's own earlier create may cause (afterNameExists) is held as
+	// long. It is shorter than terminalRecheck (15 minutes, internal/controllers/managed
 	// requeue.go) minus its 10 % jitter, so that the recheck the refusal's Terminal outcome scheduled always finds the
 	// hold over and sends the next request, about 15 minutes after the refusal.
 	CreateRefusalHold = 12 * time.Minute
@@ -1385,7 +1442,8 @@ const (
 )
 
 // cpCreateRefusalReasons are the IBMClusterProvisioned reasons a definitive create refusal leaves (createFailed,
-// afterNameExists).
+// afterNameExists). The Creating condition of an E0007 while CAPIBM's own earlier create may hold the name holds too,
+// but only with its own message (cpNameHeldPrefix): Creating is also what a create request writes before it is sent.
 var cpCreateRefusalReasons = []string{
 	controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedPermissionDeniedReason,
 	controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedInvalidConfigurationReason,
@@ -1423,8 +1481,9 @@ func (s *ControlPlaneScope) holdCreates(hold time.Duration) {
 //   - controlplanev1.CreateHoldAnnotation parses and lies after now, but at most CreateRefusalHold after it; a later
 //     value was not written by CAPIBM (or by a clock far ahead) and is ignored, so that no edit of the annotation stops
 //     creates;
-//   - IBMClusterProvisioned is still the refusal's condition: False with a reason of cpCreateRefusalReasons, observed
-//     at the current generation. A spec change therefore ends the hold at once (a Terminal outcome waits for a spec
+//   - IBMClusterProvisioned is still the refusal's condition: False with a reason of cpCreateRefusalReasons, or
+//     Creating with the message of an E0007 that CAPIBM's own earlier create may cause (cpNameHeldPrefix), observed at
+//     the current generation. A spec change therefore ends the hold at once (a Terminal outcome waits for a spec
 //     edit or its recheck), and so does a later state that replaced the refusal's condition since, such as
 //     infrastructure that is no longer provisioned or a cluster the lookup by name found. A failure does not replace it
 //     while the hold holds (report), because the failure alone would then end the hold.
@@ -1442,8 +1501,12 @@ func cpCreateHold(cp *controlplanev1.IBMCloudManagedControlPlane, now time.Time)
 		return time.Time{}, false
 	}
 	condition := conditions.Get(cp, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition)
-	if condition == nil || condition.Status != metav1.ConditionFalse || condition.ObservedGeneration != cp.Generation ||
-		!slices.Contains(cpCreateRefusalReasons, condition.Reason) {
+	if condition == nil || condition.Status != metav1.ConditionFalse || condition.ObservedGeneration != cp.Generation {
+		return time.Time{}, false
+	}
+	nameHeld := condition.Reason == controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCreatingReason &&
+		strings.HasPrefix(condition.Message, cpNameHeldPrefix)
+	if !nameHeld && !slices.Contains(cpCreateRefusalReasons, condition.Reason) {
 		return time.Time{}, false
 	}
 	return until, true

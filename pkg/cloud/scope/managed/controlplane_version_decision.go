@@ -82,7 +82,7 @@ type ControlPlaneVersionInput struct {
 	// DesiredVersion is spec.version, MAJOR.MINOR such as "1.37" or "4.22". Required.
 	DesiredVersion string
 
-	// Cluster is this reconcile's GetCluster answer: state, masterKubeVersion, targetVersion, masterHealth,
+	// Cluster is this reconcile's GetCluster answer: state, masterState, masterKubeVersion, targetVersion,
 	// caCertRotationStatus and versionEOS are read. Required.
 	Cluster *kubernetesservice.Cluster
 

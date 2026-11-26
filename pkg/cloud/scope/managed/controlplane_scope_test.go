@@ -601,7 +601,10 @@ func TestCPCreatedNothing(t *testing.T) {
 		err  error
 		want bool
 	}{
-		{name: "E0007 any status", err: apiError(http.StatusConflict, "E0007"), want: true},
+		// E0007 proves only that this attempt created nothing, not that no create of CAPIBM's holds the name: createFailed
+		// handles it itself (confirmed by the IKS API team: IBM answers E0007 while the first create is in flight).
+		{name: "E0007 never clears by itself", err: apiError(http.StatusConflict, "E0007"), want: false},
+		{name: "E0007 with a 400 never clears by itself", err: apiError(http.StatusBadRequest, "E0007"), want: false},
 		{name: "A0656 any status", err: apiError(http.StatusInternalServerError, "A0656"), want: true},
 		{name: "400 P4102 subnet not found", err: apiError(http.StatusBadRequest, "P4102"), want: true},
 		{name: "400 E7278 ROKS without a COS instance", err: apiError(http.StatusBadRequest, "E7278"), want: true},
@@ -703,6 +706,15 @@ func TestCPCreateHold(t *testing.T) {
 	setReason := func(reason string) func(cp *controlplanev1.IBMCloudManagedControlPlane) {
 		return func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Status.Conditions[0].Reason = reason }
 	}
+	// nameHeld writes the Creating condition of a name IBM holds for CAPIBM's own earlier create, observed at generation.
+	nameHeld := func(generation int64) func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+		return func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+			attempt := now.Add(-20 * time.Minute)
+			cp.Status.Conditions[0].Reason = controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCreatingReason
+			cp.Status.Conditions[0].Message = cpNameHeldMessage("dev", "0123456789abcdef0123456789abcdef", attempt, attempt)
+			cp.Status.Conditions[0].ObservedGeneration = generation
+		}
+	}
 	testCases := []struct {
 		name string
 		cp   *controlplanev1.IBMCloudManagedControlPlane
@@ -748,6 +760,15 @@ func TestCPCreateHold(t *testing.T) {
 				cp.Status.CreateIntent = controlplanev1.CreateIntent{ClusterName: "dev", FirstUnknownOutcomeTime: earlier,
 					LastUnknownOutcomeTime: earlier}
 			})},
+		// A name IBM holds for CAPIBM's own earlier create (E0007 with nothing listed) is reported as Creating; only that
+		// message holds, because Creating is also what a create request writes before it is sent.
+		{name: "a Creating condition of a name IBM holds holds", want: true, cp: refused(nameHeld(3))},
+		{name: "the Creating condition a create request writes before it is sent does not hold",
+			cp: refused(func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Status.Conditions[0].Reason = controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCreatingReason
+				cp.Status.Conditions[0].Message = "CAPIBM creates IBM cluster dev in resource group 0123456789abcdef0123456789abcdef"
+			})},
+		{name: "a Creating condition of a name IBM holds for an earlier generation does not hold", cp: refused(nameHeld(2))},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {

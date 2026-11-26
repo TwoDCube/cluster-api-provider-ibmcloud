@@ -2502,6 +2502,10 @@ func TestControlPlaneCreateHold(t *testing.T) {
 			earlier := cpTestStart.Add(-10 * time.Minute)
 			objs.cp.Status.CreateIntent = controlplanev1.CreateIntent{ClusterName: cpTestName,
 				FirstUnknownOutcomeTime: metav1.NewTime(earlier), LastUnknownOutcomeTime: metav1.NewTime(earlier)}
+			wantReason := tc.wantReason
+			if tc.relookup {
+				wantReason = controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCreatingReason
+			}
 			f := newCPFixture(t, objs)
 			creates := 0
 			f.expectRefusedCreate(tc, true, &creates)
@@ -2530,7 +2534,17 @@ func TestControlPlaneCreateHold(t *testing.T) {
 			g.Expect(f.patches()).To(HaveLen(patches), "a held reconcile writes no status, so nothing re-triggers it")
 			g.Expect(f.builder.invalidated).To(HaveLen(invalidated))
 			expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition,
-				metav1.ConditionFalse, tc.wantReason)
+				metav1.ConditionFalse, wantReason)
+			if tc.relookup {
+				// E0007 while IBM lists nothing and the earlier attempt is on record: CAPIBM's own create most likely holds
+				// the name (IBM refuses a second create while the first is in flight), so it waits, not a name conflict.
+				message := conditions.GetMessage(f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition)
+				g.Expect(message).To(HavePrefix("IBM Cloud refused a new create request for cluster " + cpTestName +
+					" because a cluster with that name exists (E0007), but lists no cluster of that name in resource group "))
+				g.Expect(message).To(ContainSubstring("the name is most likely held by the create request CAPIBM sent at " +
+					earlier.UTC().Format(time.RFC3339)))
+				g.Expect(message).To(ContainSubstring("open an IBM support case"))
+			}
 
 			// The hold is over: the next reconcile sends the create again, and IBM's second refusal holds it again.
 			f.clock.SetTime(cpTestStart.Add(tc.wantHold))
@@ -2962,16 +2976,20 @@ func TestControlPlaneObserve(t *testing.T) {
 			wantRequeue: time.Minute,
 		},
 		{
-			name: "an unhealthy control plane is not available; ingress is never consulted",
+			// IBM's control plane health does not mean that the control plane is unusable (confirmed by the IKS API
+			// team): it is reported, never a reason for Available=False.
+			name: "an unhealthy control plane health is only reported; ingress is never consulted",
 			cluster: func() *kubernetesservice.Cluster {
 				c := cpCluster("critical")
 				c.ControlPlaneHealth = "error"
 				return c
 			},
 			want: func(g Gomega, cp *controlplanev1.IBMCloudManagedControlPlane) {
-				condition := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneAvailableCondition, metav1.ConditionFalse,
-					controlplanev1.IBMCloudManagedControlPlaneAvailableControlPlaneNotReadyReason)
-				g.Expect(condition.Message).To(Equal("IBM reports the control plane health of cluster iksclusterid00000001 as error"))
+				condition := conditions.Get(cp, controlplanev1.IBMCloudManagedControlPlaneAvailableCondition)
+				g.Expect(condition).NotTo(BeNil())
+				g.Expect(condition.Reason).NotTo(Equal(controlplanev1.IBMCloudManagedControlPlaneAvailableControlPlaneNotReadyReason))
+				g.Expect(condition.Message).NotTo(ContainSubstring("control plane health"))
+				g.Expect(cp.Status.ControlPlaneHealth).To(Equal("error"), "status.controlPlaneHealth reports it")
 				expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition, metav1.ConditionTrue,
 					controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedReason)
 			},
@@ -3216,9 +3234,9 @@ func TestControlPlaneEnvtestCreationMarkerWakesTheControlPlane(t *testing.T) {
 const cpTestCOSCRN = "crn:v1:bluemix:public:cloud-object-storage:global:a/a1b2c3d4e5f60718293a4b5c6d7e8f90:00000000-0000-0000-0000-000000000c05::"
 
 // TestControlPlaneEnvtestMachinePoolScaleWakesTheControlPlane proves the MachinePool watch end to end. The initial
-// pool's size is its MachinePool's spec.replicas, and a ROKS cluster needs at least two workers per zone at create, so
-// 2 replicas over the pool's 2 zones stop the create with InvalidConfiguration, whose recheck comes only after
-// terminalRecheck (15 minutes). Nothing in the pool's status depends on replicas before the IBM cluster exists, so no
+// pool's size is its MachinePool's spec.replicas, which must be a positive multiple of the pool's zones, so 1 replica
+// over the pool's 2 zones stops the create with InvalidConfiguration, whose recheck comes only after terminalRecheck
+// (15 minutes). Nothing in the pool's status depends on replicas before the IBM cluster exists, so no
 // pool event would bring the control plane back either: only the MachinePool watch can make a fix of spec.replicas
 // take effect within seconds. A write of the MachinePool's status alone must not wake the control plane, because Cluster
 // API writes that status often and every reconcile before the create asks IBM for the cluster by name. The manager
@@ -3262,6 +3280,12 @@ func TestControlPlaneEnvtestMachinePoolScaleWakesTheControlPlane(t *testing.T) {
 			sentPerZone.Store(req.WorkerPool.WorkerCountPerZone)
 			return &kubernetesservice.CreateClusterResult{ClusterID: cpIKSClusterID}, nil
 		}).AnyTimes()
+	// One worker over two zones is no valid initial pool (ROKS needs 2 workers in total, and the size must divide by the
+	// zones), set before the manager starts so that the first create decision sees it.
+	editMachinePool(func(machinePool *clusterv1.MachinePool) error {
+		machinePool.Spec.Replicas = ptr.To[int32](1)
+		return testEnv.Update(ctx, machinePool)
+	})
 	startControlPlaneManager(t, namespace, kube)
 	cp := &controlplanev1.IBMCloudManagedControlPlane{
 		ObjectMeta: metav1.ObjectMeta{
@@ -3285,7 +3309,7 @@ func TestControlPlaneEnvtestMachinePoolScaleWakesTheControlPlane(t *testing.T) {
 	g.Eventually(func(g Gomega) {
 		condition := expectCondition(g, getEnvtestControlPlane(t, key), controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition,
 			metav1.ConditionFalse, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedInvalidConfigurationReason)
-		g.Expect(condition.Message).To(ContainSubstring("spec.replicas=2 gives 1 worker(s) per zone in 2 zone(s)"))
+		g.Expect(condition.Message).To(ContainSubstring("spec.replicas=1 is not a positive multiple of the 2 zone(s)"))
 	}, 30*time.Second, 100*time.Millisecond).Should(Succeed())
 	// Settled: the control plane's own status write brings at most one more reconcile, and then nothing moves.
 	settled := int64(-1)
@@ -3303,7 +3327,7 @@ func TestControlPlaneEnvtestMachinePoolScaleWakesTheControlPlane(t *testing.T) {
 		return testEnv.Status().Update(ctx, machinePool)
 	})
 	g.Consistently(func(g Gomega) {
-		g.Expect(creates.Load()).To(BeZero(), "no create below IBM's per-zone minimum")
+		g.Expect(creates.Load()).To(BeZero(), "no create with an invalid spec.replicas")
 		g.Expect(lookups.Load()).To(Equal(settled), "binding lookups after a MachinePool status write")
 	}, noHotLoopWindow, 100*time.Millisecond).Should(Succeed())
 
