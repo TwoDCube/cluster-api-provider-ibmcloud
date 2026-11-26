@@ -320,6 +320,20 @@ func TestIsMasterReady(t *testing.T) {
 		{name: "deployed but not Ready", cluster: withMaster(deployed, "deployed", "Deploy in progress.", deployed.MasterURL), want: false},
 		{name: "Ready but still deploying", cluster: withMaster(deployed, "deploying", "Ready", deployed.MasterURL), want: false},
 		{name: "lower-case ready is not IBM's value", cluster: withMaster(deployed, "deployed", "ready", deployed.MasterURL), want: false},
+		// IBM refreshes the master during the two steps of a CA rotation it works on (live captures of 2026-11-26): the master
+		// stays usable, so it is ready; outside those steps a refresh is not.
+		{name: "iks_create_in_progress_refresh_requested_is_ready", cluster: ptr.To(loadCluster(t, "iks-getCluster-ca-create_in_progress.json")), want: true},
+		{name: "iks_create_in_progress_master_updating_is_ready", cluster: ptr.To(loadCluster(t, "iks-getCluster-ca-create_in_progress-master_updating.json")), want: true},
+		{name: "iks_ready_for_rotation_is_ready", cluster: ptr.To(loadCluster(t, "iks-getCluster-ca-ready_for_rotation.json")), want: true},
+		{name: "iks_rotating_master_updating_is_ready", cluster: ptr.To(loadCluster(t, "iks-getCluster-ca-rotating-master_updating.json")), want: true},
+		{name: "iks_rotation_complete_is_ready", cluster: ptr.To(loadCluster(t, "iks-getCluster-ca-rotation_complete.json")), want: true},
+		{name: "roks_create_in_progress_master_updating_is_ready", cluster: ptr.To(loadCluster(t, "roks-getCluster-ca-create_in_progress.json")), want: true},
+		{name: "roks_rotating_master_updating_is_ready", cluster: ptr.To(loadCluster(t, "roks-getCluster-ca-rotating-master_updating.json")), want: true},
+		{name: "a refresh outside a CA rotation is not ready", cluster: withMaster(deployed, "updating", "Refresh in progress.", deployed.MasterURL), want: false},
+		{name: "a refresh while IBM waits for the owner is not ready", cluster: withCAStep(withMaster(deployed, "updating", "Refresh in progress.", deployed.MasterURL), "ready_for_rotation"), want: false},
+		{name: "a refresh during an unknown CA status is not ready", cluster: withCAStep(withMaster(deployed, "updating", "Refresh in progress.", deployed.MasterURL), "rotation_paused"), want: false},
+		{name: "a failed master during a CA step is not ready", cluster: withCAStep(withMaster(deployed, "update_failed", "Refresh failed.", deployed.MasterURL), "rotating"), want: false},
+		{name: "a CA step without a master URL is not ready", cluster: withCAStep(withMaster(deployed, "updating", "Refresh in progress.", ""), "rotating"), want: false},
 		{name: "nil", cluster: nil, want: false},
 	}
 	for _, tc := range testCases {
@@ -380,6 +394,12 @@ func withMaster(c kubernetesservice.Cluster, state, status, url string) *kuberne
 	return &c
 }
 
+// withCAStep returns c with caCertRotationStatus.status set to status.
+func withCAStep(c *kubernetesservice.Cluster, status string) *kubernetesservice.Cluster {
+	c.CARotationStatus = status
+	return c
+}
+
 // TestDeleteDecisionPoints pins the delete decision point, DeleteReissueAfter.
 func TestDeleteDecisionPoints(t *testing.T) {
 	g := NewWithT(t)
@@ -401,9 +421,9 @@ func TestKubeconfigPolicy(t *testing.T) {
 	policy := KubeconfigPolicy()
 	g.Expect(policy.Validate()).To(Succeed())
 	g.Expect(policy).To(Equal(managedkubeconfig.Policy{
-		RefreshFraction:       0.5,
+		RefreshFraction:       0.85,
 		SameCertificateRetry:  24 * time.Hour,
-		ExpiryWarning:         30 * 24 * time.Hour,
+		ExpiryWarningFraction: 0.9,
 		CARecheckInterval:     12 * time.Hour,
 		RotationPollInterval:  time.Minute,
 		AuthFailureBackoffMin: time.Minute,
@@ -411,10 +431,18 @@ func TestKubeconfigPolicy(t *testing.T) {
 		MinRequeue:            time.Minute,
 		MaxRequeue:            12 * time.Hour,
 	}))
-	// IBM's admin certificate is valid two years: it is refreshed after about a year, and the expiry warning comes well
-	// after that.
+	// IBM issues a new admin certificate once 15% of its lifetime is left (confirmed by the IKS API team): for the
+	// two-year certificate observed on IBM Cloud, the refresh starts about 110 days before notAfter, the warning comes
+	// about 73 days before it, and about 36 daily attempts lie between the two.
 	twoYears := 2 * 365 * 24 * time.Hour
-	g.Expect(time.Duration(float64(twoYears) * policy.RefreshFraction)).To(BeNumerically(">", policy.ExpiryWarning))
+	remaining := func(fraction float64) float64 { return (1 - fraction) * twoYears.Hours() / 24 }
+	g.Expect(remaining(policy.RefreshFraction)).To(BeNumerically("~", 109.5, 0.01))
+	g.Expect(remaining(policy.ExpiryWarningFraction)).To(BeNumerically("~", 73, 0.01))
+	g.Expect((policy.ExpiryWarningFraction - policy.RefreshFraction) * twoYears.Hours() / policy.SameCertificateRetry.Hours()).
+		To(BeNumerically("~", 36.5, 0.01))
+	// Every step of a CA rotation that IBM works on is polled at RotationPollInterval: those steps took 33 to 50 minutes
+	// on IBM Cloud (2026-11-26), so a step ends at most a minute before CAPIBM refreshes the kubeconfig for the next one.
+	g.Expect(policy.RotationPollInterval).To(Equal(policy.MinRequeue))
 }
 
 func TestManagementServerURL(t *testing.T) {
@@ -473,24 +501,180 @@ func TestManagementServerURL(t *testing.T) {
 	}
 }
 
-func TestIsCARotationInProgress(t *testing.T) {
+// TestCARotationStatusValues pins the four values of caCertRotationStatus.status that the IKS API team confirmed and
+// IBM Cloud showed (2026-11-26, TestCARotationLiveSteps).
+func TestCARotationStatusValues(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect([]string{CARotationStatusCreateInProgress, CARotationStatusReadyForRotation, CARotationStatusRotating,
+		CARotationStatusComplete}).To(Equal([]string{"create_in_progress", "ready_for_rotation", "rotating", "rotation_complete"}))
+}
+
+// TestCARotationStatus decides every step of a CA rotation and the values around them: whether IBM works on the step
+// (the one-minute poll and KubeconfigReady Unknown), whether it holds master updates, and whether CAPIBM knows it.
+func TestCARotationStatus(t *testing.T) {
 	testCases := []struct {
-		name   string
-		status string
-		want   bool
+		name           string
+		status         string
+		wantInProgress bool
+		wantBlocks     bool
+		wantKnown      bool
 	}{
-		{name: "no rotation ever ran (live captures)", status: loadCluster(t, "iks-getCluster-normal.json").CARotationStatus, want: false},
-		{name: "white space only", status: "  ", want: false},
-		{name: "rotation complete", status: "CA certificate rotation complete", want: false},
-		{name: "rotation complete with details", status: "CA certificate rotation complete. Update your kubeconfig.", want: false},
-		{name: "rotation in progress", status: "CA certificate rotation in progress", want: true},
-		{name: "unknown status string is fail-safe", status: "Something IBM has not documented", want: true},
-		{name: "a different case is not the complete marker", status: "ca certificate rotation complete", want: true},
+		// "" is every cluster that never started a CA rotation, and IBM's error path: fail-open.
+		{name: "no rotation ever started (live captures)", status: loadCluster(t, "iks-getCluster-normal.json").CARotationStatus,
+			wantKnown: true},
+		{name: "no rotation ever started (ROKS live capture)", status: loadCluster(t, "roks-getCluster-normal.json").CARotationStatus,
+			wantKnown: true},
+		{name: "white space only", status: "  ", wantKnown: true},
+		// The four steps.
+		{name: "IBM creates the new CA", status: "create_in_progress", wantInProgress: true, wantBlocks: true, wantKnown: true},
+		{name: "IBM waits for the owner's ca rotate", status: "ready_for_rotation", wantBlocks: true, wantKnown: true},
+		{name: "IBM rotates to the new CA", status: "rotating", wantInProgress: true, wantBlocks: true, wantKnown: true},
+		// The bug this table guards: rotation_complete stays for good, so it must neither poll nor hold.
+		{name: "rotation complete, for good", status: "rotation_complete", wantKnown: true},
+		{name: "surrounding white space is ignored", status: " rotating\n", wantInProgress: true, wantBlocks: true, wantKnown: true},
+		// Anything else is unknown: it holds master updates (fail-safe) but does not poll every minute.
+		{name: "an unknown value", status: "rotation_paused", wantBlocks: true},
+		{name: "another case of a known value", status: "Rotation_Complete", wantBlocks: true},
+		{name: "the CLI's sentence for complete is not the API value", status: "CA certificate rotation complete.", wantBlocks: true},
+		{name: "the CLI's sentence for in progress is not the API value", status: "CA certificate rotation in progress.", wantBlocks: true},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-			g.Expect(IsCARotationInProgress(tc.status)).To(Equal(tc.want))
+			g.Expect(IsCARotationInProgress(tc.status)).To(Equal(tc.wantInProgress), "IsCARotationInProgress")
+			g.Expect(CARotationBlocksMasterUpdate(tc.status)).To(Equal(tc.wantBlocks), "CARotationBlocksMasterUpdate")
+			g.Expect(IsKnownCARotationStatus(tc.status)).To(Equal(tc.wantKnown), "IsKnownCARotationStatus")
+		})
+	}
+}
+
+// TestCARotationMarkerOf checks the marker of every step, with the dates IBM sets per step, and that IBM's empty answer
+// after a recorded marker (its error path: the status never returns to empty once a rotation started) keeps the
+// recorded marker, so that it neither refreshes the kubeconfig nor clears the annotation.
+func TestCARotationMarkerOf(t *testing.T) {
+	never := loadCluster(t, "iks-getCluster-normal.json")
+	step := func(status, trigger, completed string) *kubernetesservice.Cluster {
+		c := never
+		c.CARotationStatus, c.CARotationTriggerDate, c.CARotationCompletedDate = status, trigger, completed
+		return &c
+	}
+	const (
+		created  = "ready_for_rotation|2026-11-26T01:00:00+0000|2026-11-26T01:06:00+0000"
+		complete = "rotation_complete|2026-11-26T02:00:00+0000|2026-11-26T02:09:00+0000"
+	)
+	testCases := []struct {
+		name     string
+		cluster  *kubernetesservice.Cluster
+		recorded string
+		want     string
+	}{
+		{name: "never rotated, nothing recorded (live capture)", cluster: &never, want: ""},
+		{name: "no cluster keeps the recorded marker", recorded: created, want: created},
+		{name: "create in progress", cluster: step("create_in_progress", "2026-11-26T01:00:00+0000", ""),
+			want: "create_in_progress|2026-11-26T01:00:00+0000|"},
+		{name: "ready for rotation replaces the create marker", recorded: "create_in_progress|2026-11-26T01:00:00+0000|",
+			cluster: step("ready_for_rotation", "2026-11-26T01:00:00+0000", "2026-11-26T01:06:00+0000"), want: created},
+		{name: "rotating", recorded: created, cluster: step("rotating", "2026-11-26T02:00:00+0000", ""),
+			want: "rotating|2026-11-26T02:00:00+0000|"},
+		{name: "rotation complete", recorded: "rotating|2026-11-26T02:00:00+0000|",
+			cluster: step("rotation_complete", "2026-11-26T02:00:00+0000", "2026-11-26T02:09:00+0000"), want: complete},
+		{name: "IBM's empty error-path answer keeps the recorded marker", recorded: complete, cluster: &never, want: complete},
+		{name: "a marker in the earlier status|completed form is replaced", recorded: "rotation_complete|2026-11-26T02:09:00+0000",
+			cluster: step("rotation_complete", "2026-11-26T02:00:00+0000", "2026-11-26T02:09:00+0000"), want: complete},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			g.Expect(CARotationMarkerOf(tc.cluster, tc.recorded)).To(Equal(tc.want))
+		})
+	}
+}
+
+// caRotationLiveStep is one getCluster capture of a CA rotation observed on IBM Cloud on 2026-11-26 (kubernetesservice
+// testdata), with what the CA rotation decision points make of it.
+type caRotationLiveStep struct {
+	fixture string
+	// inProgress: IBM works on the step (IsCARotationInProgress: one-minute poll, CARotationInProgress).
+	inProgress bool
+	// blocks: the step holds master updates (CARotationBlocksMasterUpdate).
+	blocks bool
+	// marker: the kubeconfig marker of the step (CARotationMarkerOf).
+	marker string
+}
+
+// caRotationLiveSteps returns the captures of the CA rotations observed on IBM Cloud on 2026-11-26 in IBM's order:
+// two rotations of one IKS 1.36 cluster and one of a ROKS 4.22 cluster, with a capture while the master still reported
+// "deployed" and one while it refreshed ("updating") where both were captured.
+func caRotationLiveSteps() map[string][]caRotationLiveStep {
+	const (
+		iksCreate   = "create_in_progress|2026-11-26T00:18:14+0000|"
+		iksReady    = "ready_for_rotation|2026-11-26T00:18:14+0000|2026-11-26T00:51:41+0000"
+		iksRotating = "rotating|2026-11-26T01:07:02+0000|"
+		roksCreate  = "create_in_progress|2026-11-26T00:55:26+0000|"
+		roksRotate  = "rotating|2026-11-26T02:04:33+0000|"
+	)
+	return map[string][]caRotationLiveStep{
+		"IKS": {
+			{fixture: "iks-getCluster-ca-none.json"},
+			{fixture: "iks-getCluster-ca-create_in_progress.json", inProgress: true, blocks: true, marker: iksCreate},
+			{fixture: "iks-getCluster-ca-create_in_progress-master_updating.json", inProgress: true, blocks: true, marker: iksCreate},
+			{fixture: "iks-getCluster-ca-create_in_progress-newCA.json", inProgress: true, blocks: true, marker: iksCreate},
+			{fixture: "iks-getCluster-ca-ready_for_rotation.json", blocks: true, marker: iksReady},
+			{fixture: "iks-getCluster-ca-rotating.json", inProgress: true, blocks: true, marker: iksRotating},
+			{fixture: "iks-getCluster-ca-rotating-master_updating.json", inProgress: true, blocks: true, marker: iksRotating},
+			{fixture: "iks-getCluster-ca-rotation_complete.json",
+				marker: "rotation_complete|2026-11-26T01:07:02+0000|2026-11-26T01:40:54+0000"},
+			{fixture: "iks-getCluster-ca-second_create_in_progress.json", inProgress: true, blocks: true,
+				marker: "create_in_progress|2026-11-26T01:55:16+0000|"},
+			{fixture: "iks-getCluster-ca-second_rotating.json", inProgress: true, blocks: true,
+				marker: "rotating|2026-11-26T02:43:36+0000|"},
+		},
+		"ROKS": {
+			{fixture: "roks-getCluster-ca-none.json"},
+			{fixture: "roks-getCluster-ca-create_in_progress.json", inProgress: true, blocks: true, marker: roksCreate},
+			{fixture: "roks-getCluster-ca-ready_for_rotation.json", blocks: true,
+				marker: "ready_for_rotation|2026-11-26T00:55:26+0000|2026-11-26T01:45:06+0000"},
+			{fixture: "roks-getCluster-ca-rotating.json", inProgress: true, blocks: true, marker: roksRotate},
+			{fixture: "roks-getCluster-ca-rotating-master_updating.json", inProgress: true, blocks: true, marker: roksRotate},
+			{fixture: "roks-getCluster-ca-rotation_complete.json",
+				marker: "rotation_complete|2026-11-26T02:04:33+0000|2026-11-26T02:46:21+0000"},
+		},
+	}
+}
+
+// TestCARotationLiveSteps runs the CA rotation decision points over the captures of every step of the CA rotations
+// observed on IBM Cloud on 2026-11-26, in IBM's order: whether IBM works on the step, whether it holds master updates,
+// that the master counts as ready while IBM refreshes it for the step (IsMasterRefreshingForCA), and that the
+// kubeconfig marker changes at every step, never repeats across the two rotations of one cluster, and stays the same
+// within a step, so that the kubeconfig is refreshed once per step.
+func TestCARotationLiveSteps(t *testing.T) {
+	for flavor, steps := range caRotationLiveSteps() {
+		t.Run(flavor, func(t *testing.T) {
+			recorded := ""
+			seen := map[string]string{}
+			for _, step := range steps {
+				g := NewWithT(t)
+				c := loadCluster(t, step.fixture)
+				g.Expect(IsKnownCARotationStatus(c.CARotationStatus)).To(BeTrue(), "%s: IBM reported only known values", step.fixture)
+				g.Expect(IsCARotationInProgress(c.CARotationStatus)).To(Equal(step.inProgress), "%s: IsCARotationInProgress", step.fixture)
+				g.Expect(CARotationBlocksMasterUpdate(c.CARotationStatus)).To(Equal(step.blocks), "%s: CARotationBlocksMasterUpdate", step.fixture)
+				g.Expect(IsMasterRefreshingForCA(&c)).To(Equal(step.inProgress), "%s: IsMasterRefreshingForCA", step.fixture)
+				g.Expect(IsMasterReady(&c)).To(BeTrue(), "%s: the master stayed usable in every step", step.fixture)
+				// IBM reports masterState "updating" for the refresh of a CA step, with no version change: that is no
+				// master update, which would hold worker rollouts and report MasterUpdateInProgress for the whole step.
+				g.Expect(IsMasterUpdatePending(&c)).To(BeFalse(), "%s: a CA step is no master update", step.fixture)
+				g.Expect(IsMasterUnhealthy(&c)).To(BeFalse(), "%s: IBM reported the master healthy", step.fixture)
+
+				marker := CARotationMarkerOf(&c, recorded)
+				g.Expect(marker).To(Equal(step.marker), "%s: marker", step.fixture)
+				if first, ok := seen[marker]; ok && marker != recorded {
+					t.Errorf("%s: marker %q of %s comes back", step.fixture, marker, first)
+				}
+				if _, ok := seen[marker]; !ok {
+					seen[marker] = step.fixture
+				}
+				recorded = marker
+			}
 		})
 	}
 }

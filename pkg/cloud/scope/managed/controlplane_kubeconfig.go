@@ -110,8 +110,9 @@ const (
 	// KubeconfigCAFetchedAtAnnotation is when the embedded CA was last fetched or confirmed (RFC 3339); only with
 	// ClusterCA trust.
 	KubeconfigCAFetchedAtAnnotation = controlplanev1.KubeconfigAnnotationPrefix + "ca-fetched-at"
-	// KubeconfigCARotationMarkerAnnotation is IBM's CA rotation marker the stored kubeconfig was refreshed for
-	// (managedkubeconfig.CARotationMarker); absent while IBM reports no rotation.
+	// KubeconfigCARotationMarkerAnnotation is the CA rotation marker the stored kubeconfig was refreshed for
+	// ("<status>|<actionTriggerDate>|<actionCompletedDate>" of IBM's caCertRotationStatus, CARotationMarkerOf); absent
+	// while IBM reports no CA rotation ever started. It changes at every step of a CA rotation.
 	KubeconfigCARotationMarkerAnnotation = controlplanev1.KubeconfigAnnotationPrefix + "ca-rotation-marker"
 	// KubeconfigUnauthorizedSinceAnnotation is the start of the current run of 401 answers to the stored credential
 	// (RFC 3339): set on the first 401 of a run and removed on the next successful probe, so that the refresh backoff
@@ -145,9 +146,9 @@ func kubeconfigOwnedAnnotations() []string {
 	}
 }
 
-// EventReasonAdminCertificateExpiring is the Warning event of an admin certificate within ExpiryWarning of its notAfter
-// while IBM still serves it. When IBM mints a new one on its own is not yet verified against IBM Cloud; a CA rotation
-// re-issues it.
+// EventReasonAdminCertificateExpiring is the Warning event of an admin certificate that has passed the
+// ExpiryWarningFraction of its lifetime (10% left, KubeconfigPolicy) while IBM still serves it, although IBM issues a
+// new one once 15% is left (KubeconfigPolicy cites the IKS API team); a CA rotation re-issues it too.
 const EventReasonAdminCertificateExpiring = "AdminCertificateExpiring"
 
 // EventReasonControlPlaneEndpointChanged is the Normal event of the reconcile in which CAPIBM sets
@@ -197,8 +198,19 @@ const (
 	// NoteEndpointMoving says that IBM moved the master and the Secret keeps the old address, which still passes the
 	// probe, until a kubeconfig for the new address passes; within MovedMasterSettleTime of the move (MovedMasterNote).
 	NoteEndpointMoving KubeconfigReadyNote = "EndpointMoving"
-	// NoteAdminCertificateExpiring says that the admin certificate is within ExpiryWarning of its notAfter.
+	// NoteAdminCertificateExpiring says that the admin certificate has passed the ExpiryWarningFraction of its
+	// lifetime while IBM still serves it.
 	NoteAdminCertificateExpiring KubeconfigReadyNote = "AdminCertificateExpiring"
+	// NoteCARotationInProgress says that IBM works on a step of a CA rotation (create_in_progress or rotating) while the
+	// stored kubeconfig passes the probe: CAPIBM polls every minute and refreshes the kubeconfig when the step ends. It
+	// has the name of the reason KubeconfigReady Unknown takes when the probe or a refresh fails during such a step.
+	NoteCARotationInProgress KubeconfigReadyNote = "CARotationInProgress"
+	// NoteCARotationWaiting says that IBM created a new CA for the cluster (ready_for_rotation) and waits for the
+	// cluster's owner to replace every worker and run `ca rotate`; master updates wait until the rotation completes.
+	NoteCARotationWaiting KubeconfigReadyNote = "CARotationWaiting"
+	// NoteCARotationStatusUnknown says that IBM reports a CA rotation status CAPIBM does not know; master updates wait
+	// until IBM reports a known one (CARotationBlocksMasterUpdate).
+	NoteCARotationStatusUnknown KubeconfigReadyNote = "CARotationStatusUnknown"
 )
 
 // controlPlaneAccess is what the kubeconfig step learned in one reconcile; the initialization, version and Available
@@ -799,7 +811,8 @@ type storedKubeconfig struct {
 	// another IBM cluster than the bound one. managedkubeconfig.Decide refreshes a nil kubeconfig at once.
 	info *managedkubeconfig.Info
 	// marker, refreshCheckedAt, caFetchedAt and fetchedAt are the annotations of the same names; zero when absent or
-	// unparseable.
+	// unparseable. marker is also "" when the cluster-id annotation names another IBM cluster: that cluster's CA
+	// rotation says nothing about the bound one, and CARotationMarkerOf keeps marker in place of IBM's empty answer.
 	marker           string
 	refreshCheckedAt time.Time
 	caFetchedAt      time.Time
@@ -822,7 +835,6 @@ func readStoredKubeconfig(stored *corev1.Secret, clusterID string) storedKubecon
 	}
 	out := storedKubeconfig{secret: stored, value: stored.Data[secret.KubeconfigDataName]}
 	annotations := stored.Annotations
-	out.marker = annotations[KubeconfigCARotationMarkerAnnotation]
 	out.refreshCheckedAt, _ = annotationTime(annotations[KubeconfigRefreshCheckedAtAnnotation])
 	out.caFetchedAt, _ = annotationTime(annotations[KubeconfigCAFetchedAtAnnotation])
 	out.fetchedAt, _ = annotationTime(annotations[KubeconfigFetchedAtAnnotation])
@@ -831,6 +843,7 @@ func readStoredKubeconfig(stored *corev1.Secret, clusterID string) storedKubecon
 	if annotations[controlplanev1.KubeconfigClusterIDAnnotation] != clusterID {
 		return out
 	}
+	out.marker = annotations[KubeconfigCARotationMarkerAnnotation]
 	if info, err := managedkubeconfig.Inspect(out.value); err == nil {
 		out.info = &info
 	}
@@ -1073,7 +1086,7 @@ func (s *ControlPlaneScope) decideKubeconfig(c *kubernetesservice.Cluster, serve
 	policy := KubeconfigPolicy()
 	desired := managedkubeconfig.Desired{
 		Server:               server,
-		CARotationMarker:     managedkubeconfig.CARotationMarker(c.CARotationStatus, c.CARotationCompletedDate),
+		CARotationMarker:     CARotationMarkerOf(c, stored.marker),
 		CARotationInProgress: IsCARotationInProgress(c.CARotationStatus),
 	}
 	current := currentKubeconfig(stored, probe, since, now)
@@ -1321,13 +1334,26 @@ type kubeconfigReport struct {
 	movingNote string
 }
 
-// reportOwnedKubeconfig sets KubeconfigReady for a Secret CAPIBM owns, in this order: Unknown CARotationInProgress
-// while IBM rotates the CA; False with the reason of a refresh that failed in this reconcile (failure), unless it was
-// transient and the Secret in place passed the probe; the report of the latest failed attempt as read, while the next
-// attempt waits for its backoff (the reconcile that the failed attempt's own status patch starts must not report the
-// stored Secret as Ready in between); False with the probe's reason when the Secret in place did not pass; otherwise
-// True with the EndpointMoving (a settling failure of a moved master, which is transient), EndpointChanged and
-// AdminCertificateExpiring notes. The AdminCertificateExpiring Warning event is emitted when that note appears.
+// reportOwnedKubeconfig sets KubeconfigReady for a Secret CAPIBM owns, in this order: False with the reason of a
+// refresh that failed in this reconcile (failure), unless it was transient and the Secret in place passed the probe;
+// the report of the latest failed attempt as read, while the next attempt waits for its backoff (the reconcile that
+// the failed attempt's own status patch starts must not report the stored Secret as Ready in between); False with the
+// probe's reason when the Secret in place did not pass; otherwise True with the EndpointMoving (a settling failure of
+// a moved master, which is transient), EndpointChanged, AdminCertificateExpiring, CARotationInProgress,
+// CARotationWaiting and CARotationStatusUnknown notes. The AdminCertificateExpiring Warning event is emitted when that
+// note appears.
+//
+// While IBM works on a step of a CA rotation (IsCARotationInProgress: creating the new CA or rotating to it), each
+// False of that list is Unknown CARotationInProgress instead, with the step and what failed: IBM refreshes the master
+// and swaps the CA and the admin certificates during the step, so a failure then may be the step's own, and the
+// kubeconfig is refreshed again when the step ends. A Secret that passes the probe is True with the
+// CARotationInProgress note. Observed on IBM Cloud 2026-11-26: each such step took 33 to 50 minutes, the stored
+// kubeconfig kept working through it when it was refreshed at the step's start, and for about a minute of the create's
+// refresh some API server replicas rejected IBM's new admin certificate; an Unknown for the whole step, whatever the
+// probe said, would have made the control plane's Ready Unknown for over an hour per rotation. Available still follows
+// the probe (reportAvailable): a probe that fails during a step makes it False (WorkloadAPIUnreachable), and with it
+// the control plane's Ready, whatever KubeconfigReady says; only a refresh that fails while the stored kubeconfig
+// passes leaves Available True and Ready Unknown.
 //
 // Parameters:
 //   - ctx carries the reconcile's logger.
@@ -1339,21 +1365,50 @@ type kubeconfigReport struct {
 func (s *ControlPlaneScope) reportOwnedKubeconfig(ctx context.Context, c *kubernetesservice.Cluster, server string, access controlPlaneAccess,
 	failure kubeconfigReport, plan kubeconfigPlan) {
 	switch {
-	case IsCARotationInProgress(c.CARotationStatus):
-		s.setKubeconfigReady(metav1.ConditionUnknown, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCARotationInProgressReason,
-			fmt.Sprintf("IBM rotates the CA of cluster %s; CAPIBM polls every minute and refreshes the kubeconfig when the rotation "+
-				"completes", c.ID))
 	case failure.reason != "" && (!failure.transient || !access.verified):
-		s.setKubeconfigReady(metav1.ConditionFalse, failure.reason, failure.message)
+		s.setKubeconfigNotReady(c, failure.reason, failure.message)
 	case plan.held && s.reportsFailedRefresh():
 		// Kept as read: nothing was attempted since that report, and a passing probe of the stored Secret does not
 		// answer what the attempt asked. The next attempt replaces it.
 	case !access.verified:
-		s.setKubeconfigReady(metav1.ConditionFalse, kubeconfigProbeReason(access.failure), s.storedProbeMessage(server, access))
+		s.setKubeconfigNotReady(c, kubeconfigProbeReason(access.failure), s.storedProbeMessage(server, access))
 	default:
 		s.setKubeconfigReady(metav1.ConditionTrue, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyReason,
-			s.readyNotes(ctx, server, plan.Decision, failure.movingNote))
+			s.readyNotes(ctx, c, server, plan.Decision, failure.movingNote))
 	}
+}
+
+// setKubeconfigNotReady reports a kubeconfig that failed: False with reason and message, or, while IBM works on a step
+// of a CA rotation (IsCARotationInProgress), Unknown CARotationInProgress with the step's message followed by message,
+// so that KubeconfigReady does not report as broken what the step may cause. That keeps the control plane's Ready from
+// turning False only for a refresh that fails while the stored kubeconfig passes the probe: a failed probe makes
+// Available False (WorkloadAPIUnreachable), and with it Ready, which is the ground truth of the contract
+// (reportOwnedKubeconfig). The message keeps its end, so that reportsFailedRefresh still recognizes a kept Secret.
+//
+// Parameters:
+//   - c is the cluster.
+//   - reason is the False reason of the failure.
+//   - message says what failed; a sentence.
+func (s *ControlPlaneScope) setKubeconfigNotReady(c *kubernetesservice.Cluster, reason, message string) {
+	if IsCARotationInProgress(c.CARotationStatus) {
+		s.setKubeconfigReady(metav1.ConditionUnknown, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCARotationInProgressReason,
+			caRotationInProgressMessage(c)+". "+message)
+		return
+	}
+	s.setKubeconfigReady(metav1.ConditionFalse, reason, message)
+}
+
+// caRotationInProgressMessage says which step of the CA rotation IBM works on, and that CAPIBM refreshes the
+// kubeconfig when it ends (the marker changes then): the CARotationInProgress note of a True KubeconfigReady, and the
+// start of the message of an Unknown one. c is the cluster; IsCARotationInProgress is true for its status.
+func caRotationInProgressMessage(c *kubernetesservice.Cluster) string {
+	status := strings.TrimSpace(c.CARotationStatus)
+	if status == CARotationStatusCreateInProgress {
+		return fmt.Sprintf("IBM is creating a new CA for cluster %s (CA rotation status %s); CAPIBM polls every minute and "+
+			"refreshes the kubeconfig when the create ends", c.ID, status)
+	}
+	return fmt.Sprintf("IBM is rotating cluster %s to its new CA (CA rotation status %s); CAPIBM polls every minute and "+
+		"refreshes the kubeconfig when the rotation completes", c.ID, status)
 }
 
 // refreshFailureNote ends the KubeconfigReady message of every refresh attempt that failed (refreshOwnedKubeconfig).
@@ -1377,12 +1432,13 @@ func (s *ControlPlaneScope) keptSecretNote() string {
 }
 
 // reportsFailedRefresh reports whether KubeconfigReady, as read at the start of this reconcile, is the report of a
-// refresh attempt that failed and left the Secret in place (it ends with keptSecretNote). The control plane is read
-// uncached (with the API reader), so this is the report of the latest attempt. A forged condition can only keep
-// KubeconfigReady False until the next attempt, which refresh-checked-at bounds.
+// refresh attempt that failed and left the Secret in place (it ends with keptSecretNote): False, or Unknown when the
+// attempt failed during a step of a CA rotation (setKubeconfigNotReady). The control plane is read uncached (with the
+// API reader), so this is the report of the latest attempt. A forged condition can only keep KubeconfigReady False or
+// Unknown until the next attempt, which refresh-checked-at bounds.
 func (s *ControlPlaneScope) reportsFailedRefresh() bool {
 	condition := conditions.Get(s.ControlPlane, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition)
-	return condition != nil && condition.Status == metav1.ConditionFalse && strings.HasSuffix(condition.Message, s.keptSecretNote())
+	return condition != nil && condition.Status != metav1.ConditionTrue && strings.HasSuffix(condition.Message, s.keptSecretNote())
 }
 
 // storedProbeMessage says why the Secret in place is not verified. access is the kubeconfig step's result; server is
@@ -1416,17 +1472,21 @@ func (s *ControlPlaneScope) storedProbeMessage(server string, access controlPlan
 	}
 }
 
-// readyNotes returns the message of a True KubeconfigReady: the EndpointMoving, EndpointChanged and
-// AdminCertificateExpiring notes, "" when none applies. It emits the AdminCertificateExpiring Warning when that note is
-// new.
+// readyNotes returns the message of a True KubeconfigReady: the EndpointMoving, EndpointChanged,
+// AdminCertificateExpiring, CARotationInProgress, CARotationWaiting and CARotationStatusUnknown notes, "" when none
+// applies. It emits the AdminCertificateExpiring Warning when that note is new. The CA rotation notes come without an
+// event: they describe a step the cluster's owner started, and MasterVersionUpToDate names the same step while it
+// holds a master update.
 //
 // Parameters:
 //   - ctx carries the reconcile's logger.
+//   - c is the cluster.
 //   - server is ManagementServerURL's answer.
 //   - decision is managedkubeconfig.Decide's answer.
 //   - moving is the EndpointMoving note of a refresh for a moved master that failed within MovedMasterSettleTime while
 //     the stored Secret still passed (MovedMasterNote); "" otherwise.
-func (s *ControlPlaneScope) readyNotes(ctx context.Context, server string, decision managedkubeconfig.Decision, moving string) string {
+func (s *ControlPlaneScope) readyNotes(ctx context.Context, c *kubernetesservice.Cluster, server string, decision managedkubeconfig.Decision,
+	moving string) string {
 	var notes []string
 	if moving != "" {
 		notes = append(notes, moving)
@@ -1442,11 +1502,45 @@ func (s *ControlPlaneScope) readyNotes(ctx context.Context, server string, decis
 		}
 		notes = append(notes, note)
 	}
+	if note := caRotationNote(c); note != "" {
+		notes = append(notes, note)
+	}
 	return strings.Join(notes, "; ")
 }
 
+// caRotationNote returns the CA rotation note of a True KubeconfigReady: CARotationInProgress while IBM works on a step
+// (IsCARotationInProgress), CARotationWaiting while IBM waits for the owner's `ca rotate` (ready_for_rotation), which
+// CAPIBM cannot run and which can wait for days, CARotationStatusUnknown for a status CAPIBM does not know, "" otherwise.
+// Each changes only with the step, so a poll during a step writes the same condition. c is the cluster.
+func caRotationNote(c *kubernetesservice.Cluster) string {
+	status := strings.TrimSpace(c.CARotationStatus)
+	switch {
+	case IsCARotationInProgress(status):
+		return fmt.Sprintf("%s: %s", NoteCARotationInProgress, caRotationInProgressMessage(c))
+	case status == CARotationStatusReadyForRotation:
+		return fmt.Sprintf("%s: IBM created a new CA for cluster %s and waits for its rotation (CA rotation status %s): %s; "+
+			"master updates wait until the rotation completes", NoteCARotationWaiting, c.ID, status, caRotationOwnerSteps(c))
+	case !IsKnownCARotationStatus(status):
+		return fmt.Sprintf("%s: IBM reports CA rotation status %q for cluster %s, which CAPIBM does not know; master updates "+
+			"wait until IBM reports a known status", NoteCARotationStatusUnknown, status, c.ID)
+	default:
+		return ""
+	}
+}
+
+// caRotationOwnerSteps says what the cluster's owner runs while IBM waits in ready_for_rotation, for the
+// CARotationWaiting note and the BlockedByCARotation message: replace every worker of the cluster with
+// spec.rollout.after, then `ibmcloud ks cluster ca rotate`. Observed on IBM Cloud 2026-11-26 (IKS 1.36 in eu-de): IBM
+// refused `ca rotate` with 400 Effc1 ("... replace the VPC cluster worker nodes") until every worker of the cluster had
+// been replaced after the create, one of two was not enough; so the message names every pool. c is the cluster.
+func caRotationOwnerSteps(c *kubernetesservice.Cluster) string {
+	return fmt.Sprintf("replace every worker of the cluster (set spec.rollout.after on each of its IBMCloudManagedMachinePools; "+
+		"IBM refuses the rotate until all are replaced), then run `ibmcloud ks cluster ca rotate --cluster %s`", c.ID)
+}
+
 // expiryNote is the AdminCertificateExpiring note: the stored certificate's notAfter, from the Secret in place, and
-// what renews it (when IBM re-mints the certificate on its own is not yet verified against IBM Cloud).
+// what renews it: IBM issues a new admin certificate once 15% of its lifetime is left (KubeconfigPolicy), and a CA
+// rotation re-issues it.
 func (s *ControlPlaneScope) expiryNote() string {
 	notAfter := "its notAfter"
 	if s.kubeconfigSecret != nil {
@@ -1454,8 +1548,9 @@ func (s *ControlPlaneScope) expiryNote() string {
 			notAfter = formatAnnotationTime(info.Certificate.NotAfter)
 		}
 	}
-	return fmt.Sprintf("%s: IBM's admin certificate in Secret %s expires at %s and IBM still serves the same certificate; a CA "+
-		"rotation of the cluster re-issues it", NoteAdminCertificateExpiring, s.kubeconfigSecretName(), notAfter)
+	return fmt.Sprintf("%s: IBM's admin certificate in Secret %s expires at %s and IBM still serves the same certificate, "+
+		"although IBM issues a new one once 15%% of its lifetime is left and CAPIBM asks for it daily; contact IBM support, "+
+		"or rotate the cluster CA, which re-issues it", NoteAdminCertificateExpiring, s.kubeconfigSecretName(), notAfter)
 }
 
 // The refresh: fetch, verify with the flavor's trust mode then the other one, write only what passed.
@@ -1880,7 +1975,8 @@ func (s *ControlPlaneScope) fetchFailed(ctx context.Context, clients *controlPla
 func (s *ControlPlaneScope) storeKubeconfig(ctx context.Context, c *kubernetesservice.Cluster, stored storedKubeconfig,
 	candidate kubeconfigCandidate, parts *kubeconfigParts, decision managedkubeconfig.Decision) error {
 	now := formatAnnotationTime(s.params.Clock.Now())
-	marker := managedkubeconfig.CARotationMarker(c.CARotationStatus, c.CARotationCompletedDate)
+	// The marker Decide compared: IBM's, or the recorded one while IBM answers the empty struct of its error path.
+	marker := CARotationMarkerOf(c, stored.marker)
 	if stored.info != nil && bytes.Equal(candidate.value, stored.value) {
 		changes := s.steadyKubeconfigAnnotations(stored, "")
 		changes[KubeconfigCARotationMarkerAnnotation] = optional(marker)
@@ -1910,7 +2006,7 @@ func (s *ControlPlaneScope) storeKubeconfig(ctx context.Context, c *kubernetesse
 //   - candidate is the verified kubeconfig.
 //   - parts are its pieces.
 //   - decision is Decide's answer.
-//   - marker is IBM's current CA rotation marker.
+//   - marker is the CA rotation marker Decide compared (CARotationMarkerOf).
 func (s *ControlPlaneScope) annotationInput(c *kubernetesservice.Cluster, stored storedKubeconfig, candidate kubeconfigCandidate,
 	parts *kubeconfigParts, decision managedkubeconfig.Decision, marker string) KubeconfigAnnotationInput {
 	now := s.params.Clock.Now()

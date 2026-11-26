@@ -348,11 +348,12 @@ func (s *ControlPlaneScope) observe(ctx context.Context, decision BindingDecisio
 }
 
 // reportMaster reports the master of an existing cluster in Available: it is usable once masterState is deployed,
-// masterStatus is Ready and masterURL is set (IsMasterReady), as observed on IBM Cloud. masterHealth never counts: it
-// stays "" for minutes after that (observed on IBM Cloud), and a health of error or unavailable does not mean that the
-// master is unusable (Confirmed by the IKS API team, 2026-11-23), so reportAvailable only names it. The cluster's
-// ingress status is never consulted: IBM reports it as warning or critical without a public gateway or with fewer than
-// two workers per zone. It covers the reconciles before the kubeconfig step (the master not ready yet, the one that
+// masterStatus is Ready and masterURL is set, and while IBM refreshes it for a step of a CA rotation (IsMasterReady,
+// IsMasterRefreshingForCA), as observed on IBM Cloud (the CA steps on 2026-11-26). masterHealth never counts: it stays
+// "" for minutes after that (observed on IBM Cloud), and a health of error or unavailable does not mean that the master
+// is unusable (Confirmed by the IKS API team, 2026-11-23), so reportAvailable only names it. The cluster's ingress
+// status is never consulted: IBM reports it as warning or critical without a public gateway or with fewer than two
+// workers per zone. It covers the reconciles before the kubeconfig step (the master not ready yet, the one that
 // records the endpoint); reportAvailable reports the rest. c is the cluster GetCluster returned.
 func (s *ControlPlaneScope) reportMaster(c *kubernetesservice.Cluster) Outcome {
 	reason := controlplanev1.IBMCloudManagedControlPlaneAvailableMasterNotReadyReason
