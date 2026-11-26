@@ -974,6 +974,8 @@ func TestControlPlaneKubeconfigRefresh(t *testing.T) {
 		oldValue := buildTestKubeconfig(t, cpTestServer, managedkubeconfig.ClusterCA, creds)
 		f, prober := newKubeconfigFixture(t, func(objs *cpObjects) {
 			objs.extra = append(objs.extra, ownedKubeconfigSecret(t, oldValue, cpTestStart.Add(-time.Hour), nil))
+			// Cluster API copied the endpoint into the Cluster once, before IBM moved the control plane.
+			objs.cluster.Spec.ControlPlaneEndpoint = clusterv1.APIEndpoint{Host: cpTestEndpoint.Host, Port: cpTestEndpoint.Port}
 		})
 		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
 		moved := cpCluster("normal")
@@ -990,11 +992,12 @@ func TestControlPlaneKubeconfigRefresh(t *testing.T) {
 		g.Expect(written.Annotations).To(HaveKeyWithValue(managedscope.KubeconfigRefreshCheckedAtAnnotation, "2026-11-16T03:05:30Z"),
 			"the same certificate came back")
 		cp := f.controlPlane()
-		g.Expect(cp.Spec.ControlPlaneEndpoint).To(Equal(cpTestEndpoint), "the endpoint is written once and never changed")
+		g.Expect(cp.Spec.ControlPlaneEndpoint).To(Equal(controlplanev1.APIEndpoint{Host: "c111-e.us-south.containers.cloud.ibm.com", Port: 443}),
+			"the endpoint follows IBM's control plane URL")
 		condition := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition, metav1.ConditionTrue,
 			controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyReason)
-		g.Expect(condition.Message).To(HavePrefix("EndpointChanged: IBM serves the API server at https://c111-e.us-south.containers.cloud.ibm.com:443, " +
-			"not at spec.controlPlaneEndpoint c111.us-south.containers.cloud.ibm.com:30101"))
+		g.Expect(condition.Message).To(HavePrefix("EndpointChanged: IBM serves the API server at https://c111-e.us-south.containers.cloud.ibm.com:443 " +
+			"and spec.controlPlaneEndpoint follows it, but Cluster dev keeps spec.controlPlaneEndpoint c111.us-south.containers.cloud.ibm.com:30101"))
 	})
 
 	t.Run("CA_marker_change_refreshes_the_CA_and_the_credential_and_polls_every_minute", func(t *testing.T) {
@@ -1131,6 +1134,8 @@ func TestControlPlaneKubeconfigUnauthorizedRun(t *testing.T) {
 		g.Expect(f.kubeconfigSecret().Annotations).To(HaveKeyWithValue(managedscope.KubeconfigUnauthorizedSinceAnnotation, "2026-11-16T03:05:30Z"))
 		expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition, metav1.ConditionFalse,
 			controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyVerificationFailedReason)
+		g.Expect(f.kubeconfigSecret().Annotations).NotTo(HaveKey(managedscope.KubeconfigServerChangeSeenAtAnnotation),
+			"a failed refresh records a control plane move only when the server changed")
 
 		// A second 401 thirty seconds later keeps the start and waits for the backoff: no fetch.
 		f.clock.SetTime(cpTestStart.Add(30 * time.Second))

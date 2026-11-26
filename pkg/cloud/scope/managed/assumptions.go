@@ -149,8 +149,9 @@ const DeleteLookupGracePeriod = 30 * time.Minute
 // from 4.21 to 4.22 in some regions). Observed on IBM Cloud 2026-11-26 (ca-mon, ROKS 4.21->4.22): one getCluster answer
 // changed masterURL, both service endpoint URLs and the VPE URL together (the public one only in its port, 30089 to
 // 443), so an endpoint recorded before the move matches none of them. A change can only make row 5 miss, never bind
-// another cluster: an endpoint recorded before a change (a restore from an older backup) falls to row 7, whose message
-// says that the URL may have changed.
+// another cluster: CAPIBM keeps spec.controlPlaneEndpoint on IBM's current URL while it reconciles (followEndpoint),
+// and an endpoint recorded before a change (a restore from an older backup) falls to row 7, whose message says that the
+// URL may have changed.
 const AdoptByEndpointMatch = true
 
 // Create and observe (BuildCreateClusterRequest, IsControlPlaneReady). The pool sent in createCluster is the one with
@@ -305,9 +306,12 @@ const AdminKubeconfigFormat = "json"
 // Observed on IBM Cloud: IKS serves a certificate of the cluster CA, so the system roots fail and ClusterCA is used,
 // on the public control plane and on the private service endpoint of a private-only cluster alike; ROKS's "-e" public
 // control plane serves a publicly trusted certificate that getCACert's CA does not validate, so SystemRoots is used.
-// Not yet verified against IBM Cloud: the certificate of a private-only ROKS control plane; default: SystemRoots, as
-// for the public control plane; fallback: the caller tries the other mode when this one fails and records the winner.
-// An unknown distribution gets ClusterCA, the narrower trust.
+// Observed on IBM Cloud 2026-11-26 (ca-mon, ROKS 4.21->4.22): the per-cluster <cluster>.api.<region-domain> control
+// plane serves a publicly trusted certificate too, the same one on its NodePort before and on port 443 after IBM moved
+// the control plane, and IBM's admin kubeconfig carries no CA data before or after, so a move needs no other trust. Not
+// yet verified against IBM Cloud: the certificate of a private-only ROKS control plane; default: SystemRoots, as for
+// the public control plane; fallback: the caller tries the other mode when this one fails and records the winner. An
+// unknown distribution gets ClusterCA, the narrower trust.
 //
 // Parameters:
 //   - d: the control plane's spec.distribution.
@@ -340,19 +344,54 @@ func KubeconfigPolicy() managedkubeconfig.Policy {
 	}
 }
 
+// MovedControlPlaneSettleTime is how long after CAPIBM first saw IBM move a control plane (IBM's control plane URL
+// differs from the server of the stored kubeconfig) a kubeconfig for the new address that fails the probe counts as IBM
+// still making that address reachable, not as a network change the management cluster needs
+// (MovedControlPlaneSettling). Observed on IBM Cloud 2026-11-26 (ca-mon, ROKS 4.21->4.22): the new public URL did not
+// answer for about 3 minutes after getCluster first reported it, until IBM pointed the host's DNS (TTL 60 seconds) at
+// the front end that serves port 443, and the new private URL did not answer for about 7 minutes, until IBM added port
+// 443 to the cluster's VPE gateway security group.
+// 15 minutes is twice the slower one; after it, KubeconfigReady asks for the network change.
+const MovedControlPlaneSettleTime = 15 * time.Minute
+
+// MovedControlPlaneRetryInterval is how soon CAPIBM tries a kubeconfig for a moved control plane again after it failed
+// the probe within MovedControlPlaneSettleTime. Observed on IBM Cloud 2026-11-26 (ca-mon, ROKS 4.21->4.22): the old
+// public URL stopped answering by name about 3 minutes after the move, at the same DNS change that made the new one
+// answer (the new front end does not serve the NodePort), so there is no time in which both work and the stored Secret
+// breaks when its replacement first becomes possible; 30 seconds keeps the gap short. Cluster API's ClusterCache, which
+// reads the Secret only when it connects, then reconnects through the new one once its health checks of the old
+// connection fail.
+const MovedControlPlaneRetryInterval = 30 * time.Second
+
 // defaultControlPlanePort is the port of a control plane URL that names none. Observed on IBM Cloud: masterURL is https
-// with an explicit port, on ROKS 4.22 too. ROKS 4.22 adds port-443 control plane hostnames next to the NodePort
-// (https://cloud.ibm.com/docs/openshift?topic=openshift-notice-cp-port-443), and IBM shows those without a port, but
-// masterURL still names the NodePort. A masterURL without a port has not been seen; 443 is what https implies then.
+// with an explicit port, on a new ROKS 4.22 cluster in eu-de too (2026-11-17), and also after IBM moved a control plane
+// to port 443.
+// Confirmed by the IKS API team (2026-11-23): in some regions the control plane URL changes from a NodePort to 443 when
+// an OpenShift control plane goes from 4.21 to 4.22 (IBM's 4.22 page,
+// https://cloud.ibm.com/docs/openshift?topic=openshift-cs_versions_422, names Montreal, Chennai and Mumbai). Observed on
+// IBM Cloud 2026-11-26 (ca-mon, ROKS 4.21->4.22): masterURL went from
+// https://<cluster>.api.ca-mon.containers.cloud.ibm.com:30089 to the same host with an explicit :443. A masterURL
+// without a port has still not been seen; IBM's notice
+// (https://cloud.ibm.com/docs/openshift?topic=openshift-notice-cp-port-443) shows the port-443 hostnames without one,
+// and 443 is what https implies, so both spellings are the same address (ManagementServerURL always writes the port, and
+// a switch between the two spellings is no change).
 const defaultControlPlanePort = "443"
 
 // ManagementServerURL returns the API server URL CAPIBM uses for a cluster: IBM's masterURL, which is also the server
 // of IBM's admin kubeconfig, normalised to https://<host>:<port> with the port always present. The port is 443 when IBM
 // gives none, because Go's url.Port returns "" then and Cluster API copies only an endpoint with a non-zero port.
 // Observed on IBM Cloud: masterURL equals the kubeconfig server on both flavors, with ports such as 30101 and 30102,
-// and on a private-only IKS cluster masterURL is the private service endpoint URL with its port. Not yet verified
-// against IBM Cloud: masterURL of a private-only ROKS cluster; default: masterURL, as for IKS; fallback: the private
-// service endpoint URL.
+// and on a private-only IKS cluster masterURL is the private service endpoint URL with its port. Confirmed by the IKS
+// API team (2026-11-23): masterURL is never reused by another cluster but can change during the cluster's life (for
+// example from a NodePort to 443 when an OpenShift control plane goes from 4.21 to 4.22 in some regions). Observed on
+// IBM Cloud 2026-11-26 (ca-mon, ROKS 4.21->4.22): masterURL, both service endpoint URLs and the server of getKubeconfig
+// changed in the getCluster answer that ended the control plane update (masterKubeVersion lost "(pending)", masterState
+// went back to deployed and masterStatus to Ready), with nothing in getCluster announcing it earlier; the public URL
+// kept its host and moved from NodePort 30089 to 443, the private one moved host and port
+// (<cluster>.private.<region-domain>:30089 to <cluster>.api.private.<region-domain>:443), and the admin certificate
+// stayed the same. So the caller reads it on every reconcile and keeps spec.controlPlaneEndpoint and the kubeconfig
+// Secret on it. Not yet verified against IBM Cloud: masterURL of a private-only ROKS cluster; default: masterURL, as
+// for IKS; fallback: the private service endpoint URL.
 //
 // Parameters:
 //   - d: the control plane's spec.distribution; both distributions use masterURL today, and the private-only ROKS
@@ -428,8 +467,9 @@ func IsCARotationInProgress(status string) bool {
 }
 
 // clusterStateUpdating is the state while IBM updates the control plane, as IBM documents it. Observed on IBM Cloud
-// 2026-11-17 and 2026-11-18 (IKS e2e lane, control plane 1.35 -> 1.36): IBM reported it as lifecycle.masterState
-// ("Version update in progress.") while the cluster state stayed normal; IsVersionUpdatePending reads both fields.
+// 2026-11-17 and 2026-11-18 (IKS e2e lane, control plane 1.35 -> 1.36) and 2026-11-26 (ca-mon, ROKS 4.21 -> 4.22): IBM
+// reported it as lifecycle.masterState ("Version update in progress.") while the cluster state stayed normal for the
+// whole update, so the cluster state alone does not tell an update; IsVersionUpdatePending reads both fields.
 const clusterStateUpdating = "updating"
 
 // IsVersionUpdatePending reports whether IBM is updating the control plane or has an update queued: masterKubeVersion
@@ -438,12 +478,14 @@ const clusterStateUpdating = "updating"
 // by the IKS API team (2026-11-23): updateMaster sets targetVersion and "<actual> --> <desired> (pending)" before it
 // returns, and the state becomes updating shortly after. Observed on IBM Cloud 2026-11-17 and 2026-11-18 (IKS e2e lane,
 // control plane 1.35 -> 1.36): masterKubeVersion "1.35.9_1548 --> 1.36.5_1537 (pending)" and targetVersion 1.36.5_1537
-// from the request until the update finished, and masterState updating while the cluster state stayed normal. Not yet
-// verified against IBM Cloud: what IBM shows while it applies a control plane patch of its own; default: the marker
-// without an arrow, "<actual> (pending)", or a newer targetVersion, both of which count; fallback: a parser tweak of
-// ibmversion's pendingMarker. It is fail-safe: a masterKubeVersion or targetVersion that does not parse counts as
-// pending, because "pending" only delays worker removals and control plane update requests and keeps the reported
-// Kubernetes version at the minimum. nil is not pending.
+// from the request until the update finished, and masterState updating while the cluster state stayed normal. Observed
+// on IBM Cloud 2026-11-26 (ca-mon, ROKS 4.21 -> 4.22): targetVersion and "4.21.35_1537_openshift -->
+// 4.22.16_1526_openshift (pending)" appeared one second after updateMaster answered 204 and stayed until the answer
+// that ended the update, 38 minutes later. Not yet verified against IBM Cloud: what IBM shows while it applies a
+// control plane patch of its own; default: the marker without an arrow, "<actual> (pending)", or a newer targetVersion,
+// both of which count; fallback: a parser tweak of ibmversion's pendingMarker. It is fail-safe: a masterKubeVersion or
+// targetVersion that does not parse counts as pending, because "pending" only delays worker removals and control plane
+// update requests and keeps the reported Kubernetes version at the minimum. nil is not pending.
 //
 // Parameters:
 //   - c: the cluster as GetCluster returned it.
