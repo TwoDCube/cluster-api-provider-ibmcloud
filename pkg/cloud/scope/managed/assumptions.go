@@ -776,9 +776,11 @@ const ScaleDownMode = ScaleDownPredictThenResize
 // Control plane minor update.
 
 // UpdateRequestVersion returns the version CAPIBM sends to updateMaster for the next minor: "1.37" for Kubernetes and
-// "4.22_openshift" for OpenShift. Not yet verified against IBM Cloud: whether updateMaster accepts a minor-only
-// version; fallback: the newest patch of that minor from getVersions. An unknown distribution returns "", which
-// kubernetesservice.UpdateControlPlaneVersion rejects before sending anything.
+// "4.22_openshift" for OpenShift. Confirmed by the IKS API team (2026-11-23): the minor-only form is the intended one
+// for both flavors (a full version is accepted too, but changes with every version IBM publishes). Observed on IBM
+// Cloud 2026-11-17 and 2026-11-18 (IKS e2e lane): updateMaster with "1.36" updated a 1.35 control plane to 1.36.5_1537.
+// An unknown distribution returns "", which kubernetesservice.UpdateControlPlaneVersion rejects before sending
+// anything.
 //
 // Parameters:
 //   - d: the control plane's spec.distribution.
@@ -787,27 +789,102 @@ func UpdateRequestVersion(d controlplanev1.Distribution, minor ibmversion.Minor)
 	return ibmMinorVersion(d, minor)
 }
 
-// VersionUpdatePendingGrace is how long after an updateMaster request CAPIBM sends no second one while IBM does not
-// show the update pending yet (UpgradePending). Not yet verified against IBM Cloud: the lag before IBM shows
-// " (pending)"; default 5 minutes; fallback: longer.
+// VersionUpdatePendingGrace is how long after an updateMaster request, or after IBM took it, CAPIBM trusts no answer
+// that shows the update neither pending nor done: it sends no second request, and it does not judge a request IBM took
+// as failed (UpgradePending). Confirmed by the IKS API team (2026-11-23): updateMaster sets targetVersion and
+// "<actual> --> <desired> (pending)" before it returns, so an accepted request is visible at once and the grace guards
+// a case that should not happen. It is kept as a safety net that costs nothing on the normal path: a read that IBM
+// serves from a lagging replica, or a POST that timed out on CAPIBM's side but is still being handled at IBM, must
+// neither make CAPIBM send the update twice nor make it report a failed update that only IBM support could clear.
+// Observed on IBM Cloud (IKS e2e lane, 2026-11-17): IBM showed the pending update within seconds of the request. The
+// 5 minutes are CAPIBM's choice.
 const VersionUpdatePendingGrace = 5 * time.Minute
 
-// VersionUpdateRetryAfter is the first wait before CAPIBM requests a control plane update again after IBM returned the
-// control plane to the old minor; it doubles with every attempt up to VersionUpdateRetryMax (UpgradeFailed).
-// Not yet verified against IBM Cloud: the state after a failed update; default 1 hour; fallback: adjust.
-const VersionUpdateRetryAfter = time.Hour
+// versionUpdateFailedState is the state token of a failed control plane update. Not yet verified against IBM Cloud: IBM
+// documents the cluster state "Update failed" ("IBM is notified; if it persists beyond one day, open a support case"),
+// and the IKS API team could not say which state a failed update is reported as (answer of 2026-11-23); default
+// "update_failed" in the cluster state or in masterState (IsVersionUpdateFailed); fallback: add the token once one is
+// seen.
+const versionUpdateFailedState = "update_failed"
 
-// VersionUpdateRetryMax caps the doubling of VersionUpdateRetryAfter. Not yet verified against IBM Cloud: default
-// 24 hours; fallback: adjust.
-const VersionUpdateRetryMax = 24 * time.Hour
+// IsVersionUpdateFailed reports whether IBM reports a failed control plane update, and names the field and value that
+// say so for the message. Confirmed by the IKS API team (2026-11-23): a failed control plane update cannot be fixed
+// without IBM, and CAPIBM must not request it again. Not yet verified against IBM Cloud: which state IBM reports it as;
+// the detection is therefore broad: the cluster state or masterState is update_failed (versionUpdateFailedState, case
+// and spelling as IBM documents it), or masterState is deploy_failed, IBM's state for a control plane that cannot be
+// deployed. IBM's documentation also says that a failed update may return the control plane to deployed on the previous
+// version; that case shows no state, and DecideControlPlaneAction detects it from a request IBM took
+// (status.versionUpdateRequest.acceptedTime) and a control plane that is back on the old minor.
+// DecideControlPlaneAction reports a failure IBM shows as UpgradeFailed only while the control plane is not on
+// spec.version; on spec.version (a failed patch IBM applied, for example) VersionUpToDate stays True and its message
+// names the failure, since no update of CAPIBM's can be affected. While it is true, DecideControlPlaneAction does not
+// take IBM's pending markers (IsVersionUpdatePending) for an update in progress: IBM may keep them after a failure, and
+// CAPIBM would wait for an update that does not run. nil is not failed.
+//
+// Parameters:
+//   - c: the cluster as GetCluster returned it.
+func IsVersionUpdateFailed(c *kubernetesservice.Cluster) (string, bool) {
+	switch {
+	case c == nil:
+		return "", false
+	case strings.EqualFold(c.State, versionUpdateFailedState):
+		return "cluster state " + c.State, true
+	case strings.EqualFold(c.ControlPlaneState, versionUpdateFailedState), strings.EqualFold(c.ControlPlaneState, "deploy_failed"):
+		return "masterState " + c.ControlPlaneState, true
+	default:
+		return "", false
+	}
+}
+
+// versionUpdateCanceledStates are the spellings of the state of a control plane update that IBM canceled.
+// Confirmed by the IKS API team (2026-11-23): it means that the user must intervene first, because of badly behaving
+// admission webhooks or, on OpenShift, ClusterOperators with Upgradeable=False; the answer spells it "Update_cancelled".
+// Not yet verified against IBM Cloud: the token itself; IBM's documentation names the state "Update canceled", so both
+// the American and the British spelling are matched, in the cluster state and in masterState (IsVersionUpdateCanceled),
+// without regard to case.
+var versionUpdateCanceledStates = []string{"update_canceled", "update_cancelled"}
+
+// IsVersionUpdateCanceled reports whether IBM reports a canceled control plane update (versionUpdateCanceledStates) in
+// the cluster state or in masterState, and names the field and value for the message. Confirmed by the IKS API team
+// (see versionUpdateCanceledStates). While it is true, DecideControlPlaneAction does not take IBM's pending markers
+// (IsVersionUpdatePending) for an update in progress: IBM may keep them after a cancellation (they show while its
+// desired version differs from the running one), and CAPIBM would otherwise never send the canceled update again.
+// nil is not canceled.
+//
+// Parameters:
+//   - c: the cluster as GetCluster returned it.
+func IsVersionUpdateCanceled(c *kubernetesservice.Cluster) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	for _, canceled := range versionUpdateCanceledStates {
+		switch {
+		case strings.EqualFold(c.State, canceled):
+			return "cluster state " + c.State, true
+		case strings.EqualFold(c.ControlPlaneState, canceled):
+			return "masterState " + c.ControlPlaneState, true
+		}
+	}
+	return "", false
+}
+
+// VersionUpdateResendAfter is how long after an updateMaster request that IBM refused with HTTP 403 (a missing role) or
+// canceled (IsVersionUpdateCanceled) CAPIBM sends it again, so that a role granted or a webhook fixed later takes
+// effect without a spec change, while IBM is asked at most once an hour. Confirmed by the IKS API team (2026-11-23): a
+// canceled update needs the user's intervention first, so a resend in a tight loop would only be canceled again. A
+// request IBM took and whose update failed is never sent again (IsVersionUpdateFailed). The hour is CAPIBM's choice; it
+// replaces the earlier backoff of 1 to 24 hours, which retried failed updates too.
+const VersionUpdateResendAfter = time.Hour
 
 // VersionUpdateBlockedStates returns the cluster states in which CAPIBM sends no updateMaster (BlockedByClusterState).
-// unsupported and update_canceled are not in it: in both IBM says the control plane must be updated.
-// Not yet verified against IBM Cloud: the update and failure states; fallback: adjust the list.
+// unsupported and update_canceled are not in it: in both IBM says the control plane must be updated (update_canceled is
+// reported first, see IsVersionUpdateCanceled), and the failure states of IsVersionUpdateFailed are decided before it.
+// Confirmed by the IKS API team (2026-11-23): updateMaster may also be sent in scaled_down, which is therefore not in
+// it. Not yet verified against IBM Cloud: the other states, taken from IBM's documentation
+// (https://cloud.ibm.com/docs/containers?topic=containers-cluster-states-reference); fallback: adjust the list.
 func VersionUpdateBlockedStates() []string {
-	return []string{"requested", "deploying", clusterStateUpdating, "update_failed", clusterStateScaledDown,
-		clusterStateUnavailable, "critical", "deleting", "deleted", "aborted", "delete_failed", "deploy_failed",
-		"create_failed"}
+	return []string{"requested", "deploying", clusterStateUpdating, clusterStateUnavailable, "critical", "deleting",
+		"deleted", "aborted", "delete_failed", "deploy_failed", "create_failed"}
 }
 
 // Worker rollouts.

@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"os"
 	"regexp"
@@ -133,6 +132,14 @@ func controlPlaneRequested(version string, ago time.Duration, attempts int32) co
 		Attempts: attempts}
 }
 
+// controlPlaneAccepted is controlPlaneRequested for a request that IBM took acceptedAgo before controlPlaneNow
+// (status.versionUpdateRequest.acceptedTime).
+func controlPlaneAccepted(version string, ago, acceptedAgo time.Duration, attempts int32) controlplanev1.VersionUpdateRequest {
+	request := controlPlaneRequested(version, ago, attempts)
+	request.AcceptedTime = metav1.NewTime(controlPlaneNow.Add(-acceptedAgo))
+	return request
+}
+
 // controlPlaneWorker returns a deployed worker running actual.
 func controlPlaneWorker(id, actual string) kubernetesservice.Worker {
 	return kubernetesservice.Worker{ID: id, ActualState: WorkerStateDeployed, HealthState: "normal",
@@ -178,7 +185,9 @@ func TestDecideControlPlaneAction(t *testing.T) {
 		clear     bool
 		attempts  int32
 		recheckAt time.Time
-		message   []string
+		// accepted is true when the decision records that IBM took the request (AcceptedTime is controlPlaneNow).
+		accepted bool
+		message  []string
 	}{
 		// Row 3: the control plane is on the requested minor, whatever patch IBM runs.
 		{name: "up to date on the live capture", status: metav1.ConditionTrue,
@@ -237,7 +246,7 @@ func TestDecideControlPlaneAction(t *testing.T) {
 			}},
 
 		// Row 1: IBM shows an update.
-		{name: "pending marker on the requested minor", rolling: true, pending: true,
+		{name: "pending marker on the requested minor", rolling: true, pending: true, accepted: true,
 			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
 			message: []string{"IBM shows control plane version 1.37.1_1517 as pending"},
 			in: func() ControlPlaneVersionInput {
@@ -246,7 +255,7 @@ func TestDecideControlPlaneAction(t *testing.T) {
 				in.VersionUpdateRequest = controlPlaneRequested("1.37", 10*time.Minute, 1)
 				return in
 			}},
-		{name: "pending target version on the next minor", rolling: true, pending: true,
+		{name: "pending target version on the next minor", rolling: true, pending: true, accepted: true,
 			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
 			message: []string{"IBM is updating the control plane to 1.37.1_1517"},
 			in: func() ControlPlaneVersionInput {
@@ -255,12 +264,64 @@ func TestDecideControlPlaneAction(t *testing.T) {
 				in.VersionUpdateRequest = controlPlaneRequested("1.37", 10*time.Minute, 1)
 				return in
 			}},
-		{name: "pending state updating", rolling: true, pending: true,
-			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
-			message: []string{"IBM is updating the control plane from 1.36.5_1537 (cluster state updating)"},
+		// A state that says updating, with no target on the requested minor, is not taken for CAPIBM's request: when that
+		// update ended, row 11 would report the request as failed at IBM.
+		{name: "pending state updating without a target on the requested minor records nothing", rolling: true, pending: true,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			message: []string{"IBM is updating the control plane from 1.36.5_1537 (cluster state updating); the update to 1.37 waits " +
+				"until IBM finishes it"},
 			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.37")
 				in.Cluster.State = "updating"
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", 10*time.Minute, 1)
+				return in
+			}},
+		{name: "masterState updating without a target on the requested minor records nothing", rolling: true, pending: true,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			message: []string{"IBM is updating the control plane from 1.36.5_1537 (masterState updating); the update to 1.37 waits " +
+				"until IBM finishes it"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.ControlPlaneState = "updating"
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", 10*time.Minute, 1)
+				return in
+			}},
+		// An IBM patch of the old minor while a request of CAPIBM's is on record is not that request either, in the plain
+		// form (targetVersion) and in the arrow form, and a refusal of the request is kept while IBM patches.
+		{name: "an IBM patch while a refused request is on record keeps the refusal and records nothing", rolling: true, pending: true,
+			reason: controlPlanePermissionDeniedReason, message: []string{controlPlaneDenied},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.TargetVersion = "1.36.6_1540"
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", 15*time.Minute, 1)
+				in.CurrentUpToDate, in.Generation = controlPlaneCurrent(controlPlanePermissionDeniedReason, controlPlaneDenied, controlPlaneGeneration), controlPlaneGeneration
+				return in
+			}},
+		{name: "an IBM patch in the arrow form after a lost request records nothing", rolling: true, pending: true,
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			message: []string{"IBM is applying control plane patch 1.36.6_1540; the update to 1.37 waits until IBM finishes it"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.ControlPlaneKubeVersion, in.Cluster.TargetVersion = "1.36.5_1537 --> 1.36.6_1540 (pending)", "1.36.6_1540"
+				in.Cluster.ControlPlaneState = "updating"
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", 15*time.Minute, 1)
+				return in
+			}},
+		// Once that patch is done, the request IBM never took is sent again: it is never judged failed.
+		{name: "after an IBM patch a request IBM never took is sent again", request: true, rolling: true, attempts: 2,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.ControlPlaneKubeVersion, in.Cluster.TargetVersion = "1.36.6_1540", "1.36.6_1540"
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", 45*time.Minute, 1)
+				return in
+			}},
+		{name: "the arrow form names the target without a targetVersion", rolling: true, pending: true, accepted: true,
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			message: []string{"IBM is updating the control plane to 1.37.1_1517"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.ControlPlaneKubeVersion, in.Cluster.TargetVersion = "1.36.5_1537 --> 1.37.1_1517 (pending)", ""
 				in.VersionUpdateRequest = controlPlaneRequested("1.37", 10*time.Minute, 1)
 				return in
 			}},
@@ -296,6 +357,194 @@ func TestDecideControlPlaneAction(t *testing.T) {
 				return in
 			}},
 
+		// Row 1 with the form IBM was observed to report for a requested update (IKS e2e lane, 2026-11-17): the control
+		// plane still runs the old version, and IBM took the request, which the decision records.
+		{name: "live arrow form on the requested minor records that IBM took it", rolling: true, pending: true, accepted: true,
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			message: []string{"IBM is updating the control plane to 1.37.1_1517"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.ControlPlaneKubeVersion, in.Cluster.TargetVersion = "1.36.5_1537 --> 1.37.1_1517 (pending)", "1.37.1_1517"
+				in.Cluster.ControlPlaneState = "updating"
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", time.Minute, 1)
+				return in
+			}},
+		{name: "an acceptance on record is not written again", rolling: true, pending: true,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.ControlPlaneKubeVersion, in.Cluster.TargetVersion = "1.36.5_1537 --> 1.37.1_1517 (pending)", "1.37.1_1517"
+				in.VersionUpdateRequest = controlPlaneAccepted("1.37", 10*time.Minute, 10*time.Minute, 1)
+				return in
+			}},
+		{name: "masterState updating with the cluster state normal is pending (live)", rolling: true, pending: true,
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			message: []string{"IBM is updating the control plane from 1.36.5_1537 (masterState updating)"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.ControlPlaneState = "updating"
+				return in
+			}},
+
+		// Row F: IBM reports a failed update; only IBM can repair it, so nothing is requested, ever.
+		{name: "update_failed is terminal and names the support case",
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason,
+			message: []string{"IBM reports that the control plane update to 1.37 of IBM cluster " + fx.iksCluster.ID +
+				" failed (cluster state update_failed); the control plane runs 1.36.5_1537", "open an IBM support case for cluster " +
+				fx.iksCluster.ID, "CAPIBM requests no control plane update while IBM reports the failure"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.State = "update_failed"
+				in.VersionUpdateRequest = controlPlaneAccepted("1.37", 3*time.Hour, 3*time.Hour, 1)
+				return in
+			}},
+		{name: "a failed update wins over the pending marker IBM may keep",
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason,
+			message: []string{"(masterState update_failed)"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.ControlPlaneKubeVersion, in.Cluster.TargetVersion = "1.36.5_1537 --> 1.37.1_1517 (pending)", "1.37.1_1517"
+				in.Cluster.ControlPlaneState = "update_failed"
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", time.Hour, 1)
+				return in
+			}},
+		{name: "a failed update without a request of CAPIBM's names no version",
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason,
+			message: []string{"IBM reports that a control plane update of IBM cluster " + fx.iksCluster.ID + " failed (cluster state update_failed)"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.State = "update_failed"
+				return in
+			}},
+		{name: "a failed deployment of the control plane below spec.version is terminal",
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason,
+			message: []string{"IBM reports that a deployment of the control plane of IBM cluster " + fx.iksCluster.ID +
+				" failed (masterState deploy_failed)", "CAPIBM requests no control plane update while IBM reports the failure"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.ControlPlaneState = "deploy_failed"
+				return in
+			}},
+		// On spec.version a failure IBM reports (of a patch IBM applied, for example) concerns no update of CAPIBM's: the
+		// condition stays True, as its API contract says, names the failure, and nothing is pending or requested, even
+		// when IBM keeps its pending markers.
+		{name: "a failure IBM reports on spec.version keeps the condition True and names it", status: metav1.ConditionTrue,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateReason,
+			message: []string{"the control plane runs 1.36.5_1537, minor 1.36 as spec.version asks; IBM applies control plane patches itself; " +
+				"IBM reports a failed control plane update or deployment (masterState update_failed), which only IBM can repair: IBM is " +
+				"notified, and if it persists for more than a day, open an IBM support case for cluster " + fx.iksCluster.ID},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.36")
+				in.Cluster.ControlPlaneState = "update_failed"
+				return in
+			}},
+		{name: "a failed patch with the pending markers IBM keeps is not rolling out", status: metav1.ConditionTrue,
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateReason,
+			message: []string{"IBM reports a failed control plane update or deployment (masterState deploy_failed)"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.36")
+				in.Cluster.ControlPlaneKubeVersion, in.Cluster.TargetVersion = "1.36.5_1537 --> 1.36.6_1540 (pending)", "1.36.6_1540"
+				in.Cluster.ControlPlaneState = "deploy_failed"
+				return in
+			}},
+		{name: "a failure on spec.version clears a request the control plane reached", status: metav1.ConditionTrue, clear: true,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateReason,
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.36")
+				in.Cluster.State = "update_failed"
+				in.VersionUpdateRequest = controlPlaneAccepted("1.36", 3*time.Hour, 3*time.Hour, 1)
+				return in
+			}},
+
+		// Row C: IBM canceled the update; the user must fix what blocks it, and CAPIBM sends it again an hour later.
+		{name: "a canceled update names what to fix and when it is sent again", recheckAt: controlPlaneNow.Add(50 * time.Minute),
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeCanceledReason,
+			message: []string{"IBM canceled the control plane update to 1.37 of IBM cluster " + fx.iksCluster.ID +
+				" (cluster state update_canceled), because the cluster was not healthy enough for it; the control plane still runs " +
+				"1.36.5_1537. Fix what blocks the update first: admission webhooks of the cluster that fail or time out. " +
+				"CAPIBM requests the update again at 2026-11-20T12:50:00Z"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.State = "update_canceled"
+				in.VersionUpdateRequest = controlPlaneAccepted("1.37", 10*time.Minute, 10*time.Minute, 1)
+				return in
+			}},
+		{name: "a canceled ROKS update also names the ClusterOperators", recheckAt: controlPlaneNow.Add(50 * time.Minute),
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeCanceledReason,
+			message: []string{"(masterState update_cancelled)", "or ClusterOperators with Upgradeable=False (oc get clusteroperators)"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.roks("4.22")
+				in.Cluster.ControlPlaneState = "update_cancelled"
+				in.VersionUpdateRequest = controlPlaneRequested("4.22_openshift", 10*time.Minute, 1)
+				return in
+			}},
+		{name: "a canceled update is sent again after an hour, not taken for a failure", request: true, rolling: true, attempts: 2,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.State = "update_canceled"
+				in.VersionUpdateRequest = controlPlaneAccepted("1.37", time.Hour, 59*time.Minute, 1)
+				return in
+			}},
+		{name: "a request just sent while IBM still shows the cancellation is pending", rolling: true,
+			recheckAt: controlPlaneNow.Add(3 * time.Minute),
+			reason:    controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.State = "update_canceled"
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", 2*time.Minute, 2)
+				return in
+			}},
+		// IBM may keep its pending markers after it canceled an update (they show while its desired version differs from
+		// the running one): the cancellation wins over them, so the update is not taken for one in progress, and it is
+		// sent again at the resend time.
+		{name: "a canceled update with the pending markers IBM keeps names what to fix", recheckAt: controlPlaneNow.Add(30 * time.Minute),
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeCanceledReason,
+			message: []string{"IBM canceled the control plane update to 1.37", "CAPIBM requests the update again at 2026-11-20T12:30:00Z"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.State = "update_canceled"
+				in.Cluster.ControlPlaneKubeVersion, in.Cluster.TargetVersion = "1.36.5_1537 --> 1.37.1_1517 (pending)", "1.37.1_1517"
+				in.VersionUpdateRequest = controlPlaneAccepted("1.37", 30*time.Minute, 30*time.Minute, 1)
+				return in
+			}},
+		{name: "a canceled update with the pending markers IBM keeps is sent again after an hour", request: true, rolling: true,
+			attempts: 2, reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.State = "update_canceled"
+				in.Cluster.ControlPlaneKubeVersion, in.Cluster.TargetVersion = "1.36.5_1537 --> 1.37.1_1517 (pending)", "1.37.1_1517"
+				in.VersionUpdateRequest = controlPlaneAccepted("1.37", 61*time.Minute, 60*time.Minute, 1)
+				return in
+			}},
+		{name: "a canceled update with the pending markers IBM keeps is sent again hours later too", request: true, rolling: true,
+			attempts: 3, reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.ControlPlaneState = "update_cancelled"
+				in.Cluster.ControlPlaneKubeVersion, in.Cluster.TargetVersion = "1.36.5_1537 --> 1.37.1_1517 (pending)", "1.37.1_1517"
+				in.VersionUpdateRequest = controlPlaneAccepted("1.37", 5*time.Hour, 5*time.Hour, 2)
+				return in
+			}},
+		{name: "a resend within the grace while IBM still shows the cancellation and its markers is held", rolling: true,
+			recheckAt: controlPlaneNow.Add(3 * time.Minute),
+			reason:    controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			message:   []string{"CAPIBM requested the control plane update to 1.37 at 2026-11-20T11:58:00Z; waiting for IBM to show it"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.State = "update_canceled"
+				in.Cluster.ControlPlaneKubeVersion, in.Cluster.TargetVersion = "1.36.5_1537 --> 1.37.1_1517 (pending)", "1.37.1_1517"
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", 2*time.Minute, 2)
+				return in
+			}},
+		{name: "a canceled minor the spec already has is up to date", status: metav1.ConditionTrue,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateReason,
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.36")
+				in.Cluster.State = "update_canceled"
+				return in
+			}},
+
 		// Row 2: the requested minor was reached.
 		{name: "request reached is cleared", status: metav1.ConditionTrue, clear: true,
 			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateReason,
@@ -309,6 +558,14 @@ func TestDecideControlPlaneAction(t *testing.T) {
 			in: func() ControlPlaneVersionInput {
 				in := fx.roks("4.21")
 				in.VersionUpdateRequest = controlPlaneRequested("4.21_openshift", time.Hour, 2)
+				return in
+			}},
+		{name: "a record of a minor the spec no longer asks for is cleared", status: metav1.ConditionTrue, clear: true,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateReason,
+			in: func() ControlPlaneVersionInput {
+				// spec.version went back to the control plane's minor after a failed update.
+				in := fx.iks("1.36")
+				in.VersionUpdateRequest = controlPlaneAccepted("1.37", 5*time.Hour, 5*time.Hour, 1)
 				return in
 			}},
 
@@ -333,8 +590,9 @@ func TestDecideControlPlaneAction(t *testing.T) {
 				in.Cluster.CARotationStatus = "CA certificate rotation complete. Rotated at 2026-11-01"
 				return in
 			}},
-		{name: "unhealthy control plane blocks", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByClusterStateReason,
-			message: []string{"IBM reports control plane health unavailable"},
+		// IBM's control plane health never blocks an update (confirmed by the IKS API team).
+		{name: "unhealthy control plane does not block", request: true, rolling: true, attempts: 1,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
 			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.37")
 				in.Cluster.ControlPlaneHealth = "unavailable"
@@ -419,7 +677,7 @@ func TestDecideControlPlaneAction(t *testing.T) {
 				return in
 			}},
 
-		// Rows 10 to 12: request, grace, backoff.
+		// Rows 10 to 12: request, grace, failed update.
 		{name: "request the next minor", request: true, rolling: true, attempts: 1,
 			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
 			message: []string{"CAPIBM requests the control plane update from 1.36.5_1537 to 1.37"},
@@ -432,41 +690,56 @@ func TestDecideControlPlaneAction(t *testing.T) {
 				in.VersionUpdateRequest = controlPlaneRequested("1.37", 4*time.Minute, 1)
 				return in
 			}},
-		{name: "failed update back on the old minor waits 1h", recheckAt: controlPlaneNow.Add(55 * time.Minute),
-			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason,
-			message: []string{"the control plane update to 1.37 that CAPIBM requested at 2026-11-20T11:55:00Z has not taken effect: " +
-				"the control plane still runs 1.36.5_1537 and IBM shows no update in progress; CAPIBM requests it again at 2026-11-20T12:55:00Z"},
+		// A request IBM never took (no acceptedTime: the call failed in transit, or its answer was lost and IBM shows
+		// nothing) is sent again once the grace has passed; IBM shows an update it took at once (confirmed by the IKS
+		// API team), so this is no failed update.
+		{name: "a request IBM never took is sent again after the grace", request: true, rolling: true, attempts: 2,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
 			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.37")
 				in.VersionUpdateRequest = controlPlaneRequested("1.37", VersionUpdatePendingGrace, 1)
 				return in
 			}},
-		{name: "retry after 1h", request: true, rolling: true, attempts: 2,
+		{name: "a request IBM never took is sent again whatever the count", request: true, rolling: true, attempts: 11,
 			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
 			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.37")
-				in.VersionUpdateRequest = controlPlaneRequested("1.37", time.Hour, 1)
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", time.Hour, 10)
 				return in
 			}},
-		{name: "second failure waits 2h", recheckAt: controlPlaneNow.Add(time.Minute),
+		// Row 11: IBM took the update and the control plane is back on the old minor: failed, never requested again.
+		{name: "an update IBM took that fell back to the old minor failed",
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason,
+			message: []string{"IBM took the control plane update to 1.37 of IBM cluster " + fx.iksCluster.ID + " at 2026-11-20T11:30:00Z, " +
+				"but the control plane still runs 1.36.5_1537 and IBM shows no update in progress",
+				"Only IBM can repair it: open an IBM support case for cluster " + fx.iksCluster.ID,
+				"CAPIBM does not request this update again; to request it once IBM has repaired the control plane, set spec.version " +
+					"to 1.36 and, once VersionUpToDate is True, back to 1.37"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.VersionUpdateRequest = controlPlaneAccepted("1.37", 31*time.Minute, 30*time.Minute, 1)
+				return in
+			}},
+		{name: "a failed update stays failed days later",
 			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason,
 			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.37")
-				in.VersionUpdateRequest = controlPlaneRequested("1.37", 2*time.Hour-time.Minute, 2)
+				in.VersionUpdateRequest = controlPlaneAccepted("1.37", 72*time.Hour, 72*time.Hour, 1)
 				return in
 			}},
-		{name: "third failure waits 4h", recheckAt: controlPlaneNow.Add(time.Hour),
-			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason,
+		{name: "ROKS failed update", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason,
+			message: []string{"IBM took the control plane update to 4.22", "set spec.version to 4.21 and, once VersionUpToDate is True, back to 4.22"},
 			in: func() ControlPlaneVersionInput {
-				in := fx.iks("1.37")
-				in.VersionUpdateRequest = controlPlaneRequested("1.37", 3*time.Hour, 3)
+				in := fx.roks("4.22")
+				in.VersionUpdateRequest = controlPlaneAccepted("4.22_openshift", 2*time.Hour, 2*time.Hour, 1)
 				return in
 			}},
-		{name: "backoff capped at 24h", request: true, rolling: true, attempts: 11,
-			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+		{name: "an update IBM took is not judged within the grace after IBM took it", rolling: true,
+			recheckAt: controlPlaneNow.Add(3 * time.Minute),
+			reason:    controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
 			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.37")
-				in.VersionUpdateRequest = controlPlaneRequested("1.37", 24*time.Hour, 10)
+				in.VersionUpdateRequest = controlPlaneAccepted("1.37", 10*time.Minute, 2*time.Minute, 1)
 				return in
 			}},
 		{name: "a request for another version restarts the count", request: true, rolling: true, attempts: 1, clear: true,
@@ -498,15 +771,15 @@ func TestDecideControlPlaneAction(t *testing.T) {
 				in.CurrentUpToDate, in.Generation = controlPlaneCurrent(controlPlanePermissionDeniedReason, controlPlaneDenied, controlPlaneGeneration), controlPlaneGeneration
 				return in
 			}},
-		{name: "UpdateControlPlaneVersion 403 is kept through a longer backoff", recheckAt: controlPlaneNow.Add(time.Minute),
-			reason: controlPlanePermissionDeniedReason, message: []string{controlPlaneDenied},
+		{name: "UpdateControlPlaneVersion 403 is sent again an hour later whatever the count", request: true, rolling: true, attempts: 4,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
 			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.37")
 				in.VersionUpdateRequest = controlPlaneRequested("1.37", 4*time.Hour-time.Minute, 3)
 				in.CurrentUpToDate, in.Generation = controlPlaneCurrent(controlPlanePermissionDeniedReason, controlPlaneDenied, controlPlaneGeneration), controlPlaneGeneration
 				return in
 			}},
-		{name: "UpdateControlPlaneVersion 403 is retried at the backoff time", request: true, rolling: true, attempts: 2,
+		{name: "UpdateControlPlaneVersion 403 is sent again at the resend time", request: true, rolling: true, attempts: 2,
 			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
 			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.37")
@@ -514,9 +787,8 @@ func TestDecideControlPlaneAction(t *testing.T) {
 				in.CurrentUpToDate, in.Generation = controlPlaneCurrent(controlPlanePermissionDeniedReason, controlPlaneDenied, controlPlaneGeneration), controlPlaneGeneration
 				return in
 			}},
-		{name: "UpdateControlPlaneVersion 403 of an earlier generation is not kept", recheckAt: controlPlaneNow.Add(45 * time.Minute),
-			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason,
-			message: []string{"has not taken effect"},
+		{name: "UpdateControlPlaneVersion 403 of an earlier generation is not kept", request: true, rolling: true, attempts: 2,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
 			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.37")
 				in.VersionUpdateRequest = controlPlaneRequested("1.37", 15*time.Minute, 1)
@@ -544,9 +816,8 @@ func TestDecideControlPlaneAction(t *testing.T) {
 		// A 403 to the ListVersions call of this step has the reason PermissionDenied too, but it is no record of IBM's
 		// refusal of UpdateControlPlaneVersion: once the listing works again, rows 10 and 11 report the request on
 		// record.
-		{name: "a ListVersions 403 is not kept as a refusal after the grace", recheckAt: controlPlaneNow.Add(45 * time.Minute),
-			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason,
-			message: []string{"the control plane update to 1.37 that CAPIBM requested at 2026-11-20T11:45:00Z has not taken effect"},
+		{name: "a ListVersions 403 is not kept as a refusal after the grace", request: true, rolling: true, attempts: 2,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
 			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.37")
 				in.VersionUpdateRequest = controlPlaneRequested("1.37", 15*time.Minute, 1)
@@ -575,9 +846,8 @@ func TestDecideControlPlaneAction(t *testing.T) {
 				in.Generation = controlPlaneGeneration
 				return in
 			}},
-		{name: "row 7 skip of a changed spec is not a refusal", recheckAt: controlPlaneNow.Add(45 * time.Minute),
-			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason,
-			message: []string{"has not taken effect"},
+		{name: "row 7 skip of a changed spec is not a refusal", request: true, rolling: true, attempts: 2,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
 			in: func() ControlPlaneVersionInput {
 				// spec.version went 1.37 -> 1.38 (row 7 wrote VersionSkipNotAllowed for generation 2) -> 1.37.
 				in := fx.iks("1.37")
@@ -587,8 +857,8 @@ func TestDecideControlPlaneAction(t *testing.T) {
 				in.Generation = controlPlaneGeneration
 				return in
 			}},
-		{name: "upgrade pending condition is not a refusal", recheckAt: controlPlaneNow.Add(45 * time.Minute),
-			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason,
+		{name: "upgrade pending condition is not a refusal", request: true, rolling: true, attempts: 2,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
 			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.37")
 				in.VersionUpdateRequest = controlPlaneRequested("1.37", 15*time.Minute, 1)
@@ -597,8 +867,8 @@ func TestDecideControlPlaneAction(t *testing.T) {
 				in.Generation = controlPlaneGeneration
 				return in
 			}},
-		{name: "true condition is not a refusal", recheckAt: controlPlaneNow.Add(45 * time.Minute),
-			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason,
+		{name: "true condition is not a refusal", request: true, rolling: true, attempts: 2,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
 			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.37")
 				in.VersionUpdateRequest = controlPlaneRequested("1.37", 15*time.Minute, 1)
@@ -616,11 +886,11 @@ func TestDecideControlPlaneAction(t *testing.T) {
 				in.Workers = append(in.Workers, controlPlaneWorker("w-134", "1.34.12_1520"))
 				return in
 			}},
-		{name: "a held request reports the hold, not a later skew", recheckAt: controlPlaneNow.Add(45 * time.Minute),
-			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason,
+		{name: "a held request reports the hold, not a later skew", rolling: true, recheckAt: controlPlaneNow.Add(3 * time.Minute),
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
 			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.37")
-				in.VersionUpdateRequest = controlPlaneRequested("1.37", 15*time.Minute, 1)
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", 2*time.Minute, 1)
 				in.Workers = append(in.Workers, controlPlaneWorker("w-134", "1.34.12_1520"))
 				return in
 			}},
@@ -654,6 +924,11 @@ func TestDecideControlPlaneAction(t *testing.T) {
 			g.Expect(got.UpdatePending).To(Equal(tc.pending))
 			g.Expect(got.ClearVersionUpdate).To(Equal(tc.clear))
 			g.Expect(got.RecheckAt).To(Equal(tc.recheckAt))
+			if tc.accepted {
+				g.Expect(got.AcceptedTime).To(Equal(metav1.NewTime(controlPlaneNow)))
+			} else {
+				g.Expect(got.AcceptedTime.IsZero()).To(BeTrue())
+			}
 			g.Expect(got.RequestUpdate).To(Equal(tc.request))
 			if tc.request {
 				desired, err := ibmversion.ParseMinor(in.DesiredVersion)
@@ -701,11 +976,18 @@ func TestDecideControlPlaneActionAsksForInputs(t *testing.T) {
 				noWorkers(in)
 				in.VersionUpdateRequest = controlPlaneRequested("1.37", time.Minute, 1)
 			}},
-		{name: "backoff never asks for workers",
+		{name: "a failed update never asks for workers",
 			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason,
 			mutate: func(in *ControlPlaneVersionInput) {
 				noWorkers(in)
-				in.VersionUpdateRequest = controlPlaneRequested("1.37", 20*time.Hour, 6)
+				in.VersionUpdateRequest = controlPlaneAccepted("1.37", 20*time.Hour, 20*time.Hour, 6)
+			}},
+		{name: "a canceled update held until its resend time never asks for workers",
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeCanceledReason,
+			mutate: func(in *ControlPlaneVersionInput) {
+				noWorkers(in)
+				in.Cluster.State = "update_canceled"
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", 20*time.Minute, 1)
 			}},
 		{name: "kept refusal never asks for workers", reason: controlPlanePermissionDeniedReason,
 			mutate: func(in *ControlPlaneVersionInput) {
@@ -729,7 +1011,7 @@ func TestDecideControlPlaneActionAsksForInputs(t *testing.T) {
 			}},
 		{name: "a blocked state needs neither", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByClusterStateReason,
 			mutate: func(in *ControlPlaneVersionInput) {
-				in.Cluster.State, in.Offered, in.WorkersListed = "update_failed", nil, false
+				in.Cluster.State, in.Offered, in.WorkersListed = "critical", nil, false
 			}},
 	}
 	for _, tc := range testCases {
@@ -774,13 +1056,26 @@ func TestDecideControlPlaneActionBlockedStates(t *testing.T) {
 			g.Expect(got.RequestUpdate).To(BeFalse())
 		})
 	}
-	t.Run("control plane health error", func(t *testing.T) {
+	// IBM's control plane health never blocks an update: it does not mean that the control plane is unusable (confirmed
+	// by the IKS API team).
+	for _, health := range []string{"error", "unavailable", "unsupported"} {
+		t.Run("control plane health "+health+" does not block", func(t *testing.T) {
+			g := NewWithT(t)
+			in := fx.iks("1.37")
+			in.Cluster.ControlPlaneHealth = health
+			got, err := DecideControlPlaneAction(in)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(got.RequestUpdate).To(BeTrue())
+		})
+	}
+	// updateMaster may be sent in scaled_down (confirmed by the IKS API team).
+	t.Run("scaled_down does not block", func(t *testing.T) {
 		g := NewWithT(t)
 		in := fx.iks("1.37")
-		in.Cluster.ControlPlaneHealth = "error"
+		in.Cluster.State = "scaled_down"
 		got, err := DecideControlPlaneAction(in)
 		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(got.UpToDate.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByClusterStateReason))
+		g.Expect(got.RequestUpdate).To(BeTrue())
 	})
 	t.Run("empty health right after ready is not unhealthy", func(t *testing.T) {
 		g := NewWithT(t)
@@ -1071,26 +1366,6 @@ func TestVersionUpdateDeniedPrefix(t *testing.T) {
 	g.Expect(controlPlaneDenied).NotTo(HavePrefix(versionUpdateDeniedPrefix("1.3")), "the version is followed by the status")
 }
 
-func TestControlPlaneRetryDelay(t *testing.T) {
-	testCases := []struct {
-		attempts int32
-		want     time.Duration
-	}{
-		{attempts: -1, want: time.Hour},
-		{attempts: 0, want: time.Hour},
-		{attempts: 1, want: time.Hour},
-		{attempts: 2, want: 2 * time.Hour},
-		{attempts: 3, want: 4 * time.Hour},
-		{attempts: 5, want: 16 * time.Hour},
-		{attempts: 6, want: 24 * time.Hour},
-		{attempts: 100, want: 24 * time.Hour},
-		{attempts: math.MaxInt32, want: 24 * time.Hour},
-	}
-	for _, tc := range testCases {
-		NewWithT(t).Expect(controlPlaneRetryDelay(tc.attempts)).To(Equal(tc.want), "attempts %d", tc.attempts)
-	}
-}
-
 func TestControlPlaneMaxWorkerSkew(t *testing.T) {
 	g := NewWithT(t)
 	g.Expect(controlPlaneMaxWorkerSkew(controlplanev1.DistributionKubernetes)).To(Equal(2))
@@ -1102,7 +1377,8 @@ func TestVersionUpdateCallOutcome(t *testing.T) {
 	const identity = "the CAPIBM controller identity"
 	forbidden := &kubernetesservice.APIError{Operation: kubernetesservice.OpUpdateControlPlaneVersion, StatusCode: http.StatusForbidden,
 		Code: "E3c1a", Description: "The master is more than two versions behind the targeted version.", IncidentID: "inc-0001"}
-	// The request of the call: sent at controlPlaneNow for the third time, so a refusal is retried 4 hours later.
+	// The request of the call: sent at controlPlaneNow for the third time; a refusal is sent again an hour later
+	// whatever the count (VersionUpdateResendAfter, no backoff).
 	request := controlPlaneRequested("1.37", 0, 3)
 	testCases := []struct {
 		name     string
@@ -1123,7 +1399,7 @@ func TestVersionUpdateCallOutcome(t *testing.T) {
 			handled: true, terminal: true, reason: controlPlanePermissionDeniedReason,
 			message: []string{"refused the control plane update to 1.37 with HTTP 403 (IBM code E3c1a):",
 				"the credentials of the CAPIBM controller identity need the Administrator platform role and the Manager service role of Kubernetes Service",
-				"not IBM's refusal to skip versions; CAPIBM requests the update again at 2026-11-20T16:00:00Z"}},
+				"not IBM's refusal to skip versions; CAPIBM requests the update again at 2026-11-20T13:00:00Z"}},
 		{name: "403 without code", class: kubernetesservice.ClassPermissionDenied, handled: true, terminal: true,
 			reason:  controlPlanePermissionDeniedReason,
 			err:     &kubernetesservice.APIError{Operation: kubernetesservice.OpUpdateControlPlaneVersion, StatusCode: http.StatusForbidden},

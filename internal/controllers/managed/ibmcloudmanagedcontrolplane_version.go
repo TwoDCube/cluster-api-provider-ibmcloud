@@ -28,11 +28,12 @@ import (
 // This file is the control plane controller's part of the control plane minor update: the scope decides and calls IBM
 // (ControlPlaneScope.reconcileControlPlaneVersion); the controller owns the cadence, so it merges the step's outcome
 // into the requeue of the reconcile and requeues no later than the time the decision may change on its own
-// (ControlPlaneAction.RecheckAt): the end of the pending grace, or the retry time a held request's message names.
-// Without that deadline, a request refused with 403 would be sent again only at the first poll after its retry time:
-// the earlier of the flow's requeue (usually the 5 m steady poll) and the step's terminalRecheck, so up to one poll
-// interval later than the time the condition promises. With it, a role granted after a 403 takes effect at the retry
-// time the message names (up to 24 h away after repeated refusals), with no spec change and no manual trigger.
+// (ControlPlaneAction.RecheckAt): the end of the pending grace, or the resend time a held request's message names.
+// Without that deadline, a request refused with 403 or canceled by IBM would be sent again only at the first poll after
+// its resend time: the earlier of the flow's requeue (usually the 5 m steady poll) and the step's terminalRecheck, so
+// up to one poll interval later than the time the condition promises. With it, a role granted after a 403, or a webhook
+// fixed after a canceled update, takes effect at the resend time the message names (an hour after the request), with
+// no spec change and no manual trigger. A failed update has no resend time: it is never requested again.
 
 // resultWithControlPlaneVersion maps the outcome of ReconcileNormal to a ctrl.Result (resultFor), merges the control
 // plane version step into it and requeues no later than the kubeconfig deadline. It is the one place that composes the
@@ -49,7 +50,7 @@ import (
 //   - A step that is Done, or did not run, leaves the flow's requeue (the steady poll, or a longer wait the flow chose
 //     itself, such as terminalRecheck for a condition that needs a human), no later than the kubeconfig deadline.
 //   - Otherwise the earlier of the two requeues, no later than the earlier of recheck and the kubeconfig deadline, so
-//     that a held request is sent again at the retry time its message names.
+//     that a held request is sent again at the resend time its message names.
 //
 // Both deadlines get upward jitter only (requeueAtKubeconfigDeadline): requeued earlier, the decision they belong to
 // would find nothing due yet. A Terminal outcome of the step is logged like the flow's own.

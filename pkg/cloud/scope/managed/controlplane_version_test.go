@@ -63,8 +63,12 @@ func TestControlPlaneWaitOutcome(t *testing.T) {
 		{name: "up to date", wantKind: OutcomeDone, action: ControlPlaneAction{UpToDate: condition(metav1.ConditionTrue, "UpToDate")}},
 		{name: "a request waits for IBM", wantKind: OutcomeNotDone, wantInterval: IntervalVersionUpdate,
 			action: ControlPlaneAction{UpToDate: condition(metav1.ConditionFalse, "UpgradePending")}},
-		{name: "failed update waits for the retry", wantKind: OutcomeNotDone, wantInterval: IntervalSteadyState,
+		// A failed update needs IBM support and is never requested again.
+		{name: "failed update is terminal", wantKind: OutcomeTerminal,
 			action: ControlPlaneAction{UpToDate: condition(metav1.ConditionFalse, "UpgradeFailed")}},
+		// A canceled update waits for the user's fix; RecheckAt brings the resend.
+		{name: "canceled update waits at the steady interval", wantKind: OutcomeNotDone, wantInterval: IntervalSteadyState,
+			action: ControlPlaneAction{UpToDate: condition(metav1.ConditionFalse, "UpgradeCanceled")}},
 		{name: "CA rotation", wantKind: OutcomeNotDone, wantInterval: IntervalCARotation,
 			action: ControlPlaneAction{UpToDate: condition(metav1.ConditionFalse, "BlockedByCARotation")}},
 		{name: "cluster state", wantKind: OutcomeNotDone, wantInterval: IntervalSteadyState,
