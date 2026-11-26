@@ -78,9 +78,11 @@ const DrainBlockedEventInterval = 30 * time.Minute
 const createdDateLayout = "2006-01-02T15:04:05-0700"
 
 // CreatedDateLayouts returns the layouts that parse IBM's cluster createdDate, in the order ParseCreatedDate tries
-// them: RFC 3339 first, in case IBM switches to it, then the layout IBM returned in the probes. Observed on IBM Cloud
-// (see createdDateLayout). The read-after-create lag that the binding windows below allow for is not yet verified
-// against IBM Cloud.
+// them: RFC 3339 first, then the layout IBM returned in the probes. Observed on IBM Cloud (see createdDateLayout), and
+// Confirmed by the IKS API team (2026-11-23): a response shape observed on an API outside /unsafe does not change, so
+// the observed layout stays. RFC 3339 is not kept as a fallback for createdDate: ParseCreatedDate also reads the
+// cluster's versionEOS (ControlPlaneVersionInput.supportNote), whose layout has not been observed, because IBM returned
+// it empty.
 func CreatedDateLayouts() []string {
 	return []string{time.RFC3339, createdDateLayout}
 }
@@ -103,23 +105,40 @@ func ParseCreatedDate(createdDate string) (time.Time, error) {
 
 // CreatedDateSkew is how much earlier than CAPIBM's first create attempt of unknown outcome IBM's createdDate may be
 // for the cluster to still count as that attempt's (CAPIBM's own create whose response was lost): IBM's clock and the
-// controller's may differ. Not yet verified against IBM Cloud: default 2 minutes; fallback: a wider window once the
-// skew is measured.
+// controller's may differ. Confirmed by the IKS API team (2026-11-23): IBM stamps createdDate when it writes the create
+// request to its database, so createdDate marks the request, not the end of the provisioning, and stays close to the
+// attempt even when IBM lists the cluster late or acts on the request much later. Not yet verified against IBM Cloud:
+// the clock skew itself; default 2 minutes; fallback: a wider window once the skew is measured.
 const CreatedDateSkew = 2 * time.Minute
 
 // CreatedDateSlack is how much later than CAPIBM's last create attempt of unknown outcome IBM's createdDate may be
-// (the same window as CreatedDateSkew): IBM stamps the cluster after it accepted the request.
-// Not yet verified against IBM Cloud: default 10 minutes; fallback: adjust once the lag is measured.
+// (the same window as CreatedDateSkew): IBM writes the request to its database while it handles the POST, which may
+// still run after CAPIBM's request timed out. Confirmed by the IKS API team (2026-11-23): createdDate is stamped when
+// IBM writes the create request to its database (see CreatedDateSkew). Not yet verified against IBM Cloud: how long
+// a POST may run at IBM after CAPIBM gave up on it; default 10 minutes; fallback: adjust once it is measured.
 const CreatedDateSlack = 10 * time.Minute
 
 // CreateGracePeriod is how long after a create attempt of unknown outcome a 404 still means "IBM does not list it yet"
-// rather than "it does not exist", for a lookup by ID and by name alike. Not yet verified against IBM Cloud: default 5
-// minutes; fallback: longer once the read-after-create lag is measured.
+// rather than "it does not exist", for a lookup by ID and by name alike; after it, a lookup by name that still finds
+// nothing sends the create again.
+// Confirmed by the IKS API team (2026-11-23): IBM documents no maximum read-after-create lag, and during an IBM
+// incident a create IBM accepted can stay queued indefinitely, but IBM refuses a second create of the same name even
+// while the first one is in flight (E0007). So this period does not have to outlast the lag: a create sent after it
+// cannot make a second cluster. While CAPIBM's earlier create holds the name, IBM answers E0007,
+// and CAPIBM then keeps that earlier attempt on record and waits for IBM to list its cluster (ControlPlaneScope
+// createFailed and afterNameExists) instead of forgetting it. The 5 minutes are CAPIBM's choice: a create IBM never
+// received is sent again soon.
 const CreateGracePeriod = 5 * time.Minute
 
 // DeleteLookupGracePeriod replaces CreateGracePeriod while a control plane with a create intent is deleted and the
 // lookup finds nothing, by name or by the ID of a create IBM accepted: the finalizer stays this long, so that a cluster
-// IBM lists late is still found and deleted. Not yet verified against IBM Cloud: default 30 minutes; fallback: longer.
+// IBM lists late is still found and deleted. Confirmed by the IKS API team (2026-11-23): IBM documents no maximum
+// read-after-create lag, and during an IBM incident a create IBM accepted can stay queued indefinitely, so no finite
+// wait is sure to see such a cluster. The finalizer is not kept forever for it, because every deletion would then hang
+// for as long as an IBM incident lasts; instead, when the wait ends while a create of unknown outcome is on record,
+// CAPIBM emits an IBMClusterNotDeleted Warning event that names the cluster name, the resource group and the times of
+// those create requests, so that a cluster IBM creates later can be found and deleted by hand. The 30 minutes are
+// CAPIBM's choice.
 const DeleteLookupGracePeriod = 30 * time.Minute
 
 // AdoptByEndpointMatch lets DecideBinding adopt a same-named cluster whose control plane URL matches

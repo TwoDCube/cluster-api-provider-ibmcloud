@@ -329,6 +329,19 @@ func (in BindingInput) decideByID(id string, fromStatus bool) BindingDecision {
 					"waits until %s for IBM to list it%s", id, bindingTime(latest), bindingTime(until), next)}
 		}
 		// Row 4: the cluster existed and is gone; it is never recreated.
+		if latest, ok := in.latestAttempt(); ok && fromStatus && !in.Deleting {
+			// IBM accepted the create (it returned this ID) and still does not list the cluster after the grace. IBM
+			// documents no maximum delay, and during an IBM incident a create can stay queued indefinitely (Confirmed by the
+			// IKS API team, 2026-11-23), so the message says so; the decision is made again at every recheck, and row 1
+			// binds the cluster once IBM lists it.
+			return BindingDecision{Action: BindingTerminal, Row: "4",
+				Reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedIBMClusterNotFoundReason,
+				Message: fmt.Sprintf("IBM Cloud reports no cluster %s, named by %s, although IBM accepted its create request "+
+					"sent at %s; IBM documents no maximum delay before it lists a new cluster, and during an IBM incident a "+
+					"create can stay queued. CAPIBM never creates a replacement; it checks again every 15 minutes and goes on "+
+					"once IBM lists the cluster. If it does not appear, open an IBM support case naming cluster %s", id, source,
+					bindingTime(latest), id)}
+		}
 		return BindingDecision{Action: BindingTerminal, Row: "4",
 			Reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedIBMClusterNotFoundReason,
 			Message: fmt.Sprintf("IBM Cloud reports no cluster %s, named by %s; CAPIBM never creates a replacement for "+
