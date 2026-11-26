@@ -617,6 +617,10 @@ func TestClusterMinimum(t *testing.T) {
 	// IBM's code for a change below the minimum, observed on both flavors. The live captures that show it arrive with
 	// the pool removal, where TestDisruptionCallOutcome reads them.
 	g.Expect(ClusterMinimumErrorCode).To(Equal("E1437"))
+	// The create minimum in total is IBM's cluster minimum: a cluster created at it can never be refused for it later.
+	for _, d := range []controlplanev1.Distribution{controlplanev1.DistributionKubernetes, controlplanev1.DistributionOpenShift, "Other"} {
+		g.Expect(MinWorkersAtCreate(d)).To(BeEquivalentTo(ClusterMinimumWorkers(d)), "distribution %s", d)
+	}
 }
 
 // workersFixture holds the fields of a getWorkers capture that the assumptions read.

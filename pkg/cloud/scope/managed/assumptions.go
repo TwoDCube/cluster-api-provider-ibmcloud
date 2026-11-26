@@ -565,21 +565,26 @@ const WorkerStateDeployed = "deployed"
 const WorkerStateDeleting = "deleting"
 
 // WorkerStateDeleted is the lifecycle.actualState of a worker IBM has removed; ListWorkers returns such records because
-// it sends showDeleted=true. Not yet verified against IBM Cloud: whether and for how long IBM lists deleted records;
-// fallback: drop a worker from providerIDList only once two listings poolTransitionPoll apart both omit it.
+// it sends showDeleted=true. Confirmed by the IKS API team (2026-11-23): IBM lists a deleted worker's record for
+// roughly 30 days, and not shorter than until the next billing cycle, so the listings that follow a removal always see
+// the worker as deleted first; BuildProviderIDList drops such a worker at once. Its rule for a worker that a listing
+// omits altogether (status.missingWorkers, DropAfter) stays as a safety net for a record IBM has since dropped, for
+// example after the controller was stopped for longer than that.
 const WorkerStateDeleted = "deleted"
 
-// ReadyWorkerHealthStates returns the health.state values of a ready worker. Not yet verified against IBM Cloud:
-// every deployed worker of the live probes was "normal", but the full value set is open; fallback: extend the list.
+// ReadyWorkerHealthStates returns the health.state values of a ready worker. Confirmed by the IKS API team
+// (2026-11-23): a worker's health does not prove that it can run workloads, because its Node must also become Ready in
+// Kubernetes, but deployed and normal is a good enough estimate of ready capacity. Observed on IBM Cloud: every deployed
+// worker of the live probes was "normal".
 func ReadyWorkerHealthStates() []string {
 	return []string{"normal"}
 }
 
 // TransitionalWorkerStates returns the lifecycle.actualState values of a worker IBM is still changing; such a worker
 // keeps the cluster unsettled (CheckDisruption rule 1). The failed states provision_failed and deploy_failed are not
-// in it, so a broken worker cannot block every disruption. Not yet verified against IBM Cloud: the live probes saw
-// provisioning, deploying and deleting, the others come from IBM's documentation
-// (https://cloud.ibm.com/docs/containers?topic=containers-worker-node-state-reference); fallback: extend the list.
+// in it, so a broken worker cannot block every disruption. Confirmed by the IKS API team (2026-11-23): the list is good
+// enough. Observed on IBM Cloud: the live probes saw provisioning, deploying and deleting; the others come from IBM's
+// documentation (https://cloud.ibm.com/docs/containers?topic=containers-worker-node-state-reference).
 func TransitionalWorkerStates() []string {
 	return []string{"provision_pending", "provisioning", "provisioned", "deploying", WorkerStateDeleting,
 		"reload_pending", "reloading"}
@@ -591,7 +596,8 @@ func TransitionalWorkerStates() []string {
 const PendingOperationBlocks = true
 
 // IsWorkerReady reports whether a worker counts as ready capacity: deployed, with a health in ReadyWorkerHealthStates.
-// Not yet verified against IBM Cloud (see ReadyWorkerHealthStates; the live probes saw deployed and normal).
+// Confirmed by the IKS API team (2026-11-23): deployed and normal is a good enough estimate (see
+// ReadyWorkerHealthStates); observed on IBM Cloud: the live probes saw deployed and normal.
 //
 // Parameters:
 //   - w: the worker as ListWorkers returned it.
@@ -601,7 +607,8 @@ func IsWorkerReady(w kubernetesservice.Worker) bool {
 
 // IsWorkerTransitional reports whether IBM is still changing a worker: its actualState is in TransitionalWorkerStates,
 // or, while PendingOperationBlocks is true, it has a pending operation. A deleted worker is never transitional.
-// Not yet verified against IBM Cloud (see TransitionalWorkerStates and PendingOperationBlocks).
+// Confirmed by the IKS API team (2026-11-23) for the states (see TransitionalWorkerStates). Not yet verified against
+// IBM Cloud: the pending-operation rule (see PendingOperationBlocks for its default and fallback).
 //
 // Parameters:
 //   - w: the worker as ListWorkers returned it.
