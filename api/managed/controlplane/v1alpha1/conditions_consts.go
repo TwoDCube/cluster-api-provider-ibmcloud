@@ -78,8 +78,9 @@ const (
 	IBMCloudManagedControlPlaneAvailableIBMAPIErrorReason = "IBMAPIError"
 
 	// IBMCloudManagedControlPlaneAvailableControlPlaneNotReadyReason surfaces when IBM does not report the control
-	// plane ready. IBM's control plane health never sets it: a health other than normal does not mean that the control
-	// plane is unusable.
+	// plane ready, except while IBM updates an initialized control plane (the probe of the stored kubeconfig decides
+	// Available then). IBM's control plane health never sets it: a health other than normal does not mean that the
+	// control plane is unusable.
 	IBMCloudManagedControlPlaneAvailableControlPlaneNotReadyReason = "ControlPlaneNotReady"
 
 	// IBMCloudManagedControlPlaneAvailableWorkloadAPIUnreachableReason surfaces when the probe with the stored kubeconfig
