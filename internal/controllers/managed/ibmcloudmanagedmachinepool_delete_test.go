@@ -310,7 +310,7 @@ func (f *machinePoolFixture) expectDeleteObservationIn(state string) {
 }
 
 // TestIBMCloudManagedMachinePoolReconcileDeletePreCallClusterState checks the pre-call cluster-state gate of a pool
-// deletion in the controller: an IBM cluster that turns unavailable while the pool's Nodes drain gets no
+// deletion in the controller: an IBM cluster that turns scaled_down while the pool's Nodes drain gets no
 // RemoveWorkerPool (gomock fails on an unexpected one); Deleting says why, the Nodes stay cordoned, the reconcile
 // comes back at guardedPoll, and the call is sent once the cluster is normal again.
 func TestIBMCloudManagedMachinePoolReconcileDeletePreCallClusterState(t *testing.T) {
@@ -325,9 +325,9 @@ func TestIBMCloudManagedMachinePoolReconcileDeletePreCallClusterState(t *testing
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(f.stored().Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseDraining))
 
-	// 2. The cluster turns unavailable while the Nodes drain: the drain finishes, as it makes no IBM call.
+	// 2. The cluster turns scaled_down while the Nodes drain: the drain finishes, as it makes no IBM call.
 	f.clock.Step(20 * time.Second)
-	f.expectDeleteObservationIn("unavailable")
+	f.expectDeleteObservationIn("scaled_down")
 	_, err = f.reconcile(r)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(f.stored().Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach))
@@ -335,7 +335,7 @@ func TestIBMCloudManagedMachinePoolReconcileDeletePreCallClusterState(t *testing
 
 	// 3. The pre-call gate reads the state of this reconcile: no RemoveWorkerPool, and the Nodes are left as they are.
 	f.clock.Step(20 * time.Second)
-	f.expectDeleteObservationIn("unavailable")
+	f.expectDeleteObservationIn("scaled_down")
 	result, err := f.reconcile(r)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(result.RequeueAfter).To(BeNumerically("~", 2*time.Minute, 15*time.Second), "rechecked at guardedPoll")
@@ -344,8 +344,8 @@ func TestIBMCloudManagedMachinePoolReconcileDeletePreCallClusterState(t *testing
 	g.Expect(stored.Status.Disruption.IBMRequestTime.IsZero()).To(BeTrue(), "no call was attempted")
 	reason, message := f.deletingReason()
 	g.Expect(reason).To(Equal(infrav1.IBMCloudManagedMachinePoolDeletingWaitingForClusterStateReason))
-	g.Expect(message).To(Equal("IBM cluster " + mpTestClusterID + " is unavailable; IBM accepts no worker pool change in that " +
-		"state; the drained Nodes stay cordoned"))
+	g.Expect(message).To(Equal("IBM cluster " + mpTestClusterID + " is scaled_down; worker operations are not safe in that " +
+		"state, so CAPIBM waits until IBM reports another state; the drained Nodes stay cordoned"))
 	g.Expect(calls.all()).To(Equal(drainCalls), "no Node is patched: the cordons stay")
 
 	// 4. The cluster is normal again: RemoveWorkerPool is sent, once.

@@ -44,7 +44,7 @@ import (
 // (also while the workload cluster is not connected), checks the IBM cluster state and the disruption guards right
 // before the IBM call, sends that call after persisting the status, and holds after IBM refused it. One copy matters
 // for safety: every removal must check the cluster state again right before its call, or it could send its call to a
-// cluster that turned unavailable during a long drain. The runner is parameterised by what differs between the flows:
+// cluster that turned scaled_down or unsupported during a long drain. The runner is parameterised by what differs between the flows:
 // the operation and its victims, the one IBM call, how the flow reports a step on its condition, and where it records
 // IBM's refusal of the call.
 //
@@ -279,8 +279,8 @@ func newRemovalRunner(in removalRunnerInput) (*removalRunner, error) {
 }
 
 // removalPoolOperation returns the pool operation that the cluster-state gate checks for a removal (PoolMutationAllowed):
-// Remove for a pool deletion, Shrink for a scale-down, Replace for a replace. IBM's documented states block them
-// differently: unsupported still allows a shrink and a removal, never a replace.
+// Remove for a pool deletion, Shrink for a scale-down, Replace for a replace. Today every cluster state blocks or allows
+// them alike; the operation keeps the gate able to tell them apart.
 //
 // Parameters:
 //   - op is the removal.
@@ -314,8 +314,8 @@ func removalNoun(op infrav1.WorkerDisruptionOperation) string {
 // the pre-call gate: allowed, or WaitingForClusterState with the IBM cluster and its state in the message
 // (PoolMutationAllowed). Without it IBM's documented refusal would look like an invalid configuration. The flows read
 // it at the Gated step (DisruptionGates.ClusterStateAllows), before a call without victims, and in preCallGate. The
-// message is the one every cluster-state gate of the pool writes (clusterStateMessage): only a replace is ever refused
-// on an unsupported cluster, and that message names the control plane upgrade it needs.
+// message is the one every cluster-state gate of the pool writes (clusterStateMessage); on an unsupported cluster it
+// names the control plane upgrade every worker operation needs.
 func (r *removalRunner) clusterStateCheck() DisruptionCheckResult {
 	if PoolMutationAllowed(r.clusterState, removalPoolOperation(r.operation)) {
 		return DisruptionCheckResult{Allowed: true}
@@ -326,7 +326,7 @@ func (r *removalRunner) clusterStateCheck() DisruptionCheckResult {
 
 // preCallGate is the pre-call gate for this removal (DisruptionObservation.PreCallGate): the IBM cluster state of this
 // reconcile first, then check without the settle delay. The Gated step reads the cluster state only before the first
-// cordon, and a long drain can outlive it: a cluster that turned unavailable or scaled_down meanwhile gets no call,
+// cordon, and a long drain can outlive it: a cluster that turned scaled_down or unsupported meanwhile gets no call,
 // and DecideDisruptionStep holds the removal in phase WaitingForIBM with its Nodes cordoned (WaitingForClusterState),
 // rechecked at guardedPoll until the state allows the call again. check runs only when the state allows the call.
 //

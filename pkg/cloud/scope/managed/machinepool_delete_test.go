@@ -550,7 +550,7 @@ func TestMachinePoolScopeDeleteGates(t *testing.T) {
 		{name: "IBM's minimum would be broken", wantReason: ReasonWaitingForClusterMinimum,
 			modify: func(f *deleteFixture) { f.workers = f.workers[:4] }},
 		{name: "the cluster state forbids the removal", wantReason: ReasonWaitingForClusterState,
-			modify: func(f *deleteFixture) { f.clusterState = "unavailable" }},
+			modify: func(f *deleteFixture) { f.clusterState = "unsupported" }},
 		{name: "a worker of the cluster is changing", wantReason: ReasonWaitingForSettledCluster,
 			modify: func(f *deleteFixture) { f.workers[5].ActualState = "provisioning" }},
 		{name: "a_provision_pending_worker_of_another_pool_first_seen_less_than_WorkerStuckAfter_ago_blocks",
@@ -650,16 +650,17 @@ func (f *deleteFixture) expectIBMIn(state string, pools ...kubernetesservice.Wor
 }
 
 // TestMachinePoolScopeDeletePreCallClusterState checks that the pool deletion's pre-call gate reads the IBM cluster
-// state of the reconcile again: a cluster that turns unavailable or scaled_down during a long drain gets no
+// state of the reconcile again: a cluster that turns scaled_down or unsupported during a long drain gets no
 // RemoveWorkerPool, the drained Nodes stay cordoned, and the removal goes on once the state allows it again. gomock
 // fails on any RemoveWorkerPool the test does not expect.
 func TestMachinePoolScopeDeletePreCallClusterState(t *testing.T) {
-	for _, state := range []string{"unavailable", "scaled_down"} {
+	for _, state := range []string{"scaled_down", "unsupported"} {
 		t.Run("no_RemoveWorkerPool_when_the_cluster_turned_"+state+"_during_the_drain", func(t *testing.T) {
 			testDeletePreCallClusterState(t, state)
 		})
 	}
-	t.Run("unsupported_allows_the_removal_after_the_drain", func(t *testing.T) {
+	// Worker operations are safe in unavailable (confirmed by the IKS API team).
+	t.Run("unavailable_allows_the_removal_after_the_drain", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newDeleteFixture(t, nil)
 		f.others = append(f.others, heldLease(DisruptionTokenHolder(f.pool)))
@@ -668,17 +669,17 @@ func TestMachinePoolScopeDeletePreCallClusterState(t *testing.T) {
 			DrainStartTime:        metav1.NewTime(poolTestNow.Add(-10 * time.Minute)),
 			VolumeDetachStartTime: detachWaitBegan(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)}
 		drainedAll(t, f)
-		f.expectIBMIn("unsupported", ourPool(""))
+		f.expectIBMIn("unavailable", ourPool(""))
 		f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID).Return(nil)
 		outcome, remove := f.scope().ReconcileDelete(context.Background())
 		g.Expect(remove).To(BeFalse())
 		g.Expect(outcome).To(Equal(NotDone(IntervalPoolTransition, string(ReasonRemovingWorkerPool))))
 		g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForRemoval))
 	})
-	t.Run("unsupported_allows_the_drain_to_start", func(t *testing.T) {
+	t.Run("unavailable_allows_the_drain_to_start", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newDeleteFixture(t, nil)
-		f.expectIBMIn("unsupported", ourPool(""))
+		f.expectIBMIn("unavailable", ourPool(""))
 		outcome, _ := f.scope().ReconcileDelete(context.Background())
 		g.Expect(outcome).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNodes))))
 		g.Expect(f.cordoned()).To(HaveLen(4))
@@ -691,7 +692,7 @@ func TestMachinePoolScopeDeletePreCallClusterState(t *testing.T) {
 //
 // Parameters:
 //   - t is the test.
-//   - state is the IBM cluster state that forbids every pool change: unavailable or scaled_down.
+//   - state is the IBM cluster state that forbids every pool change: scaled_down or unsupported.
 func testDeletePreCallClusterState(t *testing.T, state string) {
 	t.Helper()
 	g := NewWithT(t)
@@ -720,8 +721,7 @@ func testDeletePreCallClusterState(t *testing.T, state string) {
 		g.Expect(outcome).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForClusterState))), when)
 		g.Expect(f.deleting().Status).To(Equal(metav1.ConditionTrue))
 		g.Expect(f.deleting().Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolDeletingWaitingForClusterStateReason))
-		g.Expect(f.deleting().Message).To(Equal("IBM cluster "+poolTestClusterID+" is "+state+
-			"; IBM accepts no worker pool change in that state; the drained Nodes stay cordoned"), when)
+		g.Expect(f.deleting().Message).To(Equal(clusterStateMessage(poolTestClusterID, state)+"; the drained Nodes stay cordoned"), when)
 		g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM), when)
 		g.Expect(f.pool.Status.Disruption.IBMRequestTime.IsZero()).To(BeTrue(), "%s: no call was attempted", when)
 		g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"}), when)
@@ -1288,7 +1288,7 @@ func TestMachinePoolScopeDeleteReleasesAnIdleToken(t *testing.T) {
 	g := NewWithT(t)
 	f := newDeleteFixture(t, nil)
 	f.others = []client.Object{heldLease(DisruptionTokenHolder(f.pool))}
-	f.ibm.EXPECT().GetCluster(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(&kubernetesservice.Cluster{State: "unavailable"}, nil)
+	f.ibm.EXPECT().GetCluster(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(&kubernetesservice.Cluster{State: "unsupported"}, nil)
 	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return([]kubernetesservice.WorkerPool{ourPool("")}, nil)
 	f.ibm.EXPECT().ListWorkers(gomock.Any(), poolTestClusterID).Return(f.workers, nil)
 	outcome, _ := f.scope().ReconcileDelete(context.Background())
