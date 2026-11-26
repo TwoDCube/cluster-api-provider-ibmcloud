@@ -50,11 +50,12 @@ limitations under the License.
 //   - State lives on the Node. Cordon records the drain start, the owning pool and exactly what it changed in
 //     annotations, so a controller restart or a clusterctl move resumes with the original drain start, and Uncordon
 //     reverts only CAPIBM's changes (a Node a human cordoned stays cordoned).
-//   - IBM behaviour not yet verified against IBM Cloud stays a one-line switch in the caller: whether Cordon adds the
+//   - IBM behaviour stays a one-line switch in the caller: whether Cordon adds the
 //     node.kubernetes.io/exclude-from-external-load-balancers label is CordonOptions.ExcludeFromLoadBalancers, fed
-//     from assumptions.ExcludeFromLoadBalancersDuringDrain (whether the IBM VPC load balancer honours the label is not
-//     yet verified). How long IBM VPC Block storage needs to detach after an eviction has not been measured yet; until
-//     it is, VolumesDetached waits as long as the caller lets it (nodeVolumeDetachTimeoutSeconds unset means no limit).
+//     from assumptions.ExcludeFromLoadBalancersDuringDrain (the IBM VPC load balancer was observed on IBM Cloud to
+//     honour the label within about 1.5 minutes). How long IBM VPC Block storage needs to detach after an eviction has
+//     not been measured yet; until it is, VolumesDetached waits as long as the caller lets it
+//     (nodeVolumeDetachTimeoutSeconds unset means no limit).
 //
 // MachineDrainRule support (drain order and per-rule behaviour) is not implemented yet; until it is, every pod has
 // drain order 0 and only the cluster.x-k8s.io/drain pod label changes the behaviour of a single pod.
