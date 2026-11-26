@@ -303,7 +303,7 @@ func TestMachinePoolScopeDeleteRevertsItsDrainForAClaimant(t *testing.T) {
 			"removes the finalizer"))
 		g.Expect(f.events()).To(BeEmpty())
 
-		// E10: IBM retries an accepted call until it is done, so time alone never reverts the cordons; it is reported.
+		// IBM retries an accepted call until it is done, so time alone never reverts the cordons; it is reported.
 		f.clock.SetTime(sent.Add(WorkerStuckAfter + time.Minute))
 		outcome, remove = f.scope().ReconcileDelete(context.Background())
 		g.Expect(outcome).To(Equal(NotDone(IntervalPoolTransition,
@@ -777,7 +777,7 @@ func otherPoolWorker(state string) kubernetesservice.Worker {
 // TestMachinePoolScopeDeleteStuckWorker checks that both disruption gates of a pool deletion read the controller's
 // first-seen times (MachinePoolScopeInput.TransitionalSince) for the report only: a worker IBM has left transitional for
 // longer than WorkerStuckAfter still holds the deletion, because IBM retries a worker that is not in a definitive failed
-// state until it recovers (E10, confirmed by the IKS API team), and the condition names it as WorkerOperationStuck.
+// state until it recovers (confirmed by the IKS API team), and the condition names it as WorkerOperationStuck.
 func TestMachinePoolScopeDeleteStuckWorker(t *testing.T) {
 	stuckSince := map[string]time.Time{"o2": poolTestNow.Add(-WorkerStuckAfter - time.Minute)}
 	t.Run("a_provision_pending_worker_of_another_pool_first_seen_more_than_WorkerStuckAfter_ago_still_blocks", func(t *testing.T) {
