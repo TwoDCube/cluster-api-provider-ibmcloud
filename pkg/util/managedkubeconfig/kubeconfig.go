@@ -67,8 +67,9 @@ func (t CATrust) Validate() error {
 }
 
 // Other returns the other trust mode, or "" when t is not a valid mode. The caller probes with the flavor's mode first
-// and falls back to the other one, because the trust of a private-only OpenShift master is not yet verified against
-// IBM Cloud (a private-only IKS master was observed to verify with the cluster CA, like a public one).
+// and falls back to the other one, because the certificate an IBM master serves depends on the host name it is reached
+// under (a ROKS cluster's "-e" hosts serve a publicly trusted certificate, its private service endpoint host the
+// cluster's own), and IBM's master URL can change, so the flavor's mode is a default, not a guarantee.
 func (t CATrust) Other() CATrust {
 	switch t {
 	case ClusterCA:
