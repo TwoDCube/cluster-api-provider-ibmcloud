@@ -975,7 +975,12 @@ func MasterUpdateBlockedStates() []string {
 // relies on IBM's drain.
 const IBMReplaceDrainForcesAfter = 60 * time.Second
 
-// SurgeSupported gates a later spec.rollout.maxSurgePerZone. Not yet verified against IBM Cloud: whether IBM removes
-// the surge worker when the pool shrinks back, and whether its "older version" order compares fix packs; default
-// false; fallback: keep surge off.
+// SurgeSupported gates a later spec.rollout.maxSurgePerZone, which is not implemented yet: a surge grows the pool by
+// maxSurgePerZone workers per zone, waits for them, then drains and removes the outdated workers by name (the removal
+// of ScaleDownRemoveChosenWorkers, never IBM's resize order, as the IKS API team asked on 2026-11-23) and finally
+// resizes the pool back. Observed on IBM Cloud 2026-11-26 (IKS 1.36 in eu-de): that sequence, run by hand (grow by one
+// per zone, wait about 4.3 minutes for the new workers, drain and remove the two old ones by name, resize back), left
+// exactly the two new workers and changed nothing afterwards. Not yet verified against IBM Cloud: whether a growth
+// creates its workers on a newer fix pack than the old workers run (none was offered during the test); default false;
+// fallback: keep surge off.
 const SurgeSupported = false

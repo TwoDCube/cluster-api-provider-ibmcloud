@@ -1079,7 +1079,9 @@ func TestMachinePoolScopeRolloutAborts(t *testing.T) {
 		g.Expect(f.lease()).To(BeNil())
 		g.Expect(f.pool.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
 	})
-	t.Run("without the refusal record the replace waits WorkerStuckAfter after its call", func(t *testing.T) {
+	// E10: IBM retries an accepted worker operation until it is done, so the replace never gives up on its call because
+	// of the time alone; past WorkerStuckAfter the wait is only reported.
+	t.Run("without the refusal record the replace waits for IBM however long, and reports it", func(t *testing.T) {
 		g := NewWithT(t)
 		f := automatic(t)
 		f.afterCall(poolTestNow.Add(-time.Minute))
@@ -1087,12 +1089,15 @@ func TestMachinePoolScopeRolloutAborts(t *testing.T) {
 		f.expect()
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonReplacingWorker))))
 		g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1"}), "IBM may still act on the call")
-		g.Expect(f.upToDate().Message).To(ContainSubstring("no second call is made, and the Nodes stay cordoned until IBM acts or"))
+		g.Expect(f.upToDate().Message).To(ContainSubstring("no second call is made, and the Nodes stay cordoned until IBM has removed the workers"))
 		f.expect()
 		f.clock.Step(WorkerStuckAfter)
-		f.reconcile()
-		g.Expect(f.cordoned()).To(BeEmpty())
-		g.Expect(f.pool.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
+		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonWorkerOperationStuck))))
+		g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1"}), "time alone never uncordons a worker IBM may still remove")
+		g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWorkerOperationStuck)))
+		g.Expect(f.upToDate().Message).To(ContainSubstring("IBM has shown no effect of it for more than 60 minutes"))
+		g.Expect(f.pool.Status.Disruption.Operation).To(Equal(infrav1.WorkerDisruptionOperationReplace))
+		g.Expect(f.lease()).NotTo(BeNil(), "the disruption token stays held")
 	})
 	t.Run("restart_idempotency_a_worker_already_deleting_gets_no_call", func(t *testing.T) {
 		g := NewWithT(t)

@@ -301,9 +301,8 @@ func workloadWrites(calls []string) []string {
 // drain ("a PodDisruptionBudget refuses an eviction; ...") is never written; removalRunner.drainVictims raises only
 // DrainingReason to DrainBlocked after its eviction, not the message. Draining=True/DrainBlocked itself is right, and
 // the later retries write nothing (testNoChurnBlockedDrain). A fix that writes the blocked message on the entry
-// reconcile replaces firstDrainMessage there, and with it the note on the workers that IBM left transitional for longer
-// than WorkerStuckAfter (such a worker of another pool no longer blocks a disruption, and the message names it), which
-// today stays for one drain interval; the fix keeps that note, or drops it knowingly and documents that.
+// reconcile replaces firstDrainMessage there; that message carries nothing else (a worker IBM has left transitional for
+// longer than WorkerStuckAfter still blocks a disruption, so no removal starts next to one).
 func testNoChurnFirstDrainRetry(t *testing.T) {
 	t.Skip("TODO: removalRunner.drainVictims (pkg/cloud/scope/managed/removal_runner.go) " +
 		"keeps the decision's message when its eviction finds a PodDisruptionBudget refusing, so the first retry of a blocked " +
