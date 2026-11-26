@@ -409,7 +409,7 @@ func (f *machinePoolFixture) holdUntil(r *IBMCloudManagedMachinePoolReconciler, 
 }
 
 // TestIBMCloudManagedMachinePoolReconcileDeleteStuckWorker checks CheckDisruption rule 1 in the controller: another
-// pool's provision_pending worker holds a pool deletion's gates however long IBM takes (E10: IBM retries a worker that
+// pool's provision_pending worker holds a pool deletion's gates however long IBM takes (IBM retries a worker that
 // is not in a definitive failed state until it recovers), and the reconciler's first-seen map, fed by its own listings
 // and read through the fake clock, only decides when the wait is reported as WorkerOperationStuck. The map lives in
 // memory only, so after a restart the report starts again from the restart.
