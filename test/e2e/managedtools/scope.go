@@ -161,12 +161,15 @@ func (s InventoryScope) NeedsLoadBalancerVPCs() bool {
 //     only a VPCService built with WithLoadBalancerVPCs fills in (NeedsLoadBalancerVPCs); from any other lister every
 //     load balancer would fall outside the lane scope.
 //
-// It never includes a volume: IKS and ROKS create VPC block volumes only for PersistentVolumeClaims, through the IBM
-// VPC Block CSI driver, which names the volume after the PersistentVolume (pvc-<uid>) and tags it only with the user
-// tags of the storage class and of the claim's secret (ibm-vpc-block-csi-driver, pkg/ibmcsidriver/controller_helper.go,
-// getVolumeParameters and overrideParams); the cluster ID goes only on the attachment. A detached leftover volume
-// therefore carries nothing that names its cluster or VPC, so a lane cannot tell its own from another run's. The lanes
-// create no PersistentVolumeClaim; whoever shares the account checks volumes account-wide once every run has ended.
+// It never includes a volume, because the lanes create no PersistentVolumeClaim: IKS and ROKS create VPC block volumes
+// only for such claims, so a volume in the account is never a lane's, and whoever shares the account checks volumes
+// account-wide once every run has ended. The driver names a volume after its PersistentVolume (pvc-<uid>). The
+// open-source driver tags it only with the user tags of the storage class and of the claim's secret
+// (ibm-vpc-block-csi-driver, pkg/ibmcsidriver/controller_helper.go, getVolumeParameters and overrideParams), but the
+// add-ons IBM installs were observed on IBM Cloud 2026-11-26 (ROKS 4.22 in eu-de, vpc-block-csi-driver 5.1 and
+// vpc-file-csi-driver 2.0) to tag every volume and file share with clusterid:<clusterID>, besides pvc:, namespace: and
+// reclaimpolicy:, while VPC Block snapshots carried no tags; the tag was not checked on IKS. A lane that creates claims
+// would select its volumes and file shares by that tag.
 // Unknown kinds are left out for the same reason: nothing proves they are the lane's.
 //
 // Parameters:
