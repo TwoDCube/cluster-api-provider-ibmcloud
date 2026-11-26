@@ -580,10 +580,13 @@ const controlPlaneStatusRefresh = "Refresh"
 
 // IsControlPlaneUpdatingInService reports whether IBM is updating a control plane that keeps serving its API: masterURL
 // set, the control plane not ready by IsControlPlaneReady (which already accepts the refresh of a CA rotation step),
-// masterState "deployed" or "updating", and IBM shows an update: IsVersionUpdatePending (its " (pending)" marker or a
-// newer targetVersion), a masterStatus starting with "Version update" (controlPlaneStatusVersionUpdate) or "Refresh"
-// (controlPlaneStatusRefresh), or masterState "updating". Not keyed on masterState alone, because the first phase
-// of an update or a refresh ("Version update requested.", "Refresh requested.") still shows deployed.
+// masterState "deployed" or "updating", no failed or canceled update in the cluster state or masterState
+// (IsVersionUpdateFailed, IsVersionUpdateCanceled: IBM may keep its pending markers after either, and
+// DecideControlPlaneAction reports them as UpgradeFailed or UpgradeCanceled, so the control plane is not ready then),
+// and IBM shows an update: IsVersionUpdatePending (its " (pending)" marker or a newer targetVersion), a masterStatus
+// starting with "Version update" (controlPlaneStatusVersionUpdate) or "Refresh" (controlPlaneStatusRefresh), or
+// masterState "updating". Not keyed on masterState alone, because the first phase of an update or a refresh ("Version
+// update requested.", "Refresh requested.") still shows deployed.
 //
 // For a control plane CAPIBM has initialized, reconcileAccess treats such a control plane as usable: it keeps probing
 // the stored kubeconfig, whose result decides Available, and starts no kubeconfig refresh and no endpoint change while
@@ -608,6 +611,12 @@ const controlPlaneStatusRefresh = "Refresh"
 //   - c: the cluster as GetCluster returned it.
 func IsControlPlaneUpdatingInService(c *kubernetesservice.Cluster) bool {
 	if c == nil || c.ControlPlaneURL == "" || IsControlPlaneReady(c) {
+		return false
+	}
+	if _, failed := IsVersionUpdateFailed(c); failed {
+		return false
+	}
+	if _, canceled := IsVersionUpdateCanceled(c); canceled {
 		return false
 	}
 	if c.ControlPlaneState != controlPlaneStateDeployed && c.ControlPlaneState != controlPlaneStateRefreshing {

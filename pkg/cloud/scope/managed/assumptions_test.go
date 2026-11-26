@@ -740,6 +740,20 @@ func TestIsControlPlaneUpdatingInService(t *testing.T) {
 		{name: "a control plane IBM still deploys", cluster: withControlPlane(normal, "deploying", "Deploy in progress.", normal.ControlPlaneURL), want: false},
 		{name: "a failed update keeps its markers but is not in service", cluster: iksUpdate("update_failed", "Update failed."), want: false},
 		{name: "a canceled update", cluster: iksUpdate("update_canceled", "Update canceled."), want: false},
+		// IBM may report the failure or the cancellation in the cluster state while masterState is deployed and its pending
+		// markers stay; DecideControlPlaneAction reports UpgradeFailed or UpgradeCanceled then, so the control plane is
+		// not in service.
+		{name: "a failed update in the cluster state, markers kept", cluster: func() *kubernetesservice.Cluster {
+			c := iksUpdate("deployed", "Update failed.")
+			c.State = "update_failed"
+			return c
+		}(), want: false},
+		{name: "a canceled update in the cluster state, markers kept", cluster: func() *kubernetesservice.Cluster {
+			c := iksUpdate("deployed", "Update canceled.")
+			c.State = "update_cancelled"
+			return c
+		}(), want: false},
+		{name: "a canceled update in masterState with a version update masterStatus", cluster: iksUpdate("update_canceled", "Version update canceled."), want: false},
 		{name: "no control plane URL: a cluster that never became ready", cluster: func() *kubernetesservice.Cluster {
 			c := iksUpdate("updating", "Version update in progress.")
 			c.ControlPlaneURL = ""
