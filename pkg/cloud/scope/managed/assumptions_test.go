@@ -1037,6 +1037,35 @@ func TestMasterUpdateVersion(t *testing.T) {
 	g.Expect(MasterUpdateVersion("Other", ibmversion.Minor{Major: 1, Minor: 37})).To(BeEmpty(), "an unknown distribution sends nothing")
 }
 
+// TestMasterAcceptsUpdate checks in which master states CAPIBM sends updateMaster: not while IBM refreshes the master,
+// over the captures of the CA rotations observed on IBM Cloud on 2026-11-26, during which IBM refreshed the master
+// (masterState "updating") and refused updateMaster with Ef9cc, and not while IBM still deploys it; every other state
+// leaves the answer to IBM.
+func TestMasterAcceptsUpdate(t *testing.T) {
+	normal := loadCluster(t, "iks-getCluster-normal.json")
+	testCases := []struct {
+		name    string
+		cluster *kubernetesservice.Cluster
+		want    bool
+	}{
+		{name: "a deployed master (live capture)", cluster: &normal, want: true},
+		{name: "IKS refresh requested, still deployed (live capture)", cluster: ptr.To(loadCluster(t, "iks-getCluster-ca-create_in_progress.json")), want: true},
+		{name: "IKS master refreshing (live capture)", cluster: ptr.To(loadCluster(t, "iks-getCluster-ca-create_in_progress-master_updating.json")), want: false},
+		{name: "IKS ready for rotation (live capture)", cluster: ptr.To(loadCluster(t, "iks-getCluster-ca-ready_for_rotation.json")), want: true},
+		{name: "ROKS master refreshing (live capture)", cluster: ptr.To(loadCluster(t, "roks-getCluster-ca-rotating-master_updating.json")), want: false},
+		{name: "a master still deploying", cluster: withMaster(normal, "deploying", "Deploy in progress.", ""), want: false},
+		{name: "a canceled update is requested again once its cause is fixed", cluster: withMaster(normal, "update_canceled", "Update canceled.", normal.MasterURL), want: true},
+		{name: "a masterState CAPIBM does not know leaves the answer to IBM", cluster: withMaster(normal, "update_failed", "", normal.MasterURL), want: true},
+		{name: "a masterState IBM does not report leaves the answer to IBM", cluster: withMaster(normal, "", "", normal.MasterURL), want: true},
+		{name: "nil", cluster: nil, want: false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			NewWithT(t).Expect(MasterAcceptsUpdate(tc.cluster)).To(Equal(tc.want))
+		})
+	}
+}
+
 // TestMasterUpdateDecisionPoints pins the master update decision points: the pending grace, the resend time of a
 // refused or canceled request, and the cluster states that block an update.
 func TestMasterUpdateDecisionPoints(t *testing.T) {

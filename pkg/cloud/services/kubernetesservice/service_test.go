@@ -1388,6 +1388,9 @@ func TestUpdateMaster(t *testing.T) {
 		expected ErrorClass
 	}{
 		{name: "updateMaster 409 is MasterUpdateAlreadyRequested", status: http.StatusConflict, body: []byte(`{"description":"The specified value is already set on the cluster."}`), expected: ClassMasterUpdateAlreadyRequested},
+		// IBM's answers during a CA rotation, observed on IBM Cloud 2026-11-26: IBM took nothing with either.
+		{name: "live 409 E27fd during a CA rotation is CARotationInProgress", status: http.StatusConflict, body: fixture(t, "error-E27fd-updateMaster-ca-rotation.json"), expected: ClassCARotationInProgress},
+		{name: "live 400 Ef9cc while the master refreshes is MasterNotDeployed", status: http.StatusBadRequest, body: fixture(t, "error-Ef9cc-updateMaster-master-not-deployed.json"), expected: ClassMasterNotDeployed},
 		// Description text never makes a 403 VersionSkipNotAllowed; only a recorded version-skip code would.
 		{name: "updateMaster 403 naming a version skip is PermissionDenied", status: http.StatusForbidden, body: []byte(`{"description":"The master is more than two versions behind the targeted version."}`), expected: ClassPermissionDenied},
 		{name: "404 is NotFound", status: http.StatusNotFound, body: nil, expected: ClassNotFound},

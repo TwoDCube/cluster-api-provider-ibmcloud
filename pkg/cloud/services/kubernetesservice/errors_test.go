@@ -119,6 +119,9 @@ func TestClassify(t *testing.T) {
 		{name: "429 on ResizeWorkerPool", op: OpResizeWorkerPool, err: apiError(OpResizeWorkerPool, http.StatusTooManyRequests, ""), expected: ClassRateLimited},
 
 		{name: "UpdateMaster 409 is MasterUpdateAlreadyRequested", op: OpUpdateMaster, err: apiError(OpUpdateMaster, http.StatusConflict, ""), expected: ClassMasterUpdateAlreadyRequested},
+		{name: "UpdateMaster 409 E27fd is CARotationInProgress", op: OpUpdateMaster, err: apiError(OpUpdateMaster, http.StatusConflict, "E27fd"), expected: ClassCARotationInProgress},
+		{name: "UpdateMaster 400 Ef9cc is MasterNotDeployed", op: OpUpdateMaster, err: apiError(OpUpdateMaster, http.StatusBadRequest, "Ef9cc"), expected: ClassMasterNotDeployed},
+		{name: "E27fd on another operation has no meaning", op: OpReplaceWorker, err: apiError(OpReplaceWorker, http.StatusConflict, "E27fd"), expected: ClassUnknown},
 		// An UpdateMaster 403 is PermissionDenied unless its code is a recorded version-skip code (none observed yet);
 		// TestClassifyUpdateMaster shows where such a code maps.
 		{name: "UpdateMaster 403 without code is PermissionDenied", op: OpUpdateMaster, err: apiError(OpUpdateMaster, http.StatusForbidden, ""), expected: ClassPermissionDenied},
@@ -193,10 +196,31 @@ func TestClassifyUpdateMaster(t *testing.T) {
 			expected:  ClassUnknown,
 		},
 		{
-			name:      "409 is MasterUpdateAlreadyRequested whatever the code",
+			name:      "409 with any code but E27fd is MasterUpdateAlreadyRequested",
 			apiErr:    &APIError{Operation: OpUpdateMaster, StatusCode: http.StatusConflict, Code: recordedSkipCode},
 			skipCodes: []string{recordedSkipCode},
 			expected:  ClassMasterUpdateAlreadyRequested,
+		},
+		// The two codes observed on IBM Cloud 2026-11-26 during a CA rotation; IBM took nothing with either.
+		{
+			name:     "409 E27fd is a CA rotation in progress, not an update already requested",
+			apiErr:   &APIError{Operation: OpUpdateMaster, StatusCode: http.StatusConflict, Code: "E27fd"},
+			expected: ClassCARotationInProgress,
+		},
+		{
+			name:     "E27fd is matched by its code whatever the status",
+			apiErr:   &APIError{Operation: OpUpdateMaster, StatusCode: http.StatusBadRequest, Code: "E27fd"},
+			expected: ClassCARotationInProgress,
+		},
+		{
+			name:     "400 Ef9cc is a master that is not deployed",
+			apiErr:   &APIError{Operation: OpUpdateMaster, StatusCode: http.StatusBadRequest, Code: "Ef9cc"},
+			expected: ClassMasterNotDeployed,
+		},
+		{
+			name:     "a 400 with another code is left to the status rows",
+			apiErr:   &APIError{Operation: OpUpdateMaster, StatusCode: http.StatusBadRequest, Code: "E9999"},
+			expected: ClassUnknown,
 		},
 	}
 	for _, tc := range testCases {

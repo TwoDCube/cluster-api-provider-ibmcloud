@@ -1,0 +1,6 @@
+{
+  "incidentID": "00000000-0000-4000-8000-0000000000f3",
+  "code": "Ef9cc",
+  "description": "The cluster could not be updated. The master must be in the deployed state to perform and update.",
+  "type": "BadRequest"
+}

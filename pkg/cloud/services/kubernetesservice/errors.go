@@ -118,8 +118,9 @@ const (
 	// documents for autoscaled pools (for v1 operations only; not yet verified against IBM Cloud for v2). The caller
 	// reports ExternallyAutoscaled when the pool shows autoscaleEnabled, else PermissionDenied.
 	ClassAutoscaled ErrorClass = "Autoscaled"
-	// ClassMasterUpdateAlreadyRequested is a 409 on UpdateMaster ("The specified value is already set on the
-	// cluster"): a re-POST before IBM shows the update as pending. Never an error; the caller keeps polling.
+	// ClassMasterUpdateAlreadyRequested is a 409 on UpdateMaster without a more specific code ("The specified value is
+	// already set on the cluster"): a re-POST before IBM shows the update as pending. Never an error; the caller keeps
+	// polling. A 409 E27fd is ClassCARotationInProgress instead: IBM took nothing then.
 	ClassMasterUpdateAlreadyRequested ErrorClass = "MasterUpdateAlreadyRequested"
 	// ClassVersionSkipNotAllowed is a 403 on UpdateMaster whose IBM error code specifically identifies IBM's refusal
 	// to skip versions ("The master is more than two versions behind the targeted version"). No retry until the spec
@@ -129,6 +130,16 @@ const (
 	// requests the observed minor + 1, so a 403 is almost certainly a missing Kubernetes Service IAM role, and
 	// VersionSkipNotAllowed would send the operator after the wrong cause.
 	ClassVersionSkipNotAllowed ErrorClass = "VersionSkipNotAllowed"
+	// ClassCARotationInProgress is code E27fd on UpdateMaster (409, "The cluster master cannot be updated while a CA
+	// rotation is in progress."): IBM refuses a master update in every step of a CA rotation before rotation_complete
+	// (observed on IBM Cloud 2026-11-26, IKS 1.36 and ROKS 4.22). IBM took nothing, so it is never
+	// ClassMasterUpdateAlreadyRequested; the caller holds the update until the rotation completes.
+	ClassCARotationInProgress ErrorClass = "CARotationInProgress"
+	// ClassMasterNotDeployed is code Ef9cc on UpdateMaster (400, "The master must be in the deployed state to perform and
+	// update."): IBM refuses a master update while the master is not deployed, for example while IBM refreshes it
+	// (observed on IBM Cloud 2026-11-26: masterState updating during a CA rotation step). IBM took nothing; the caller
+	// requests the update again once IBM reports the master deployed.
+	ClassMasterNotDeployed ErrorClass = "MasterNotDeployed"
 )
 
 // IBM error codes Classify matches. The error bodies of most operations are not yet verified against IBM Cloud; the
@@ -148,6 +159,12 @@ const (
 	codePoolNameExists = "E0d39"
 	// codeClusterMinimum is IBM's "below the cluster's minimum workers" code (400, observed on IBM Cloud).
 	codeClusterMinimum = "E1437"
+	// codeCARotationInProgress is IBM's "the master cannot be updated while a CA rotation is in progress" code on
+	// updateMaster (409, observed on IBM Cloud 2026-11-26).
+	codeCARotationInProgress = "E27fd"
+	// codeMasterNotDeployed is IBM's "the master must be in the deployed state" code on updateMaster (400, observed on
+	// IBM Cloud 2026-11-26 while IBM refreshed the master).
+	codeMasterNotDeployed = "Ef9cc"
 )
 
 // versionSkipRefusalCodes are the IBM error codes that specifically identify UpdateMaster's refusal to skip versions
@@ -293,7 +310,9 @@ func classifyOperation(op Operation, apiErr *APIError) ErrorClass {
 }
 
 // classifyUpdateMaster applies the UpdateMaster rows to apiErr. The live swagger documents a 409 and a 403 for
-// updateMaster only; the 409 is matched by operation and status, the 403 only together with a version-skip code.
+// updateMaster only. The two codes observed on IBM Cloud 2026-11-26 come first, whatever the status: E27fd (409, a CA
+// rotation is in progress) and Ef9cc (400, the master is not deployed); IBM took nothing with either. Any other 409
+// is matched by operation and status; the 403 only together with a version-skip code.
 //
 // Parameters:
 //   - apiErr is UpdateMaster's answer.
@@ -301,6 +320,11 @@ func classifyOperation(op Operation, apiErr *APIError) ErrorClass {
 //     a parameter so that the tests can show where such a code will map once one is observed, before any is known.
 func classifyUpdateMaster(apiErr *APIError, skipCodes []string) ErrorClass {
 	switch {
+	case apiErr.Code == codeCARotationInProgress:
+		// Before the 409 row: IBM answers E27fd with 409, and it does not mean "already requested".
+		return ClassCARotationInProgress
+	case apiErr.Code == codeMasterNotDeployed:
+		return ClassMasterNotDeployed
 	case apiErr.StatusCode == http.StatusConflict:
 		return ClassMasterUpdateAlreadyRequested
 	case apiErr.StatusCode == http.StatusForbidden && apiErr.Code != "" && slices.Contains(skipCodes, apiErr.Code):
