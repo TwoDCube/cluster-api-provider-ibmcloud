@@ -312,9 +312,11 @@ func TestMachinePoolScopeDeleteRevertsItsDrainForAClaimant(t *testing.T) {
 		g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1", "10.0.0.2"}))
 		g.Expect(f.deleting().Message).To(HaveSuffix("; WorkerOperationStuck: IBM has shown no end of it for more than 60 " +
 			"minutes. IBM retries an accepted call until it is done; if IBM never took it, remove the annotation " +
-			infrav1.NodeAnnotationPrefix + "drain-owner from those Nodes to let CAPIBM revert its cordons and remove the finalizer"))
+			infrav1.NodeAnnotationPrefix + "drain-owner from those Nodes to let CAPIBM revert its cordons and load-balancer " +
+			"exclusions and remove the finalizer"))
 
-		// The way out the message names: a human removes the markers, and the deletion goes on.
+		// The way out the message names: a human removes the drain-owner annotation, CAPIBM reverts the rest of its drain
+		// (the cordon, the exclude-from-external-load-balancers label and its other markers), and the deletion goes on.
 		for _, name := range []string{"10.0.0.1", "10.0.0.2"} {
 			node := &corev1.Node{}
 			g.Expect(f.workload.Get(context.Background(), client.ObjectKey{Name: name}, node)).To(Succeed())
@@ -324,7 +326,13 @@ func TestMachinePoolScopeDeleteRevertsItsDrainForAClaimant(t *testing.T) {
 		outcome, remove = f.scope().ReconcileDelete(context.Background())
 		g.Expect(outcome).To(Equal(Done()))
 		g.Expect(remove).To(BeTrue())
-		g.Expect(f.pool.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
+		reverted(g, f)
+		for _, node := range readNodes(f.t, f.workload) {
+			for _, marker := range []string{drain.MarkerCordoned, drain.MarkerExcludedFromLB, drain.MarkerDrainStartTime} {
+				g.Expect(node.Annotations).NotTo(HaveKey(infrav1.NodeAnnotationPrefix+marker), node.Name)
+			}
+		}
+		g.Expect(f.events()).To(ConsistOf(HaveSuffix("CAPIBM reverted its cordon of 2 Nodes of this pool's unfinished removal")))
 	})
 	t.Run("a_replace_IBM_may_still_carry_out_is_waited_out_with_the_same_reason", func(t *testing.T) {
 		g := NewWithT(t)

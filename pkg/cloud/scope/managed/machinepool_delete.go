@@ -224,7 +224,9 @@ func (s *MachinePoolScope) poolToRemove(ctx context.Context, clients *poolClient
 // operation until it is done, which during a large IBM disruption can take hours, as the IKS API team confirmed), and
 // their Nodes must stay drained until it has. The wait ends once no Node carries the marker (IBM removed the workers,
 // and their Nodes with them, or a human removed the marker after checking that IBM never took the call); once the call
-// is older than WorkerStuckAfter, the message says so and names that way out. Time alone never reverts the cordons.
+// is older than WorkerStuckAfter, the message says so and names that way out. CAPIBM then reverts its cordon and
+// load-balancer exclusion on the recorded victims' Nodes that no longer carry a drain-owner marker
+// (revertUnownedVictims), so that way out leaves no cordoned Node behind. Time alone never reverts the cordons.
 // While the workload cluster is not connected the markers cannot be read: a removal that status.disruption records
 // waits for the connection, unless both exclusion annotations say that the pool needs nothing from the workload
 // cluster; without a recorded removal nothing is known to revert, and the finalizer goes.
@@ -259,7 +261,11 @@ func (s *MachinePoolScope) releaseOwnDrain(ctx context.Context) (int, Outcome, b
 		}
 	}
 	if len(marked) == 0 {
-		return s.dropOwnDrain(ctx, 0)
+		reverted, err := s.revertUnownedVictims(ctx, workload, nodes.Items)
+		if err != nil {
+			return 0, Transient(err), false
+		}
+		return s.dropOwnDrain(ctx, reverted)
 	}
 	if sent := disruption.IBMRequestTime.Time; !sent.IsZero() {
 		// Deleting's own reason: the removal's reason (Resizing, ReplacingWorker) belongs to WorkerPoolReady and
@@ -271,8 +277,8 @@ func (s *MachinePoolScope) releaseOwnDrain(ctx context.Context) (int, Outcome, b
 		if s.params.Clock.Now().Sub(sent) > WorkerStuckAfter {
 			message += fmt.Sprintf("; %s: IBM has shown no end of it for more than %d minutes. IBM retries an accepted "+
 				"call until it is done; if IBM never took it, remove the annotation %s%s from those Nodes to let CAPIBM revert "+
-				"its cordons and remove the finalizer", ReasonWorkerOperationStuck, int(WorkerStuckAfter.Minutes()),
-				infrav1.NodeAnnotationPrefix, drain.MarkerDrainOwner)
+				"its cordons and load-balancer exclusions and remove the finalizer", ReasonWorkerOperationStuck,
+				int(WorkerStuckAfter.Minutes()), infrav1.NodeAnnotationPrefix, drain.MarkerDrainOwner)
 		}
 		s.report(reason, message)
 		return 0, NotDone(IntervalPoolTransition, reason), false
@@ -285,6 +291,53 @@ func (s *MachinePoolScope) releaseOwnDrain(ctx context.Context) (int, Outcome, b
 		}
 	}
 	return s.dropOwnDrain(ctx, len(marked))
+}
+
+// revertUnownedVictims reverts CAPIBM's cordon and load-balancer exclusion on the Nodes of the workers status.disruption
+// records (workerIDs) that no longer carry any drain-owner marker, and returns how many Nodes it changed. That is the
+// way out releaseOwnDrain names once a removal call is older than WorkerStuckAfter: a human who checked that IBM never
+// took the call removes the drain-owner annotation from those Nodes, and CAPIBM then reverts the rest of its drain
+// before the finalizer goes. Without this, removing the annotation would only stop the wait: the Nodes would stay
+// cordoned, labelled node.kubernetes.io/exclude-from-external-load-balancers and carrying CAPIBM's other markers, with
+// no object left to revert them. drain.Helper.Uncordon reverts only what CAPIBM's cordoned and excluded-from-lb markers
+// record, so a cordon or label a human set stays; a Node another pool's drain-owner marker is on is left alone, as is
+// every Node whose worker is gone (IBM removed it, and its Node with it).
+//
+// Parameters:
+//   - ctx is the reconcile context.
+//   - workload is the workload cluster's client.
+//   - nodes are every Node of the workload cluster, as releaseOwnDrain listed them.
+//
+// It returns the error of finding the Nodes (the cluster's account) or of an Uncordon; the caller requeues.
+func (s *MachinePoolScope) revertUnownedVictims(ctx context.Context, workload client.Client, nodes []corev1.Node) (int, error) {
+	victims := s.Pool.Status.Disruption.WorkerIDs
+	if len(victims) == 0 {
+		return 0, nil
+	}
+	account, err := AccountIDFromCRN(s.ControlPlane.Status.ClusterCRN)
+	if err != nil {
+		return 0, fmt.Errorf("finding the Nodes of pool %s: %w", s.Pool.Spec.PoolName, err)
+	}
+	helper := &drain.Helper{Client: workload, Clock: s.params.Clock, EvictionBudget: EvictionBudgetPerReconcile,
+		AnnotationPrefix: infrav1.NodeAnnotationPrefix}
+	reverted := 0
+	victimNodes := VictimNodes(nodes, account, s.ControlPlane.Status.ClusterID, victims)
+	for i := range victimNodes {
+		node := &victimNodes[i]
+		if _, owned := node.Annotations[helper.MarkerKey(drain.MarkerDrainOwner)]; owned {
+			continue
+		}
+		_, cordoned := node.Annotations[helper.MarkerKey(drain.MarkerCordoned)]
+		_, excluded := node.Annotations[helper.MarkerKey(drain.MarkerExcludedFromLB)]
+		if !cordoned && !excluded {
+			continue
+		}
+		if err := helper.Uncordon(ctx, node); err != nil {
+			return 0, err
+		}
+		reverted++
+	}
+	return reverted, nil
 }
 
 // dropOwnDrain releases the disruption token when this pool holds it and clears status.disruption: the last step of
@@ -648,7 +701,7 @@ func (r *poolRemoval) apply(ctx context.Context, d DisruptionDecision) (Outcome,
 		return runner.wait(d, IntervalPoolTransition), false
 	default:
 		// StepComplete cannot come: the deletion completes in poolToRemove once IBM no longer lists the pool, before any
-		// decision. Abort, CorrectVictims, Stop and None belong to other operations or to a Cluster deletion.
+		// decision. Abort, Stop and None belong to other operations or to a Cluster deletion.
 		return Transient(fmt.Errorf("managed: step %s is not a step of a pool deletion (programming error)", d.Step)), false
 	}
 }
