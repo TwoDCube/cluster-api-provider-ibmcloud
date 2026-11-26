@@ -180,7 +180,9 @@ type clusterFixture struct {
 		ControlPlaneStatus string `json:"masterStatus"`
 	} `json:"lifecycle"`
 	CACertRotationStatus struct {
-		Status string `json:"status"`
+		Status              string `json:"status"`
+		ActionTriggerDate   string `json:"actionTriggerDate"`
+		ActionCompletedDate string `json:"actionCompletedDate"`
 	} `json:"caCertRotationStatus"`
 }
 
@@ -207,6 +209,8 @@ func loadCluster(t *testing.T, name string) kubernetesservice.Cluster {
 		ControlPlaneHealth:      f.Lifecycle.ControlPlaneHealth,
 		ControlPlaneStatus:      strings.TrimSpace(f.Lifecycle.ControlPlaneStatus),
 		CARotationStatus:        f.CACertRotationStatus.Status,
+		CARotationTriggerDate:   f.CACertRotationStatus.ActionTriggerDate,
+		CARotationCompletedDate: f.CACertRotationStatus.ActionCompletedDate,
 	}
 }
 
