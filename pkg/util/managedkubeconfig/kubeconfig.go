@@ -326,6 +326,36 @@ func ExtractClientCredential(kubeconfig []byte) (ClientCredential, error) {
 	return cred, nil
 }
 
+// Server returns the API server URL of a kubeconfig's current context, whatever its user's credential type, so that the
+// caller can compare a user-provided Secret's server with IBM's control plane URL, which IBM can change during the
+// cluster's life. It reads only the cluster entry and never the credential. The URL must be an absolute https URL with
+// a host and without user info; a URL that carries user info is rejected rather than returned, so that a caller never
+// copies a password embedded in it into a condition or a log.
+//
+// Parameters: kubeconfig is the Secret's value key.
+//
+// It returns an error when the kubeconfig does not parse, its current context or that context's cluster or user is not
+// defined, or the server is not such a URL; the error never contains the user's credential.
+func Server(kubeconfig []byte) (string, error) {
+	cfg, err := clientcmd.Load(kubeconfig)
+	if err != nil {
+		return "", fmt.Errorf("managedkubeconfig: the kubeconfig does not parse: %w", err)
+	}
+	cluster, _, _, err := currentEntries(cfg)
+	if err != nil {
+		return "", err
+	}
+	u, err := url.Parse(cluster.Server)
+	if err != nil || u.User != nil {
+		// Neither the parse error nor the message repeats the URL: it may carry a password.
+		return "", errors.New("managedkubeconfig: the server URL does not parse or carries user info; want an https URL such as " + serverExample)
+	}
+	if err := validateServer(cluster.Server); err != nil {
+		return "", err
+	}
+	return cluster.Server, nil
+}
+
 // currentEntries resolves the current context to its cluster and user entries.
 func currentEntries(cfg *clientcmdapi.Config) (*clientcmdapi.Cluster, *clientcmdapi.AuthInfo, string, error) {
 	if cfg.CurrentContext == "" {
