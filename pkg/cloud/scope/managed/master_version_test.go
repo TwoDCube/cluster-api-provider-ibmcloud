@@ -1019,7 +1019,7 @@ func TestDecideMasterAction(t *testing.T) {
 				return in
 			}},
 		// Once IBM's state shows the hold, rows 4 and 5 hold without a call and drop the record, so the request after the
-		// state has passed is a first attempt, without the grace and backoff of a request IBM took.
+		// state has passed is a first attempt, without the grace and failure rows of a request IBM took.
 		{name: "row 4 drops the record of a Held answer", clear: true,
 			reason:  controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateBlockedByCARotationReason,
 			message: []string{"IBM is rotating cluster", "the master update to 1.37 waits until the rotation completes"},

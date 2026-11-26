@@ -282,7 +282,7 @@ func TestControlPlaneMasterUpdateRequest(t *testing.T) {
 	// IBM's refusals of a request while a CA rotation starts or the master refreshes (observed on IBM Cloud 2026-11-26):
 	// IBM took nothing. The record of the request stays with the Held condition until IBM's state shows the hold, which
 	// drops it, and once that state has passed the request goes out as the first attempt, without the grace or the
-	// backoff of a request IBM took.
+	// failure row of a request IBM took.
 	for _, tc := range []struct {
 		name, code, wantReason, wantMessage, during string
 		status                                      int

@@ -258,8 +258,8 @@ type masterVersions struct {
 //     CA rotation in progress, 409 E27fd, or a master that is not deployed, 400 Ef9cc), while this GetCluster does not
 //     show that state: keep it, no call, until masterHeldRetry after the request; then request again as the same
 //     attempt, because IBM took nothing. The record of a Held answer lives only as long as its condition: every other
-//     decision drops it (MasterAction.ClearMasterUpdate), so the grace and backoff rows never hold a request IBM never
-//     took.
+//     decision drops it (MasterAction.ClearMasterUpdate), so the grace and failure rows (10 and 11) never hold a
+//     request IBM never took.
 //   - Refusal. status.masterUpdate is for this version and CurrentUpToDate holds IBM's terminal answer to it, written
 //     for this generation: keep it, no call; a PermissionDenied until MasterUpdateResendAfter after the refused
 //     request, a version-skip refusal until the spec changes.
@@ -773,8 +773,8 @@ func (in MasterVersionInput) decideUpdate(v masterVersions, action MasterAction)
 		}
 		attempts = max(in.MasterUpdate.Attempts, 0) + 1
 		if _, held := in.heldRefusal(); held {
-			// IBM took nothing of the request it held, so the next one is the same attempt and the backoff does not
-			// advance.
+			// IBM took nothing of the request it held, so the next one is the same attempt: the attempt count says
+			// how often IBM was really asked.
 			attempts = max(in.MasterUpdate.Attempts, 1)
 		}
 	}
@@ -1094,7 +1094,7 @@ type MasterUpdateCallResult struct {
 	// MasterVersionUpToDate=False with Reason and Message, which start with masterUpdateHeldPrefix and so record the
 	// answer, and RollingOut=False. DecideMasterAction then sends no request for masterHeldRetry after it, whatever starts
 	// the reconcile, drops the record once IBM's state shows the hold (rows 4 and 5) or another row decides, so that the
-	// grace and backoff rows never hold a request IBM never took, and otherwise requests again as the same attempt.
+	// grace and failure rows never hold a request IBM never took, and otherwise requests again as the same attempt.
 	Held bool
 
 	// Terminal is true when a human must act (ClassPermissionDenied, ClassVersionSkipNotAllowed): the caller sets
