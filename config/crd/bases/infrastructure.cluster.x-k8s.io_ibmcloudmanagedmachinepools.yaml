@@ -286,7 +286,7 @@ spec:
                     type: string
                   ibmRequestTime:
                     description: ibmRequestTime is when CAPIBM sent the IBM call (replaceWorker,
-                      resizeWorkerPool or removeWorkerPool).
+                      resizeWorkerPool, removeWorker or removeWorkerPool).
                     format: date-time
                     type: string
                   operation:
@@ -319,8 +319,8 @@ spec:
                     type: string
                   workerIDs:
                     description: |-
-                      workerIDs are the IBM workers being removed (one for Replace; the predicted victims for ScaleDown; all for
-                      DeletePool).
+                      workerIDs are the IBM workers being removed (one for Replace; the predicted or chosen victims for ScaleDown; all
+                      for DeletePool).
                     items:
                       maxLength: 128
                       type: string
