@@ -228,6 +228,20 @@ func TestVersionUpdateHoldsWorkers(t *testing.T) {
 		{name: "IBM updating the control plane holds the rollout", cp: cp("updating", "1.36.5_1537", "1.36.5_1537", false), wantHold: true,
 			wantMessage: "IBM cluster c1 is updating its control plane (state updating); workers are replaced once the control plane update has " +
 				"finished, so that they come back on the control plane's version"},
+		// Observed on IBM Cloud (IKS e2e lane, 2026-11-17 and 2026-11-18): masterState updating while the cluster state
+		// stays normal; the hold must see it even with a target equal to the control plane's version.
+		{name: "masterState updating with the cluster state normal holds the rollout", cp: func() *controlplanev1.IBMCloudManagedControlPlane {
+			c := cp("normal", "1.36.5_1537", "1.36.5_1537", false)
+			c.Status.ControlPlaneState = "updating"
+			return c
+		}(), wantHold: true,
+			wantMessage: "IBM cluster c1 is updating its control plane (masterState updating); workers are replaced once the control plane update " +
+				"has finished, so that they come back on the control plane's version"},
+		{name: "a deployed control plane with a normal cluster holds nothing", cp: func() *controlplanev1.IBMCloudManagedControlPlane {
+			c := cp("normal", "1.36.5_1537", "1.36.5_1537", false)
+			c.Status.ControlPlaneState = "deployed"
+			return c
+		}()},
 		{name: "an IBM control plane patch holds the rollout", cp: cp("normal", "1.36.5_1537", "1.36.6_1540", false), wantHold: true,
 			wantMessage: "IBM cluster c1 is updating its control plane from 1.36.5_1537 to 1.36.6_1540; workers are replaced once the control plane " +
 				"update has finished, so that they come back on the control plane's version"},
@@ -642,13 +656,11 @@ func TestMachinePoolScopeRolloutGates(t *testing.T) {
 		wantOutcome Outcome
 	}{
 		{name: "unsupported_cluster_state", wantReason: string(ReasonWaitingForClusterState),
-			modify: func(f *rolloutFixture) { f.cp.Status.State = "unsupported" },
-			wantMessage: "replaced 0 of 4; worker w0 (MinorBehind): IBM cluster " + poolTestClusterID + " runs an unsupported version: " +
-				"IBM does not add or reload workers on an unsupported version; upgrade the control plane first"},
-		{name: "unavailable_cluster_state", wantReason: string(ReasonWaitingForClusterState),
-			modify: func(f *rolloutFixture) { f.cp.Status.State = "unavailable" },
-			wantMessage: "replaced 0 of 4; worker w0 (MinorBehind): IBM cluster " + poolTestClusterID + " is unavailable; IBM accepts " +
-				"no worker pool change in that state"},
+			modify:      func(f *rolloutFixture) { f.cp.Status.State = "unsupported" },
+			wantMessage: "replaced 0 of 4; worker w0 (MinorBehind): " + clusterStateMessage(poolTestClusterID, "unsupported")},
+		{name: "scaled_down_cluster_state", wantReason: string(ReasonWaitingForClusterState),
+			modify:      func(f *rolloutFixture) { f.cp.Status.State = "scaled_down" },
+			wantMessage: "replaced 0 of 4; worker w0 (MinorBehind): " + clusterStateMessage(poolTestClusterID, "scaled_down")},
 		{name: "control_plane_pending_IBM_patch", wantReason: string(ReasonWaitingForControlPlaneUpgrade),
 			modify: func(f *rolloutFixture) { f.cp.Status.ControlPlaneVersion.Target = "1.36.6_1540" },
 			wantMessage: "replaced 0 of 4; worker w0 (MinorBehind): IBM cluster " + poolTestClusterID + " is updating its control plane from " +
@@ -888,10 +900,10 @@ func TestMachinePoolScopeRolloutReleasesAnIdleToken(t *testing.T) {
 }
 
 // TestMachinePoolScopeRolloutPreCallGate checks the pre-call cluster-state gate of the replace: the cluster turns
-// unavailable during the drain, so the pre-call gate sends no ReplaceWorker and holds with the Node cordoned; back to
-// normal, exactly one call goes out.
+// scaled_down or unsupported during the drain, so the pre-call gate sends no ReplaceWorker and holds with the Node
+// cordoned; back to normal, exactly one call goes out. unavailable does not hold it (confirmed by the IKS API team).
 func TestMachinePoolScopeRolloutPreCallGate(t *testing.T) {
-	for _, state := range []string{"unavailable", "scaled_down", "unsupported"} {
+	for _, state := range []string{"scaled_down", "unsupported"} {
 		t.Run("no_ReplaceWorker_while_"+state, func(t *testing.T) {
 			g := NewWithT(t)
 			f := newRolloutFixture(t, nil)

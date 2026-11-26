@@ -891,8 +891,9 @@ func VersionUpdateBlockedStates() []string {
 
 // IBMReplaceDrainForcesAfter is how long IBM's own drain on replaceWorker honours PodDisruptionBudgets before it stops
 // the remaining pods. Observed on IBM Cloud: on IKS 1.36 IBM evicted what the budgets allowed, then killed the
-// protected pods about 62 seconds after the call. Informational only, for messages and documentation: CAPIBM drains
-// before every replace and never relies on IBM's drain.
+// protected pods about 62 seconds after the call. Confirmed by the IKS API team (2026-11-23): do not rely on IBM's
+// drain, drain first. Informational only, for messages and documentation: CAPIBM drains before every replace and never
+// relies on IBM's drain.
 const IBMReplaceDrainForcesAfter = 60 * time.Second
 
 // SurgeSupported gates a later spec.rollout.maxSurgePerZone. Not yet verified against IBM Cloud: whether IBM removes

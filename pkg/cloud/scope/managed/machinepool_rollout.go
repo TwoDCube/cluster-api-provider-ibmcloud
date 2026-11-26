@@ -309,10 +309,11 @@ func workerByID(workers []kubernetesservice.Worker, id string) (kubernetesservic
 // that says why. A worker replaced now would come back on a version that is about to change. It is pure and reads only
 // the control plane's status, so the pool makes no GetCluster call for it: IBM's state and versions as the control
 // plane last observed them (IsVersionUpdatePending on those values; status.controlPlaneVersion.current carries no "
-// (pending)" marker, so a pending update shows through the state or the target version), and the control plane's
-// RollingOut condition, which is True from CAPIBM's own UpdateControlPlaneVersion request until IBM shows the update or
-// VersionUpdatePendingGrace has passed. An unknown control plane version holds the rollout too: the control plane minor
-// the workers follow is not known yet (fail safe).
+// (pending)" marker, so a pending update shows through the control plane state, the cluster state or the target
+// version; IBM was observed to report a control plane update as masterState updating while the cluster state stayed
+// normal), and the control plane's RollingOut condition, which is True from CAPIBM's own UpdateControlPlaneVersion
+// request until IBM shows the update or VersionUpdatePendingGrace has passed. An unknown control plane version holds
+// the rollout too: the control plane minor the workers follow is not known yet (fail safe).
 //
 // Parameters:
 //   - cp is the Cluster's IBMCloudManagedControlPlane.
@@ -322,10 +323,13 @@ func VersionUpdateHoldsWorkers(cp *controlplanev1.IBMCloudManagedControlPlane) (
 		return true, fmt.Sprintf("the control plane version of IBM cluster %s is not known yet; workers are replaced once "+
 			"IBMCloudManagedControlPlane %s has observed it", status.ClusterID, cp.Name)
 	}
-	observed := &kubernetesservice.Cluster{State: status.State, ControlPlaneKubeVersion: status.ControlPlaneVersion.Current,
-		TargetVersion: status.ControlPlaneVersion.Target}
+	observed := &kubernetesservice.Cluster{State: status.State, ControlPlaneState: status.ControlPlaneState,
+		ControlPlaneKubeVersion: status.ControlPlaneVersion.Current, TargetVersion: status.ControlPlaneVersion.Target}
 	if IsVersionUpdatePending(observed) {
 		update := "updating its control plane (state " + status.State + ")"
+		if status.State != clusterStateUpdating && status.ControlPlaneState == clusterStateUpdating {
+			update = "updating its control plane (masterState " + status.ControlPlaneState + ")"
+		}
 		if status.ControlPlaneVersion.Target != "" && status.ControlPlaneVersion.Target != status.ControlPlaneVersion.Current {
 			update = fmt.Sprintf("updating its control plane from %s to %s", status.ControlPlaneVersion.Current, status.ControlPlaneVersion.Target)
 		}
@@ -818,7 +822,7 @@ func (ro *workerRollout) heldGrowth(desired int64) (Outcome, bool) {
 
 // growWhileReplacing runs the replace in flight and the growth the MachinePool asks for in the same reconcile. Growth is
 // requested at once, and the replace must keep running meanwhile: IBM may refuse the growth (a 400, or a 403 for a
-// missing role) or the cluster state may forbid it (an unsupported cluster takes no growth), and a replace that waited
+// missing role) or the cluster state may forbid it (an unsupported or scaled-down cluster takes no growth), and a replace that waited
 // for the growth would then never complete, with its Node cordoned and the Cluster's disruption token held, so that
 // every other pool's scale-down, replace and deletion would wait too. The replace goes first: its steps after the IBM
 // call only observe and wait, and when its step goes for the IBM call (ReplaceWorker), the growth waits for the next
