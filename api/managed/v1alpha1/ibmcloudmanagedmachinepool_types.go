@@ -306,7 +306,8 @@ type WorkerDisruptionOperation string
 const (
 	// WorkerDisruptionOperationReplace replaces one worker (rollout).
 	WorkerDisruptionOperationReplace WorkerDisruptionOperation = "Replace"
-	// WorkerDisruptionOperationScaleDown resizes the pool down.
+	// WorkerDisruptionOperationScaleDown shrinks the pool: a resize, or the removal of chosen workers followed by a
+	// resize.
 	WorkerDisruptionOperationScaleDown WorkerDisruptionOperation = "ScaleDown"
 	// WorkerDisruptionOperationDeletePool removes the whole pool.
 	WorkerDisruptionOperationDeletePool WorkerDisruptionOperation = "DeletePool"
@@ -321,7 +322,7 @@ const (
 	WorkerDisruptionPhaseDraining WorkerDisruptionPhase = "Draining"
 	// WorkerDisruptionPhaseWaitingForVolumeDetach waits until the drained Nodes have no attached volumes.
 	WorkerDisruptionPhaseWaitingForVolumeDetach WorkerDisruptionPhase = "WaitingForVolumeDetach"
-	// WorkerDisruptionPhaseWaitingForIBM is the IBM call (replaceWorker, resizeWorkerPool or removeWorkerPool).
+	// WorkerDisruptionPhaseWaitingForIBM is the IBM call (replaceWorker, resizeWorkerPool, removeWorker or removeWorkerPool).
 	WorkerDisruptionPhaseWaitingForIBM WorkerDisruptionPhase = "WaitingForIBM"
 	// WorkerDisruptionPhaseWaitingForRemoval waits until IBM lists the workers as deleted.
 	WorkerDisruptionPhaseWaitingForRemoval WorkerDisruptionPhase = "WaitingForRemoval"
@@ -342,8 +343,8 @@ type WorkerDisruptionStatus struct {
 	// +required
 	Phase WorkerDisruptionPhase `json:"phase,omitempty"`
 
-	// workerIDs are the IBM workers being removed (one for Replace; the predicted victims for ScaleDown; all for
-	// DeletePool).
+	// workerIDs are the IBM workers being removed (one for Replace; the predicted or chosen victims for ScaleDown; all
+	// for DeletePool).
 	// +required
 	// +listType=set
 	// +kubebuilder:validation:MinItems=1
@@ -364,7 +365,7 @@ type WorkerDisruptionStatus struct {
 	// +optional
 	VolumeDetachStartTime metav1.Time `json:"volumeDetachStartTime,omitempty,omitzero"`
 
-	// ibmRequestTime is when CAPIBM sent the IBM call (replaceWorker, resizeWorkerPool or removeWorkerPool).
+	// ibmRequestTime is when CAPIBM sent the IBM call (replaceWorker, resizeWorkerPool, removeWorker or removeWorkerPool).
 	// +optional
 	IBMRequestTime metav1.Time `json:"ibmRequestTime,omitempty,omitzero"`
 }
