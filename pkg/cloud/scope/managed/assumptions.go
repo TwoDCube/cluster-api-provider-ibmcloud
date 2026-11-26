@@ -43,7 +43,8 @@ import (
 //   - "Observed on IBM Cloud": confirmed by the live probes of 2026-11-16 against IKS 1.36 and ROKS 4.21 clusters on
 //     VPC, and of 2026-11-17 against a private-only IKS 1.36 cluster managed from inside its VPC, or by a later live
 //     run that the comment names with its date and setup (for example "2026-11-26 (ca-mon, ROKS 4.21->4.22)", a ROKS
-//     4.21 master updated to 4.22 in Montreal); the comment states what was observed;
+//     4.21 master updated to 4.22 in Montreal, or "2026-11-26 (eu-de, IKS 1.36 and ROKS 4.22)", three CA rotations);
+//     the comment states what was observed;
 //   - "Confirmed by the IKS API team": IBM's IKS/ROKS API team confirmed the behaviour (answers of 2026-11-23); the
 //     comment states what was confirmed, and a value the live probes also observed cites both;
 //   - "Not yet verified against IBM Cloud": still open; the comment names the default and the fallback, and switching
