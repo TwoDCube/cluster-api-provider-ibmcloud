@@ -76,8 +76,9 @@ const (
 	// names what failed and what to fix, and the condition is True or False again once CAPIBM can check the cluster.
 	IBMCloudManagedControlPlaneAvailableIBMAPIErrorReason = "IBMAPIError"
 
-	// IBMCloudManagedControlPlaneAvailableMasterNotReadyReason surfaces when IBM does not report the master ready. IBM's
-	// master health never sets it: a health other than normal does not mean that the master is unusable.
+	// IBMCloudManagedControlPlaneAvailableMasterNotReadyReason surfaces when IBM does not report the master ready, except
+	// while IBM updates the master of an initialized control plane (the probe of the stored kubeconfig decides Available
+	// then). IBM's master health never sets it: a health other than normal does not mean that the master is unusable.
 	IBMCloudManagedControlPlaneAvailableMasterNotReadyReason = "MasterNotReady"
 
 	// IBMCloudManagedControlPlaneAvailableWorkloadAPIUnreachableReason surfaces when the probe with the stored kubeconfig
