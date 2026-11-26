@@ -916,8 +916,9 @@ func IsWorkerReady(w kubernetesservice.Worker) bool {
 
 // IsWorkerTransitional reports whether IBM is still changing a worker: its actualState is in TransitionalWorkerStates,
 // or, while PendingOperationBlocks is true, it has a pending operation. A deleted worker is never transitional.
-// Confirmed by the IKS API team (2026-11-23) for the states (see TransitionalWorkerStates). Not yet verified against
-// IBM Cloud: the pending-operation rule (see PendingOperationBlocks for its default and fallback).
+// Confirmed by the IKS API team (2026-11-23) for the states (see TransitionalWorkerStates). Observed on IBM Cloud
+// 2026-11-26 for the pending-operation rule (see PendingOperationBlocks for what was seen, its default and its
+// fallback).
 //
 // Parameters:
 //   - w: the worker as ListWorkers returned it.

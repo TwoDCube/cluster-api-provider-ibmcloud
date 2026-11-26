@@ -125,7 +125,7 @@ func TestCheckDisruption(t *testing.T) {
 			wantAllowed: true,
 		},
 		{
-			// E10: IBM retries a worker that is not in a definitive failed state until it recovers; the time is reported only.
+			// IBM retries a worker that is not in a definitive failed state until it recovers; the time is reported only.
 			name: "worker transitional longer than WorkerStuckAfter still blocks and is reported",
 			modify: func(in *DisruptionCheck) {
 				in.Workers = append(in.Workers, newDisruptionWorker("kube-c1-pool-b-00000005", "c1-bbbbbbb", "provisioning", ""))
@@ -760,7 +760,7 @@ func TestDecideDisruptionStepValidation(t *testing.T) {
 
 // TestDecideDisruptionStepFirstDrainMessage locks the message of the step that starts a drain (golden texts): it says
 // what happens to the victim Nodes and never "cordon" under exclude-node-draining. A worker IBM has been changing for
-// longer than WorkerStuckAfter no longer lets a removal start (E10), so the gate it holds is the WaitingForSettledCluster
+// longer than WorkerStuckAfter no longer lets a removal start (IBM retries it until it recovers), so the gate it holds is the WaitingForSettledCluster
 // wait and never part of this message.
 func TestDecideDisruptionStepFirstDrainMessage(t *testing.T) {
 	const stuckWorker = "kube-c1-pool-b-00000005"
