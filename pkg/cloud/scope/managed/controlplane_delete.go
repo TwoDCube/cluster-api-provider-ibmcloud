@@ -443,14 +443,28 @@ func storageOnDelete(policy controlplanev1.PersistentStoragePolicy) kubernetesse
 }
 
 // LeftoverResourcesMessage is the LeftoverResources event of a deleted IBM cluster. The IBMCloudManagedCluster only
-// references the user's VPC, so CAPIBM deletes nothing in it and names what IKS leaves there: permanently the shared
-// VPE gateways iks-*-<vpcID> and the security group kube-vpegw-<vpcID>, which IBM documents it never deletes, because
-// other resources may use them, and possibly the VPE gateway for IAM that IKS adds to every VPC with a cluster since
-// November 2026 (https://cloud.ibm.com/docs/containers?topic=containers-vpc-iam-vpe-gateway, which names neither the
-// gateway nor its deletion, so the message says "possibly" and names no ID); for about 10 minutes the per-cluster
-// load balancers, security groups and VPE gateway, which IKS removes by itself (observed on IBM Cloud). It ends with
-// the cluster's data (leftoverStorageText): what CAPIBM's last DELETE asked IBM to do with the storage of its
-// persistent volumes, never what IBM did, and that CAPIBM never asks IBM to delete the OpenShift registry bucket in
+// references the user's VPC, so CAPIBM deletes nothing in it and names what IKS leaves there:
+//   - permanently the shared VPE gateways iks-*-<vpcID> and the security group kube-vpegw-<vpcID>, which IBM documents
+//     it never deletes, because other resources may use them (observed on IBM Cloud: they stayed 3 hours after the
+//     last IKS 1.36 cluster of a VPC was deleted, and 30 minutes after the last ROKS 4.22 cluster on 2026-11-26);
+//   - possibly the VPE gateway for IAM that IKS adds to every VPC with a cluster since November 2026
+//     (https://cloud.ibm.com/docs/containers?topic=containers-vpc-iam-vpe-gateway, which names neither the gateway nor
+//     its deletion). Observed on IBM Cloud: no such gateway appeared in eu-de, neither with the IKS 1.36 clusters of
+//     2026-11-16 to 2026-11-18 nor with two ROKS 4.22 clusters on 2026-11-26, so its name and its deletion are still
+//     unknown and the message says "possibly" and names no ID;
+//   - for about 10 minutes the per-cluster load balancers, security groups and VPE gateway, which IKS removes by itself
+//     (observed on IBM Cloud: IKS 1.36 within 10 to 13 minutes of the cluster's 404; ROKS 4.22 on 2026-11-26 the load
+//     balancers within 5 and the VPE gateway within 10 minutes). The security groups stay while something still uses
+//     them: on ROKS 4.22 the mount target of a VPC File share that remained, a network interface in kube-<clusterID>
+//     and in the subnet, kept all three groups until it was deleted 37 minutes after the cluster's 404, and IKS removed
+//     them within about 7 minutes after that (gone 44 minutes after the 404). The run deleted the share 12 seconds
+//     after its mount target, so it did not separate the two; that the mount target, not the share, holds the groups
+//     follows from IBM's VPC File model: a mount target can be deleted on its own, which deletes its network interface
+//     and leaves the share (https://cloud.ibm.com/docs/vpc?topic=vpc-file-storage-managing). So the message names the
+//     mount target, which a user who keeps the share for its data deletes alone.
+//
+// It ends with the cluster's data (leftoverStorageText): what CAPIBM's last DELETE asked IBM to do with the storage of
+// its persistent volumes, never what IBM did, and that CAPIBM never asks IBM to delete the OpenShift registry bucket in
 // the user's Cloud Object Storage instance.
 //
 // Parameters:
@@ -471,31 +485,49 @@ func LeftoverResourcesMessage(clusterID, vpcID string, distribution controlplane
 		"IAM that IKS adds to every VPC with a cluster since November 2026 (IBM documents neither its name nor whether it "+
 		"is ever deleted). Removed by IKS within about 10 minutes, and until then blocking the deletion of the subnets or "+
 		"the VPC: the load balancers kube-%[1]s-*, the security groups kube-%[1]s, kube-lbaas-%[1]s and kube-vpegw-%[1]s "+
-		"and the VPE gateway iks-%[1]s. %[3]s",
-		clusterID, vpcID, leftoverStorageText(distribution, sent))
+		"and the VPE gateway iks-%[1]s. IKS removes the security groups only once nothing uses them: a VPC File share of "+
+		"the cluster that remains keeps its mount target (a network interface in kube-%[1]s and in the subnet), and with "+
+		"it all three groups and the subnet, until that mount target is deleted: delete the mount target to keep the "+
+		"share and its data, or the share itself. %[3]s",
+		clusterID, vpcID, leftoverStorageText(clusterID, distribution, sent))
 }
 
 // leftoverStorageText is the last part of the LeftoverResources event: what CAPIBM asked IBM to do with the cluster's
-// data. It never says what IBM did, for two reasons:
-//   - CAPIBM cannot tell whether IBM accepted its last DELETE (see recordLeftovers), so every variant that names a
-//     DELETE adds that whoever deleted the cluster decided if that DELETE failed.
-//   - IBM's documentation conflicts on what deleteResources=true removes on VPC. "Removing Block Storage for VPC"
-//     (https://cloud.ibm.com/docs/containers?topic=containers-storage-block-vpc-remove, last updated 2026-05-14) says
-//     that the storage that a storage class with reclaimPolicy Delete provisioned is deleted with the cluster, while
-//     the newer "Removing clusters" (https://cloud.ibm.com/docs/containers?topic=containers-remove, last updated
-//     2026-08-03) says in its removal steps that VPC Block Storage is not removed automatically, even with a Delete
-//     storage class. Both say that statically provisioned storage and storage of a reclaimPolicy Retain class remain.
-//     Observed on IBM Cloud (IKS 1.36, a volume of ibmc-vpc-block-10iops-tier, reclaimPolicy Delete), the volume was
-//     gone when IBM reported the cluster deleted, but that covers one storage class on a healthy cluster. A user who
-//     asked for the deletion must therefore still learn that VPC Block volumes may remain, stay billed, and need
-//     checking.
+// data, and what such a request leaves for the user to check. It never says what IBM did with this cluster's storage:
+// CAPIBM cannot tell whether IBM accepted its last DELETE (see recordLeftovers), so every variant that names a DELETE
+// adds that whoever deleted the cluster decided if that DELETE failed.
+//
+// What each choice leaves comes from two sources, kept apart in the text. Confirmed by the IKS API team (2026-11-23):
+// IBM deletes nothing that the cluster does not own, so statically provisioned storage remains. Observed on IBM Cloud
+// on VPC (IKS 1.36 on 2026-11-18 for volumes of ibmc-vpc-block-10iops-tier; ROKS 4.22 in eu-de on 2026-11-26 for the
+// rest): deleteResources=true deleted the VPC Block volumes and VPC File shares of storage classes with reclaimPolicy
+// Delete and kept those of storage classes with reclaimPolicy Retain and every VPC Block snapshot, also one of a
+// VolumeSnapshotClass with deletionPolicy Delete; deleteResources=false kept all of them. Retain-class storage is
+// created by the cluster, so that it stays is an observation, not a consequence of the confirmed rule, and the event
+// goes to IKS clusters too, where only the first of those rows was observed: the Delete text therefore says what such
+// a DELETE "was observed to" remove and keep. IBM's documentation adds that the storage of a cluster deleted in an
+// unhealthy state may remain, so the Delete text still asks the user to check. It replaces two IBM pages that conflict
+// on Delete-class VPC Block volumes ("Removing Block Storage for VPC",
+// https://cloud.ibm.com/docs/containers?topic=containers-storage-block-vpc-remove, and "Removing clusters",
+// https://cloud.ibm.com/docs/containers?topic=containers-remove); the observations side with the first.
+//
+// How the user finds what remains, observed on IBM Cloud 2026-11-26 (ROKS 4.22 in eu-de, with IBM's add-ons
+// vpc-block-csi-driver 5.1 and vpc-file-csi-driver 2.0): IBM's storage drivers named each VPC Block volume and VPC File
+// share after its PersistentVolume (pvc-<uid>) and tagged it clusterid:<clusterID>, besides namespace:, pvc:,
+// reclaimpolicy: and others, while the VPC Block snapshots (named snapshot-<VolumeSnapshotContent UID>) carried no
+// tags. The tag is the one selector left once the cluster is gone and its PersistentVolumes can no longer be listed,
+// so the Delete text names it; the open-source VPC Block driver adds no such tag and it was not checked on IKS, so the
+// text also keeps the names and says the tag was seen, not that it is always there.
 //
 // Parameters:
+//   - clusterID is the deleted cluster's ID, which IBM's storage drivers were seen to put into the clusterid: tag.
 //   - distribution is spec.distribution; the registry bucket exists for OpenShift only.
 //   - sent is the persistent storage choice of CAPIBM's last DELETE, which IBM may have refused, or "" when CAPIBM sent
 //     no DELETE for the cluster.
-func leftoverStorageText(distribution controlplanev1.Distribution, sent kubernetesservice.PersistentStorage) string {
-	decided := "what happened to the storage of its persistent volumes, such as VPC Block volumes"
+func leftoverStorageText(clusterID string, distribution controlplanev1.Distribution,
+	sent kubernetesservice.PersistentStorage) string {
+	decided := "what happened to the storage of its persistent volumes, such as VPC Block volumes, VPC File shares and " +
+		"VPC Block snapshots"
 	bucket := ""
 	if distribution == controlplanev1.DistributionOpenShift {
 		decided += ", and to the registry bucket in the Cloud Object Storage instance"
@@ -507,15 +539,17 @@ func leftoverStorageText(distribution controlplanev1.Distribution, sent kubernet
 	switch sent {
 	case kubernetesservice.DeletePersistentStorage:
 		return "CAPIBM's last DELETE asked IBM to delete the cluster's persistent storage (spec.deletion.persistentStorage " +
-			"Delete, deleteResources=true), but VPC Block volumes may remain: IBM's documentation conflicts on whether they " +
-			"go even when a storage class with reclaimPolicy Delete provisioned them, and statically provisioned storage " +
-			"and storage of a storage class with reclaimPolicy Retain remain. Check the account for the VPC Block volumes " +
-			"named after the cluster's PersistentVolumes (pvc-<uid>) and delete those that remain: they are billed" +
+			"Delete, deleteResources=true). Such a DELETE was observed to remove only the VPC Block volumes and VPC File " +
+			"shares that a storage class with reclaimPolicy Delete provisioned, and to keep those of a storage class with " +
+			"reclaimPolicy Retain and the VPC Block snapshots; statically provisioned storage is not the cluster's and " +
+			"remains too. Check the account for the cluster's volumes and file shares, which IBM's storage drivers name " +
+			"after its PersistentVolumes (pvc-<uid>) and were seen to tag clusterid:" + clusterID + ", and for the " +
+			"snapshots of its VolumeSnapshots, which carry no tags, and delete those that remain: they are billed" +
 			bucket + failed
 	case kubernetesservice.RetainPersistentStorage:
 		return "CAPIBM's last DELETE asked IBM to keep the cluster's persistent storage (spec.deletion.persistentStorage " +
-			"Retain, also when omitted; deleteResources=false), such as the VPC Block volumes of its persistent volumes, " +
-			"which are billed until you delete them" + bucket + failed
+			"Retain, also when omitted; deleteResources=false), such as the VPC Block volumes, VPC File shares and VPC " +
+			"Block snapshots of its persistent volumes, which are billed until you delete them" + bucket + failed
 	default:
 		return "CAPIBM sent no DELETE for this cluster, so whoever deleted it decided " + decided
 	}

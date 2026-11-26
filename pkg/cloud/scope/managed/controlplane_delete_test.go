@@ -43,12 +43,29 @@ func TestLeftoverResourcesMessage(t *testing.T) {
 	retain, deleteStorage := kubernetesservice.RetainPersistentStorage, kubernetesservice.DeletePersistentStorage
 	// failedIKS and failedROKS end every message about a DELETE that CAPIBM sent: status.deletionRequestTime is also
 	// kept when IBM refused that DELETE, so the message names only what CAPIBM asked for.
+	const storageKinds = "such as VPC Block volumes, VPC File shares and VPC Block snapshots"
 	const failedIKS = ". If that DELETE failed, or the cluster was deleted elsewhere, whoever deleted it decided what " +
-		"happened to the storage of its persistent volumes, such as VPC Block volumes"
+		"happened to the storage of its persistent volumes, " + storageKinds
 	const failedROKS = failedIKS + ", and to the registry bucket in the Cloud Object Storage instance"
-	// outcomes are claims about what IBM did with the storage, which CAPIBM cannot know: it cannot tell whether IBM
-	// accepted its DELETE, and IBM's documentation conflicts on whether Delete removes VPC Block volumes.
-	outcomes := []string{"Deleted by IBM", "deleted by IBM", "Kept by design", "kept by design", "IBM deleted it", "IBM kept it"}
+	// fileShareNote follows the per-cluster resources in every message: a VPC File share that remains keeps its mount
+	// target, and with it the cluster's security groups and the subnet, in use (observed on IBM Cloud, ROKS 4.22),
+	// whatever CAPIBM asked for. It names the mount target, not the share, as what must go: a user who keeps the share
+	// for its data deletes only the mount target.
+	const fileShareNote = "IKS removes the security groups only once nothing uses them: a VPC File share of the cluster " +
+		"that remains keeps its mount target (a network interface in kube-iksclusterid00000001 and in the subnet), and " +
+		"with it all three groups and the subnet, until that mount target is deleted: delete the mount target to keep " +
+		"the share and its data, or the share itself. "
+	// outcomes are claims about what IBM did with this cluster's storage, which CAPIBM cannot know because it cannot tell
+	// whether IBM accepted its DELETE: the message may say what such a DELETE was observed to remove, never what
+	// happened.
+	outcomes := []string{"Deleted by IBM", "deleted by IBM", "Kept by design", "kept by design", "IBM deleted it", "IBM kept it",
+		"deleted with the cluster", "kept with the cluster"}
+	// stale is the wording the observations on IBM Cloud replaced: IBM's two conflicting pages no longer decide what
+	// the message says that Delete removes, the observed matrix is not stated as a rule for every cluster ("removes
+	// only"), and the share's mount target, not the share, is what holds the security groups.
+	stale := []string{"documentation conflicts", "VPC Block volumes may remain", "Such a DELETE removes only",
+		"until you delete that share"}
+	deny := func(extra ...string) []string { return append(append(extra, outcomes...), stale...) }
 	testCases := []struct {
 		name         string
 		vpcID        string
@@ -71,33 +88,40 @@ func TestLeftoverResourcesMessage(t *testing.T) {
 				"November 2026 (IBM documents neither its name nor whether it is ever deleted). Removed by IKS within about " +
 				"10 minutes, and until then blocking the deletion of the subnets or the VPC: the load balancers kube-iksclusterid00000001-*, the security groups kube-iksclusterid00000001, " +
 				"kube-lbaas-iksclusterid00000001 and kube-vpegw-iksclusterid00000001 and the VPE gateway iks-iksclusterid00000001. " +
+				fileShareNote +
 				"CAPIBM's last DELETE asked IBM to keep the cluster's persistent storage (spec.deletion.persistentStorage " +
-				"Retain, also when omitted; deleteResources=false), such as the VPC Block volumes of its persistent volumes, " +
-				"which are billed until you delete them" + failedIKS,
+				"Retain, also when omitted; deleteResources=false), such as the VPC Block volumes, VPC File shares and VPC " +
+				"Block snapshots of its persistent volumes, which are billed until you delete them" + failedIKS,
 			wantSuffix: failedIKS,
-			wantNot:    append([]string{"asked IBM to delete", "registry bucket"}, outcomes...),
+			wantNot:    deny("asked IBM to delete", "registry bucket"),
 		},
 		{
 			name: "ROKS with Retain names the registry bucket", vpcID: "r006-vpc",
 			distribution: controlplanev1.DistributionOpenShift, sent: retain,
-			want: "and the VPE gateway iks-iksclusterid00000001. CAPIBM's last DELETE asked IBM to keep the cluster's " +
-				"persistent storage (spec.deletion.persistentStorage Retain, also when omitted; deleteResources=false), such as " +
-				"the VPC Block volumes of its persistent volumes, which are billed until you delete them. CAPIBM never asks " +
-				"IBM to delete the registry bucket in the Cloud Object Storage instance" + failedROKS,
+			want: "and the VPE gateway iks-iksclusterid00000001. " + fileShareNote + "CAPIBM's last DELETE asked IBM to keep " +
+				"the cluster's persistent storage (spec.deletion.persistentStorage Retain, also when omitted; " +
+				"deleteResources=false), such as the VPC Block volumes, VPC File shares and VPC Block snapshots of its " +
+				"persistent volumes, which are billed until you delete them. CAPIBM never asks IBM to delete the registry " +
+				"bucket in the Cloud Object Storage instance" + failedROKS,
 			wantSuffix: failedROKS,
-			wantNot:    append([]string{"asked IBM to delete the cluster's"}, outcomes...),
+			wantNot:    deny("asked IBM to delete the cluster's"),
 		},
 		{
-			name: "IKS with Delete says that VPC Block volumes may remain", vpcID: "r006-vpc",
+			// What such a DELETE removes and leaves is the observed matrix (IKS 1.36, ROKS 4.22), said as an
+			// observation, not IBM's two conflicting pages; the user finds the leftovers by name or by the clusterid: tag
+			// that IBM's storage drivers were seen to set, which outlives the cluster's PersistentVolumes.
+			name: "IKS with Delete names what such a DELETE leaves", vpcID: "r006-vpc",
 			distribution: controlplanev1.DistributionKubernetes, sent: deleteStorage,
-			want: "and the VPE gateway iks-iksclusterid00000001. CAPIBM's last DELETE asked IBM to delete the cluster's " +
-				"persistent storage (spec.deletion.persistentStorage Delete, deleteResources=true), but VPC Block volumes may " +
-				"remain: IBM's documentation conflicts on whether they go even when a storage class with reclaimPolicy Delete " +
-				"provisioned them, and statically provisioned storage and storage of a storage class with reclaimPolicy " +
-				"Retain remain. Check the account for the VPC Block volumes named after the cluster's PersistentVolumes " +
-				"(pvc-<uid>) and delete those that remain: they are billed" + failedIKS,
+			want: "and the VPE gateway iks-iksclusterid00000001. " + fileShareNote + "CAPIBM's last DELETE asked IBM to " +
+				"delete the cluster's persistent storage (spec.deletion.persistentStorage Delete, deleteResources=true). Such " +
+				"a DELETE was observed to remove only the VPC Block volumes and VPC File shares that a storage class with " +
+				"reclaimPolicy Delete provisioned, and to keep those of a storage class with reclaimPolicy Retain and the VPC " +
+				"Block snapshots; statically provisioned storage is not the cluster's and remains too. Check the account for " +
+				"the cluster's volumes and file shares, which IBM's storage drivers name after its PersistentVolumes " +
+				"(pvc-<uid>) and were seen to tag clusterid:iksclusterid00000001, and for the snapshots of its " +
+				"VolumeSnapshots, which carry no tags, and delete those that remain: they are billed" + failedIKS,
 			wantSuffix: failedIKS,
-			wantNot:    append([]string{"asked IBM to keep", "registry bucket"}, outcomes...),
+			wantNot:    deny("asked IBM to keep", "registry bucket"),
 		},
 		{
 			name: "ROKS with Delete never asks IBM to delete the registry bucket", vpcID: "r006-vpc",
@@ -105,22 +129,22 @@ func TestLeftoverResourcesMessage(t *testing.T) {
 			want: "delete those that remain: they are billed. CAPIBM never asks IBM to delete the registry bucket in the " +
 				"Cloud Object Storage instance" + failedROKS,
 			wantSuffix: failedROKS,
-			wantNot:    append([]string{"asked IBM to keep", "Retain, also when omitted"}, outcomes...),
+			wantNot:    deny("asked IBM to keep", "Retain, also when omitted"),
 		},
 		{
 			name: "IKS deleted outside CAPIBM claims nothing about the storage", vpcID: "r006-vpc",
 			distribution: controlplanev1.DistributionKubernetes,
-			want: "and the VPE gateway iks-iksclusterid00000001. CAPIBM sent no DELETE for this cluster, so whoever deleted it " +
-				"decided what happened to the storage of its persistent volumes, such as VPC Block volumes",
-			wantSuffix: "such as VPC Block volumes",
-			wantNot:    append([]string{"asked IBM", "If that DELETE failed", "registry bucket"}, outcomes...),
+			want: "and the VPE gateway iks-iksclusterid00000001. " + fileShareNote + "CAPIBM sent no DELETE for this " +
+				"cluster, so whoever deleted it decided what happened to the storage of its persistent volumes, " + storageKinds,
+			wantSuffix: storageKinds,
+			wantNot:    deny("asked IBM", "If that DELETE failed", "registry bucket", "Such a DELETE"),
 		},
 		{
 			name: "ROKS deleted outside CAPIBM claims nothing about the registry bucket either", vpcID: "r006-vpc",
 			distribution: controlplanev1.DistributionOpenShift,
-			want:         "such as VPC Block volumes, and to the registry bucket in the Cloud Object Storage instance",
-			wantSuffix:   "such as VPC Block volumes, and to the registry bucket in the Cloud Object Storage instance",
-			wantNot:      append([]string{"asked IBM", "If that DELETE failed"}, outcomes...),
+			want:         storageKinds + ", and to the registry bucket in the Cloud Object Storage instance",
+			wantSuffix:   storageKinds + ", and to the registry bucket in the Cloud Object Storage instance",
+			wantNot:      deny("asked IBM", "If that DELETE failed", "Such a DELETE"),
 		},
 		{
 			name: "an unknown VPC is named by placeholder", distribution: controlplanev1.DistributionKubernetes, sent: retain,

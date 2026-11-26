@@ -163,7 +163,7 @@ func TestControlPlaneDeleteKnownCluster(t *testing.T) {
 		{name: "persistentStorage Delete asks IBM to delete the storage", policy: controlplanev1.PersistentStorageDelete,
 			wantStorage: kubernetesservice.DeletePersistentStorage,
 			wantEvent: "CAPIBM's last DELETE asked IBM to delete the cluster's persistent storage (spec.deletion.persistentStorage " +
-				"Delete, deleteResources=true), but VPC Block volumes may remain", wantNot: "asked IBM to keep"},
+				"Delete, deleteResources=true). Such a DELETE was observed to remove only", wantNot: "asked IBM to keep"},
 	}
 	for _, tc := range storageCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -247,7 +247,8 @@ func TestControlPlaneDeleteKnownCluster(t *testing.T) {
 			g.Expect(events[0]).To(HavePrefix("Warning LeftoverResources IBM cluster iksclusterid00000001 is deleted."))
 			g.Expect(events[0]).To(ContainSubstring(tc.wantEvent))
 			g.Expect(events[0]).To(HaveSuffix(". If that DELETE failed, or the cluster was deleted elsewhere, whoever deleted " +
-				"it decided what happened to the storage of its persistent volumes, such as VPC Block volumes"))
+				"it decided what happened to the storage of its persistent volumes, such as VPC Block volumes, VPC File shares " +
+				"and VPC Block snapshots"))
 			for _, claim := range []string{"Deleted by IBM", "Kept by design", "deleted by IBM", "kept by design"} {
 				g.Expect(events[0]).NotTo(ContainSubstring(claim), "a failed DELETE proves no outcome")
 			}
