@@ -641,12 +641,15 @@ func TransitionalWorkerStates() []string {
 }
 
 // PendingOperationBlocks makes a worker with a non-empty lifecycle.pendingOperation count as transitional.
-// Observed on IBM Cloud: pendingOperation was "" on every steady worker of the live probes, and on 2026-11-26 (IKS 1.36
-// in eu-de) IBM set it to "delete" on a worker removed by name in the first listing after removeWorker's 204 and
-// cleared it once the worker was deleting (about 17 seconds). Not yet verified against IBM Cloud: its value during a
-// replace; fallback: false, if IBM turns out to keep it set on steady workers. Since a transitional worker blocks every
-// worker removal of the Cluster for as long as it stays so (WorkerStuckAfter only reports), a value IBM never clears
-// would block them for good.
+// Observed on IBM Cloud 2026-11-26 (IKS 1.36, eu-de; every worker of one cluster listed every 15 to 30 seconds for 1.75
+// hours, about 270 listings): the only value IBM set was "delete", together with desiredState "deleted", from the
+// moment it accepted a removeWorker or a replaceWorker until the worker was deleting (9 seconds to about 100 seconds,
+// longer while IBM's own drain of the Node had nowhere to put its pods); for a worker removed while it was still
+// provisioning it stayed until the worker was deleted (2 minutes). It was never set on a steady worker, on a worker IBM
+// was creating, or on the workers a resize down removed. So the flag only ever marks a worker IBM is already removing,
+// and it cannot keep a steady worker transitional, which matters because a transitional worker blocks every worker
+// removal of the Cluster for as long as it stays so (WorkerStuckAfter only reports). Default true; fallback: false,
+// should IBM ever keep it set on a steady worker.
 const PendingOperationBlocks = true
 
 // IsWorkerReady reports whether a worker counts as ready capacity: deployed, with a health in ReadyWorkerHealthStates.
@@ -675,8 +678,11 @@ func IsWorkerTransitional(w kubernetesservice.Worker) bool {
 
 // DisruptionSettleDelay is how long after the newest lastDisruptionTime of the Cluster's pools no pool starts another
 // worker removal (CheckDisruption rule 2): IBM's worker list shows a replacement or a resize only after a lag.
-// Not yet verified against IBM Cloud: IBM listed the replacement of one IKS worker about 1.7 minutes after
-// replaceWorker, but timings at scale are open; default 3 minutes; fallback: longer.
+// Observed on IBM Cloud 2026-11-26 (IKS 1.36, eu-de, a quiet account): IBM listed the new workers of a resize up in the
+// same second as its 202, a worker removed by name with pendingOperation "delete" at once, and a replace's
+// replacement in the same listing as the deleted worker it replaced, about 1.5 minutes after the call; every worker
+// operation finished within 6 minutes. Not yet verified against IBM Cloud: timings at scale and during an IBM
+// disruption, which can take hours (confirmed by the IKS API team, 2026-11-23); default 3 minutes; fallback: longer.
 const DisruptionSettleDelay = 3 * time.Minute
 
 // WorkerStuckAfter is how long IBM may change a worker, or leave a removal call without effect, before CAPIBM reports
@@ -686,16 +692,17 @@ const DisruptionSettleDelay = 3 * time.Minute
 // Confirmed by the IKS API team (2026-11-23): during a large IBM disruption a worker operation can take several hours,
 // but a worker that is not in a definitive failed state recovers on its own, because IBM retries pending workers
 // without end; only a definitive failed state (provision_failed, deploy_failed, which TransitionalWorkerStates leaves
-// out) is terminal. Observed on IBM Cloud: one IKS replace took about 5.7 minutes, so 60 minutes is well past a normal
-// operation.
+// out) is terminal. Observed on IBM Cloud 2026-11-16, IKS 1.36 in eu-de: one replace took about 5.7 minutes from
+// the call to a deployed replacement, and on 2026-11-26, IKS 1.36 in eu-de, about 5.9 minutes to a Ready one, so 60
+// minutes is well past a normal operation.
 const WorkerStuckAfter = 60 * time.Minute
 
 // ReplacementNotCreatedAfter is how long after the IBM call a replaced worker's zone may stay below its size before
 // DecideDisruptionStep reports ReplacementNotCreated (auto-rebalance off, or no capacity in the zone). It is a report
 // only: the replace keeps waiting for its replacement. Confirmed by the IKS API team (2026-11-23): IBM retries a worker
 // that is not in a definitive failed state until it recovers, which during a large disruption can take hours (see
-// WorkerStuckAfter). Observed on IBM Cloud: IBM listed the replacement about 1.7 minutes after the call, for a Node IBM
-// drained itself.
+// WorkerStuckAfter). Observed on IBM Cloud 2026-11-16, IKS 1.36 in eu-de: IBM listed the replacement about 1.7
+// minutes after the call, for a Node IBM drained itself; on 2026-11-26, IKS 1.36 in eu-de, about 1.5 minutes after it.
 const ReplacementNotCreatedAfter = 30 * time.Minute
 
 // ExcludeFromLoadBalancersDuringDrain makes the drain add node.kubernetes.io/exclude-from-external-load-balancers to
