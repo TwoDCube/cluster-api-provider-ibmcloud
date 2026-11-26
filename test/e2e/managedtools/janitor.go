@@ -60,14 +60,14 @@ type DeletionPlan struct {
 	Skipped []SkippedCluster
 	// PersistentStorage is what each DELETE asks IBM to do with the persistent storage of every cluster in Delete.
 	// Both plans set Delete, because every cluster they select is an e2e test cluster whose volumes must not outlive
-	// it (IBM's documentation conflicts on whether VPC Block volumes go even then). For PlanStaleClusters this matters
-	// most: the janitor runs before the lane takes its inventory baseline, so storage it kept for a crashed run's
-	// cluster would never show in any leftover check and would stay billed until someone found it by hand. The price
-	// is that a cluster the janitor deletes by mistake loses its volumes too, which cannot be undone; the selection
-	// (the e2e name prefix, an age beyond the longest lane, the Boskos lease that holds the account for one managed run
-	// at a time, and E2E_MANAGED_JANITOR=false for an account shared with other runs) is what guards against that. The
-	// choice stays explicit in the plan, rather than implied by ExecutePlan, so that the report says what each DELETE
-	// asked and ExecutePlan can refuse a plan that names neither Retain nor Delete.
+	// it (even then IBM was observed to keep snapshots and storage of reclaimPolicy Retain classes). For
+	// PlanStaleClusters this matters most: the janitor runs before the lane takes its inventory baseline, so storage it
+	// kept for a crashed run's cluster would never show in any leftover check and would stay billed until someone found
+	// it by hand. The price is that a cluster the janitor deletes by mistake loses its volumes too, which cannot be
+	// undone; the selection (the e2e name prefix, an age beyond the longest lane, the Boskos lease that holds the
+	// account for one managed run at a time, and E2E_MANAGED_JANITOR=false for an account shared with other runs) is
+	// what guards against that. The choice stays explicit in the plan, rather than implied by ExecutePlan, so that the
+	// report says what each DELETE asked and ExecutePlan can refuse a plan that names neither Retain nor Delete.
 	PersistentStorage kubernetesservice.PersistentStorage
 }
 

@@ -68,7 +68,8 @@ const PersistentStorageVariable = "DELETION_PERSISTENT_STORAGE"
 // ValidateLanePersistentStorage returns an error unless value, the value of PersistentStorageVariable, is "Delete". The
 // templates default to Retain, which asks IBM to keep the persistent storage of a deleted cluster, but every e2e
 // cluster is a test cluster: a volume it left behind would stay billed until someone deletes it by hand. Delete only
-// asks IBM to delete the storage; IBM's documentation conflicts on whether VPC Block volumes go with the cluster.
+// asks IBM to delete the storage, and IBM was then observed to delete only the volumes and file shares of storage
+// classes with reclaimPolicy Delete (docs/book/src/topics/managed/deleting.md, "What IBM deletes").
 //
 // Parameters:
 //   - value is the variable's value as the lane reads it from the e2e configuration or the environment.

@@ -1353,7 +1353,7 @@ func (l *managedLane) delete(specCtx SpecContext) {
 	Expect(err).NotTo(HaveOccurred())
 	Expect(event.Message).To(ContainSubstring(clusterID), "the LeftoverResources event names the deleted cluster")
 	Expect(event.Message).To(ContainSubstring("CAPIBM's last DELETE asked IBM to delete the cluster's persistent storage "+
-		"(spec.deletion.persistentStorage Delete, deleteResources=true), but VPC Block volumes may remain"),
+		"(spec.deletion.persistentStorage Delete, deleteResources=true). Such a DELETE was observed to remove only"),
 		"the LeftoverResources event says that the DELETE asked IBM to delete the persistent storage")
 }
 
