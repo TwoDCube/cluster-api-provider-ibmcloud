@@ -433,6 +433,13 @@ func TestManagementServerURL(t *testing.T) {
 		{name: "http_is_rejected", distribution: controlplanev1.DistributionKubernetes, cluster: withURL("http://c111.eu-de.containers.cloud.ibm.com"), wantErr: `uses scheme "http"`},
 		{name: "IKS live capture", distribution: controlplanev1.DistributionKubernetes, cluster: &iks, want: "https://c111.eu-de.containers.cloud.ibm.com:30101"},
 		{name: "ROKS live capture", distribution: controlplanev1.DistributionOpenShift, cluster: &roks, want: "https://c113-e.eu-de.containers.cloud.ibm.com:30102"},
+		// A5: IBM can move a ROKS master from a NodePort to port 443 on a 4.21 to 4.22 update. The host is the captured
+		// ca-mon one. The explicit :443 is the spelling observed after the move; the port-less one is the form of IBM's
+		// notice and has not been observed. Both are the same server, so a switch between them is no change.
+		{name: "ROKS port-443 hostname with an explicit 443 (observed)", distribution: controlplanev1.DistributionOpenShift,
+			cluster: withURL("https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com:443"), want: "https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com:443"},
+		{name: "ROKS port-443 hostname without a port", distribution: controlplanev1.DistributionOpenShift,
+			cluster: withURL("https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com"), want: "https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com:443"},
 		{name: "trailing slash is accepted", distribution: controlplanev1.DistributionKubernetes, cluster: withURL("https://c111.eu-de.containers.cloud.ibm.com:30101/"), want: "https://c111.eu-de.containers.cloud.ibm.com:30101"},
 		{name: "IPv6 host keeps its brackets", distribution: controlplanev1.DistributionKubernetes, cluster: withURL("https://[fd00::1]"), want: "https://[fd00::1]:443"},
 		{name: "empty master URL", distribution: controlplanev1.DistributionKubernetes, cluster: withURL(""), wantErr: "reports no masterURL"},

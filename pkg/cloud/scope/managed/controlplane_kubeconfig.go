@@ -48,10 +48,23 @@ import (
 )
 
 // This file is the access part of the control plane's reconcile: once the IBM cluster exists and its master is ready,
-// the control plane records spec.controlPlaneEndpoint once, keeps the <cluster>-kubeconfig Secret verified,
-// initializes, publishes the Kubernetes version the API server serves, and reports Available. The refresh decisions are
-// pure (managedkubeconfig.Decide) and the kubeconfig is built from parts (managedkubeconfig.Build); this file gathers
-// their inputs, makes the IBM calls and the probes they ask for, and writes the results.
+// the control plane records spec.controlPlaneEndpoint and keeps it on IBM's master URL, keeps the <cluster>-kubeconfig
+// Secret verified and on that URL, initializes, publishes the Kubernetes version the API server serves, and reports
+// Available. The refresh decisions are pure (managedkubeconfig.Decide) and the kubeconfig is built from parts
+// (managedkubeconfig.Build); this file gathers their inputs, makes the IBM calls and the probes they ask for, and writes
+// the results.
+//
+// Endpoint changes: IBM never gives a master URL to another cluster but can change a cluster's own (confirmed by the IKS
+// API team, 2026-11-23: for example from a NodePort to port 443 when an OpenShift master goes from 4.21 to 4.22 in some
+// regions). CAPIBM then moves spec.controlPlaneEndpoint to the new URL at once (followEndpoint), and the Secret once a
+// kubeconfig for it passed the probe (managedkubeconfig.Decide's ServerChanged rule). Observed on IBM Cloud 2026-11-26
+// (ca-mon, ROKS 4.21->4.22), IBM reports the new URL minutes before it answers there, and the old public URL stops
+// answering at the moment the new one starts to, so for MovedMasterSettleTime after CAPIBM first saw the move a failed
+// probe of the new address is retried every MovedMasterRetryInterval and reported as IBM still moving the master
+// (MovedMasterSettling, the server-change-seen-at annotation); only after that does KubeconfigReady ask for a network
+// change. Cluster API copies the endpoint into the Cluster only while the Cluster has none, so the Cluster keeps the
+// first value; Cluster API reaches the workload cluster only through the Secret, and KubeconfigReady explains the stale
+// Cluster field (ClusterEndpointNote). CAPIBM never writes the Cluster.
 //
 // Trust: everything in the Secret, annotations included, can be written by anyone in the namespace. CAPIBM writes a
 // credential only for a bound cluster (DecideBinding Known), only into a Secret it owns, and only after the new
@@ -106,6 +119,12 @@ const (
 	// which other False reasons also move. A forged or unparseable value only shifts the backoff within
 	// [MinRequeue, AuthFailureBackoffMax] of KubeconfigPolicy. Only on CAPIBM-owned Secrets.
 	KubeconfigUnauthorizedSinceAnnotation = controlplanev1.KubeconfigAnnotationPrefix + "kubeconfig-unauthorized-since"
+	// KubeconfigServerChangeSeenAtAnnotation is when CAPIBM first saw IBM's master URL differ from the stored kubeconfig's
+	// server (RFC 3339): written by the first refresh attempt for the new address that failed, kept while the attempts
+	// fail, and removed once a kubeconfig for the new address is written or the two agree again. MovedMasterSettleTime
+	// runs from it (MovedMasterSettling). A forged value only moves the retry cadence and the wording of KubeconfigReady:
+	// one in the future is replaced by the time of the attempt, so the settling time stays bounded.
+	KubeconfigServerChangeSeenAtAnnotation = controlplanev1.KubeconfigAnnotationPrefix + "server-change-seen-at"
 )
 
 // KubeconfigCredentialTypeClientCertificate is the value of KubeconfigCredentialTypeAnnotation: IBM's admin client
@@ -122,6 +141,7 @@ func kubeconfigOwnedAnnotations() []string {
 		KubeconfigCredentialFingerprintAnnotation, KubeconfigFetchedAtAnnotation, KubeconfigRefreshCheckedAtAnnotation,
 		KubeconfigCAModeAnnotation, KubeconfigCAFingerprintAnnotation, KubeconfigCANotAfterAnnotation,
 		KubeconfigCAFetchedAtAnnotation, KubeconfigCARotationMarkerAnnotation, KubeconfigUnauthorizedSinceAnnotation,
+		KubeconfigServerChangeSeenAtAnnotation,
 	}
 }
 
@@ -129,6 +149,13 @@ func kubeconfigOwnedAnnotations() []string {
 // while IBM still serves it. When IBM mints a new one on its own is not yet verified against IBM Cloud; a CA rotation
 // re-issues it.
 const EventReasonAdminCertificateExpiring = "AdminCertificateExpiring"
+
+// EventReasonControlPlaneEndpointChanged is the Normal event of the reconcile in which CAPIBM sets
+// spec.controlPlaneEndpoint to IBM's master URL after it held another address (followEndpoint): IBM moved the master,
+// or someone else wrote the field, and the text says which when CAPIBM can tell (endpointChangeMessage). It names the
+// old and the new address, so that the change stays visible after the KubeconfigReady message has moved on; events
+// expire, the KubeconfigReady note does not.
+const EventReasonControlPlaneEndpointChanged = "ControlPlaneEndpointChanged"
 
 // controlPlaneKind is the kind of the control plane, for the kubeconfig Secret's controller owner reference.
 const controlPlaneKind = "IBMCloudManagedControlPlane"
@@ -153,14 +180,23 @@ func EndpointFromServerURL(server string) (controlplanev1.APIEndpoint, error) {
 	return controlplanev1.APIEndpoint{Host: u.Hostname(), Port: int32(port)}, nil
 }
 
-// KubeconfigReadyNote is a note of a True KubeconfigReady condition. Its values start the message parts, so that an
-// operator (and the tests) can tell them apart.
+// KubeconfigReadyNote is a note in a KubeconfigReady message: of a True condition, and for NoteServerNotMasterURL also
+// of a False one (a user-provided Secret that fails the probe). Its values start the message parts, so that an operator
+// (and the tests) can tell them apart.
 type KubeconfigReadyNote string
 
 const (
-	// NoteEndpointChanged says that IBM serves the API server at another URL than spec.controlPlaneEndpoint; the
-	// kubeconfig follows IBM.
+	// NoteEndpointChanged says that IBM serves the API server at another address than the Cluster's
+	// spec.controlPlaneEndpoint, which Cluster API copied once and never updates (ClusterEndpointNote); the control
+	// plane's endpoint and the kubeconfig follow IBM.
 	NoteEndpointChanged KubeconfigReadyNote = "EndpointChanged"
+	// NoteServerNotMasterURL says that a user-provided Secret's server is none of the addresses IBM reports for the
+	// cluster (UserServerNote): CAPIBM never modifies such a Secret, and IBM can move a master. It ends the message of
+	// a True condition, and of a False one when the Secret fails the probe.
+	NoteServerNotMasterURL KubeconfigReadyNote = "ServerNotMasterURL"
+	// NoteEndpointMoving says that IBM moved the master and the Secret keeps the old address, which still passes the
+	// probe, until a kubeconfig for the new address passes; within MovedMasterSettleTime of the move (MovedMasterNote).
+	NoteEndpointMoving KubeconfigReadyNote = "EndpointMoving"
 	// NoteAdminCertificateExpiring says that the admin certificate is within ExpiryWarning of its notAfter.
 	NoteAdminCertificateExpiring KubeconfigReadyNote = "AdminCertificateExpiring"
 )
@@ -208,6 +244,7 @@ func (s *ControlPlaneScope) reconcileAccess(ctx context.Context, c *kubernetesse
 	if s.endpointAsRead == (controlplanev1.APIEndpoint{}) {
 		return s.recordEndpoint(c, server)
 	}
+	s.followEndpoint(ctx, c, server)
 	access, outcome, ok := s.reconcileKubeconfig(ctx, c, server)
 	if !ok {
 		return outcome
@@ -241,6 +278,132 @@ func (s *ControlPlaneScope) recordEndpoint(c *kubernetesservice.Cluster, server 
 	return s.reportMaster(c)
 }
 
+// followEndpoint keeps a recorded spec.controlPlaneEndpoint on IBM's master URL. IBM can change a cluster's master URL
+// (confirmed by the IKS API team, 2026-11-23), and the contract says the control plane's endpoint names where the API
+// server is, so the field moves in the reconcile that first sees the new URL with the master ready, before the
+// kubeconfig Secret has been verified against it: the first recording is not gated on the probe either, and
+// KubeconfigReady says whether the management cluster can reach the new address. The deferred patch persists the field
+// (the CEL rule forbids only its removal); a value anyone else wrote is overwritten the same way. The change is logged
+// and recorded as the Normal event ControlPlaneEndpointChanged, worded by what replaced the old value
+// (endpointChangeCause): a move by IBM only when CAPIBM's own kubeconfig Secret still names the old address, so that
+// an edit by a user or a GitOps tool is never blamed on IBM. Hosts compare without case, so a spelling change of the
+// same host writes nothing; ManagementServerURL already turned a URL without a port into port 443.
+//
+// Parameters:
+//   - ctx carries the reconcile's logger.
+//   - c is the bound cluster, master ready.
+//   - server is ManagementServerURL's answer.
+func (s *ControlPlaneScope) followEndpoint(ctx context.Context, c *kubernetesservice.Cluster, server string) {
+	endpoint, err := EndpointFromServerURL(server)
+	current := s.ControlPlane.Spec.ControlPlaneEndpoint
+	if err != nil || SameEndpoint(current, endpoint) {
+		// ManagementServerURL always returns a host and a port, so err is a programming error; writing nothing is safe.
+		return
+	}
+	s.ControlPlane.Spec.ControlPlaneEndpoint = endpoint
+	cause := s.endpointChangeCause(ctx, current, endpoint)
+	logMessage, message := endpointChangeMessage(cause, c.ID, bindingEndpoint(current), bindingEndpoint(endpoint))
+	if clusterEndpoint := s.Cluster.Spec.ControlPlaneEndpoint; clusterEndpoint.IsValid() && !sameClusterEndpoint(clusterEndpoint, endpoint) {
+		message += fmt.Sprintf("; Cluster %s keeps spec.controlPlaneEndpoint %s, because Cluster API copies the endpoint only "+
+			"once (KubeconfigReady explains)", s.Cluster.Name, clusterEndpoint.String())
+	}
+	ctrl.LoggerFrom(ctx).Info(logMessage, "ibmCluster", c.ID, "from", bindingEndpoint(current),
+		"to", bindingEndpoint(endpoint))
+	s.params.Recorder.Event(s.ControlPlane, corev1.EventTypeNormal, EventReasonControlPlaneEndpointChanged, message)
+}
+
+// endpointChange is what replaced spec.controlPlaneEndpoint with IBM's master URL, as far as CAPIBM can tell
+// (endpointChangeCause).
+type endpointChange int
+
+const (
+	// endpointChangeUnknown: no CAPIBM-owned kubeconfig Secret tells (none yet, a user-provided one, or one whose server
+	// names neither address), so IBM may have moved the master or someone else may have written the field.
+	endpointChangeUnknown endpointChange = iota
+	// endpointMovedByIBM: CAPIBM's own Secret names the old address, which CAPIBM wrote from IBM's master URL, so the
+	// old value was IBM's URL and IBM moved the master.
+	endpointMovedByIBM
+	// endpointWrittenElsewhere: CAPIBM's own Secret already names IBM's current URL, so IBM's URL did not change and
+	// the old value was written by someone else (a user, a GitOps tool, a restore); CAPIBM set it back.
+	endpointWrittenElsewhere
+)
+
+// endpointChangeCause tells a move by IBM from an edit of spec.controlPlaneEndpoint by the kubeconfig Secret CAPIBM
+// owns: CAPIBM writes it only from IBM's master URL and only after it passed the probe, so its server is the last IBM
+// URL CAPIBM saw working. The Secret is read through loadKubeconfigSecret, whose single read per reconcile the
+// kubeconfig step reuses; a failed read is reported by that step and leaves the cause unknown here.
+//
+// Parameters:
+//   - ctx is the reconcile context.
+//   - from is spec.controlPlaneEndpoint before the change.
+//   - to is the endpoint of IBM's master URL.
+func (s *ControlPlaneScope) endpointChangeCause(ctx context.Context, from, to controlplanev1.APIEndpoint) endpointChange {
+	stored, err := s.loadKubeconfigSecret(ctx)
+	if err != nil || stored == nil || !kubeconfigSecretOwned(stored, s.ControlPlane) {
+		return endpointChangeUnknown
+	}
+	server, err := managedkubeconfig.Server(stored.Data[secret.KubeconfigDataName])
+	if err != nil {
+		return endpointChangeUnknown
+	}
+	address, ok := bindingURLHostPort(server)
+	switch {
+	case !ok:
+		return endpointChangeUnknown
+	case address == strings.ToLower(bindingEndpoint(from)):
+		return endpointMovedByIBM
+	case address == strings.ToLower(bindingEndpoint(to)):
+		return endpointWrittenElsewhere
+	}
+	return endpointChangeUnknown
+}
+
+// endpointChangeMessage returns the log message and the ControlPlaneEndpointChanged event text of a change of
+// spec.controlPlaneEndpoint to IBM's master URL. Only a move CAPIBM can attribute to IBM says that IBM moved the
+// master; a value written by someone else is reported as set back, and an unknown cause names both possibilities.
+//
+// Parameters:
+//   - cause is endpointChangeCause's answer.
+//   - clusterID is the IBM cluster ID.
+//   - from is the old value as host:port.
+//   - to is IBM's master URL as host:port.
+func endpointChangeMessage(cause endpointChange, clusterID, from, to string) (string, string) {
+	switch cause {
+	case endpointMovedByIBM:
+		return "IBM moved the master of the cluster; following it",
+			fmt.Sprintf("IBM moved the API server of cluster %s from %s to %s; CAPIBM updated spec.controlPlaneEndpoint, "+
+				"and the kubeconfig Secret follows once a kubeconfig for the new address passes the probe", clusterID, from, to)
+	case endpointWrittenElsewhere:
+		return "spec.controlPlaneEndpoint was not IBM's master URL; setting it back",
+			fmt.Sprintf("spec.controlPlaneEndpoint was %s, which is not the master URL IBM reports for cluster %s; that URL is "+
+				"still %s, the address the kubeconfig Secret names, so CAPIBM set the field back to it (the field follows "+
+				"IBM's master URL, and a value written by anyone else is replaced)", from, clusterID, to)
+	default:
+		return "spec.controlPlaneEndpoint is not IBM's master URL; following IBM",
+			fmt.Sprintf("spec.controlPlaneEndpoint was %s, but IBM serves the API server of cluster %s at %s (IBM moved the "+
+				"master, or someone else wrote the field); CAPIBM set it to %s, and the kubeconfig Secret follows once a "+
+				"kubeconfig for the new address passes the probe (a user-provided Secret is never modified)", from, clusterID, to, to)
+	}
+}
+
+// SameEndpoint reports whether two control plane endpoints name the same address: equal ports and hosts that are equal
+// without case (DNS names are case-insensitive).
+//
+// Parameters:
+//   - a and b are the endpoints.
+func SameEndpoint(a, b controlplanev1.APIEndpoint) bool {
+	return a.Port == b.Port && strings.EqualFold(a.Host, b.Host)
+}
+
+// sameClusterEndpoint is SameEndpoint for the Cluster's endpoint, which has Cluster API's type.
+//
+// Parameters:
+//   - a is the Cluster's spec.controlPlaneEndpoint.
+//   - b is the control plane's endpoint.
+func sameClusterEndpoint(a clusterv1.APIEndpoint, b controlplanev1.APIEndpoint) bool {
+	return SameEndpoint(controlplanev1.APIEndpoint{Host: a.Host, Port: a.Port}, b)
+}
+
 // waitForMasterKubeconfig reports that the kubeconfig waits for the master (WaitingForMaster), unless a verified Secret
 // is already reported: a master that is briefly not ready does not invalidate a working Secret. c is the cluster.
 func (s *ControlPlaneScope) waitForMasterKubeconfig(c *kubernetesservice.Cluster) {
@@ -264,7 +427,7 @@ func (s *ControlPlaneScope) reconcileKubeconfig(ctx context.Context, c *kubernet
 		return controlPlaneAccess{}, s.kubeconfigTransient(err), false
 	}
 	if stored != nil && !kubeconfigSecretOwned(stored, s.ControlPlane) {
-		return s.reconcileUserProvidedKubeconfig(ctx, stored), Outcome{}, true
+		return s.reconcileUserProvidedKubeconfig(ctx, c, stored, server), Outcome{}, true
 	}
 	return s.reconcileOwnedKubeconfig(ctx, c, server, stored)
 }
@@ -281,31 +444,48 @@ func (s *ControlPlaneScope) kubeconfigTransient(err error) Outcome {
 
 // reconcileUserProvidedKubeconfig respects a Secret CAPIBM does not own: it never modifies it, accepts it only with the
 // cluster-name label and a non-empty value key (CAPI's ClusterCache reads kubeconfigs only through a cache restricted
-// to that label), and probes it; initialization needs a passing probe.
+// to that label), and probes it; initialization needs a passing probe. Because IBM can move a master, both reports add
+// the ServerNotMasterURL note when the Secret's server is none of IBM's addresses for the cluster (UserServerNote), and
+// a passing one adds the EndpointChanged note of the Cluster (ClusterEndpointNote) as the owned Secret's report does.
 //
 // Parameters:
 //   - ctx is the reconcile context.
+//   - c is the bound cluster, master ready.
 //   - stored is the Secret.
-func (s *ControlPlaneScope) reconcileUserProvidedKubeconfig(ctx context.Context, stored *corev1.Secret) controlPlaneAccess {
+//   - server is ManagementServerURL's answer.
+func (s *ControlPlaneScope) reconcileUserProvidedKubeconfig(ctx context.Context, c *kubernetesservice.Cluster, stored *corev1.Secret,
+	server string) controlPlaneAccess {
 	invalid := controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyUserProvidedSecretInvalidReason
 	if problem := UserProvidedSecretProblem(stored); problem != "" {
 		s.setKubeconfigReady(metav1.ConditionFalse, invalid, problem)
 		return controlPlaneAccess{}
 	}
-	result, err := s.params.Prober.Probe(ctx, stored.Data[secret.KubeconfigDataName])
+	value := stored.Data[secret.KubeconfigDataName]
+	serverNote := UserServerNote(stored.Name, value, server, c)
+	result, err := s.params.Prober.Probe(ctx, value)
 	if err != nil {
 		logProbeFailure(ctx, "user-provided kubeconfig", err)
 		reason := kubeconfigProbeReason(err)
 		if workloadprobe.ReasonOf(err) == workloadprobe.FailureInvalidKubeconfig {
 			reason = invalid
 		}
-		s.setKubeconfigReady(metav1.ConditionFalse, reason, fmt.Sprintf("The user-provided Secret %s did not pass the probe: %s; "+
-			"CAPIBM never modifies it, so put a working kubeconfig of the cluster into it", stored.Name, probeFailureText(err)))
+		s.setKubeconfigReady(metav1.ConditionFalse, reason, joinNotes(fmt.Sprintf("The user-provided Secret %s did not pass the "+
+			"probe: %s; CAPIBM never modifies it, so put a working kubeconfig of the cluster into it", stored.Name,
+			probeFailureText(err)), serverNote))
 		return controlPlaneAccess{failure: err, clusterIDRecorded: true}
 	}
 	s.setKubeconfigReady(metav1.ConditionTrue, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyUserProvidedSecretReason,
-		fmt.Sprintf("Secret %s is provided by the user; CAPIBM probes it but never modifies it", stored.Name))
+		joinNotes(fmt.Sprintf("Secret %s is provided by the user; CAPIBM probes it but never modifies it", stored.Name), serverNote,
+			s.endpointNote(server)))
 	return controlPlaneAccess{verified: true, probe: result, clusterIDRecorded: true}
+}
+
+// joinNotes joins the non-empty parts of a condition message with "; ", the separator hasNote splits on.
+//
+// Parameters:
+//   - parts are the sentence and the notes; empty ones are left out.
+func joinNotes(parts ...string) string {
+	return strings.Join(slices.DeleteFunc(parts, func(part string) bool { return part == "" }), "; ")
 }
 
 // UserProvidedSecretProblem returns why a user-provided kubeconfig Secret cannot be used, or "" when it can (the
@@ -514,17 +694,74 @@ func logProbeFailure(ctx context.Context, what string, err error) {
 	ctrl.LoggerFrom(ctx).Info("A kubeconfig did not pass the probe", "kubeconfig", what, "error", err.Error())
 }
 
-// endpointNote returns the EndpointChanged note when the selected server URL is not spec.controlPlaneEndpoint as read:
-// the endpoint is written once and never changed, so the kubeconfig follows IBM and the Cluster's endpoint becomes
-// informational. "" when they match. server is ManagementServerURL's answer.
+// endpointNote returns the EndpointChanged note of this control plane's Cluster (ClusterEndpointNote); "" when the
+// Cluster's endpoint is IBM's address or not set yet. server is ManagementServerURL's answer.
 func (s *ControlPlaneScope) endpointNote(server string) string {
+	return ClusterEndpointNote(s.Cluster.Name, s.Cluster.Spec.ControlPlaneEndpoint, server)
+}
+
+// ClusterEndpointNote returns the EndpointChanged note of a True KubeconfigReady when the Cluster's
+// spec.controlPlaneEndpoint is set and names another address than IBM's master URL, or "" otherwise (not set yet, the
+// same address, or a server URL without host and port). Cluster API copies the endpoint into the Cluster only while the
+// Cluster has none (cluster_controller_phases.go:331 of Cluster API v1.14), so after IBM moved the master the Cluster
+// keeps the first value, while CAPIBM keeps the control plane's endpoint and its kubeconfig Secret on IBM's URL. The
+// note says what that means and how to refresh it: Cluster API and CAPIBM reach the workload cluster only through the
+// kubeconfig Secret, so only tools that read the Cluster's field see the old address, and once the field is removed
+// from the Cluster, Cluster API copies the control plane's current one. CAPIBM never writes the Cluster.
+//
+// Parameters:
+//   - clusterName: the Cluster's metadata.name, which the note names.
+//   - clusterEndpoint: the Cluster's spec.controlPlaneEndpoint.
+//   - server: ManagementServerURL's answer, IBM's current master URL.
+func ClusterEndpointNote(clusterName string, clusterEndpoint clusterv1.APIEndpoint, server string) string {
 	endpoint, err := EndpointFromServerURL(server)
-	if err != nil || strings.EqualFold(endpoint.Host, s.endpointAsRead.Host) && endpoint.Port == s.endpointAsRead.Port {
+	if err != nil || !clusterEndpoint.IsValid() || sameClusterEndpoint(clusterEndpoint, endpoint) {
 		return ""
 	}
-	return fmt.Sprintf("%s: IBM serves the API server at %s, not at spec.controlPlaneEndpoint %s; the kubeconfig follows IBM, and "+
-		"the Cluster's controlPlaneEndpoint is informational for managed clusters", NoteEndpointChanged, server,
-		net.JoinHostPort(s.endpointAsRead.Host, strconv.Itoa(int(s.endpointAsRead.Port))))
+	return fmt.Sprintf("%s: IBM serves the API server at %s and spec.controlPlaneEndpoint follows it, but Cluster %s keeps "+
+		"spec.controlPlaneEndpoint %s, because Cluster API copies the endpoint only once; Cluster API and CAPIBM reach the "+
+		"cluster through the kubeconfig Secret, so only tools that read the Cluster's field see the old address, and "+
+		"removing that field from the Cluster makes Cluster API copy the current one", NoteEndpointChanged, server,
+		clusterName, clusterEndpoint.String())
+}
+
+// UserServerNote returns the ServerNotMasterURL note of a user-provided kubeconfig Secret whose server names none of the
+// addresses IBM reports for the cluster (its master URL, its public and private service endpoint URLs and its virtual
+// private endpoint (VPE) URL, which a management cluster inside the cluster's VPC may use; hosts without case, 443 for
+// a URL without a port), or "" when it names one of them or the Secret's server cannot be read (the probe then reports
+// the Secret). CAPIBM never modifies a user-provided Secret, and IBM can move a master (confirmed by the IKS API team,
+// 2026-11-23), so a Secret written before the move keeps an address that works only as long as IBM serves it; an
+// address that reaches the cluster on purpose, through a proxy for example, is left to the user. The Secret's server is
+// named by host and port only, never as written, so that nothing else from the user's URL reaches the condition.
+//
+// Parameters:
+//   - secretName: the Secret's name.
+//   - kubeconfig: the Secret's value key.
+//   - server: ManagementServerURL's answer, IBM's current master URL.
+//   - c: the cluster as GetCluster returned it, for its service endpoint and VPE URLs; nil compares with server only.
+func UserServerNote(secretName string, kubeconfig []byte, server string, c *kubernetesservice.Cluster) string {
+	secretServer, err := managedkubeconfig.Server(kubeconfig)
+	if err != nil {
+		return ""
+	}
+	secretAddress, ok := bindingURLHostPort(secretServer)
+	if !ok {
+		return ""
+	}
+	ibmURLs := []string{server}
+	if c != nil {
+		ibmURLs = append(ibmURLs, c.MasterURL, c.PublicServiceEndpointURL, c.PrivateServiceEndpointURL,
+			c.VirtualPrivateEndpointURL)
+	}
+	for _, ibmURL := range ibmURLs {
+		if address, ok := bindingURLHostPort(ibmURL); ok && address == secretAddress {
+			return ""
+		}
+	}
+	return fmt.Sprintf("%s: the server of Secret %s is %s, none of the addresses IBM reports for the cluster (its master URL "+
+		"is %s); IBM can move a master (for example to port 443 when an OpenShift master goes from 4.21 to 4.22) and CAPIBM "+
+		"never modifies a user-provided Secret, so update its server unless that address reaches the cluster on purpose, "+
+		"through a proxy for example", NoteServerNotMasterURL, secretName, secretAddress, server)
 }
 
 // annotationTime parses an RFC 3339 annotation value; ok is false for an absent or unparseable value. v is the value.
@@ -569,6 +806,8 @@ type storedKubeconfig struct {
 	fetchedAt        time.Time
 	// unauthorizedSince is the raw kubeconfig-unauthorized-since annotation.
 	unauthorizedSince string
+	// serverChangeSeenAt is the server-change-seen-at annotation; zero when absent or unparseable.
+	serverChangeSeenAt time.Time
 }
 
 // readStoredKubeconfig reads a Secret CAPIBM owns. A Secret whose cluster-id annotation names another cluster than the
@@ -588,6 +827,7 @@ func readStoredKubeconfig(stored *corev1.Secret, clusterID string) storedKubecon
 	out.caFetchedAt, _ = annotationTime(annotations[KubeconfigCAFetchedAtAnnotation])
 	out.fetchedAt, _ = annotationTime(annotations[KubeconfigFetchedAtAnnotation])
 	out.unauthorizedSince = annotations[KubeconfigUnauthorizedSinceAnnotation]
+	out.serverChangeSeenAt, _ = annotationTime(annotations[KubeconfigServerChangeSeenAtAnnotation])
 	if annotations[controlplanev1.KubeconfigClusterIDAnnotation] != clusterID {
 		return out
 	}
@@ -929,6 +1169,10 @@ func refreshHeld(now time.Time, desired managedkubeconfig.Desired, current manag
 // failed, in place of Decide's MinRequeue:
 //   - A failed IBM call has its error class's outcome (kubeconfigReport.outcome), and no deadline applies to this
 //     reconcile, so that a 403 is not asked again within its terminalRecheck.
+//   - A kubeconfig for a moved master that failed the probe within MovedMasterSettleTime (kubeconfigReport.settling) is
+//     tried again after MovedMasterRetryInterval: IBM was observed to make the new address answer minutes after it
+//     reported it, at the moment the old public address stopped answering, so the steady poll would leave the cluster
+//     unreachable for up to its whole interval.
 //   - A new kubeconfig that failed the probe has no IBM error class. When the attempt is recorded in refresh-checked-at
 //     and the rule that asked for it waits for that record (the 401 run, SameCertificateRetry, the TLS re-check),
 //     Decide's next deadline with the attempt recorded applies, which keeps the 401 run's backoff of 1 to 10 minutes.
@@ -948,6 +1192,9 @@ func (s *ControlPlaneScope) afterFailedRefresh(c *kubernetesservice.Cluster, ser
 	if failure.outcome.Kind != "" {
 		return failure.outcome, 0
 	}
+	if failure.settling {
+		return Outcome{}, MovedMasterRetryInterval
+	}
 	if stored.secret != nil {
 		recorded := stored
 		// The annotation keeps whole seconds (formatAnnotationTime).
@@ -960,13 +1207,14 @@ func (s *ControlPlaneScope) afterFailedRefresh(c *kubernetesservice.Cluster, ser
 }
 
 // steadyKubeconfigAnnotations are the annotation changes of a reconcile that refreshes nothing: the start or end of a
-// 401 run and the account from the cluster CRN. A nil value removes the key.
+// 401 run, the account from the cluster CRN, and the end of a master move (server-change-seen-at is removed; a failed
+// refresh for a moved master sets it again, refreshOwnedKubeconfig). A nil value removes the key.
 //
 // Parameters:
 //   - stored is what the Secret holds.
 //   - since is the kubeconfig-unauthorized-since value after the probe.
 func (s *ControlPlaneScope) steadyKubeconfigAnnotations(stored storedKubeconfig, since string) map[string]*string {
-	changes := map[string]*string{KubeconfigUnauthorizedSinceAnnotation: optional(since)}
+	changes := map[string]*string{KubeconfigUnauthorizedSinceAnnotation: optional(since), KubeconfigServerChangeSeenAtAnnotation: nil}
 	if stored.info != nil {
 		if account := s.accountID(); account != "" {
 			changes[KubeconfigAccountIDAnnotation] = &account
@@ -1064,6 +1312,13 @@ type kubeconfigReport struct {
 	// failure): it leaves the condition to a stored kubeconfig that passed the probe, so that an IBM blip during a
 	// refresh that is not urgent does not turn the control plane's Ready False (the cpProblem rule of the binding step).
 	transient bool
+	// settling marks a kubeconfig for a moved master that failed the probe within MovedMasterSettleTime of the move
+	// (MovedMasterSettling): IBM was observed to make a moved address reachable only minutes after it reported it. Such a
+	// failure is also transient, and afterFailedRefresh tries again after MovedMasterRetryInterval.
+	settling bool
+	// movingNote is the EndpointMoving note of a settling failure (MovedMasterNote), which a True KubeconfigReady carries
+	// while the stored Secret still passes the probe; "" otherwise.
+	movingNote string
 }
 
 // reportOwnedKubeconfig sets KubeconfigReady for a Secret CAPIBM owns, in this order: Unknown CARotationInProgress
@@ -1071,8 +1326,8 @@ type kubeconfigReport struct {
 // transient and the Secret in place passed the probe; the report of the latest failed attempt as read, while the next
 // attempt waits for its backoff (the reconcile that the failed attempt's own status patch starts must not report the
 // stored Secret as Ready in between); False with the probe's reason when the Secret in place did not pass; otherwise
-// True with the EndpointChanged and AdminCertificateExpiring notes. The AdminCertificateExpiring Warning event is
-// emitted when that note appears.
+// True with the EndpointMoving (a settling failure of a moved master, which is transient), EndpointChanged and
+// AdminCertificateExpiring notes. The AdminCertificateExpiring Warning event is emitted when that note appears.
 //
 // Parameters:
 //   - ctx carries the reconcile's logger.
@@ -1097,7 +1352,7 @@ func (s *ControlPlaneScope) reportOwnedKubeconfig(ctx context.Context, c *kubern
 		s.setKubeconfigReady(metav1.ConditionFalse, kubeconfigProbeReason(access.failure), s.storedProbeMessage(server, access))
 	default:
 		s.setKubeconfigReady(metav1.ConditionTrue, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyReason,
-			s.readyNotes(ctx, server, plan.Decision))
+			s.readyNotes(ctx, server, plan.Decision, failure.movingNote))
 	}
 }
 
@@ -1161,15 +1416,21 @@ func (s *ControlPlaneScope) storedProbeMessage(server string, access controlPlan
 	}
 }
 
-// readyNotes returns the message of a True KubeconfigReady: the EndpointChanged note and the AdminCertificateExpiring
-// note, "" when neither applies. It emits the AdminCertificateExpiring Warning when that note is new.
+// readyNotes returns the message of a True KubeconfigReady: the EndpointMoving, EndpointChanged and
+// AdminCertificateExpiring notes, "" when none applies. It emits the AdminCertificateExpiring Warning when that note is
+// new.
 //
 // Parameters:
 //   - ctx carries the reconcile's logger.
 //   - server is ManagementServerURL's answer.
 //   - decision is managedkubeconfig.Decide's answer.
-func (s *ControlPlaneScope) readyNotes(ctx context.Context, server string, decision managedkubeconfig.Decision) string {
+//   - moving is the EndpointMoving note of a refresh for a moved master that failed within MovedMasterSettleTime while
+//     the stored Secret still passed (MovedMasterNote); "" otherwise.
+func (s *ControlPlaneScope) readyNotes(ctx context.Context, server string, decision managedkubeconfig.Decision, moving string) string {
 	var notes []string
+	if moving != "" {
+		notes = append(notes, moving)
+	}
 	if note := s.endpointNote(server); note != "" {
 		notes = append(notes, note)
 	}
@@ -1261,8 +1522,14 @@ func (s *ControlPlaneScope) refreshOwnedKubeconfig(ctx context.Context, c *kuber
 		return controlPlaneAccess{verified: true, probe: candidate.probe, clusterIDRecorded: true}, nil, nil
 	}
 	report.message += "; " + s.refreshFailureNote(stored)
+	now := s.params.Clock.Now()
 	changes := s.steadyKubeconfigAnnotations(stored, since)
-	changes[KubeconfigRefreshCheckedAtAnnotation] = ptr.To(formatAnnotationTime(s.params.Clock.Now()))
+	changes[KubeconfigRefreshCheckedAtAnnotation] = ptr.To(formatAnnotationTime(now))
+	if slices.Contains(decision.Reasons, managedkubeconfig.ReasonServerChanged) {
+		// Whatever failed (an IBM call or the probe), the move started no later than this attempt: the settling time of a
+		// later probe failure runs from the first attempt that saw it.
+		changes[KubeconfigServerChangeSeenAtAnnotation] = ptr.To(ServerChangeSeenAtValue(stored.serverChangeSeenAt, now))
+	}
 	return controlPlaneAccess{}, report, s.updateKubeconfigAnnotations(ctx, stored, changes)
 }
 
@@ -1414,9 +1681,127 @@ func (s *ControlPlaneScope) verifyKubeconfig(ctx context.Context, clients *contr
 		}
 	}
 	// No IBM call failed, so the report has no error-class outcome; afterFailedRefresh spaces the next attempt.
+	if stored.info != nil {
+		settling := MovedMasterSettling(stored.serverChangeSeenAt, s.params.Clock.Now())
+		if text := MovedMasterProbeText(c.ID, stored.info.Server, server, failure, settling); text != "" {
+			report := &kubeconfigReport{reason: kubeconfigProbeReason(failure), message: text}
+			if settling {
+				report.transient, report.settling = true, true
+				report.movingNote = MovedMasterNote(c.ID, stored.info.Server, server, s.kubeconfigSecretName())
+			}
+			return kubeconfigCandidate{}, report
+		}
+	}
 	return kubeconfigCandidate{}, &kubeconfigReport{reason: kubeconfigProbeReason(failure),
 		message: fmt.Sprintf("A new kubeconfig of IBM cluster %s did not pass the probe against %s: %s", c.ID, server,
 			probeFailureText(failure))}
+}
+
+// MovedMasterProbeText describes a kubeconfig for a moved master that did not pass the probe, or returns "" when the
+// stored kubeconfig's server and IBM's master URL name the same address (hosts without case, 443 for a URL without a
+// port). IBM can move a master (confirmed by the IKS API team, 2026-11-23: for example from a NodePort to port 443 when
+// an OpenShift master goes from 4.21 to 4.22 in some regions). Observed on IBM Cloud 2026-11-26 (ca-mon, ROKS
+// 4.21->4.22): the new address answered only minutes after IBM reported it (about 3 for the public, 7 for the private
+// URL), and the old public address stopped answering by name at the moment the new one started to. So within
+// MovedMasterSettleTime of the move the text says that CAPIBM tries again soon, and only for an unreachable address
+// that it asks for a network change if the failure lasts; after it, when the management cluster cannot reach the new
+// address, it says what to allow, and any other failure is reported as it is. The caller appends that the Secret is
+// kept (refreshFailureNote). The text carries no time, so a repeated failure writes the same message.
+//
+// Parameters:
+//   - clusterID: the IBM cluster ID.
+//   - storedServer: the server of the kubeconfig the Secret holds.
+//   - server: ManagementServerURL's answer, IBM's current master URL.
+//   - failure: the probe error of the new kubeconfig.
+//   - settling: MovedMasterSettling's answer for the move.
+func MovedMasterProbeText(clusterID, storedServer, server string, failure error, settling bool) string {
+	oldAddress, oldOK := bindingURLHostPort(storedServer)
+	newAddress, newOK := bindingURLHostPort(server)
+	if !oldOK || !newOK || oldAddress == newAddress {
+		return ""
+	}
+	text := fmt.Sprintf("IBM moved the API server of cluster %s from %s to %s, and a kubeconfig for the new address did not "+
+		"pass the probe: %s", clusterID, oldAddress, newAddress, probeFailureText(failure))
+	unreachable := workloadprobe.ReasonOf(failure) == workloadprobe.FailureUnreachable
+	switch {
+	case settling && unreachable:
+		text += fmt.Sprintf("; IBM makes a moved address reachable some minutes after it reports it, so CAPIBM tries again "+
+			"every %s and asks for a network change only if it still fails %s after the move",
+			durationWords(MovedMasterRetryInterval), durationWords(MovedMasterSettleTime))
+	case settling:
+		// Only an unreachable address gets the network hint after the settling time, so no other failure promises it.
+		text += fmt.Sprintf("; IBM makes a moved address reachable some minutes after it reports it, so CAPIBM tries again "+
+			"every %s until %s after the move", durationWords(MovedMasterRetryInterval), durationWords(MovedMasterSettleTime))
+	case unreachable:
+		host, port, _ := net.SplitHostPort(newAddress)
+		text += fmt.Sprintf("; allow TCP port %s from the management cluster to %s (IBM's notice on OpenShift 4.22 port-443 "+
+			"hostnames lists what to open)", port, host)
+	}
+	return text
+}
+
+// MovedMasterNote returns the EndpointMoving note of a True KubeconfigReady while IBM moves a master: the stored Secret
+// still passes the probe on the old address and a kubeconfig for the new one did not pass yet, within
+// MovedMasterSettleTime of the move. It returns "" when the two servers name the same address. Observed on IBM Cloud
+// 2026-11-26 (ca-mon, ROKS 4.21->4.22): the old public address stopped answering about 3 minutes after IBM reported the
+// new one, and the old private address still answered half an hour later, while the new private one answered after
+// about 7 minutes; the note says what the Secret holds meanwhile. It carries no time, so a repeated reconcile writes the
+// same message.
+//
+// Parameters:
+//   - clusterID: the IBM cluster ID.
+//   - storedServer: the server of the kubeconfig the Secret holds.
+//   - server: ManagementServerURL's answer, IBM's current master URL.
+//   - secretName: the kubeconfig Secret's name.
+func MovedMasterNote(clusterID, storedServer, server, secretName string) string {
+	oldAddress, oldOK := bindingURLHostPort(storedServer)
+	newAddress, newOK := bindingURLHostPort(server)
+	if !oldOK || !newOK || oldAddress == newAddress {
+		return ""
+	}
+	return fmt.Sprintf("%s: IBM moved the API server of cluster %s from %s to %s; Secret %s keeps the old address, which still "+
+		"passes the probe, until a kubeconfig for the new one passes, which IBM makes reachable some minutes after it reports "+
+		"it (CAPIBM tries again every %s)", NoteEndpointMoving, clusterID, oldAddress, newAddress, secretName,
+		durationWords(MovedMasterRetryInterval))
+}
+
+// MovedMasterSettling reports whether a kubeconfig for a moved master that failed the probe is still within
+// MovedMasterSettleTime of the move: true when the move was not recorded yet (this attempt is the first to see it), when
+// the record lies in the future (a forged or skewed server-change-seen-at, which the attempt replaces with its own
+// time), and while less than MovedMasterSettleTime has passed since the record.
+//
+// Parameters:
+//   - seenAt: the server-change-seen-at annotation; zero when absent or unparseable.
+//   - now: the clock's time.
+func MovedMasterSettling(seenAt, now time.Time) bool {
+	return seenAt.IsZero() || seenAt.After(now) || now.Sub(seenAt) < MovedMasterSettleTime
+}
+
+// ServerChangeSeenAtValue returns the server-change-seen-at value a failed refresh for a moved master records: the
+// stored one, so that the settling time runs from the first attempt that saw the move, or now when there is none or it
+// lies in the future (MovedMasterSettling).
+//
+// Parameters:
+//   - stored: the server-change-seen-at annotation as read; zero when absent or unparseable.
+//   - now: the clock's time.
+func ServerChangeSeenAtValue(stored, now time.Time) string {
+	if stored.IsZero() || stored.After(now) {
+		return formatAnnotationTime(now)
+	}
+	return formatAnnotationTime(stored)
+}
+
+// durationWords writes d for a condition message: whole minutes when d is a multiple of a minute, else whole seconds,
+// for example "30 seconds", "1 minute" or "15 minutes". d is the duration.
+func durationWords(d time.Duration) string {
+	n, unit := int64(d/time.Second), "second"
+	if d >= time.Minute && d%time.Minute == 0 {
+		n, unit = int64(d/time.Minute), "minute"
+	}
+	if n != 1 {
+		unit += "s"
+	}
+	return fmt.Sprintf("%d %s", n, unit)
 }
 
 // unusablePartsReport reports parts of IBM's admin kubeconfig that do not build a kubeconfig (CredentialFetchFailed: no

@@ -466,7 +466,7 @@ func TestKubeconfigOwnedAnnotationsShareThePrefix(t *testing.T) {
 	for _, key := range kubeconfigOwnedAnnotations() {
 		g.Expect(strings.HasPrefix(key, controlplanev1.KubeconfigAnnotationPrefix)).To(BeTrue(), key)
 	}
-	g.Expect(kubeconfigOwnedAnnotations()).To(HaveLen(15), "CAPIBM owns fifteen kubeconfig annotations")
+	g.Expect(kubeconfigOwnedAnnotations()).To(HaveLen(16), "CAPIBM owns sixteen kubeconfig annotations")
 }
 
 // TestAvailableHealthNote pins the message of the True Available condition: IBM's master health never makes the
