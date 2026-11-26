@@ -331,10 +331,9 @@ func classifyPoolSizeChange(apiErr *APIError) ErrorClass {
 }
 
 // classifyCreateWorkerPool applies the CreateWorkerPool rows to apiErr. IBM's 409 "zone already exists in the worker
-// pool" (a zone add that is already done) is not here: the only zone adds this package sends are those of the
-// inactive zone-by-zone fallback, to the pool it has just created, which cannot hold the zone yet. The row matters
-// when a pool left half created is repaired by adding its missing zones, which needs AddWorkerPoolZone in the
-// interface and in the controller; it arrives with them, with the support for adding and removing zones.
+// pool" (a zone add that is already done) is not here: this package sends no zone add, because CreateWorkerPool
+// creates every zone in one call. The row arrives with AddWorkerPoolZone in the interface and in the controller, with
+// the support for adding and removing zones.
 func classifyCreateWorkerPool(apiErr *APIError) ErrorClass {
 	switch {
 	case apiErr.Code == codePoolNameExists:

@@ -248,9 +248,8 @@ type CreateWorkerPoolRequest struct {
 	VPCID string
 	// WorkerCountPerZone is the number of workers in each zone. Required, at least 1.
 	WorkerCountPerZone int64
-	// Zones lists the zones and the subnet of each; they are created with the pool in the same call, or added one by
-	// one right after it when the zone-by-zone fallback is switched on (CreatePoolWithZones). Required, at least one, no
-	// zone twice.
+	// Zones lists the zones and the subnet of each; they are created with the pool in the same call. Required, at least
+	// one, no zone twice.
 	Zones []ZoneSubnet
 	// Entitlement is "" or "ocp_entitled" (ROKS with an OpenShift entitlement).
 	Entitlement string

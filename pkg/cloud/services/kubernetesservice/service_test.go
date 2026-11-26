@@ -684,8 +684,9 @@ func servePath(path string, status int, body []byte) http.HandlerFunc {
 }
 
 // The getWorkerPools fixtures were captured on GET /v2/vpc/getWorkerPools, while ListWorkerPools calls the SDK's
-// GET /v2/getWorkerPools. Until that path is captured on IBM Cloud, the fake serves the /v2/vpc bodies on the SDK's
-// path; a capture of it then replaces them.
+// GET /v2/getWorkerPools, so the fake serves the /v2/vpc bodies on the SDK's path: both answer the same array of pools
+// with the same zone schema (the swagger's GetCombinedWorkerPoolResponse), and the e2e lanes listed pools through the SDK
+// path on IBM Cloud.
 func TestListWorkerPools(t *testing.T) {
 	iksPool := WorkerPool{
 		ID:              testIKSClusterID + "-00000a1",
@@ -777,30 +778,6 @@ func TestListWorkerPools(t *testing.T) {
 		g.Expect(err).To(MatchError(ErrInvalidRequest))
 		g.Expect(fake.received()).To(BeEmpty())
 		g.Expect(limiter.count()).To(BeZero())
-	})
-
-	// The /v2/vpc/getWorkerPools fallback decodes the path observed on IBM Cloud; it is inactive while
-	// ListWorkerPoolsViaSDK is true, and tested directly so that switching is the one-line change it is meant to be.
-	t.Run("fallback decodes /v2/vpc/getWorkerPools as an array", func(t *testing.T) {
-		g := NewWithT(t)
-		fake := newFakeIKS(t, servePath("/global/v2/vpc/getWorkerPools", http.StatusOK, fixture(t, "iks-getWorkerPools-normal.json")))
-		service, limiter := newTestService(t, fake)
-		pools, err := service.listWorkerPoolsFromVPCPath(context.Background(), testIKSClusterID)
-		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(pools).To(Equal([]WorkerPool{iksPool}))
-		request := fake.last(t)
-		g.Expect(request.RawQuery).To(Equal("cluster=" + testIKSClusterID))
-		g.Expect(request.Header.Get("Authorization")).To(Equal("Bearer " + testToken))
-		g.Expect(request.Header.Get("User-Agent")).To(Equal(testUserAgent))
-		g.Expect(limiter.count()).To(Equal(1))
-	})
-
-	t.Run("fallback for /v2/vpc/getWorkerPools maps errors", func(t *testing.T) {
-		g := NewWithT(t)
-		fake := newFakeIKS(t, reply(http.StatusInternalServerError, nil))
-		service, _ := newTestService(t, fake)
-		_, err := service.listWorkerPoolsFromVPCPath(context.Background(), testIKSClusterID)
-		g.Expect(Classify(OpListWorkerPools, err)).To(Equal(ClassTransient))
 	})
 }
 

@@ -232,29 +232,14 @@ func (s *Service) ListVersions(ctx context.Context) (*Versions, error) {
 	}, nil
 }
 
-// ListWorkerPoolsViaSDK selects the source of ListWorkerPools. Not yet verified against IBM Cloud: the SDK's
-// GetWorkerPools1 calls GET /v2/getWorkerPools, whose array shape on VPC clusters only the swagger documents
-// (GetCombinedWorkerPoolResponse, with the same zone schema as the VPC answer); GET /v2/vpc/getWorkerPools was
-// observed to answer an array. Fallback if /v2/getWorkerPools answers another shape: set it to false, and
-// ListWorkerPools decodes /v2/vpc/getWorkerPools as an array (the SDK's VpcGetWorkerPools decodes a single object, so
-// it cannot be used); the fallback then becomes a compat function with its own COMPAT header. Exported so that the
-// managed scope's assumptions can list it with the other decision points that are not yet verified against IBM Cloud.
-const ListWorkerPoolsViaSDK = true
-
-// ListWorkerPools implements KubernetesService.
+// ListWorkerPools implements KubernetesService with the SDK's GetWorkerPools1 (GET /v2/getWorkerPools). Every path
+// under /v2 is stable (confirmed by the IKS API team, 2026-11-23), and the pool controller of the IKS and ROKS e2e lanes
+// listed the pools of VPC clusters through it (observed on IBM Cloud 2026-11-17 and 2026-11-18). An earlier compat
+// decoder for GET /v2/vpc/getWorkerPools was kept as an inactive fallback until then and has been removed.
 func (s *Service) ListWorkerPools(ctx context.Context, clusterID string) ([]WorkerPool, error) {
 	if clusterID == "" {
 		return nil, invalidRequest(OpListWorkerPools, "the cluster ID is empty; pass status.clusterID of the IBMCloudManagedControlPlane")
 	}
-	if ListWorkerPoolsViaSDK {
-		return s.listWorkerPoolsFromSDK(ctx, clusterID)
-	}
-	return s.listWorkerPoolsFromVPCPath(ctx, clusterID)
-}
-
-// listWorkerPoolsFromSDK lists the pools of clusterID with the SDK's GetWorkerPools1 (GET /v2/getWorkerPools).
-// ctx bounds the request.
-func (s *Service) listWorkerPoolsFromSDK(ctx context.Context, clusterID string) ([]WorkerPool, error) {
 	ctx, tracker := trackCall(ctx)
 	result, response, err := s.sdk.GetWorkerPools1WithContext(ctx, &kubernetesserviceapiv1.GetWorkerPools1Options{
 		Cluster: core.StringPtr(clusterID),
@@ -263,29 +248,6 @@ func (s *Service) listWorkerPoolsFromSDK(ctx context.Context, clusterID string) 
 		return nil, callError(OpListWorkerPools, tracker, response, err)
 	}
 	return workerPoolsFromSDK(result), nil
-}
-
-// listWorkerPoolsFromVPCPath is the fallback of ListWorkerPools: it decodes GET /v2/vpc/getWorkerPools as an array,
-// the shape observed on IBM Cloud. Inactive while ListWorkerPoolsViaSDK is true. ctx bounds the request; clusterID is
-// the IBM cluster ID.
-func (s *Service) listWorkerPoolsFromVPCPath(ctx context.Context, clusterID string) ([]WorkerPool, error) {
-	ctx, tracker := trackCall(ctx)
-	builder := core.NewRequestBuilder(core.GET).WithContext(ctx)
-	if _, err := builder.ResolveRequestURL(s.sdk.Service.GetServiceURL(), "/v2/vpc/getWorkerPools", nil); err != nil {
-		return nil, fmt.Errorf("kubernetesservice: %s: building the request: %w", OpListWorkerPools, err)
-	}
-	builder.AddQuery("cluster", clusterID)
-	builder.AddHeader("Accept", "application/json")
-	request, err := builder.Build()
-	if err != nil {
-		return nil, fmt.Errorf("kubernetesservice: %s: building the request: %w", OpListWorkerPools, err)
-	}
-	var pools []kubernetesserviceapiv1.GetWorkerPoolResponse
-	response, err := s.sdk.Service.Request(request, &pools)
-	if err != nil {
-		return nil, callError(OpListWorkerPools, tracker, response, err)
-	}
-	return workerPoolsFromSDK(pools), nil
 }
 
 // ResizeWorkerPool implements KubernetesService. sizePerZone may be 0 (IBM decides whether the cluster minimum
