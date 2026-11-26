@@ -143,6 +143,13 @@ func limiterCalls(t *testing.T) []limiterCall {
 				return s.ReplaceWorker(ctx, testIKSClusterID, "w1", true)
 			},
 		},
+		{
+			name:   "RemoveWorker",
+			answer: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) },
+			call: func(ctx context.Context, s *Service) error {
+				return s.RemoveWorker(ctx, testIKSClusterID, "w1")
+			},
+		},
 	}
 }
 

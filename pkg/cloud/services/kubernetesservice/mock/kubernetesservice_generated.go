@@ -190,6 +190,20 @@ func (mr *MockKubernetesServiceMockRecorder) ListWorkers(ctx, clusterID any) *go
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListWorkers", reflect.TypeOf((*MockKubernetesService)(nil).ListWorkers), ctx, clusterID)
 }
 
+// RemoveWorker mocks base method.
+func (m *MockKubernetesService) RemoveWorker(ctx context.Context, clusterID, workerID string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RemoveWorker", ctx, clusterID, workerID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RemoveWorker indicates an expected call of RemoveWorker.
+func (mr *MockKubernetesServiceMockRecorder) RemoveWorker(ctx, clusterID, workerID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemoveWorker", reflect.TypeOf((*MockKubernetesService)(nil).RemoveWorker), ctx, clusterID, workerID)
+}
+
 // RemoveWorkerPool mocks base method.
 func (m *MockKubernetesService) RemoveWorkerPool(ctx context.Context, clusterID, poolID string) error {
 	m.ctrl.T.Helper()
