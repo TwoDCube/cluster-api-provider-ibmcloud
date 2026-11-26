@@ -180,7 +180,9 @@ type clusterFixture struct {
 		MasterStatus string `json:"masterStatus"`
 	} `json:"lifecycle"`
 	CACertRotationStatus struct {
-		Status string `json:"status"`
+		Status              string `json:"status"`
+		ActionTriggerDate   string `json:"actionTriggerDate"`
+		ActionCompletedDate string `json:"actionCompletedDate"`
 	} `json:"caCertRotationStatus"`
 }
 
@@ -196,17 +198,19 @@ func loadCluster(t *testing.T, name string) kubernetesservice.Cluster {
 		t.Fatalf("decoding fixture %s: %v", name, err)
 	}
 	return kubernetesservice.Cluster{
-		ID:                f.ID,
-		CRN:               f.CRN,
-		State:             f.State,
-		CreatedDate:       f.CreatedDate,
-		MasterKubeVersion: f.MasterKubeVersion,
-		TargetVersion:     f.TargetVersion,
-		MasterURL:         f.MasterURL,
-		MasterState:       f.Lifecycle.MasterState,
-		MasterHealth:      f.Lifecycle.MasterHealth,
-		MasterStatus:      strings.TrimSpace(f.Lifecycle.MasterStatus),
-		CARotationStatus:  f.CACertRotationStatus.Status,
+		ID:                      f.ID,
+		CRN:                     f.CRN,
+		State:                   f.State,
+		CreatedDate:             f.CreatedDate,
+		MasterKubeVersion:       f.MasterKubeVersion,
+		TargetVersion:           f.TargetVersion,
+		MasterURL:               f.MasterURL,
+		MasterState:             f.Lifecycle.MasterState,
+		MasterHealth:            f.Lifecycle.MasterHealth,
+		MasterStatus:            strings.TrimSpace(f.Lifecycle.MasterStatus),
+		CARotationStatus:        f.CACertRotationStatus.Status,
+		CARotationTriggerDate:   f.CACertRotationStatus.ActionTriggerDate,
+		CARotationCompletedDate: f.CACertRotationStatus.ActionCompletedDate,
 	}
 }
 
