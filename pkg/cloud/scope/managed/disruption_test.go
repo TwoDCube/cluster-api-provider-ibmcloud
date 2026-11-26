@@ -621,7 +621,7 @@ func TestDecideDisruptionStep(t *testing.T) {
 				o.LastCallRefused = true
 				o.IBM.Removing = true
 			}, want: StepWaitForRemoval, wantPhase: removal, wantReason: ReasonResizing},
-		// E10: time alone never gives up on a call IBM may have taken; only IBM's listing can show that it never took it.
+		// Time alone never gives up on a call IBM may have taken; only IBM's listing can show that it never took it.
 		{name: "trigger gone and IBM shows nothing for WorkerStuckAfter: keep waiting, report it", op: scaleDown, phase: waitIBM, modify: func(o *DisruptionObservation) {
 			o.TriggerActive = false
 			o.IBMRequestTime = now.Add(-WorkerStuckAfter - time.Minute)

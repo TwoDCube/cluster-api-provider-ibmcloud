@@ -407,7 +407,7 @@ func TestMachinePoolScopeScaleDownGates(t *testing.T) {
 			other := poolObject("other", "other")
 			f.others = append(f.others, other, heldLease(DisruptionTokenHolder(other)))
 		}},
-		{name: "a worker of another pool changing for more than WorkerStuckAfter (E10: IBM retries it until it recovers)",
+		{name: "a worker of another pool changing for more than WorkerStuckAfter (IBM retries it until it recovers)",
 			wantReason: ReasonWaitingForSettledCluster, modify: func(f *scaleDownFixture) {
 				f.workers = append(f.workers, otherPoolWorker("provision_pending"))
 				f.transitionalSince = map[string]time.Time{"o2": poolTestNow.Add(-WorkerStuckAfter - time.Minute)}
@@ -655,7 +655,7 @@ func TestMachinePoolScopeScaleDownCallFailures(t *testing.T) {
 }
 
 // TestMachinePoolScopeScaleDownFollowsIBM covers the wait after the removal call: CAPIBM follows IBM's listing, sends no
-// second call while IBM removes the victims, and gives up on nothing because of time alone (E10).
+// second call while IBM removes the victims, and gives up on nothing because of time alone (IBM finishes what it accepted).
 func TestMachinePoolScopeScaleDownFollowsIBM(t *testing.T) {
 	t.Run("one victim deleted, the other still deleting: wait, no second call", func(t *testing.T) {
 		g := NewWithT(t)
@@ -669,7 +669,7 @@ func TestMachinePoolScopeScaleDownFollowsIBM(t *testing.T) {
 		g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0", "w1"}))
 		g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1", "10.0.0.2"}))
 	})
-	// E10: IBM carries out a removal it accepted however long that takes, so time alone never gives one up.
+	// IBM carries out a removal it accepted however long that takes, so time alone never gives one up.
 	t.Run("IBM removed nothing for WorkerStuckAfter: the victims stay cordoned and the wait is reported", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, nil)
