@@ -457,6 +457,51 @@ func TestControlPlaneKubeconfigEndpoint(t *testing.T) {
 		expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneAvailableCondition, metav1.ConditionTrue,
 			controlplanev1.IBMCloudManagedControlPlaneAvailableReason)
 	})
+
+	// IBM's control plane health does not mean that the control plane is unusable (confirmed by the IKS API team): an
+	// initialized control plane whose probe passes stays available while IBM reports the health as error or
+	// unavailable, the True message names the health, and status.controlPlaneHealth reports it. Once IBM reports it
+	// normal again, the note goes.
+	for _, health := range []string{"error", "unavailable"} {
+		t.Run("a_control_plane_health_of_"+health+"_keeps_an_initialized_control_plane_available", func(t *testing.T) {
+			g := NewWithT(t)
+			creds := newKubeconfigCredentials(t, time.Hour)
+			f, prober := newKubeconfigFixture(t, nil)
+			prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
+			gomock.InOrder(f.expectObserve(cpCluster("normal")),
+				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, true), nil),
+				f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil))
+			_, err := f.reconcile()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(f.controlPlane().Status.Initialization.ControlPlaneInitialized).To(Equal(ptr.To(true)))
+			probesBefore := len(prober.calls())
+
+			f.clock.SetTime(cpTestStart.Add(time.Minute))
+			unhealthy := cpCluster("normal")
+			unhealthy.ControlPlaneHealth = health
+			f.expectObserve(unhealthy)
+			_, err = f.reconcile()
+
+			g.Expect(err).NotTo(HaveOccurred())
+			cp := f.controlPlane()
+			available := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneAvailableCondition, metav1.ConditionTrue,
+				controlplanev1.IBMCloudManagedControlPlaneAvailableReason)
+			g.Expect(available.Message).To(HavePrefix("IBM reports the control plane health of cluster iksclusterid00000001 as " + health +
+				"; the last probe of its API server passed"))
+			g.Expect(cp.Status.ControlPlaneHealth).To(Equal(health))
+			g.Expect(len(prober.calls())).To(BeNumerically(">", probesBefore), "the probe, not IBM's health, decides")
+
+			f.clock.SetTime(cpTestStart.Add(2 * time.Minute))
+			healthy := cpCluster("normal")
+			healthy.ControlPlaneHealth = "normal"
+			f.expectObserve(healthy)
+			_, err = f.reconcile()
+			g.Expect(err).NotTo(HaveOccurred())
+			available = expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneAvailableCondition,
+				metav1.ConditionTrue, controlplanev1.IBMCloudManagedControlPlaneAvailableReason)
+			g.Expect(available.Message).To(BeEmpty())
+		})
+	}
 }
 
 // liveCluster decodes a scrubbed getCluster capture of pkg/cloud/services/kubernetesservice/testdata into the domain
