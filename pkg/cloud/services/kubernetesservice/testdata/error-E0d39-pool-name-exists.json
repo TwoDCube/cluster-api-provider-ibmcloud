@@ -1,0 +1,6 @@
+{
+  "incidentID": "00000000-0000-4000-8000-0000000000f1",
+  "code": "E0d39",
+  "description": "A worker pool with the same name already exists within the cluster. Choose another name.",
+  "type": "Provisioning"
+}

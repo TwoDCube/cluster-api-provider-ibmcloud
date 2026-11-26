@@ -814,6 +814,50 @@ func TestListWorkerPools(t *testing.T) {
 		})
 	}
 
+	// The pools around a removal by name, a resize to 0 and a pool removal, as IBM listed them (observed on IBM Cloud
+	// 2026-11-26, IKS 1.36, eu-de): removeWorker keeps the pool's size per zone and turns autobalanceEnabled off for the
+	// worker's zone only; the pool is unbalanced once a zone holds fewer workers than the size; the resize to the size the
+	// zones hold turns autobalance back on everywhere; a removed pool is listed as deleting until IBM frees its name; a
+	// pool resized to 0 stays listed.
+	zone := func(id string, count int64, autobalance bool) WorkerPoolZone {
+		return WorkerPoolZone{ID: id, WorkerCount: count, AutobalanceEnabled: autobalance}
+	}
+	livePool := func(suffix, name string, size int64, balanced bool, zones ...WorkerPoolZone) WorkerPool {
+		return WorkerPool{ID: testIKSClusterID + "-" + suffix, Name: name, Flavor: "cx2.2x4", SizePerZone: size, Zones: zones,
+			IsBalanced: balanced, OperatingSystem: "UBUNTU_24_64"}
+	}
+	deleting := livePool("130af6a", "example-test-cluster-nwr-p1", 1, true, zone("eu-de-1", 1, true))
+	deleting.ActualState = "deleting"
+	liveCases := []struct {
+		fixture  string
+		expected []WorkerPool
+	}{
+		{fixture: "iks-getWorkerPools-removeWorker-autobalance-off.json", expected: []WorkerPool{
+			livePool("e981877", "default", 2, true, zone("eu-de-1", 2, false), zone("eu-de-2", 2, true))}},
+		{fixture: "iks-getWorkerPools-removeWorker-unbalanced.json", expected: []WorkerPool{
+			livePool("e981877", "default", 2, false, zone("eu-de-1", 1, false), zone("eu-de-2", 2, true))}},
+		{fixture: "iks-getWorkerPools-resize-after-remove-balanced.json", expected: []WorkerPool{
+			livePool("e981877", "default", 1, true, zone("eu-de-1", 1, true), zone("eu-de-2", 1, true))}},
+		{fixture: "iks-getWorkerPools-pool-deleting.json", expected: []WorkerPool{deleting,
+			livePool("e981877", "default", 2, true, zone("eu-de-1", 2, true), zone("eu-de-2", 2, true))}},
+		{fixture: "iks-getWorkerPools-default-size-zero.json", expected: []WorkerPool{
+			livePool("02acb28", "example-test-cluster-nwr-p1", 1, true, zone("eu-de-1", 1, true)),
+			livePool("e981877", "default", 0, true, zone("eu-de-1", 0, true), zone("eu-de-2", 0, true))}},
+		{fixture: "iks-getWorkerPools-zone-empty-autobalance-off.json", expected: []WorkerPool{
+			livePool("02acb28", "example-test-cluster-nwr-p1", 0, true, zone("eu-de-1", 0, true)),
+			livePool("e981877", "default", 2, false, zone("eu-de-1", 2, true), zone("eu-de-2", 0, false))}},
+	}
+	for _, tc := range liveCases {
+		t.Run("decodes the live "+tc.fixture, func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, servePath("/global/v2/getWorkerPools", http.StatusOK, fixture(t, tc.fixture)))
+			service, _ := newTestService(t, fake)
+			pools, err := service.ListWorkerPools(context.Background(), testIKSClusterID)
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(pools).To(Equal(tc.expected))
+		})
+	}
+
 	t.Run("request shape", func(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, servePath("/global/v2/getWorkerPools", http.StatusOK, fixture(t, "roks-getWorkerPools-normal.json")))
@@ -933,6 +977,39 @@ func TestListWorkers(t *testing.T) {
 		})
 	}
 
+	// A removal by name, a replace and a resize down as IBM listed them (observed on IBM Cloud 2026-11-26, IKS 1.36,
+	// eu-de): pendingOperation is "delete" on a worker IBM accepted a removeWorker or a replaceWorker for, until it is
+	// deleting, and empty on every other worker, the victims of a resize down included.
+	liveCases := []struct {
+		fixture string
+		id      string
+		state   string
+		pending string
+	}{
+		{fixture: "iks-getWorkers-removeWorker-requested.json", id: "default-0000022b", state: "deployed", pending: "delete"},
+		{fixture: "iks-getWorkers-removeWorker-deleting.json", id: "default-0000022b", state: "deleting"},
+		{fixture: "iks-getWorkers-removeWorker-deleted.json", id: "default-0000022b", state: "deleted"},
+		{fixture: "iks-getWorkers-replace-requested.json", id: "default-00000b2e", state: "deployed", pending: "delete"},
+		{fixture: "iks-getWorkers-resize-victims.json", id: "default-0000068a", state: "deployed"},
+	}
+	for _, tc := range liveCases {
+		t.Run("live removal "+tc.fixture, func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, servePath("/global/v2/vpc/getWorkers", http.StatusOK, fixture(t, tc.fixture)))
+			service, _ := newTestService(t, fake)
+			workers, err := service.ListWorkers(context.Background(), testIKSClusterID)
+			g.Expect(err).ToNot(HaveOccurred())
+			removed := "kube-" + testIKSClusterID + "-exampletest-" + tc.id
+			g.Expect(workers).To(ContainElement(SatisfyAll(
+				HaveField("ID", removed), HaveField("ActualState", tc.state), HaveField("PendingOperation", tc.pending))))
+			for _, w := range workers {
+				if w.ID != removed {
+					g.Expect(w.PendingOperation).To(BeEmpty(), "worker %s", w.ID)
+				}
+			}
+		})
+	}
+
 	t.Run("request asks for deleted workers", func(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, servePath("/global/v2/vpc/getWorkers", http.StatusOK, fixture(t, "iks-getWorkers-normal.json")))
@@ -1039,9 +1116,12 @@ func TestReplaceWorker(t *testing.T) {
 	}
 }
 
-// TestRemoveWorker covers the removal of one chosen worker (the per-worker scale-down). IBM answered 204 on IBM Cloud
-// and applied no cluster minimum; the error rows still map the answers of the other pool-size changes (whose live
-// fixtures, E1437 on a resize, they reuse) so that such an answer is never taken for an invalid request.
+// TestRemoveWorker covers the removal of one chosen worker (the scale-down). Observed on IBM Cloud 2026-11-26 (IKS 1.36,
+// eu-de): IBM answered 204 with an empty body, also when the call was repeated while the worker was being removed, 404
+// E0117 for a worker it had already deleted and 404 E0011 for a worker ID it does not know, and it applied no cluster
+// minimum (it removed a cluster's last worker, leaving the cluster in state warning, "No Workers"). The other error
+// rows map the answers of the other pool-size changes (whose live fixtures, E1437 on a resize, they reuse) so that such
+// an answer is never taken for an invalid request.
 func TestRemoveWorker(t *testing.T) {
 	workerID := "kube-" + testIKSClusterID + "-exampletest-example-0000015f"
 	noContent := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }
@@ -1068,6 +1148,8 @@ func TestRemoveWorker(t *testing.T) {
 		{name: "documented autoscaled 403 is Autoscaled", status: http.StatusForbidden, body: []byte(autoscaledForbiddenBody), expected: ClassAutoscaled},
 		{name: "other 403 is PermissionDenied", status: http.StatusForbidden, body: []byte(`{"description":"synthesized: missing Operator role"}`), expected: ClassPermissionDenied},
 		{name: "404 is NotFound", status: http.StatusNotFound, body: []byte(`{"code":"G0005","description":"synthesized: worker not found"}`), expected: ClassNotFound},
+		{name: "live 404 E0117, a worker already deleted, is NotFound", status: http.StatusNotFound, body: fixture(t, "error-E0117-worker-already-deleted.json"), expected: ClassNotFound},
+		{name: "live 404 E0011, an unknown worker ID, is NotFound", status: http.StatusNotFound, body: fixture(t, "error-E0011-worker-not-found.json"), expected: ClassNotFound},
 		{name: "other 400 is BadRequest", status: http.StatusBadRequest, body: []byte(`{"code":"E9999","description":"synthesized"}`), expected: ClassBadRequest},
 		{name: "500 is Transient", status: http.StatusInternalServerError, body: nil, expected: ClassTransient},
 	}
@@ -1085,6 +1167,30 @@ func TestRemoveWorker(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("live 404s keep IBM's code", func(t *testing.T) {
+		g := NewWithT(t)
+		for name, code := range map[string]string{"error-E0117-worker-already-deleted.json": "E0117", "error-E0011-worker-not-found.json": "E0011"} {
+			fake := newFakeIKS(t, reply(http.StatusNotFound, fixture(t, name)))
+			service, _ := newTestService(t, fake)
+			err := service.RemoveWorker(context.Background(), testIKSClusterID, workerID)
+			var apiErr *APIError
+			g.Expect(errors.As(err, &apiErr)).To(BeTrue(), name)
+			g.Expect(apiErr.Code).To(Equal(code), name)
+			g.Expect(apiErr.StatusCode).To(Equal(http.StatusNotFound), name)
+		}
+	})
+
+	// The cluster IBM left after removeWorker of its last worker: no minimum was applied (observed on IBM Cloud).
+	t.Run("the live cluster without workers after the removal decodes as warning", func(t *testing.T) {
+		g := NewWithT(t)
+		fake := newFakeIKS(t, servePath("/global/v2/vpc/getCluster", http.StatusOK, fixture(t, "iks-getCluster-warning-no-workers.json")))
+		service, _ := newTestService(t, fake)
+		cluster, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(cluster.ID).To(Equal(testIKSClusterID))
+		g.Expect(cluster.State).To(Equal("warning"))
+	})
 
 	refused := []struct {
 		name      string
@@ -1216,6 +1322,7 @@ func TestResizeWorkerPool(t *testing.T) {
 	}{
 		{name: "live IKS E1437 (size 0 on a 1-worker cluster) is ClusterMinimum", status: http.StatusBadRequest, body: fixture(t, "error-E1437-iks-resize.json"), expected: ClassClusterMinimum},
 		{name: "live ROKS E1437 (size 1 on a 2-worker cluster) is ClusterMinimum", status: http.StatusBadRequest, body: fixture(t, "error-E1437-roks-resize.json"), expected: ClassClusterMinimum},
+		{name: "live IKS E1437 (size 0 for the last pool with workers, the other pool at 0) is ClusterMinimum", status: http.StatusBadRequest, body: fixture(t, "error-E1437-iks-resize-last-pool.json"), expected: ClassClusterMinimum},
 		{name: "documented autoscaled 403 is Autoscaled", status: http.StatusForbidden, body: []byte(autoscaledForbiddenBody), expected: ClassAutoscaled},
 		{name: "other 403 is PermissionDenied", status: http.StatusForbidden, body: nil, expected: ClassPermissionDenied},
 		{name: "other 400 is BadRequest", status: http.StatusBadRequest, body: []byte(`{"code":"E0001"}`), expected: ClassBadRequest},

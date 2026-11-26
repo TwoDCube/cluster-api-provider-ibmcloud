@@ -89,13 +89,15 @@ type KubernetesService interface {
 	// VpcReplaceWorkerWithContext.
 	ReplaceWorker(ctx context.Context, clusterID, workerID string, update bool) error
 	// RemoveWorker removes one chosen worker: IBM deletes it and creates no replacement, which is how a scale-down
-	// names the workers it removes instead of letting resizeWorkerPool pick them. IBM's documentation says that such a
-	// removal leaves the pool's size per zone as it is and turns the pool's auto-rebalance off until its next resize or
-	// rebalance (ts-worker-autorebalance), so a caller resizes the pool to its new size once the worker is deleted. IBM
+	// names the workers it removes instead of letting resizeWorkerPool pick them. Such a removal leaves the pool's size
+	// per zone as it is and turns auto-rebalance off in the worker's zone until the pool's next resize or rebalance
+	// (IBM's ts-worker-autorebalance documentation, and observed on IBM Cloud 2026-11-26 for that zone only), so a caller
+	// resizes the pool to its new size once the worker is deleted. IBM
 	// cordons and drains the worker itself; CAPIBM drains it first and never relies on IBM's drain. The removal is
 	// permanent. Unlike a resize, IBM applies no cluster minimum to it: observed on IBM Cloud (IKS 1.36, 2026-11-26), it
 	// removed a cluster's last worker and left the cluster in state warning ("No Workers"), so the caller must keep the
-	// minimum itself. POST /v2/removeWorker {cluster, workerID}; IBM answers 204 (observed on IBM Cloud). SDK
-	// V2RemoveWorkerWithContext.
+	// minimum itself. POST /v2/removeWorker {cluster, workerID}; observed on IBM Cloud (2026-11-26): 204 with an empty
+	// body, again 204 when repeated while IBM removes the worker, 404 E0117 for a worker IBM already deleted and 404
+	// E0011 for a worker ID it does not know (both ClassNotFound). SDK V2RemoveWorkerWithContext.
 	RemoveWorker(ctx context.Context, clusterID, workerID string) error
 }

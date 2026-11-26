@@ -303,7 +303,8 @@ type Worker struct {
 	Zone string
 	// ActualState is lifecycle.actualState, for example "provisioning", "deployed", "deleting", "deleted".
 	ActualState string
-	// PendingOperation is lifecycle.pendingOperation; "" on every steady worker observed on IBM Cloud.
+	// PendingOperation is lifecycle.pendingOperation. Observed on IBM Cloud 2026-11-26 (IKS 1.36): "delete" from the
+	// moment IBM accepts a removeWorker or replaceWorker until the worker is deleting, "" on every other worker.
 	PendingOperation string
 	// HealthState is health.state, for example "normal".
 	HealthState string

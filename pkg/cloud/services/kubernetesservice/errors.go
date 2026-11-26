@@ -103,8 +103,9 @@ const (
 	// ClassUnknown is any other error; callers treat it like ClassTransient.
 	ClassUnknown ErrorClass = "Unknown"
 	// ClassPoolNameExists is code E0d39 on CreateWorkerPool: a pool with that name exists, also right after a pool
-	// delete while IBM still releases the name (how long that takes is not yet verified against IBM Cloud). The caller
-	// adopts by name or waits.
+	// delete while IBM still releases the name. Observed on IBM Cloud 2026-11-26 (IKS 1.36, eu-de): IBM answered 409 E0d39
+	// for as long as getWorkerPools listed the removed pool as deleting (about 35 seconds for a pool whose only worker was
+	// still provisioning), and accepted the name once the pool was no longer listed. The caller adopts by name or waits.
 	ClassPoolNameExists ErrorClass = "PoolNameExists"
 	// ClassOperationInProgress is any other 409 on CreateWorkerPool ("worker pool create may already be in
 	// progress"; its code is not yet verified against IBM Cloud). The caller retries after a minute and adopts by name.

@@ -67,6 +67,34 @@ package kubernetesservice
 //     removing the only pool answers the same code and text, synchronously and without side effects.
 //   - golden/createWorkerPool.json: not a capture; the body CreateWorkerPool must send for
 //     iksCreateWorkerPoolRequest (zones with subnetID, no operatingSystem).
+//
+// A second set was captured on 2026-11-26 from one IKS 1.36 cluster in eu-de (two zones, pool "default" plus one added
+// pool), while workers were removed by name, replaced and resized away, and scrubbed the same way (cluster ID
+// iksclusterid00000001, subnets 02b7-...0002 and 02c7-...0003, VPC r010-...0011, the added pool's name and the
+// ingress host replaced by example-test-cluster placeholders, incident IDs ...00f1 to ...00f5):
+//
+//   - iks-getWorkers-removeWorker-{requested,deleting,deleted}.json: GET /v2/vpc/getWorkers?showDeleted=true right
+//     after a POST /v2/removeWorker of worker ...0000022b (desiredState deleted, pendingOperation "delete",
+//     reasonForDelete user_requested), 17 seconds later (deleting) and 51 seconds later (deleted).
+//   - iks-getWorkers-replace-requested.json: right after a replaceWorker with update=true of ...00000b2e
+//     (pendingOperation "delete", reasonForDelete worker_replaced).
+//   - iks-getWorkers-resize-victims.json: right after a resize of the default pool to 0: its victims are listed with
+//     desiredState deleted and no pendingOperation.
+//   - iks-getWorkerPools-removeWorker-{autobalance-off,unbalanced}.json: the pool right after the removal by name (size
+//     kept, autobalanceEnabled off in the worker's zone) and once the worker was deleted (isBalanced false).
+//   - iks-getWorkerPools-resize-after-remove-balanced.json: after the resize to the size the zones held (balanced,
+//     autobalance on in every zone).
+//   - iks-getWorkerPools-pool-deleting.json: a pool right after removeWorkerPool, listed as deleting.
+//   - iks-getWorkerPools-default-size-zero.json: the default pool resized to 0 while the added pool kept a worker.
+//   - iks-getWorkerPools-zone-empty-autobalance-off.json: a replaceWorker in a zone whose autobalance a removal by name
+//     had turned off: the zone is empty and IBM created no replacement.
+//   - iks-getCluster-warning-no-workers.json: GET /v2/vpc/getCluster after removeWorker of the cluster's last worker
+//     (state warning, status "No Workers").
+//   - error-E0117-worker-already-deleted.json, error-E0011-worker-not-found.json: the 404s of removeWorker for a
+//     deleted worker and for an unknown worker ID.
+//   - error-E0d39-pool-name-exists.json: the 409 of createWorkerPool with the name of a pool IBM still lists as deleting.
+//   - error-E1437-iks-resize-last-pool.json: the 400 E1437 of a resize to 0 of the last pool that had workers while
+//     another pool was already at 0 (the cluster minimum is counted over the whole cluster).
 
 import (
 	"context"

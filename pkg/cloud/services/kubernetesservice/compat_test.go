@@ -686,7 +686,7 @@ func TestCreateWorkerPool(t *testing.T) {
 		body     []byte
 		expected ErrorClass
 	}{
-		{name: "409 E0d39 is PoolNameExists", status: http.StatusConflict, body: []byte(`{"code":"E0d39","description":"synthesized: the worker pool name is already in use"}`), expected: ClassPoolNameExists},
+		{name: "live 409 E0d39 is PoolNameExists", status: http.StatusConflict, body: fixture(t, "error-E0d39-pool-name-exists.json"), expected: ClassPoolNameExists},
 		{name: "another 409 is OperationInProgress", status: http.StatusConflict, body: []byte(`{"description":"synthesized: worker pool create may already be in progress"}`), expected: ClassOperationInProgress},
 		{name: "400 is BadRequest", status: http.StatusBadRequest, body: []byte(`{"code":"E0001","description":"synthesized"}`), expected: ClassBadRequest},
 		{name: "500 is Transient", status: http.StatusInternalServerError, body: nil, expected: ClassTransient},

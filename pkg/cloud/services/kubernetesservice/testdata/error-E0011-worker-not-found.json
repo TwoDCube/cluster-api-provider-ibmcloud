@@ -1,0 +1,7 @@
+{
+  "incidentID": "00000000-0000-4000-8000-0000000000f3",
+  "code": "E0011",
+  "description": "The specified worker node could not be found.",
+  "type": "Provisioning",
+  "recoveryCLI": "To list all worker nodes in the cluster, run 'ibmcloud ks worker ls --cluster <cluster_name_or_ID>'."
+}
