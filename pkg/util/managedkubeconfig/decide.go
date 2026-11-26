@@ -24,20 +24,30 @@ import (
 )
 
 // Policy holds the refresh timings Decide applies. The values CAPIBM uses live in one place, KubeconfigPolicy in
-// pkg/cloud/scope/managed/assumptions.go, together with what was observed of IBM's admin certificate to justify each.
+// pkg/cloud/scope/managed/assumptions.go, together with what is known of IBM's admin certificate to justify each.
+//
+// The two fractions are shares of the stored certificate's own lifetime (notAfter - notBefore), not durations, because
+// IBM's rule for issuing a new admin certificate is a share of the lifetime too, and a certificate issued by a CA
+// rotation can have a shorter lifetime than the two years observed so far: a duration that fits a two-year certificate
+// would warn before the refresh point of a short one.
 type Policy struct {
-	// RefreshFraction is the share of the certificate lifetime after which the credential is fetched again: 0.5 is the
-	// kubeadm control plane's ratio, about one year for IBM's two-year admin certificate. Must be in (0, 1).
+	// RefreshFraction is the share of the certificate lifetime after which the credential is fetched again. CAPIBM uses
+	// 0.85, the point from which IBM issues a new admin certificate (15% of the lifetime left, about 110 days of a
+	// two-year certificate); before it, IBM serves the stored certificate again, so an earlier fetch renews nothing.
+	// Must be in (0, 1).
 	RefreshFraction float64
 	// SameCertificateRetry is how long Decide waits after a refresh attempt that left the stored credential in place
 	// (IBM re-served the same certificate, as observed on IBM Cloud) before it attempts the next one. Must be > 0.
 	SameCertificateRetry time.Duration
-	// ExpiryWarning is how long before the certificate's notAfter Decide adds WarningCertificateExpiring. Must be > 0.
-	ExpiryWarning time.Duration
+	// ExpiryWarningFraction is the share of the certificate lifetime after which Decide adds WarningCertificateExpiring
+	// while the stored certificate is still in place. It must lie after the refresh point, in (RefreshFraction, 1): a
+	// warning is only worth giving for a certificate that refresh attempts have failed to renew for a while.
+	ExpiryWarningFraction float64
 	// CARecheckInterval is both the age after which the embedded CA is fetched again and the distance to the CA's
 	// notAfter from which it is fetched every MinRequeue (IBM silently re-issues CA certificates). Must be > 0.
 	CARecheckInterval time.Duration
-	// RotationPollInterval is the requeue while IBM reports a CA rotation in progress. Must be > 0.
+	// RotationPollInterval is the requeue while IBM works on a step of a CA rotation (Desired.CARotationInProgress).
+	// Must be > 0.
 	RotationPollInterval time.Duration
 	// AuthFailureBackoffMin is the shortest wait between refresh attempts while the stored credential is answered
 	// 401. Must be > 0.
@@ -55,14 +65,18 @@ func (p Policy) Validate() error {
 	// NaN is checked by name because it fails every comparison: a plain range check would accept it, and Decide would
 	// then treat every certificate as due (a fixed-age refresh, which would only fetch IBM's same cached certificate).
 	if math.IsNaN(p.RefreshFraction) || p.RefreshFraction <= 0 || p.RefreshFraction >= 1 {
-		return fmt.Errorf("managedkubeconfig: Policy.RefreshFraction is %v; want a value between 0 and 1 exclusive, for example 0.5", p.RefreshFraction)
+		return fmt.Errorf("managedkubeconfig: Policy.RefreshFraction is %v; want a value between 0 and 1 exclusive, for example 0.85", p.RefreshFraction)
+	}
+	// The same NaN reasoning: a NaN warning fraction would warn about every certificate.
+	if math.IsNaN(p.ExpiryWarningFraction) || p.ExpiryWarningFraction <= p.RefreshFraction || p.ExpiryWarningFraction >= 1 {
+		return fmt.Errorf("managedkubeconfig: Policy.ExpiryWarningFraction is %v; want a value above RefreshFraction (%v) and below 1, "+
+			"for example 0.9, so that the warning comes only after refresh attempts", p.ExpiryWarningFraction, p.RefreshFraction)
 	}
 	durations := []struct {
 		name  string
 		value time.Duration
 	}{
 		{"SameCertificateRetry", p.SameCertificateRetry},
-		{"ExpiryWarning", p.ExpiryWarning},
 		{"CARecheckInterval", p.CARecheckInterval},
 		{"RotationPollInterval", p.RotationPollInterval},
 		{"AuthFailureBackoffMin", p.AuthFailureBackoffMin},
@@ -89,11 +103,13 @@ func (p Policy) Validate() error {
 type Desired struct {
 	// Server is the API server URL CAPIBM selected from IBM's masterURL. Required.
 	Server string
-	// CARotationMarker is CARotationMarker(status, actionCompletedDate) of the cluster's caCertRotationStatus; "" when
-	// IBM reports no rotation.
+	// CARotationMarker is CARotationMarker(status, actionTriggerDate, actionCompletedDate) of the cluster's
+	// caCertRotationStatus, as the caller settled it (it keeps the recorded marker when IBM answers the empty struct of
+	// its error path); "" when IBM reports no CA rotation ever started.
 	CARotationMarker string
-	// CARotationInProgress is true while IBM reports a CA rotation that has not completed (the caller decides it with
-	// the fail-safe rule of IsCARotationInProgress). It shortens RequeueAfter to RotationPollInterval.
+	// CARotationInProgress is true while IBM works on a step of a CA rotation (the caller decides it with
+	// IsCARotationInProgress: IBM creating the new CA, or rotating to it); false while IBM waits for the user. It
+	// shortens RequeueAfter to RotationPollInterval.
 	CARotationInProgress bool
 }
 
@@ -144,11 +160,12 @@ const (
 	ReasonMissing Reason = "KubeconfigMissing"
 	// ReasonServerChanged means: IBM's selected master URL differs from the stored server.
 	ReasonServerChanged Reason = "ServerChanged"
-	// ReasonCARotation means: IBM's CA rotation marker differs from the one the stored kubeconfig was refreshed for.
+	// ReasonCARotation means: IBM's CA rotation marker differs from the one the stored kubeconfig was refreshed for, so
+	// a CA rotation moved to another step.
 	ReasonCARotation Reason = "CARotationMarkerChanged"
 	// ReasonUnauthorized means: the stored credential was answered 401 and the backoff has passed.
 	ReasonUnauthorized Reason = "Unauthorized"
-	// ReasonCertificateAging means: RefreshFraction of the certificate lifetime has passed.
+	// ReasonCertificateAging means: RefreshFraction of the certificate lifetime has passed, so IBM issues a new one.
 	ReasonCertificateAging Reason = "CertificateAging"
 	// ReasonCARecheck means: the embedded CA was fetched CARecheckInterval ago or longer.
 	ReasonCARecheck Reason = "CARecheckDue"
@@ -160,9 +177,9 @@ const (
 type Warning string
 
 const (
-	// WarningCertificateExpiring means: the stored certificate expires within ExpiryWarning while IBM still serves it. The
-	// caller keeps KubeconfigReady True with a message and emits a Warning event. When IBM mints a new admin certificate
-	// is not yet verified against IBM Cloud.
+	// WarningCertificateExpiring means: ExpiryWarningFraction of the stored certificate's lifetime has passed and the
+	// certificate is still in place, so the refresh attempts since RefreshFraction have kept getting it back from IBM.
+	// The caller keeps KubeconfigReady True with a message and emits a Warning event.
 	WarningCertificateExpiring Warning = "AdminCertificateExpiring"
 )
 
@@ -183,22 +200,25 @@ type Decision struct {
 	RequeueAfter time.Duration
 }
 
-// CARotationMarker joins the two fields of IBM's caCertRotationStatus into the value Desired.CARotationMarker and the
-// ca-rotation-marker annotation carry: "<status>|<actionCompletedDate>", or "" when both are empty (no rotation ever
-// reported). Both fields are part of the marker because a second rotation can end with the same status text.
+// CARotationMarker joins the three fields of IBM's caCertRotationStatus into the value Desired.CARotationMarker and
+// the ca-rotation-marker annotation carry: "<status>|<actionTriggerDate>|<actionCompletedDate>", or "" when all three
+// are empty (no CA rotation ever started). The marker changes at every step of a CA rotation and differs between two
+// rotations: IBM sets the status and the two dates per step (actionTriggerDate is the date of the create or the rotate
+// request, actionCompletedDate the end of the create or the rotate, unset while IBM works), and the status alone
+// repeats in every rotation. The dates keep two rotations apart even when a controller missed the steps in between.
 //
-// Parameters: status and actionCompletedDate are the raw IBM values.
-func CARotationMarker(status, actionCompletedDate string) string {
-	if status == "" && actionCompletedDate == "" {
+// Parameters: status, actionTriggerDate and actionCompletedDate are the raw IBM values.
+func CARotationMarker(status, actionTriggerDate, actionCompletedDate string) string {
+	if status == "" && actionTriggerDate == "" && actionCompletedDate == "" {
 		return ""
 	}
-	return status + "|" + actionCompletedDate
+	return status + "|" + actionTriggerDate + "|" + actionCompletedDate
 }
 
 // Decide applies the refresh rules below in order and returns what to fetch and when to look again. It is pure: it
 // reads no clock, makes no call and has no credential-identity input, so the decision never depends on which IAM
-// identity fetched the stored certificate. There is no fixed-age refresh: IBM would return the same cached
-// certificate (observed on IBM Cloud).
+// identity fetched the stored certificate. There is no fixed-age refresh: IBM returns the same cached certificate
+// (observed on IBM Cloud) until RefreshFraction of its lifetime has passed.
 //
 // Rules, in order:
 //  1. A user-provided Secret is never refreshed.
@@ -210,7 +230,7 @@ func CARotationMarker(status, actionCompletedDate string) string {
 //     SameCertificateRetry after each attempt that left the stored certificate in place.
 //  5. The embedded CA (ClusterCA trust only) is fetched again CARecheckInterval after the last fetch, and every
 //     MinRequeue once it is within CARecheckInterval of its notAfter.
-//  6. Within ExpiryWarning of the certificate's notAfter, WarningCertificateExpiring is added.
+//  6. Once ExpiryWarningFraction of the certificate lifetime has passed, WarningCertificateExpiring is added.
 //
 // Parameters: now is the caller's clock reading; desired is IBM's current view; current is the stored Secret and the
 // last probe; policy holds the timings and must pass Policy.Validate. Decide returns an error only for invalid input.
@@ -238,7 +258,9 @@ func Decide(now time.Time, desired Desired, current Current, policy Policy) (Dec
 	decideCredential(&d, next, now, current, policy)
 	decideCA(&d, next, now, current, policy)
 
-	warnAt := kc.Certificate.NotAfter.Add(-policy.ExpiryWarning)
+	// Rule 6. A certificate written since the last warning has a later warning point, so the warning ends with the
+	// first refresh that gets a new certificate.
+	warnAt := lifetimePoint(kc.Certificate, policy.ExpiryWarningFraction)
 	if now.Before(warnAt) {
 		next.at(warnAt)
 	} else {
@@ -282,11 +304,10 @@ func decideCredential(d *Decision, next *schedule, now time.Time, current Curren
 		return
 	}
 
-	// Rule 4. Multiplying the lifetime by the fraction in float64 is exact enough: nanosecond rounding on a two-year
-	// lifetime is irrelevant against a one-minute requeue granularity.
-	cert := current.Kubeconfig.Certificate
-	lifetime := cert.NotAfter.Sub(cert.NotBefore)
-	refreshAt := cert.NotBefore.Add(time.Duration(float64(lifetime) * policy.RefreshFraction))
+	// Rule 4. Before refreshAt IBM serves the stored certificate again, so no attempt is made; from it on, IBM issues a
+	// new one, and an attempt that still got the stored one back (IBM's clock a moment behind, or IBM not issuing)
+	// is repeated every SameCertificateRetry.
+	refreshAt := lifetimePoint(current.Kubeconfig.Certificate, policy.RefreshFraction)
 	if now.Before(refreshAt) {
 		next.at(refreshAt)
 		return
@@ -299,6 +320,16 @@ func decideCredential(d *Decision, next *schedule, now time.Time, current Curren
 		}
 	}
 	markRefresh(d, ReasonCertificateAging)
+}
+
+// lifetimePoint returns the moment at which fraction of cert's lifetime (notAfter - notBefore) has passed. Multiplying
+// the lifetime by the fraction in float64 is exact enough: nanosecond rounding on a two-year lifetime is irrelevant
+// against a one-minute requeue granularity.
+//
+// Parameters: cert is the stored certificate; fraction is a Policy fraction, in (0, 1).
+func lifetimePoint(cert CertificateInfo, fraction float64) time.Time {
+	lifetime := cert.NotAfter.Sub(cert.NotBefore)
+	return cert.NotBefore.Add(time.Duration(float64(lifetime) * fraction))
 }
 
 // decideCA applies rule 5; current.Kubeconfig is set. A kubeconfig without CA data (SystemRoots) embeds nothing that

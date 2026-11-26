@@ -26,15 +26,31 @@ import (
 	clocktesting "k8s.io/utils/clock/testing"
 )
 
+const day = 24 * time.Hour
+
+// The four values of IBM's caCertRotationStatus.status, one per step of a CA rotation (the constants
+// CARotationStatus* of pkg/cloud/scope/managed/assumptions.go, which this package cannot import).
 const (
-	day                = 24 * time.Hour
-	rotationInProgress = "CA certificate rotation in progress"
+	statusCreateInProgress = "create_in_progress"
+	statusReadyForRotation = "ready_for_rotation"
+	statusRotating         = "rotating"
+	statusComplete         = "rotation_complete"
+)
+
+// The dates of one in-test CA rotation, in IBM's layout: the create request, the end of the create, the rotate
+// request and the end of the rotate.
+const (
+	createRequested = "2026-11-16T04:00:00+0000"
+	createCompleted = "2026-11-16T04:06:00+0000"
+	rotateRequested = "2026-11-16T05:30:00+0000"
+	rotateCompleted = "2026-11-16T05:40:08+0000"
 )
 
 // decideFunc is the signature Decide must keep: no credential-identity input.
 type decideFunc func(time.Time, Desired, Current, Policy) (Decision, error)
 
-// issuedAt is when the in-test admin certificate starts; like IBM's admin certificate it is valid exactly two years.
+// issuedAt is when the in-test admin certificate starts; like IBM's admin certificate it is valid exactly two years
+// (731 days, as the two years include 29 February 2028).
 var issuedAt = time.Date(2026, 11, 16, 3, 40, 8, 0, time.UTC)
 
 // farFuture plays an annotation someone edited to a time that cannot be a real attempt or fetch.
@@ -43,9 +59,9 @@ var farFuture = time.Date(3000, 1, 1, 0, 0, 0, 0, time.UTC)
 // testPolicy returns the values KubeconfigPolicy holds in pkg/cloud/scope/managed/assumptions.go.
 func testPolicy() Policy {
 	return Policy{
-		RefreshFraction:       0.5,
+		RefreshFraction:       0.85,
 		SameCertificateRetry:  24 * time.Hour,
-		ExpiryWarning:         30 * day,
+		ExpiryWarningFraction: 0.9,
 		CARecheckInterval:     12 * time.Hour,
 		RotationPollInterval:  time.Minute,
 		AuthFailureBackoffMin: time.Minute,
@@ -79,7 +95,12 @@ func TestDecide(t *testing.T) {
 	iks := inspected(t, f.iksInput())
 	roks := inspected(t, f.roksInput())
 	notAfter := iks.Certificate.NotAfter
-	marker := CARotationMarker(rotationInProgress, "")
+	marker := CARotationMarker(statusRotating, rotateRequested, "")
+	// IBM issues a new admin certificate once 15% of the lifetime is left: 109.65 days before notAfter of the 731-day
+	// certificate. The warning comes once 10% is left, 73.1 days before. Both are computed the way Decide computes them,
+	// so that float rounding cannot make the cases at the exact points flaky.
+	refreshAt := issuedAt.Add(time.Duration(float64(731*day) * 0.85))
+	warnAt := issuedAt.Add(time.Duration(float64(731*day) * 0.9))
 
 	testCases := []struct {
 		name    string
@@ -123,18 +144,37 @@ func TestDecide(t *testing.T) {
 			want:    Decision{Refresh: true, RefreshCA: true, Reasons: []Reason{ReasonCARotation}, RequeueAfter: time.Minute},
 		},
 		{
-			name:    "CA rotation in progress after the refresh polls 1m",
+			name:    "CA rotation step IBM works on after the refresh polls 1m",
 			now:     issuedAt.Add(time.Hour),
 			desired: Desired{Server: testServer, CARotationMarker: marker, CARotationInProgress: true},
 			current: Current{Kubeconfig: iks, CARotationMarker: marker, RefreshCheckedAt: issuedAt.Add(time.Hour), CAFetchedAt: issuedAt.Add(time.Hour)},
 			want:    Decision{RequeueAfter: time.Minute},
 		},
 		{
+			// ready_for_rotation: IBM waits for the user's ca rotate, which can take days, so the caller passes
+			// CARotationInProgress false and the steady deadlines apply (here the 12 h CA re-check).
+			name: "CA rotation waiting for the user after the refresh keeps the steady deadlines",
+			now:  issuedAt.Add(time.Hour),
+			desired: Desired{Server: testServer,
+				CARotationMarker: CARotationMarker(statusReadyForRotation, createRequested, createCompleted)},
+			current: Current{Kubeconfig: iks, CARotationMarker: CARotationMarker(statusReadyForRotation, createRequested, createCompleted),
+				CAFetchedAt: issuedAt.Add(time.Hour)},
+			want: Decision{RequeueAfter: 12 * time.Hour},
+		},
+		{
 			name:    "CA rotation completed refreshes again",
 			now:     issuedAt.Add(2 * time.Hour),
-			desired: Desired{Server: testServer, CARotationMarker: CARotationMarker("CA certificate rotation complete", "2026-11-16T05:40:08+0000")},
+			desired: Desired{Server: testServer, CARotationMarker: CARotationMarker(statusComplete, rotateRequested, rotateCompleted)},
 			current: Current{Kubeconfig: iks, CARotationMarker: marker, RefreshCheckedAt: issuedAt.Add(time.Hour), CAFetchedAt: issuedAt.Add(time.Hour)},
 			want:    Decision{Refresh: true, RefreshCA: true, Reasons: []Reason{ReasonCARotation}, RequeueAfter: time.Minute},
+		},
+		{
+			// rotation_complete stays until the next ca create: a cluster that rotated once is steady again.
+			name:    "CA rotation complete long ago keeps the steady deadlines",
+			now:     issuedAt.Add(100 * day),
+			desired: Desired{Server: roks.Server, CARotationMarker: CARotationMarker(statusComplete, rotateRequested, rotateCompleted)},
+			current: Current{Kubeconfig: roks, CARotationMarker: CARotationMarker(statusComplete, rotateRequested, rotateCompleted)},
+			want:    Decision{RequeueAfter: 12 * time.Hour},
 		},
 		{
 			name:    "2y certificate fetched 1h ago no refresh requeue MaxRequeue",
@@ -152,46 +192,72 @@ func TestDecide(t *testing.T) {
 			want:    Decision{RequeueAfter: 11 * time.Hour},
 		},
 		{
-			name:    "2y certificate at 364 days no refresh",
-			now:     issuedAt.Add(364 * day),
+			// Half the lifetime was the kubeadm ratio of the earlier rule; IBM would only serve the stored certificate.
+			name:    "2y certificate at half its lifetime is not refreshed",
+			now:     issuedAt.Add(366 * day),
 			desired: Desired{Server: roks.Server},
 			current: Current{Kubeconfig: roks},
 			want:    Decision{RequeueAfter: 12 * time.Hour},
 		},
 		{
-			name:    "2y certificate at 366 days refresh",
-			now:     issuedAt.Add(366 * day),
+			// The requeue lands on the 15%-remaining point.
+			name:    "2y certificate 110 days before notAfter is not refreshed and requeues at the refresh point",
+			now:     notAfter.Add(-110 * day),
+			desired: Desired{Server: roks.Server},
+			current: Current{Kubeconfig: roks},
+			want:    Decision{RequeueAfter: refreshAt.Sub(notAfter.Add(-110 * day))},
+		},
+		{
+			name:    "2y certificate at the 15%-remaining point is refreshed",
+			now:     refreshAt,
+			desired: Desired{Server: roks.Server},
+			current: Current{Kubeconfig: roks},
+			want:    Decision{Refresh: true, Reasons: []Reason{ReasonCertificateAging}, RequeueAfter: time.Minute},
+		},
+		{
+			name:    "2y certificate 109 days before notAfter is refreshed",
+			now:     notAfter.Add(-109 * day),
 			desired: Desired{Server: roks.Server},
 			current: Current{Kubeconfig: roks},
 			want:    Decision{Refresh: true, Reasons: []Reason{ReasonCertificateAging}, RequeueAfter: time.Minute},
 		},
 		{
 			name:    "same certificate returned again no refresh until SameCertificateRetry",
-			now:     issuedAt.Add(366 * day),
+			now:     refreshAt.Add(time.Hour),
 			desired: Desired{Server: roks.Server},
-			current: Current{Kubeconfig: roks, RefreshCheckedAt: issuedAt.Add(366 * day)},
+			current: Current{Kubeconfig: roks, RefreshCheckedAt: refreshAt},
 			want:    Decision{RequeueAfter: 12 * time.Hour},
 		},
 		{
 			name:    "same certificate retried SameCertificateRetry later",
-			now:     issuedAt.Add(367 * day),
+			now:     refreshAt.Add(24 * time.Hour),
 			desired: Desired{Server: roks.Server},
-			current: Current{Kubeconfig: roks, RefreshCheckedAt: issuedAt.Add(366 * day)},
+			current: Current{Kubeconfig: roks, RefreshCheckedAt: refreshAt},
 			want:    Decision{Refresh: true, Reasons: []Reason{ReasonCertificateAging}, RequeueAfter: time.Minute},
 		},
 		{
-			name:    "30 days before notAfter warns while IBM serves the same certificate",
-			now:     notAfter.Add(-30 * day),
+			// 10% of the 731 days is 73.1 days: after about 36 daily attempts IBM still served the stored certificate.
+			name:    "73 days before notAfter warns while IBM serves the same certificate",
+			now:     notAfter.Add(-73 * day),
 			desired: Desired{Server: roks.Server},
-			current: Current{Kubeconfig: roks, RefreshCheckedAt: notAfter.Add(-30*day - time.Hour)},
+			current: Current{Kubeconfig: roks, RefreshCheckedAt: notAfter.Add(-73*day - time.Hour)},
 			want:    Decision{Warnings: []Warning{WarningCertificateExpiring}, RequeueAfter: 12 * time.Hour},
 		},
 		{
-			name:    "31 days before notAfter does not warn",
-			now:     notAfter.Add(-31 * day),
+			name:    "74 days before notAfter does not warn",
+			now:     notAfter.Add(-74 * day),
 			desired: Desired{Server: roks.Server},
-			current: Current{Kubeconfig: roks, RefreshCheckedAt: notAfter.Add(-31*day - time.Hour)},
+			current: Current{Kubeconfig: roks, RefreshCheckedAt: notAfter.Add(-74*day - time.Hour)},
 			want:    Decision{RequeueAfter: 12 * time.Hour},
+		},
+		{
+			// The refresh due at the warning point is asked for, and the warning stays until a new certificate is in.
+			name:    "a warning comes with the due refresh",
+			now:     warnAt,
+			desired: Desired{Server: roks.Server},
+			current: Current{Kubeconfig: roks, RefreshCheckedAt: warnAt.Add(-24 * time.Hour)},
+			want: Decision{Refresh: true, Reasons: []Reason{ReasonCertificateAging}, Warnings: []Warning{WarningCertificateExpiring},
+				RequeueAfter: time.Minute},
 		},
 		{
 			name:    "401 first attempt is immediate",
@@ -202,12 +268,12 @@ func TestDecide(t *testing.T) {
 		},
 		{
 			// 401s since 5 minutes, last attempt 1 minute ago (4 minutes into the run): the next one is 4 minutes after
-			// it. The half-lifetime rule is due as well but must not bypass the backoff.
-			name:    "401 backoff wins over the half-lifetime rule",
-			now:     issuedAt.Add(400 * day),
+			// it. The aging rule is due as well but must not bypass the backoff.
+			name:    "401 backoff wins over the aging rule",
+			now:     refreshAt.Add(10 * day),
 			desired: Desired{Server: roks.Server},
-			current: Current{Kubeconfig: roks, RefreshCheckedAt: issuedAt.Add(400*day - time.Minute),
-				LastProbe: ProbeStatus{Unauthorized: true, UnauthorizedSince: issuedAt.Add(400*day - 5*time.Minute)}},
+			current: Current{Kubeconfig: roks, RefreshCheckedAt: refreshAt.Add(10*day - time.Minute),
+				LastProbe: ProbeStatus{Unauthorized: true, UnauthorizedSince: refreshAt.Add(10*day - 5*time.Minute)}},
 			want: Decision{RequeueAfter: 3 * time.Minute},
 		},
 		{
@@ -246,10 +312,10 @@ func TestDecide(t *testing.T) {
 			want:    Decision{RequeueAfter: 2 * time.Hour},
 		},
 		{
-			// An edited annotation must not postpone the half-lifetime refresh: a future refresh-checked-at counts as
-			// absent, and the caller's next write replaces it with a real time.
+			// An edited annotation must not postpone the aging refresh: a future refresh-checked-at counts as absent,
+			// and the caller's next write replaces it with a real time.
 			name:    "refresh-checked-at in the future counts as absent",
-			now:     issuedAt.Add(366 * day),
+			now:     refreshAt.Add(day),
 			desired: Desired{Server: roks.Server},
 			current: Current{Kubeconfig: roks, RefreshCheckedAt: farFuture},
 			want:    Decision{Refresh: true, Reasons: []Reason{ReasonCertificateAging}, RequeueAfter: time.Minute},
@@ -297,7 +363,7 @@ func TestDecideOverTime(t *testing.T) {
 
 	t.Run("same certificate is retried after 24h and not earlier", func(t *testing.T) {
 		g := NewWithT(t)
-		clk := clocktesting.NewFakeClock(issuedAt.Add(366 * day))
+		clk := clocktesting.NewFakeClock(roks.Certificate.NotAfter.Add(-100 * day))
 		current := Current{Kubeconfig: roks}
 
 		d, err := Decide(clk.Now(), desired, current, testPolicy())
@@ -317,6 +383,101 @@ func TestDecideOverTime(t *testing.T) {
 			g.Expect(clk.Now().Sub(firstAttempt)).To(BeNumerically("<", 24*time.Hour))
 		}
 		g.Expect(clk.Now().Sub(firstAttempt)).To(Equal(24 * time.Hour))
+	})
+
+	// IBM issues a new admin certificate once 15% of its lifetime is left. The certificate is first fetched again at
+	// that point, then daily while IBM still serves the stored one; the warning comes once 10% is left, and the first
+	// new certificate ends both.
+	t.Run("a two-year certificate is renewed from the 15%-remaining point and warned about from 10%", func(t *testing.T) {
+		g := NewWithT(t)
+		notAfter := roks.Certificate.NotAfter
+		refreshAt := issuedAt.Add(time.Duration(float64(notAfter.Sub(issuedAt)) * 0.85))
+		warnAt := issuedAt.Add(time.Duration(float64(notAfter.Sub(issuedAt)) * 0.9))
+		clk := clocktesting.NewFakeClock(issuedAt)
+		current := Current{Kubeconfig: roks}
+
+		var attempts []time.Time
+		var firstWarning time.Time
+		for firstWarning.IsZero() {
+			d, err := Decide(clk.Now(), desired, current, testPolicy())
+			g.Expect(err).ToNot(HaveOccurred())
+			if d.Refresh {
+				g.Expect(d.Reasons).To(Equal([]Reason{ReasonCertificateAging}))
+				attempts = append(attempts, clk.Now())
+				// IBM served the stored certificate again: only refresh-checked-at is written.
+				current.RefreshCheckedAt = clk.Now()
+			}
+			if len(d.Warnings) > 0 {
+				firstWarning = clk.Now()
+			}
+			clk.Step(d.RequeueAfter)
+		}
+		g.Expect(attempts[0]).To(Equal(refreshAt), "no attempt before 15%% of the lifetime is left")
+		g.Expect(notAfter.Sub(attempts[0]).Hours()/24).To(BeNumerically("~", 109.65, 0.01), "about 110 days before notAfter")
+		for i := 1; i < len(attempts); i++ {
+			g.Expect(attempts[i].Sub(attempts[i-1])).To(Equal(24*time.Hour), "attempt %d", i)
+		}
+		g.Expect(firstWarning).To(Equal(warnAt))
+		g.Expect(notAfter.Sub(firstWarning).Hours()/24).To(BeNumerically("~", 73.1, 0.01), "about 73 days before notAfter")
+		g.Expect(attempts).To(HaveLen(37), "36.55 days of daily attempts before the warning")
+
+		// The next attempt gets a new two-year certificate: no refresh, no warning, steady requeue.
+		in := f.roksInput()
+		in.Credential = f.ca.issueClient(t, "KubeCert#<synthetic-iam-id>", clk.Now(), clk.Now().AddDate(2, 0, 0))
+		current = Current{Kubeconfig: inspected(t, in)}
+		d, err := Decide(clk.Now(), Desired{Server: current.Kubeconfig.Server}, current, testPolicy())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(d).To(Equal(Decision{RequeueAfter: 12 * time.Hour}))
+	})
+
+	// Every step of a CA rotation changes the marker, so the kubeconfig is refreshed once per step; only the steps IBM
+	// works on (the caller's CARotationInProgress) poll every minute. A second rotation refreshes at every step again.
+	t.Run("a CA rotation refreshes once per step and polls fast only while IBM works", func(t *testing.T) {
+		const second = "2027-03-01T10:00:00+0000"
+		steps := []struct {
+			name                       string
+			status, trigger, completed string
+			inProgress                 bool
+			wantRefresh                bool
+			wantSteady                 time.Duration
+		}{
+			{name: "never rotated", wantSteady: 12 * time.Hour},
+			{name: "create", status: statusCreateInProgress, trigger: createRequested, inProgress: true, wantRefresh: true,
+				wantSteady: time.Minute},
+			{name: "waiting for the user", status: statusReadyForRotation, trigger: createRequested, completed: createCompleted,
+				wantRefresh: true, wantSteady: 12 * time.Hour},
+			{name: "rotate", status: statusRotating, trigger: rotateRequested, inProgress: true, wantRefresh: true,
+				wantSteady: time.Minute},
+			{name: "complete", status: statusComplete, trigger: rotateRequested, completed: rotateCompleted, wantRefresh: true,
+				wantSteady: 12 * time.Hour},
+			{name: "complete stays", status: statusComplete, trigger: rotateRequested, completed: rotateCompleted,
+				wantSteady: 12 * time.Hour},
+			{name: "second create", status: statusCreateInProgress, trigger: second, inProgress: true, wantRefresh: true,
+				wantSteady: time.Minute},
+			// actionCompletedDate is unset while IBM rotates, in both rotations: only actionTriggerDate tells this rotate
+			// from the first one, so a controller that missed the steps in between still refreshes.
+			{name: "second rotate", status: statusRotating, trigger: "2027-03-02T10:00:00+0000", inProgress: true,
+				wantRefresh: true, wantSteady: time.Minute},
+		}
+		g := NewWithT(t)
+		now := issuedAt.Add(time.Hour)
+		current := Current{Kubeconfig: roks}
+		for _, step := range steps {
+			desired := Desired{Server: roks.Server, CARotationMarker: CARotationMarker(step.status, step.trigger, step.completed),
+				CARotationInProgress: step.inProgress}
+			d, err := Decide(now, desired, current, testPolicy())
+			g.Expect(err).ToNot(HaveOccurred())
+			if step.wantRefresh {
+				g.Expect(d).To(Equal(Decision{Refresh: true, RefreshCA: true, Reasons: []Reason{ReasonCARotation},
+					RequeueAfter: time.Minute}), step.name)
+				// The caller refreshed and recorded the marker.
+				current.CARotationMarker = desired.CARotationMarker
+				d, err = Decide(now, desired, current, testPolicy())
+				g.Expect(err).ToNot(HaveOccurred())
+			}
+			g.Expect(d).To(Equal(Decision{RequeueAfter: step.wantSteady}), step.name)
+			now = now.Add(time.Hour)
+		}
 	})
 
 	t.Run("401 backoff grows from 1m to 10m", func(t *testing.T) {
@@ -393,8 +554,8 @@ func TestDecideIgnoresCredentialIdentity(t *testing.T) {
 			current Current
 		}{
 			{now: issuedAt.Add(time.Hour), current: Current{CAFetchedAt: issuedAt}},
-			{now: issuedAt.Add(366 * day), current: Current{CAFetchedAt: issuedAt.Add(366 * day)}},
-			{now: issuedAt.Add(366 * day), current: Current{RefreshCheckedAt: issuedAt.Add(366 * day)}},
+			{now: notAfter.Add(-100 * day), current: Current{CAFetchedAt: notAfter.Add(-100 * day)}},
+			{now: notAfter.Add(-100 * day), current: Current{RefreshCheckedAt: notAfter.Add(-100 * day)}},
 			{now: notAfter.Add(-10 * day), current: Current{RefreshCheckedAt: notAfter.Add(-10*day - time.Hour)}},
 			{now: issuedAt.Add(5 * day), current: Current{LastProbe: ProbeStatus{Unauthorized: true, UnauthorizedSince: issuedAt.Add(5*day - 3*time.Minute)},
 				RefreshCheckedAt: issuedAt.Add(5*day - time.Minute)}},
@@ -457,7 +618,15 @@ func TestPolicyValidate(t *testing.T) {
 		{name: "NaN fraction", change: func(p *Policy) { p.RefreshFraction = math.NaN() }, wantErr: "RefreshFraction is NaN"},
 		{name: "infinite fraction", change: func(p *Policy) { p.RefreshFraction = math.Inf(1) }, wantErr: "RefreshFraction"},
 		{name: "zero same-certificate retry", change: func(p *Policy) { p.SameCertificateRetry = 0 }, wantErr: "Policy.SameCertificateRetry"},
-		{name: "negative expiry warning", change: func(p *Policy) { p.ExpiryWarning = -time.Hour }, wantErr: "Policy.ExpiryWarning"},
+		// The warning must come after the refresh point: before it, IBM has not been asked for a new certificate yet.
+		{name: "warning fraction at the refresh point", change: func(p *Policy) { p.ExpiryWarningFraction = p.RefreshFraction },
+			wantErr: "Policy.ExpiryWarningFraction is 0.85; want a value above RefreshFraction (0.85)"},
+		{name: "warning fraction before the refresh point", change: func(p *Policy) { p.ExpiryWarningFraction = 0.5 },
+			wantErr: "Policy.ExpiryWarningFraction"},
+		{name: "warning fraction of one", change: func(p *Policy) { p.ExpiryWarningFraction = 1 }, wantErr: "Policy.ExpiryWarningFraction"},
+		{name: "NaN warning fraction", change: func(p *Policy) { p.ExpiryWarningFraction = math.NaN() },
+			wantErr: "Policy.ExpiryWarningFraction is NaN"},
+		{name: "zero warning fraction", change: func(p *Policy) { p.ExpiryWarningFraction = 0 }, wantErr: "Policy.ExpiryWarningFraction"},
 		{name: "zero CA recheck", change: func(p *Policy) { p.CARecheckInterval = 0 }, wantErr: "Policy.CARecheckInterval"},
 		{name: "zero rotation poll", change: func(p *Policy) { p.RotationPollInterval = 0 }, wantErr: "Policy.RotationPollInterval"},
 		{name: "zero backoff min", change: func(p *Policy) { p.AuthFailureBackoffMin = 0 }, wantErr: "Policy.AuthFailureBackoffMin"},
@@ -481,20 +650,34 @@ func TestPolicyValidate(t *testing.T) {
 	}
 }
 
+// TestCARotationMarker pins the marker of every step of IBM's CA rotation, with the dates IBM sets per step (the table
+// of the IKS API team's answer of 2026-11-23): actionTriggerDate is the create request (desired) for the two create
+// steps and the rotate request (reconcile) for the two rotate steps; actionCompletedDate is the end of the create or
+// the rotate (actual), unset while IBM works.
 func TestCARotationMarker(t *testing.T) {
 	testCases := []struct {
-		name, status, completed, want string
+		name, status, trigger, completed, want string
 	}{
-		{name: "no rotation ever", want: ""},
-		{name: "in progress", status: rotationInProgress, want: rotationInProgress + "|"},
-		{name: "completed", status: "CA certificate rotation complete", completed: "2026-11-16T05:40:08+0000",
-			want: "CA certificate rotation complete|2026-11-16T05:40:08+0000"},
-		{name: "date only", completed: "2026-11-16T05:40:08+0000", want: "|2026-11-16T05:40:08+0000"},
+		{name: "no rotation ever started (or IBM's error path)", want: ""},
+		{name: "create in progress", status: statusCreateInProgress, trigger: createRequested,
+			want: "create_in_progress|2026-11-16T04:00:00+0000|"},
+		{name: "ready for rotation", status: statusReadyForRotation, trigger: createRequested, completed: createCompleted,
+			want: "ready_for_rotation|2026-11-16T04:00:00+0000|2026-11-16T04:06:00+0000"},
+		{name: "rotating", status: statusRotating, trigger: rotateRequested,
+			want: "rotating|2026-11-16T05:30:00+0000|"},
+		{name: "rotation complete", status: statusComplete, trigger: rotateRequested, completed: rotateCompleted,
+			want: "rotation_complete|2026-11-16T05:30:00+0000|2026-11-16T05:40:08+0000"},
+		{name: "dates without a status", trigger: createRequested, completed: createCompleted,
+			want: "|2026-11-16T04:00:00+0000|2026-11-16T04:06:00+0000"},
 	}
+	markers := map[string]string{}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-			g.Expect(CARotationMarker(tc.status, tc.completed)).To(Equal(tc.want))
+			got := CARotationMarker(tc.status, tc.trigger, tc.completed)
+			g.Expect(got).To(Equal(tc.want))
+			g.Expect(markers).NotTo(ContainElement(got), "every step has its own marker")
+			markers[tc.name] = got
 		})
 	}
 }

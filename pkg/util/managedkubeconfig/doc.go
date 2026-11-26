@@ -20,9 +20,10 @@ limitations under the License.
 // Why the package exists: the CAPI control-plane contract asks every control-plane provider to publish a
 // `<cluster>-kubeconfig` Secret, and CAPI's ClusterCache reads it to reach the workload cluster. IBM Cloud issues the
 // credential (an admin client certificate, valid two years and re-served unchanged on repeated fetches, as observed
-// on IBM Cloud), so CAPIBM cannot mint or shorten it the way the kubeadm control plane does. CAPIBM therefore decides
-// *when* fetching again is worth it (half the certificate lifetime, a CA rotation, a 401, a changed API server URL)
-// and *what* to write (a kubeconfig built from parts, never IBM's file copied verbatim).
+// on IBM Cloud, until IBM issues a new one once 15% of its lifetime is left), so CAPIBM cannot mint or shorten it the
+// way the kubeadm control plane does. CAPIBM therefore decides *when* fetching again is worth it (once IBM issues a new
+// certificate, a step of a CA rotation, a 401, a changed API server URL) and *what* to write (a kubeconfig built from
+// parts, never IBM's file copied verbatim).
 //
 // Conventions this package follows:
 //
