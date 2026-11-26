@@ -24,15 +24,21 @@ plane can move after admission. A minor can never go down: IBM cannot roll a con
 
 CAPIBM then:
 
-1. checks that the cluster is in a state that allows the update: no CA rotation in progress (`BlockedByCARotation`), a
-   cluster state that allows it (`BlockedByClusterState`; IBM's `unsupported` and `scaled_down` states do allow it, and
-   IBM's control plane health never blocks it, because a health other than `normal` does not mean that the control plane
-   is unusable), IBM offers the minor (`VersionNotAvailable`), and no worker is too far behind
-   (`BlockedByWorkerSkew`: workers may lag the target by at most 2 minors on IKS and 1 on ROKS; CAPIBM never forces);
+1. checks that the cluster is in a state that allows the update: no CA rotation before `rotation_complete`
+   (`BlockedByCARotation`, [CA rotation](./kubeconfig-and-security.md#ca-rotation)), a cluster state and control plane
+   state that allow it (`BlockedByClusterState`; IBM's `unsupported`, `scaled_down` and `update_canceled` states do
+   allow it, IBM takes no update while it deploys or refreshes the control plane, and IBM's control plane health never
+   blocks it, because a health other than `normal` does not mean that the control plane is unusable), IBM offers the
+   minor (`VersionNotAvailable`), and no worker is too far behind (`BlockedByWorkerSkew`: workers may lag the target by
+   at most 2 minors on IKS and 1 on ROKS; CAPIBM never forces);
 2. records the request in `status.versionUpdateRequest` and sets `VersionUpToDate=False` (`UpgradePending`) and
    `RollingOut=True` (`VersionUpdateInProgress`) **before** it calls IBM, so a request whose answer is lost is sent
    again only after a 5-minute grace, never on every poll; once IBM takes the request (it answers, or shows the update
-   pending), `status.versionUpdateRequest.acceptedTime` records that;
+   pending), `status.versionUpdateRequest.acceptedTime` records that; a request IBM refuses because a CA rotation has
+   started or IBM refreshes the control plane (`E27fd`, `Ef9cc`) took nothing: CAPIBM reports it (`BlockedByCARotation`,
+   `BlockedByClusterState`), sends nothing for a minute, and then requests again as the same attempt, unless IBM's state
+   shows the hold by then; once it does, CAPIBM drops its record and requests the update as a first attempt when the
+   state has passed;
 3. sends one `updateMaster` request and waits while IBM updates the control plane (30 to 60 minutes);
 4. sets `VersionUpToDate=True` (`UpToDate`) once the control plane runs the new minor. The workers then follow
    ([below](#workers-follow-the-control-plane-minor)).
