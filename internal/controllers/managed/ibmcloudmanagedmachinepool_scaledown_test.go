@@ -356,7 +356,7 @@ func testScaleDownUnchosenRemoval(t *testing.T) {
 }
 
 // TestIBMCloudManagedMachinePoolScaleDownStuckWorker checks that a worker IBM has left transitional for longer than
-// WorkerStuckAfter still holds a scale-down and is reported (E10: IBM retries a worker that is not in a definitive
+// WorkerStuckAfter still holds a scale-down and is reported (IBM retries a worker that is not in a definitive
 // failed state until it recovers). IBM reports no time for a transition, so the reconciler's first-seen map, fed by its
 // own listings, decides when the wait for another pool's provision_pending worker is reported as WorkerOperationStuck.
 func TestIBMCloudManagedMachinePoolScaleDownStuckWorker(t *testing.T) {

@@ -356,7 +356,7 @@ func TestMachinePoolScopeScaleDownChosenCalls(t *testing.T) {
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonResizing))))
 		g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForRemoval))
 
-		// After it, w0 is back before its call; the pre-call gate waits while IBM removes w1 (rule 1).
+		// After it, w0 is back before its call; the pre-call gate waits while IBM removes w1 (another worker changing holds the call).
 		f.workers = withState(f.workers, WorkerStateDeleting, "w1")
 		f.clock.Step(DisruptionSettleDelay)
 		f.expect()
@@ -467,7 +467,7 @@ func TestMachinePoolScopeScaleDownChosenCompletion(t *testing.T) {
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, nil)
 		removed(f)
-		f.cp.Status.State = "unsupported" // worker operations are safe in every state but unsupported and scaled_down (E7)
+		f.cp.Status.State = "unsupported" // worker operations are safe in every state but unsupported and scaled_down (confirmed by the IKS API team)
 		f.expect()
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForClusterState))))
 		g.Expect(f.ready().Message).To(ContainSubstring("the chosen workers are removed and the pool is resized once it allows"))

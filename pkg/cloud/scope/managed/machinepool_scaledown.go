@@ -670,7 +670,7 @@ func (sd *scaleDown) followChosen() error {
 // victims themselves: none of them is being removed (lifecycle.pendingOperation, deleting, deleted) or gone. Observed on
 // IBM Cloud 2026-11-26 (IKS 1.36, eu-de): IBM set the removed worker's pendingOperation to "delete" (and desiredState to
 // "deleted") before the listing right after removeWorker's 204, for a deployed and for a still provisioning worker, so a
-// removal IBM accepted shows at once, ahead of the work IBM may queue for hours during a large disruption (E10). When
+// removal IBM accepted shows at once, ahead of the work IBM may queue for hours during a large disruption (it retries an accepted call until it is done). When
 // IBM took some victims but not all, the call is neither "not taken" nor finished: partlyTaken completes it.
 func (sd *scaleDown) callNotTaken() bool {
 	return sd.settledAfterCall() && len(sd.chosen.Remove) == len(sd.plan.Victims)
