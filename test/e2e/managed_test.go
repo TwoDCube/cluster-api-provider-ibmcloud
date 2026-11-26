@@ -926,10 +926,10 @@ func waitForPoolNodes(ctx context.Context, workload client.Client, poolName stri
 
 // scaleDownInitialPool scales the initial pool from 6 to 3 workers while the spread probe runs: every removed worker
 // is drained first, through the Eviction API and within the probe's PodDisruptionBudget. Each zone keeps its other
-// worker while its victim drains. Which 3 workers go is CAPIBM's prediction of IBM's choice (the oldest worker of each
-// zone, when all run one version and are healthy), so the step pins a probe pod to all 6 workers: the pods of the 3
-// removed workers must have been evicted through the Eviction API, and the pods of the 3 kept workers left alone, which
-// also shows that CAPIBM drained the workers IBM removed and no others.
+// worker while its victim drains. Which 3 workers go is CAPIBM's choice (the oldest worker of each zone, when all run
+// one version and are healthy), which it removes by name, so the step pins a probe pod to all 6 workers: the pods of
+// the 3 removed workers must have been evicted through the Eviction API, and the pods of the 3 kept workers left alone,
+// which also shows that CAPIBM drained the workers IBM removed and no others.
 func (l *managedLane) scaleDownInitialPool(specCtx SpecContext) {
 	ctx := l.stepContext(specCtx)
 	c := managedClient(l.mgmt)
