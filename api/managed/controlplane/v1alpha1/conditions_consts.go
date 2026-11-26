@@ -183,8 +183,11 @@ const (
 	// connect to the control plane URL (private-only clusters need private connectivity).
 	IBMCloudManagedControlPlaneKubeconfigReadyEndpointUnreachableReason = "EndpointUnreachable"
 
-	// IBMCloudManagedControlPlaneKubeconfigReadyCARotationInProgressReason surfaces (with status Unknown) while IBM rotates
-	// the cluster CA.
+	// IBMCloudManagedControlPlaneKubeconfigReadyCARotationInProgressReason surfaces (with status Unknown) when the kubeconfig
+	// fails the probe or a refresh fails while IBM works on a step of a CA rotation: creating the new CA
+	// (create_in_progress) or rotating to it (rotating), during which IBM refreshes the control plane. A kubeconfig
+	// that passes is True with a note of the same name; while IBM waits for the cluster's owner to run the rotate
+	// (ready_for_rotation), KubeconfigReady follows the probe and notes the wait.
 	IBMCloudManagedControlPlaneKubeconfigReadyCARotationInProgressReason = "CARotationInProgress"
 
 	// IBMCloudManagedControlPlaneKubeconfigReadyUserProvidedSecretInvalidReason surfaces when a user-provided Secret lacks
@@ -244,7 +247,9 @@ const (
 	IBMCloudManagedControlPlaneVersionUpToDateUnparsableVersionReason = "UnparsableVersion"
 
 	// IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason surfaces while a CA rotation blocks the
-	// update.
+	// update: in every step before rotation_complete, as IBM holds control plane updates then, and for a CA rotation
+	// status CAPIBM does not know. The message names the step, and for ready_for_rotation what the cluster's owner runs
+	// next.
 	IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason = "BlockedByCARotation"
 
 	// IBMCloudManagedControlPlaneVersionUpToDateBlockedByWorkerSkewReason surfaces while workers lag the control plane
