@@ -93,15 +93,19 @@ kubectl scale machinepool my-iks-compute -n default --replicas=6
 
 * **Growing** is immediate: one `resizeWorkerPool` call (`WorkerPoolReady=False`, reason `Resizing`, then
   `Provisioning`).
-* **Shrinking** removes workers, so it is a disruption (below). IBM's resize call cannot name the workers to remove, and
-  removing single workers would turn off IBM's auto-rebalance, so CAPIBM predicts IBM's victims from IBM's documented
-  order (failed and provisioning workers first, then unhealthy ones, then the oldest), drains them, resizes and checks
-  the result. If IBM removes a different worker, CAPIBM emits the Warning event `UnexpectedScaleDownVictim` naming
-  both sets and uncordons the spared Nodes. Raising `replicas` again before the resize call cancels the scale-down and
-  uncordons what CAPIBM cordoned.
-* IBM refuses to go below the cluster minimum, **1 worker on IKS and 2 on ROKS** (`E1437`). CAPIBM checks that first
-  and reports `WaitingForClusterMinimum`; if IBM still refuses, CAPIBM keeps the Nodes cordoned and retries at most
-  once every 3 minutes.
+* **Shrinking** removes workers, so it is a disruption (below). CAPIBM chooses the workers to remove, per zone so that
+  the pool stays balanced: workers IBM is already removing first, then failed and provisioning workers, then unhealthy
+  ones, then the ones on the oldest version, then the oldest (the order IBM's own resize documents). It drains them,
+  removes each of them by name (`removeWorker`), waits until IBM lists them deleted and then resizes the pool to the
+  size its zones now hold, which removes no worker and turns IBM's auto-rebalance back on (a removal by name turns it
+  off for the worker's zone, so that IBM creates no replacement). If IBM removes or creates another worker of the pool
+  meanwhile, CAPIBM reports it once with the Warning event `UnexpectedScaleDownVictim`. Raising `replicas` again before
+  the removal call cancels the scale-down and uncordons what CAPIBM cordoned; so does raising it after a call that
+  IBM's worker list shows it never took.
+* The cluster minimum is **1 worker on IKS and 2 on ROKS**. CAPIBM checks it before every removal and reports
+  `WaitingForClusterMinimum`. IBM refuses a resize or a pool removal below it (`E1437`; CAPIBM then keeps the Nodes
+  cordoned and retries at most once every 3 minutes), but not a removal by name: IBM removes even a cluster's last
+  worker that way, so CAPIBM's own check is what protects the cluster.
 * If IBM reports the pool as autoscaled (the IBM cluster autoscaler add-on), CAPIBM does not resize it
   (`WorkerPoolReady=True`, reason `ExternallyAutoscaled`). Cluster API's autoscaler integration is not supported.
 
@@ -132,9 +136,11 @@ no room, the pods stay `Pending`, their PodDisruptionBudgets stop allowing evict
 Scale-down, pool removal and worker replacement remove workers. Before each, CAPIBM checks, for the whole Cluster:
 
 1. **Settled cluster**: no worker of any pool is provisioning, deploying, reloading or deleting, or has a pending IBM
-   operation (`WaitingForSettledCluster`). A worker stuck in such a state for more than 60 minutes no longer blocks
-   and is named in the message (`WorkerOperationStuck`). This relief is kept in the controller's memory, so after a
-   controller restart a stuck worker blocks again for up to 60 minutes.
+   operation (`WaitingForSettledCluster`). A worker in such a state for more than 60 minutes is named in the message
+   (`WorkerOperationStuck`) and still blocks: IBM retries a worker that is not in a definitive failed state until it
+   recovers, which during a large IBM disruption can take hours. A worker in a failed state (`provision_failed`,
+   `deploy_failed`) does not block. The 60 minutes are counted in the controller's memory, so after a controller
+   restart the report starts again.
 2. **Settle delay**: at least 3 minutes since the last disruptive IBM call of any pool of the Cluster, so that IBM's
    lists catch up. A pool that has no status yet (new, or after `clusterctl move`) starts this delay on its first
    observation.
@@ -157,7 +163,9 @@ every IBM call that removes it:
 1. **Cordon every Node to remove first**, then evict, so evicted pods never land on another Node that is going away.
    CAPIBM also sets the label `node.kubernetes.io/exclude-from-external-load-balancers=true`, because a cordon alone does
    not take a Node out of cloud load balancer pools; the label asks the VPC load balancer to stop sending traffic to the
-   Node. Whether IBM's VPC load balancer honours the label, and how fast, is **not verified** yet.
+   Node. IBM's VPC load balancers (of `LoadBalancer` Services and of IBM's ingress) honour it: the Node leaves their
+   pools within about 1.5 minutes (observed on IKS 1.36), while a cordon alone leaves it there until the Node is
+   deleted.
 2. **Evict** pods through the Eviction API, honouring PodDisruptionBudgets and each pod's grace period, every
    20 seconds until done. DaemonSet pods, mirror pods and pods labelled `cluster.x-k8s.io/drain: skip` are left alone;
    pods labelled `cluster.x-k8s.io/drain: wait-completed` are waited for; `emptyDir` and controller-less pods are evicted

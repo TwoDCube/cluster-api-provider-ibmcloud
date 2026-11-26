@@ -127,13 +127,13 @@ The `IBMCloudManagedCluster` has no finalizer and no events; a stand-alone delet
 | | False | `PoolNameBeingReleased` | IBM still lists a deleting or deleted pool with that name |
 | | False | `Creating` | the IBM pool is being created |
 | | False | `Provisioning` | workers of the pool provision |
-| | False | `Resizing` | IBM resizes the pool |
+| | False | `Resizing` | IBM resizes the pool, or removes the workers a scale-down chose |
 | | False | `WorkersNotReady` | some workers of the pool are not ready |
 | | False | `WaitingForSettledCluster` | another worker of the Cluster is changing, or the 3-minute settle delay runs |
 | | False | `WaitingForClusterMinimum` | a scale-down would go below IBM's minimum (1 on IKS, 2 on ROKS), or IBM refused it with `E1437` |
 | | False | `WaitingForDisruptionToken` | another pool of the Cluster holds the disruption token |
 | | False | `WaitingForWorkloadCluster` | the workload cluster is not connected; checked before anything is cordoned |
-| | False | `DrainingNode` | a scale-down drains the predicted workers |
+| | False | `DrainingNode` | a scale-down drains the workers it removes |
 | | False | `IBMAPIError` | IBM answered a call for the pool with a 401, a 403 for a missing role, a 400 or a 404, the IAM token service refused the API key before the call was sent, or CAPIBM cannot resolve its IBM credentials; the message names the call and IBM's code only. A refused API key reads as on the control plane: "IBM Cloud rejected the credentials of \<identity\> with HTTP 401 while \<call\>; CAPIBM rebuilds its authenticator and retries; check that the API key of \<identity\> is valid and not deleted", or "The IAM token service of IBM Cloud rejected the credentials of \<identity\> with HTTP \<status\> while \<call\>, so the request was not sent; ...", where the status is IAM's answer, 400 for a deleted or unknown API key; no role is missing: check or replace the API key. For a scale-down's resize call the report stays, with the Nodes cordoned and the disruption token held, and the call is repeated at most once every 3 minutes. A growth IBM refuses with a 400 or a 403 while a worker replacement runs is asked again 15 minutes later, at the time the message ends with ("...; while a worker of the pool is replaced, CAPIBM asks IBM again for 3 workers per zone at \<time\>"), or at once when the MachinePool's `replicas` or the pool object's spec changes |
 | `WorkersUpToDate` | True | `UpToDate` | no worker is due for replacement and none has an update available |
 | | False | `PatchUpdateAvailable` | policy `Manual` and no due `spec.rollout.after`: "3 of 6 workers can move to IBM fix pack 1.36.5_1545; set spec.rollout.after to roll them, or set spec.workerUpdates.policy: Automatic" |
@@ -149,8 +149,8 @@ The `IBMCloudManagedCluster` has no finalizer and no events; a stand-alone delet
 | | False | `ExternallyAutoscaled` | IBM reports the pool as autoscaled, so CAPIBM replaces none of its workers; also after IBM refused the replacement with its autoscaled-pool 403 |
 | | False | `IBMAPIError` | IBM answered the replacement call with a 401, a 403 for a missing role or a 400 other than `E1437`, or the IAM token service refused the API key before the call was sent; the message names the call and IBM's code only, and a refused API key reads as in `WorkerPoolReady` `IBMAPIError` above, with IAM's status for an IAM refusal; the Node stays cordoned and the call is repeated at most once every 3 minutes |
 | | False | `AutoRebalanceDisabled` | IBM auto-rebalance is off in the worker's zone; fix: `ibmcloud ks worker-pool rebalance` |
-| | False | `ReplacementNotCreated` | no new worker 30 minutes after the old one was deleted |
-| | False | `WorkerOperationStuck` | a worker has been changing for more than 60 minutes |
+| | False | `ReplacementNotCreated` | no new worker 30 minutes after the old one was deleted; CAPIBM keeps waiting |
+| | False | `WorkerOperationStuck` | IBM has not finished the worker removal 60 minutes after the call; CAPIBM keeps waiting |
 | | any | message `VersionIgnored` | `MachinePool.spec.template.spec.version` is set; the message ends with "...; VersionIgnored: MachinePool spec.template.spec.version is ignored: workers follow the control plane minor; fix packs follow spec.workerUpdates" |
 | `Draining` (activity) | True | `DrainingNode` | Nodes are cordoned and their pods evicted |
 | | True | `DrainBlocked` | a PodDisruptionBudget refuses an eviction; the message lists pods and budgets (at most 3 pods per category plus "and N more", for the first 3 Nodes plus "and N more Nodes are not drained yet") |
@@ -168,7 +168,7 @@ The `IBMCloudManagedCluster` has no finalizer and no events; a stand-alone delet
 | | True | `WaitingForWorkloadCluster` | the workload cluster was never reached for this removal ([escape hatch](./troubleshooting.md#a-pool-removal-or-scale-down-waits-in-waitingforworkloadcluster)); or the deletion leaves the IBM pool alone (another object that is not being deleted itself claims it, or it has another flavor) and must first revert the cordons of this pool's unfinished scale-down or replacement, which it does once the workload cluster is connected (both exclusion annotations let the finalizer go without it) |
 | | True | `DrainingNodes` | every Node of the pool is drained |
 | | True | `RemovingWorkerPool` | `removeWorkerPool` was sent; waiting until IBM no longer lists the pool |
-| | True | `WaitingForWorkerRemoval` | the deletion leaves the IBM pool alone (another object that is not being deleted itself claims it, or it has another flavor), and this pool's unfinished scale-down or replacement already asked IBM to remove workers: their Nodes stay cordoned until IBM has removed them or 60 minutes have passed since the call; then CAPIBM reverts the cordons and the finalizer goes |
+| | True | `WaitingForWorkerRemoval` | the deletion leaves the IBM pool alone (another object that is not being deleted itself claims it, or it has another flavor), and this pool's unfinished scale-down or replacement already asked IBM to remove workers: their Nodes stay cordoned until IBM has removed them, however long that takes; after 60 minutes the message adds `WorkerOperationStuck` and says that removing the `drain-owner` annotation from those Nodes lets CAPIBM revert its cordons and remove the finalizer |
 | | True | `IBMAPIError` | IBM answered a call of the removal with a 401, a 403 for a missing role, a 400 or a 404, or the IAM token service refused the API key before the call was sent; the message names the call and IBM's code only, and a refused API key reads as in `WorkerPoolReady` `IBMAPIError` above, with IAM's status for an IAM refusal; for `removeWorkerPool` the Nodes stay cordoned and the call is repeated at most once every 3 minutes |
 | `Paused` | | | `util/paused` |
 
@@ -236,7 +236,7 @@ Written by CAPIBM (do not edit):
 | `ibmcloudmanaged.controlplane.cluster.x-k8s.io/create-hold-until` | `IBMCloudManagedControlPlane` | RFC 3339 time before which no new create request is sent after a definitive refusal ([details](./troubleshooting.md#the-create-hold-after-a-refusal)) |
 | `ibmcloudmanaged.controlplane.cluster.x-k8s.io/cluster-id`, `account-id`, `server`, `credential-*`, `fetched-at`, `refresh-checked-at`, `ca-*`, `kubeconfig-unauthorized-since`, `server-change-seen-at` | `<cluster>-kubeconfig` Secret | binding record and credential bookkeeping ([details](./kubeconfig-and-security.md#annotations-on-the-secret)) |
 | `ibmcloudmanagedmachinepool.infrastructure.cluster.x-k8s.io/drain-start-time`, `drain-owner`, `cordoned`, `excluded-from-lb` | workload cluster Nodes | drain bookkeeping ([details](./worker-pools.md#what-survives-restarts-and-moves)) |
-| label `node.kubernetes.io/exclude-from-external-load-balancers=true` | workload cluster Nodes being drained | asks the VPC load balancer to stop sending traffic to the Node (whether IBM honours it, and how fast, is **not verified** yet); removed again if CAPIBM added it and the operation is aborted |
+| label `node.kubernetes.io/exclude-from-external-load-balancers=true` | workload cluster Nodes being drained | asks the VPC load balancer to stop sending traffic to the Node (IBM honours it within about 1.5 minutes, observed on IKS 1.36); removed again if CAPIBM added it and the operation is aborted |
 
 Read by CAPIBM (set them yourself):
 

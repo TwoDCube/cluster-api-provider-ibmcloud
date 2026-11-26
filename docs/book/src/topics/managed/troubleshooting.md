@@ -289,8 +289,10 @@ per zone ([Topology](./topology.md#smaller-topologies-are-not-ha)). CAPIBM ignor
   PersistentVolume, CAPIBM cannot tell which claim the volume serves and waits until the volume is detached, the time
   limit runs out, or `machine.cluster.x-k8s.io/exclude-wait-for-node-volume-detach` is set in the `MachinePool`'s
   `spec.template.metadata.annotations` or on the `IBMCloudManagedMachinePool` (on the Node it has no effect).
-* **`WaitingForSettledCluster`**: another worker of the Cluster is changing; a worker stuck for more than 60 minutes is
-  named with `WorkerOperationStuck` and no longer blocks. Check it in IBM Cloud.
+* **`WaitingForSettledCluster`**: another worker of the Cluster is changing. A worker changing for more than 60 minutes
+  is named with `WorkerOperationStuck`, and it still blocks: IBM retries a worker that is not in a definitive failed
+  state (such as `provision_failed`) until it recovers, which during a large IBM disruption can take hours. Check it in
+  IBM Cloud; a worker in a failed state does not block.
 * **`WaitingForDisruptionToken`**: another pool of the Cluster is disrupting; it continues when that one is done.
 * **`WorkersNotReady`** (`WorkersUpToDate`): a worker replacement waits to start because another worker of the pool
   is not deployed, healthy and `Ready` for `minReadySeconds`; the message names it. A Node that only soaks for
@@ -303,7 +305,9 @@ per zone ([Topology](./topology.md#smaller-topologies-are-not-ha)). CAPIBM ignor
 * **`AutoRebalanceDisabled`**: IBM's auto-rebalance is off in the worker's zone, so IBM would create no replacement. Run
   `ibmcloud ks worker-pool rebalance --cluster <cluster> --worker-pool <pool>`.
 * **`ReplacementNotCreated`**: IBM created no new worker 30 minutes after deleting the old one; check auto-rebalance and
-  the zone's capacity and quota.
+  the zone's capacity and quota. CAPIBM keeps waiting for the replacement.
+* **`WorkerOperationStuck`**: IBM has not finished a worker removal 60 minutes after the call. CAPIBM keeps waiting,
+  with the Nodes cordoned and the disruption token held, because IBM retries an accepted call until it is done.
 * **`PoolNameConflict`**: two or more pool objects of the Cluster use the same `poolName`, so none of them creates,
   sizes or publishes that IBM pool. `poolName` is immutable, so editing it is rejected. Delete the `MachinePool` of
   every claimant but one (Cluster API deletes its `IBMCloudManagedMachinePool` with it); keep the one whose

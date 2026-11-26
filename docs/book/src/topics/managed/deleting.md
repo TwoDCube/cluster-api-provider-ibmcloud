@@ -200,8 +200,12 @@ deleting every claimant removes the IBM pool), or when the IBM pool has another 
 (`PoolConflict`). A scale-down or replacement this object left unfinished ends with it: CAPIBM reverts its cordons on
 the Nodes (the event says how many) and releases the disruption token before the finalizer goes. When that operation
 already asked IBM to remove workers, the deletion first waits in `WaitingForWorkerRemoval` (`Deleting`) until IBM has
-removed them or 60 minutes have passed; while the workload cluster is not connected it waits in
-`WaitingForWorkloadCluster`, unless both [exclusion annotations](./worker-pools.md#drain-settings) are set.
+removed them, however long that takes: IBM retries a worker operation it accepted until it is done, which during a
+large IBM disruption can take hours. After 60 minutes the message says so (`WorkerOperationStuck`) and names the way
+out for a call IBM never took: remove the annotation
+`ibmcloudmanagedmachinepool.infrastructure.cluster.x-k8s.io/drain-owner` from those Nodes, and CAPIBM reverts its
+cordons and removes the finalizer. While the workload cluster is not connected the deletion waits
+in `WaitingForWorkloadCluster`, unless both [exclusion annotations](./worker-pools.md#drain-settings) are set.
 
 ## Keep the gate on until the deletion is done
 
