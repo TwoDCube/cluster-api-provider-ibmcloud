@@ -1209,8 +1209,10 @@ func IsMasterUpdateCanceled(c *kubernetesservice.Cluster) (string, bool) {
 const MasterUpdateResendAfter = time.Hour
 
 // MasterAcceptsUpdate reports whether IBM takes an updateMaster request in the master's lifecycle state: not while IBM
-// refreshes the master (masterState "updating", masterStateRefreshing) or still deploys it ("deploying"), the states
-// in which CAPIBM sends none (BlockedByClusterState) and requests the update once IBM reports another. Observed on IBM
+// refreshes the master (masterState "updating", masterStateRefreshing) or still deploys it ("deploying"). In practice
+// row 5 of DecideMasterAction (BlockedByClusterState) sees only "deploying": a refresh is decided earlier, by row 4
+// (BlockedByCARotation) during a CA rotation step and by row 1 (UpgradePending) otherwise, since IsMasterUpdatePending
+// counts masterState "updating" outside a CA step; CAPIBM requests the update once IBM reports another state. Observed on IBM
 // Cloud 2026-11-26 (IKS 1.36 in eu-de): while IBM refreshed the master (masterState "updating", "Refresh in
 // progress."), updateMaster answered 400 Ef9cc "The cluster could not be updated. The master must be in the deployed
 // state to perform and update.", while the cluster state stayed normal. "deploying" is the master IBM is creating, which

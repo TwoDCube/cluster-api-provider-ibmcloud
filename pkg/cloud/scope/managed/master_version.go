@@ -228,8 +228,8 @@ type masterVersions struct {
 //     does not hold a request sent less than MasterUpdatePendingGrace ago (row 10 reports it), and once the resend time
 //     has passed the rows below request the update again. Without a request of CAPIBM's for this version on record
 //     (IBM canceled an update of its own) the rows below request it at once.
-//   - Row 1. IBM shows an update (IsMasterUpdatePending: " (pending)", state or masterState updating, or targetVersion
-//     above the master, including a patch IBM applies on its own) and reports no failed or canceled update (rows F and
+//   - Row 1. IBM shows an update (IsMasterUpdatePending: " (pending)", state updating, masterState updating outside a
+//     CA rotation step (IsMasterRefreshingForCA; row 4 decides then), or targetVersion above the master, including a patch IBM applies on its own) and reports no failed or canceled update (rows F and
 //     C; IBM may keep its pending markers after either, and neither runs): wait, RollingOut=True
 //     MasterUpdateInProgress naming the target. The update is the one status.masterUpdate records only when IBM's
 //     target (the <desired> of "<actual> --> <desired> (pending)", else targetVersion) is on the requested minor; when
@@ -247,8 +247,9 @@ type masterVersions struct {
 //   - Row 4. A CA rotation before rotation_complete, or a CA rotation status CAPIBM does not know
 //     (CARotationBlocksMasterUpdate, fail safe): BlockedByCARotation, with a message for the step IBM reports
 //     (caRotationBlockMessage); for ready_for_rotation it names what the cluster's owner runs next.
-//   - Row 5. A state in MasterUpdateBlockedStates, or a masterState IBM takes no update in (MasterAcceptsUpdate: a
-//     master IBM refreshes, which it refused with 400 Ef9cc, or still deploys): BlockedByClusterState. IBM's master
+//   - Row 5. A state in MasterUpdateBlockedStates, or a masterState IBM takes no update in (MasterAcceptsUpdate): in
+//     practice a master IBM still deploys; a master IBM refreshes (refused with 400 Ef9cc) is decided earlier, by row 4
+//     during a CA rotation step and by row 1 otherwise: BlockedByClusterState. IBM's master
 //     health never blocks (Confirmed by the IKS API team, 2026-11-23: it does not mean that the master is unusable).
 //     unsupported, scaled_down and update_canceled are not blocked: IBM accepts an update in all three.
 //   - Row 6. spec.version below the master's minor: DowngradeNotAllowed (IBM cannot roll back).

@@ -211,6 +211,8 @@ func TestDecideMasterAction(t *testing.T) {
 		// accepted is true when the decision records that IBM took the request (AcceptedTime is masterNow).
 		accepted bool
 		message  []string
+		// absent are parts the MasterVersionUpToDate message must not contain.
+		absent []string
 	}{
 		// Row 3: the master is on the requested minor, whatever patch IBM runs.
 		{name: "up to date on the live capture", status: metav1.ConditionTrue,
@@ -682,7 +684,7 @@ func TestDecideMasterAction(t *testing.T) {
 				return in
 			}},
 		// Row 5 holds only what IBM refuses: after a canceled update (masterState update_canceled) the owner fixes the cause
-		// and the update is requested again (answer D4), so nothing on record still means a request.
+		// and the update is requested again (confirmed by the IKS API team), so nothing on record still means a request.
 		{name: "masterState update_canceled with nothing on record requests the update", request: true, rolling: true, attempts: 1,
 			reason: controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradePendingReason,
 			in: func() MasterVersionInput {
@@ -1061,6 +1063,31 @@ func TestDecideMasterAction(t *testing.T) {
 				in.CurrentUpToDate, in.Generation = masterHeld(in, kubernetesservice.ClassCARotationInProgress, masterGeneration), masterGeneration
 				return in
 			}},
+		// Rows F and C drop a Held record as well: IBM took nothing, so neither a failure nor a cancellation IBM reports is
+		// one of that request. Row F names no update of CAPIBM's and clears the record; row C leaves the record to the Held
+		// row, which sends the request again as the same attempt once masterHeldRetry has passed.
+		{name: "row F drops the record of a Held answer and names no update of CAPIBM's", clear: true,
+			reason: controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradeFailedReason,
+			message: []string{"IBM reports that a master update of IBM cluster " + fx.iksCluster.ID +
+				" failed (cluster state update_failed); the master runs 1.36.5_1537"},
+			absent: []string{"the master update to 1.37"},
+			in: func() MasterVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.State = "update_failed"
+				in.MasterUpdate = masterRequested("1.37", 20*time.Second, 1)
+				in.CurrentUpToDate, in.Generation = masterHeld(in, kubernetesservice.ClassCARotationInProgress, masterGeneration), masterGeneration
+				return in
+			}},
+		{name: "row C leaves a Held record to the Held row, which requests it again as the same attempt",
+			request: true, rolling: true, attempts: 1, clear: true,
+			reason: controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradePendingReason,
+			in: func() MasterVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.State = "update_canceled"
+				in.MasterUpdate = masterRequested("1.37", MasterUpdatePendingGrace+time.Minute, 1)
+				in.CurrentUpToDate, in.Generation = masterHeld(in, kubernetesservice.ClassCARotationInProgress, masterGeneration), masterGeneration
+				return in
+			}},
 		// Only IBM's Held answer to the request on record is one: row 4's own message, or a Held answer that names another
 		// version, leaves the record to the grace and failure rows. A request IBM never took (no acceptedTime) is sent again
 		// after the grace as the next attempt; a Held record would be sent again as the same attempt.
@@ -1123,6 +1150,9 @@ func TestDecideMasterAction(t *testing.T) {
 			g.Expect(got.UpToDate.Message).NotTo(BeEmpty())
 			for _, part := range tc.message {
 				g.Expect(got.UpToDate.Message).To(ContainSubstring(part))
+			}
+			for _, part := range tc.absent {
+				g.Expect(got.UpToDate.Message).NotTo(ContainSubstring(part))
 			}
 			g.Expect(got.RollingOut.Type).To(Equal(controlplanev1.IBMCloudManagedControlPlaneRollingOutCondition))
 			g.Expect(got.RollingOut.Status == metav1.ConditionTrue).To(Equal(tc.rolling))
