@@ -90,8 +90,12 @@ spec:
             properties:
               controlPlaneEndpoint:
                 description: |-
-                  controlPlaneEndpoint is the CAPI contract field. The controller sets it once from the IBM master URL; do not set
-                  it. Once set, CAPIBM treats the IBM cluster as existing and never creates one.
+                  controlPlaneEndpoint is the CAPI contract field: the host and port of the IBM master URL. The controller sets it
+                  when the master is first ready and keeps it equal to IBM's master URL, which IBM can change during the cluster's
+                  life (for example to port 443 when an OpenShift master goes from 4.21 to 4.22 in some regions); any other value
+                  is overwritten, so do not set it. Once set it cannot be removed, and CAPIBM treats the IBM cluster as existing
+                  and never creates one. Cluster API copies it into the Cluster only once, so after IBM changes the URL the
+                  Cluster's spec.controlPlaneEndpoint keeps the first value (the KubeconfigReady condition says so).
                 minProperties: 1
                 properties:
                   host:
@@ -267,9 +271,9 @@ spec:
                 ? self.endpoints.publicServiceEndpoint : ''Enabled'') == (has(oldSelf.endpoints)
                 && has(oldSelf.endpoints.publicServiceEndpoint) ? oldSelf.endpoints.publicServiceEndpoint
                 : ''Enabled'')'
-            - message: controlPlaneEndpoint cannot be changed or removed once set
-              rule: '!has(oldSelf.controlPlaneEndpoint) || (has(self.controlPlaneEndpoint)
-                && self.controlPlaneEndpoint == oldSelf.controlPlaneEndpoint)'
+            - message: 'controlPlaneEndpoint cannot be removed once set: it marks
+                the IBM cluster as existing'
+              rule: '!has(oldSelf.controlPlaneEndpoint) || has(self.controlPlaneEndpoint)'
           status:
             description: status is the observed state.
             minProperties: 1

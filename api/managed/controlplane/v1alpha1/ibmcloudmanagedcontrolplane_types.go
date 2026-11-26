@@ -108,11 +108,14 @@ const (
 // The four rules below are spec-level on purpose: a field-level transition rule does not run when the field is added
 // or removed after creation, which is exactly what the presence and effective-value rules must catch. The
 // controlPlaneEndpoint rule is a transition rule and does not run on create, so a user CAN set controlPlaneEndpoint at
-// create (clusterctl move and restores must). It is only a never-recreate marker: it never proves ownership.
+// create (clusterctl move and restores must). Its presence is only a never-recreate marker: it never proves ownership.
+// The rule forbids removing it but allows changing it, because IBM can change a cluster's master URL (confirmed by the
+// IKS API team, 2026-11-23: for example from a NodePort to port 443 when an OpenShift master goes from 4.21 to 4.22 in
+// some regions), and the controller keeps the field equal to it.
 // +kubebuilder:validation:XValidation:rule="self.distribution == 'Kubernetes' ? (self.version.startsWith('1.') && !has(self.openShift)) : (self.version.startsWith('4.') && has(self.openShift))",message="distribution Kubernetes needs a 1.x version and no openShift; distribution OpenShift needs a 4.x version and openShift.imageRegistry.cos.instanceCRN"
 // +kubebuilder:validation:XValidation:rule="has(self.ibmCloudClusterName) == has(oldSelf.ibmCloudClusterName)",message="ibmCloudClusterName cannot be added or removed after creation"
 // +kubebuilder:validation:XValidation:rule="(has(self.endpoints) && has(self.endpoints.publicServiceEndpoint) ? self.endpoints.publicServiceEndpoint : 'Enabled') == (has(oldSelf.endpoints) && has(oldSelf.endpoints.publicServiceEndpoint) ? oldSelf.endpoints.publicServiceEndpoint : 'Enabled')",message="endpoints.publicServiceEndpoint is immutable: IBM cannot switch a cluster between public and private-only"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.controlPlaneEndpoint) || (has(self.controlPlaneEndpoint) && self.controlPlaneEndpoint == oldSelf.controlPlaneEndpoint)",message="controlPlaneEndpoint cannot be changed or removed once set"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.controlPlaneEndpoint) || has(self.controlPlaneEndpoint)",message="controlPlaneEndpoint cannot be removed once set: it marks the IBM cluster as existing"
 type IBMCloudManagedControlPlaneSpec struct {
 	// distribution selects IKS (Kubernetes) or ROKS (OpenShift). Immutable.
 	// +required
@@ -165,8 +168,12 @@ type IBMCloudManagedControlPlaneSpec struct {
 	// +optional
 	Deletion DeletionSpec `json:"deletion,omitempty,omitzero"`
 
-	// controlPlaneEndpoint is the CAPI contract field. The controller sets it once from the IBM master URL; do not set
-	// it. Once set, CAPIBM treats the IBM cluster as existing and never creates one.
+	// controlPlaneEndpoint is the CAPI contract field: the host and port of the IBM master URL. The controller sets it
+	// when the master is first ready and keeps it equal to IBM's master URL, which IBM can change during the cluster's
+	// life (for example to port 443 when an OpenShift master goes from 4.21 to 4.22 in some regions); any other value
+	// is overwritten, so do not set it. Once set it cannot be removed, and CAPIBM treats the IBM cluster as existing
+	// and never creates one. Cluster API copies it into the Cluster only once, so after IBM changes the URL the
+	// Cluster's spec.controlPlaneEndpoint keeps the first value (the KubeconfigReady condition says so).
 	// +optional
 	ControlPlaneEndpoint APIEndpoint `json:"controlPlaneEndpoint,omitempty,omitzero"`
 }
@@ -242,7 +249,8 @@ type DeletionSpec struct {
 }
 
 // APIEndpoint mirrors the CAPI APIEndpoint JSON shape. Both fields are required when it is set, because CAPI copies only
-// a valid endpoint (host and non-zero port, cluster_types.go:1664-1666) and the add-once rule would freeze a partial one.
+// a valid endpoint (host and non-zero port, cluster_types.go:1664-1666) and a set endpoint cannot be removed (it is the
+// never-recreate marker), so a partial one could only be replaced, never cleared.
 // +kubebuilder:validation:MinProperties=1
 // +kubebuilder:validation:XValidation:rule="has(self.host) && has(self.port)",message="controlPlaneEndpoint needs both host and port"
 type APIEndpoint struct {
