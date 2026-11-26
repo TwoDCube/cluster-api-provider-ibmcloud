@@ -1028,10 +1028,10 @@ func TestControlPlaneMasterVersionGuards(t *testing.T) {
 				"update to 1.37 waits until the rotation completes",
 			wantAvailable: []string{"1.37"}},
 		// A master IBM refreshes outside a CA rotation takes no update (IBM answered 400 Ef9cc to one, 2026-11-26): outside a CA
-		// step masterState updating counts as an update IBM runs (IsMasterUpdatePending, D-nca-124), so row 1 holds it.
+		// step masterState updating counts as an update IBM runs (IsMasterUpdatePending), so row 1 holds it.
 		{name: "a master IBM refreshes outside a CA rotation holds the request as an update IBM runs", desired: "1.37",
 			cluster:    func(c *kubernetesservice.Cluster) { c.MasterState, c.MasterStatus = "updating", "Refresh in progress." },
-			wantStatus: metav1.ConditionFalse, wantReason: "UpgradePending", wantRequeue: time.Minute,
+			wantStatus: metav1.ConditionFalse, wantReason: "UpgradePending", wantRequeue: 2 * time.Minute,
 			wantMessage: "IBM is updating the master from 1.36.5_1537 (masterState updating); the update to 1.37 waits until IBM " +
 				"finishes it",
 			wantAvailable: []string{"1.37"}},
@@ -1159,7 +1159,15 @@ func TestControlPlaneMasterUpdateProgress(t *testing.T) {
 		result, err := f.reconcile()
 
 		g.Expect(err).NotTo(HaveOccurred())
-		expectRequeue(g, result, time.Minute) // the master readiness poll is the shorter one
+		// IBM updates the master in service (IsMasterUpdatingInService): the stored kubeconfig is probed and decides Available, so the master
+		// update poll brings the next look, not the readiness poll of a master that never became ready.
+		expectRequeue(g, result, 2*time.Minute)
+		available := conditions.Get(f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneAvailableCondition)
+		g.Expect(available).NotTo(BeNil())
+		g.Expect(available.Status).To(Equal(metav1.ConditionTrue))
+		g.Expect(available.Message).To(Equal(`IBM is updating the master of cluster iksclusterid00000001 (masterState updating, ` +
+			`masterStatus "Version update in progress."); IBM keeps the master serving during an update, so the probe of its API ` +
+			`server decides Available`))
 		upToDate, rolling := f.masterConditions()
 		g.Expect(upToDate.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradePendingReason))
 		g.Expect(rolling.Status).To(Equal(metav1.ConditionTrue))

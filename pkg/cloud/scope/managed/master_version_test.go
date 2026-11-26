@@ -653,7 +653,7 @@ func TestDecideMasterAction(t *testing.T) {
 			}},
 		// IBM takes no master update while it refreshes the master (400 Ef9cc, observed on IBM Cloud 2026-11-26). Outside a
 		// CA step masterState updating counts as an update IBM runs (IsMasterUpdatePending, fail-safe), so row 1 holds the
-		// request before row 5 can (integrator decision D-int-14).
+		// request before row 5 can.
 		{name: "a master IBM refreshes outside a CA rotation is held by row 1", rolling: true, pending: true,
 			reason:  controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradePendingReason,
 			message: []string{"IBM is updating the master from 1.36.5_1537 (masterState updating); the update to 1.37 waits"},
@@ -1033,7 +1033,7 @@ func TestDecideMasterAction(t *testing.T) {
 			reason:  controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateBlockedByClusterStateReason,
 			message: []string{"IBM reports masterState deploying for cluster " + fx.iksCluster.ID},
 			in: func() MasterVersionInput {
-				// deploying: outside a CA step masterState updating is row 1's (D-int-14), which drops the record as well.
+				// deploying: outside a CA step masterState updating is row 1's, which drops the record as well.
 				in := fx.iks("1.37")
 				in.Cluster.MasterState, in.Cluster.MasterStatus = "deploying", "Deploy in progress."
 				in.MasterUpdate = masterRequested("1.37", 20*time.Second, 1)
