@@ -194,6 +194,7 @@ func TestGetCluster(t *testing.T) {
 		MasterURL:                 "https://c111.eu-de.containers.cloud.ibm.com:30101",
 		PublicServiceEndpointURL:  "https://c111.eu-de.containers.cloud.ibm.com:30101",
 		PrivateServiceEndpointURL: "https://c111.private.eu-de.containers.cloud.ibm.com:30101",
+		VirtualPrivateEndpointURL: "https://iksclusterid00000001.vpe.private.eu-de.containers.cloud.ibm.com:30101",
 		PodSubnet:                 "172.17.0.0/18",
 		ServiceSubnet:             "172.21.0.0/16",
 	}
@@ -214,9 +215,41 @@ func TestGetCluster(t *testing.T) {
 		MasterURL:                 "https://c113-e.eu-de.containers.cloud.ibm.com:30102",
 		PublicServiceEndpointURL:  "https://c113-e.eu-de.containers.cloud.ibm.com:30102",
 		PrivateServiceEndpointURL: "https://c113.private.eu-de.containers.cloud.ibm.com:30102",
+		VirtualPrivateEndpointURL: "https://roksclusterid0000002.vpe.private.eu-de.containers.cloud.ibm.com:30102",
 		PodSubnet:                 "172.17.64.0/18",
 		ServiceSubnet:             "172.21.0.0/16",
 	}
+	// roksCaMonBefore and roksCaMonAfter are the ROKS cluster in ca-mon before and right after IBM moved its master from
+	// a NodePort to port 443 on the update from 4.21 to 4.22: masterURL, both service endpoint URLs and the VPE URL
+	// changed in one answer, the public one only in its port. In ca-mon the VPE URL equals the private service endpoint
+	// URL; in eu-de (iksDeployed, roksNormal) it names a per-cluster .vpe. host next to the shared private one.
+	roksCaMonBefore := Cluster{
+		ID:                        testROKSClusterID,
+		Name:                      "example-test-cluster-nep-roks",
+		CRN:                       "crn:v1:bluemix:public:containers-kubernetes:ca-mon:a/a1b2c3d4e5f60718293a4b5c6d7e8f90:" + testROKSClusterID + "::",
+		Type:                      "openshift",
+		Provider:                  "vpc-gen2",
+		ResourceGroupID:           testResourceGroupID,
+		CreatedDate:               "2026-11-25T23:49:11+0000",
+		State:                     "normal",
+		MasterState:               "deployed",
+		MasterHealth:              "normal",
+		MasterStatus:              "Ready",
+		MasterKubeVersion:         "4.21.35_1537_openshift",
+		TargetVersion:             "4.21.35_1537_openshift",
+		MasterURL:                 "https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com:30089",
+		PublicServiceEndpointURL:  "https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com:30089",
+		PrivateServiceEndpointURL: "https://roksclusterid0000002.private.ca-mon.containers.cloud.ibm.com:30089",
+		VirtualPrivateEndpointURL: "https://roksclusterid0000002.private.ca-mon.containers.cloud.ibm.com:30089",
+		PodSubnet:                 "172.17.0.0/18",
+		ServiceSubnet:             "172.21.0.0/16",
+	}
+	roksCaMonAfter := roksCaMonBefore
+	roksCaMonAfter.MasterKubeVersion, roksCaMonAfter.TargetVersion = "4.22.16_1526_openshift", "4.22.16_1526_openshift"
+	roksCaMonAfter.MasterURL = "https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com:443"
+	roksCaMonAfter.PublicServiceEndpointURL = "https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com:443"
+	roksCaMonAfter.PrivateServiceEndpointURL = "https://roksclusterid0000002.api.private.ca-mon.containers.cloud.ibm.com:443"
+	roksCaMonAfter.VirtualPrivateEndpointURL = "https://roksclusterid0000002.api.private.ca-mon.containers.cloud.ibm.com:443"
 
 	t.Run("full decode of the live deployed IKS and normal ROKS answers", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -226,6 +259,8 @@ func TestGetCluster(t *testing.T) {
 		}{
 			{fixture: "iks-getCluster-deployed.json", clusterID: testIKSClusterID, expected: iksDeployed},
 			{fixture: "roks-getCluster-normal.json", clusterID: testROKSClusterID, expected: roksNormal},
+			{fixture: "roks-ca-mon-getCluster-4.21-normal.json", clusterID: testROKSClusterID, expected: roksCaMonBefore},
+			{fixture: "roks-ca-mon-getCluster-4.22-switched.json", clusterID: testROKSClusterID, expected: roksCaMonAfter},
 		} {
 			g := NewWithT(t)
 			fake := newFakeIKS(t, reply(http.StatusOK, fixture(t, tc.fixture)))
@@ -234,6 +269,43 @@ func TestGetCluster(t *testing.T) {
 			g.Expect(err).ToNot(HaveOccurred())
 			g.Expect(*cluster).To(Equal(tc.expected), tc.fixture)
 		}
+	})
+
+	// virtualPrivateEndpointURL is outside the SDK model (the COMPAT decode in GetCluster): an answer without it, or with
+	// null, gives "", and a value of the wrong type fails the decode like any SDK field of the wrong type would.
+	t.Run("virtualPrivateEndpointURL absent or null decodes as empty", func(t *testing.T) {
+		for _, body := range []string{
+			`{"id":"` + testIKSClusterID + `","masterURL":"https://c111.eu-de.containers.cloud.ibm.com:30101"}`,
+			`{"id":"` + testIKSClusterID + `","masterURL":"https://c111.eu-de.containers.cloud.ibm.com:30101","virtualPrivateEndpointURL":null}`,
+		} {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, reply(http.StatusOK, []byte(body)))
+			service, _ := newTestService(t, fake)
+			cluster, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+			g.Expect(err).ToNot(HaveOccurred(), body)
+			g.Expect(cluster.ID).To(Equal(testIKSClusterID))
+			g.Expect(cluster.MasterURL).To(Equal("https://c111.eu-de.containers.cloud.ibm.com:30101"))
+			g.Expect(cluster.VirtualPrivateEndpointURL).To(BeEmpty(), body)
+		}
+	})
+
+	t.Run("virtualPrivateEndpointURL of the wrong type is a decode error, not a cluster", func(t *testing.T) {
+		g := NewWithT(t)
+		fake := newFakeIKS(t, reply(http.StatusOK, []byte(`{"id":"`+testIKSClusterID+`","virtualPrivateEndpointURL":7}`)))
+		service, _ := newTestService(t, fake)
+		cluster, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+		g.Expect(cluster).To(BeNil())
+		g.Expect(err).To(MatchError(ContainSubstring("kubernetesservice: GetCluster: decoding IBM's answer: ")))
+		g.Expect(err.Error()).To(ContainSubstring("virtualPrivateEndpointURL"))
+	})
+
+	t.Run("a model field of the wrong type is a decode error, as on the SDK path", func(t *testing.T) {
+		g := NewWithT(t)
+		fake := newFakeIKS(t, reply(http.StatusOK, []byte(`{"id":7}`)))
+		service, _ := newTestService(t, fake)
+		cluster, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+		g.Expect(cluster).To(BeNil())
+		g.Expect(err).To(MatchError(ContainSubstring("kubernetesservice: GetCluster: decoding IBM's answer: ")))
 	})
 
 	// Every state of the create sequence observed on IBM Cloud: the lifecycle fields that IsMasterReady and the state
@@ -254,6 +326,18 @@ func TestGetCluster(t *testing.T) {
 		{"roks-getCluster-deployed.json", "deployed", "deployed", "", "Ready", "https://c113-e.eu-de.containers.cloud.ibm.com:30102"},
 		{"roks-getCluster-pending.json", "pending", "deployed", "normal", "Ready", "https://c113-e.eu-de.containers.cloud.ibm.com:30102"},
 		{"roks-getCluster-normal.json", "normal", "deployed", "normal", "Ready", "https://c113-e.eu-de.containers.cloud.ibm.com:30102"},
+		// The master update from 4.21 to 4.22 in ca-mon: the master is not Ready while it runs, the top-level state stays
+		// normal, and the master URL moves only in the answer that ends it.
+		{"roks-ca-mon-getCluster-4.21-normal.json", "normal", "deployed", "normal", "Ready",
+			"https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com:30089"},
+		{"roks-ca-mon-getCluster-update-requested.json", "normal", "deployed", "normal", "Version update requested.",
+			"https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com:30089"},
+		{"roks-ca-mon-getCluster-updating.json", "normal", "updating", "normal", "Version update in progress.",
+			"https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com:30089"},
+		{"roks-ca-mon-getCluster-4.22-switched.json", "normal", "deployed", "normal", "Ready",
+			"https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com:443"},
+		{"roks-ca-mon-getCluster-4.22-warning.json", "warning", "deployed", "normal", "Ready",
+			"https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com:443"},
 	}
 	for _, tc := range lifecycleCases {
 		t.Run("lifecycle of "+tc.fixture, func(t *testing.T) {
@@ -282,6 +366,7 @@ func TestGetCluster(t *testing.T) {
 		g.Expect(request.RawQuery).To(Equal("cluster=" + testIKSClusterID))
 		g.Expect(request.Header.Get("Authorization")).To(Equal("Bearer " + testToken))
 		g.Expect(request.Header.Values("X-Auth-Resource-Group")).To(BeEmpty())
+		g.Expect(request.Header.Get("Accept")).To(Equal("application/json"))
 	})
 
 	t.Run("name lookup scoped by X-Auth-Resource-Group", func(t *testing.T) {

@@ -18,12 +18,14 @@ package kubernetesservice
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/IBM-Cloud/container-services-go-sdk/common"
 	"github.com/IBM-Cloud/container-services-go-sdk/kubernetesserviceapiv1"
 	"github.com/IBM/go-sdk-core/v5/core"
 )
@@ -129,23 +131,58 @@ func (o ServiceOptions) validate() error {
 }
 
 // GetCluster implements KubernetesService.
+//
+// COMPAT(container-services-go-sdk@61af133): the SDK's GetClusterResponse has no virtualPrivateEndpointURL, although
+// IBM's getCluster answer carries it (observed on IBM Cloud in every captured answer, IKS and ROKS: "" until the master
+// is deployed), and VpcGetClusterWithContext discards the raw answer. So GetCluster sends the SDK's own request (GET
+// /v2/vpc/getCluster with the SDK's headers, the cluster query and X-Auth-Resource-Group) through the SDK client's
+// BaseService.Request into raw JSON, decodes it with the SDK's own UnmarshalGetClusterResponse, and reads
+// virtualPrivateEndpointURL from the same answer the way the SDK reads its other fields. Delete when GetClusterResponse
+// carries virtualPrivateEndpointURL: VpcGetClusterWithContext then gives everything again; callers do not change.
 func (s *Service) GetCluster(ctx context.Context, idOrName, resourceGroupID string) (*Cluster, error) {
 	if idOrName == "" {
 		return nil, invalidRequest(OpGetCluster, "the cluster ID or name is empty; pass the IBM cluster ID, or its name for a lookup")
 	}
-	options := &kubernetesserviceapiv1.VpcGetClusterOptions{Cluster: core.StringPtr(idOrName)}
-	if resourceGroupID != "" {
-		options.XAuthResourceGroup = core.StringPtr(resourceGroupID)
-	}
 	ctx, tracker := trackCall(ctx)
-	result, response, err := s.sdk.VpcGetClusterWithContext(ctx, options)
+	builder := core.NewRequestBuilder(core.GET).WithContext(ctx)
+	builder.EnableGzipCompression = s.sdk.GetEnableGzipCompression()
+	if _, err := builder.ResolveRequestURL(s.sdk.Service.GetServiceURL(), "/v2/vpc/getCluster", nil); err != nil {
+		return nil, fmt.Errorf("kubernetesservice: %s: building the request: %w", OpGetCluster, err)
+	}
+	for name, value := range common.GetSdkHeaders("kubernetes_service_api", "V1", "VpcGetCluster") {
+		builder.AddHeader(name, value)
+	}
+	builder.AddHeader("Accept", "application/json")
+	if resourceGroupID != "" {
+		builder.AddHeader("X-Auth-Resource-Group", resourceGroupID)
+	}
+	builder.AddQuery("cluster", idOrName)
+	request, err := builder.Build()
+	if err != nil {
+		return nil, fmt.Errorf("kubernetesservice: %s: building the request: %w", OpGetCluster, err)
+	}
+	var raw map[string]json.RawMessage
+	response, err := s.sdk.Service.Request(request, &raw)
 	if err != nil {
 		return nil, callError(OpGetCluster, tracker, response, err)
+	}
+	if raw == nil {
+		return nil, emptyAnswer(OpGetCluster, response)
+	}
+	var result *kubernetesserviceapiv1.GetClusterResponse
+	if err := core.UnmarshalModel(raw, "", &result, kubernetesserviceapiv1.UnmarshalGetClusterResponse); err != nil {
+		return nil, fmt.Errorf("kubernetesservice: %s: decoding IBM's answer: %w", OpGetCluster, err)
 	}
 	if result == nil {
 		return nil, emptyAnswer(OpGetCluster, response)
 	}
-	return clusterFromSDK(result), nil
+	var vpeURL *string
+	if err := core.UnmarshalPrimitive(raw, "virtualPrivateEndpointURL", &vpeURL); err != nil {
+		return nil, fmt.Errorf("kubernetesservice: %s: decoding IBM's answer: %w", OpGetCluster, err)
+	}
+	cluster := clusterFromSDK(result)
+	cluster.VirtualPrivateEndpointURL = core.StringNilMapper(vpeURL)
+	return cluster, nil
 }
 
 // CreateCluster implements KubernetesService. It validates req and sends nothing when req is invalid.

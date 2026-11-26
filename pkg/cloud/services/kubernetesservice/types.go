@@ -64,6 +64,12 @@ type Cluster struct {
 	PublicServiceEndpointURL string
 	// PrivateServiceEndpointURL is the private service endpoint URL; "" until deployed.
 	PrivateServiceEndpointURL string
+	// VirtualPrivateEndpointURL is the URL of the cluster's virtual private endpoint (VPE) gateway in its VPC; "" until
+	// deployed. Outside regions with per-cluster hosts it names another host than both service endpoint URLs (observed
+	// on IBM Cloud: https://<cluster>.vpe.private.eu-de.containers.cloud.ibm.com:<port> next to the shared
+	// c<N>.private.eu-de host), and a kubeconfig for the VPE gateway names it. The pinned SDK does not model it;
+	// GetCluster decodes it from the raw answer.
+	VirtualPrivateEndpointURL string
 	// CARotationStatus is caCertRotationStatus.status; "" when no rotation ever ran (its other values are not yet
 	// verified against IBM Cloud).
 	CARotationStatus string
