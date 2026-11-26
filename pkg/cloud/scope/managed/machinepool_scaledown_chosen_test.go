@@ -467,7 +467,7 @@ func TestMachinePoolScopeScaleDownChosenCompletion(t *testing.T) {
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, nil)
 		removed(f)
-		f.cp.Status.State = "unavailable"
+		f.cp.Status.State = "unsupported" // worker operations are safe in every state but unsupported and scaled_down (E7)
 		f.expect()
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForClusterState))))
 		g.Expect(f.ready().Message).To(ContainSubstring("the chosen workers are removed and the pool is resized once it allows"))
