@@ -389,6 +389,87 @@ func TestExtractClientCredential(t *testing.T) {
 	}
 }
 
+// TestServer covers Server: it returns the current context's server whatever the user's credential type (a
+// user-provided Secret may hold a token), ignores the other entries, and rejects what it cannot compare with IBM's master
+// URL without ever repeating a password embedded in the URL or the user's credential.
+func TestServer(t *testing.T) {
+	f := newFixture(t)
+	base := mustBuild(t, f.roksInput())
+
+	t.Run("CAPIBM kubeconfig", func(t *testing.T) {
+		g := NewWithT(t)
+		server, err := Server(base)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(server).To(Equal("https://c100-e.us-south.containers.cloud.ibm.com:32000"))
+	})
+
+	t.Run("user-provided kubeconfig with a token user and further entries", func(t *testing.T) {
+		g := NewWithT(t)
+		data := mutate(t, base, func(c *clientcmdapi.Config) {
+			u := onlyUser(c)
+			u.ClientCertificateData, u.ClientKeyData, u.Token = nil, nil, "secret-token"
+			c.Clusters["elsewhere"] = &clientcmdapi.Cluster{Server: "https://elsewhere.example"}
+			c.Contexts["other"] = &clientcmdapi.Context{Cluster: "elsewhere", AuthInfo: onlyContext(c).AuthInfo}
+		})
+		server, err := Server(data)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(server).To(Equal("https://c100-e.us-south.containers.cloud.ibm.com:32000"), "the current context's cluster")
+	})
+
+	// The host of the ROKS master that IBM moved to port 443 in ca-mon (4.21 to 4.22). The explicit :443 is the spelling
+	// observed in IBM's kubeconfig after the move; the port-less one is the form of IBM's notice and has not been
+	// observed. Server returns each as written; callers compare host:port with 443 for a URL without a port.
+	for _, written := range []string{
+		"https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com:443",
+		"https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com",
+	} {
+		t.Run("port-443 hostname "+written+" is returned as written", func(t *testing.T) {
+			g := NewWithT(t)
+			data := mutate(t, base, func(c *clientcmdapi.Config) {
+				onlyCluster(c).Server = written
+			})
+			server, err := Server(data)
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(server).To(Equal(written))
+		})
+	}
+
+	testCases := []struct {
+		name    string
+		data    []byte
+		wantErr string
+	}{
+		{name: "not a kubeconfig", data: []byte("{not: [yaml"), wantErr: "does not parse"},
+		{name: "no current context", data: mutate(t, base, func(c *clientcmdapi.Config) { c.CurrentContext = "" }), wantErr: "no current-context"},
+		{name: "context names an undefined cluster", data: mutate(t, base, func(c *clientcmdapi.Config) {
+			onlyContext(c).Cluster = "missing"
+		}), wantErr: "which is not defined"},
+		{name: "plain http server", data: mutate(t, base, func(c *clientcmdapi.Config) {
+			onlyCluster(c).Server = "http://c100-e.us-south.containers.cloud.ibm.com:32000"
+		}), wantErr: "is not an https URL"},
+		{name: "server with a password", data: mutate(t, base, func(c *clientcmdapi.Config) {
+			onlyCluster(c).Server = "https://admin:secret-password@c100-e.us-south.containers.cloud.ibm.com:32000"
+		}), wantErr: "carries user info"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			server, err := Server(tc.data)
+			g.Expect(err).To(MatchError(ContainSubstring(tc.wantErr)))
+			g.Expect(err.Error()).ToNot(ContainSubstring("secret-password"))
+			g.Expect(server).To(BeEmpty())
+		})
+	}
+}
+
+// onlyContext returns the single context entry of cfg.
+func onlyContext(cfg *clientcmdapi.Config) *clientcmdapi.Context {
+	for _, c := range cfg.Contexts {
+		return c
+	}
+	return nil
+}
+
 func TestClientCredentialIsRedacted(t *testing.T) {
 	f := newFixture(t)
 	in := f.iksInput()
