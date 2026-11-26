@@ -1002,8 +1002,9 @@ func (ro *workerRollout) drainProgress(ctx context.Context, o DisruptionObservat
 // check is CheckDisruption for one replace (removedReady = 1: a replace takes one ready worker away). The capacity
 // message names the MachinePool size that allows a rolling replacement ("scale MachinePool <name> to <n+1>", reason
 // WaitingForCapacity). skipSettleDelay selects the pre-call gate. Both get the controller's first-seen times, so that
-// a worker IBM has left transitional for longer than WorkerStuckAfter no longer holds the rollout (CheckDisruption
-// rule 1), and the settle delay reads this object's lastDisruptionTime as this reconcile set it.
+// a worker IBM has left transitional for longer than WorkerStuckAfter is reported as WorkerOperationStuck while it
+// still holds the rollout (CheckDisruption rule 1), and the settle delay reads this object's lastDisruptionTime as
+// this reconcile set it.
 func (ro *workerRollout) check(skipSettleDelay bool) (DisruptionCheckResult, error) {
 	pools := slices.Clone(ro.s.clusterPools)
 	for i := range pools {
@@ -1030,8 +1031,8 @@ func (ro *workerRollout) check(skipSettleDelay bool) (DisruptionCheckResult, err
 // still records IBM's synchronous refusal of it (the runner's recordedRefusal, whose record needs
 // replaceRefusalMessage, which no other step writes), and IBM shows no effect of it: the victim is listed and IBM is
 // not removing it. A replace whose trigger went away after such a refusal is then given up at once. Without the record
-// (a later step reported over it, or its status patch was lost) this is false, and the replace waits WorkerStuckAfter
-// as after any other call attempt, which fails closed.
+// (a later step reported over it, or its status patch was lost) this is false, and the replace waits for IBM as after
+// any other call attempt, however long, which fails closed.
 func (ro *workerRollout) lastCallRefused() bool {
 	victim, listed := workerByID(ro.workers, ro.victim)
 	return !ro.s.Pool.Status.Disruption.IBMRequestTime.IsZero() && listed && !WorkerBeingRemoved(victim) &&
