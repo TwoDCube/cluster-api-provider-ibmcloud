@@ -1224,13 +1224,15 @@ const VersionUpdateResendAfter = time.Hour
 
 // ControlPlaneAcceptsUpdate reports whether IBM takes an updateMaster request in the control plane's lifecycle state:
 // not while IBM refreshes the control plane (masterState "updating", controlPlaneStateRefreshing) or still deploys it
-// ("deploying"), the states in which CAPIBM sends none (BlockedByClusterState) and requests the update once IBM reports
-// another. Observed on IBM Cloud 2026-11-26 (IKS 1.36 in eu-de): while IBM refreshed the control plane (masterState
-// "updating", "Refresh in progress."), updateMaster answered 400 Ef9cc "The cluster could not be updated. The master
-// must be in the deployed state to perform and update.", while the cluster state stayed normal. "deploying" is the
-// control plane IBM is creating, which no update can target. Every other masterState accepts, and so does one IBM does
-// not report ("", never seen on IBM Cloud): IBM's Ef9cc for a state it refuses, which CAPIBM classifies as a Held
-// answer, still holds the request then.
+// ("deploying"). In practice row 5 of DecideControlPlaneAction (BlockedByClusterState) sees only "deploying": a refresh
+// is decided earlier, by row 4 (BlockedByCARotation) during a CA rotation step and by row 1 (UpgradePending) otherwise,
+// since IsVersionUpdatePending counts masterState "updating" outside a CA step; CAPIBM requests the update once IBM
+// reports another state. Observed on IBM Cloud 2026-11-26 (IKS 1.36 in eu-de): while IBM refreshed the control plane
+// (masterState "updating", "Refresh in progress."), updateMaster answered 400 Ef9cc "The cluster could not be updated.
+// The master must be in the deployed state to perform and update.", while the cluster state stayed normal. "deploying"
+// is the control plane IBM is creating, which no update can target. Every other masterState accepts, and so does one
+// IBM does not report ("", never seen on IBM Cloud): IBM's Ef9cc for a state it refuses, which CAPIBM classifies as a
+// Held answer, still holds the request then.
 // A canceled update (update_canceled) needs the cluster's owner to fix its cause, badly behaving webhooks or
 // ClusterOperators with Upgradeable=False on ROKS (Confirmed by the IKS API team, 2026-11-23), and the update is then
 // requested again, so holding it here would hold it for good. nil does not accept.

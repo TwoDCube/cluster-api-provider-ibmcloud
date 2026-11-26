@@ -236,15 +236,16 @@ type controlPlaneVersions struct {
 //     It does not hold a request sent less than VersionUpdatePendingGrace ago (row 10 reports it), and once the resend
 //     time has passed the rows below request the update again. Without a request of CAPIBM's for this version on record
 //     (IBM canceled an update of its own) the rows below request it at once.
-//   - Row 1. IBM shows an update (IsVersionUpdatePending: " (pending)", state or masterState updating, or targetVersion
-//     above the control plane, including a patch IBM applies on its own) and reports no failed or canceled update (rows
-//     F and C; IBM may keep its pending markers after either, and neither runs): wait, RollingOut=True
-//     VersionUpdateInProgress naming the target. The update is the one status.versionUpdateRequest records only when
-//     IBM's target (the <desired> of "<actual> --> <desired> (pending)", else targetVersion) is on the requested minor;
-//     when the record has no acceptedTime yet, the decision then sets AcceptedTime: IBM took the request. Any other
-//     update (an IBM patch of the old minor, or masterState updating without a target on the requested minor) records
-//     nothing, since row 11 would take its end for a failure of CAPIBM's request, and a refusal of that request that
-//     CurrentUpToDate holds is kept.
+//   - Row 1. IBM shows an update (IsVersionUpdatePending: " (pending)", state updating, masterState updating outside a
+//     CA rotation step (IsControlPlaneRefreshingForCA; row 4 decides then), or targetVersion above the control plane,
+//     including a patch IBM applies on its own) and reports no failed or canceled update (rows F and C; IBM may keep
+//     its pending markers after either, and neither runs): wait, RollingOut=True VersionUpdateInProgress naming the
+//     target. The update is the one status.versionUpdateRequest records only when IBM's target (the <desired> of
+//     "<actual> --> <desired> (pending)", else targetVersion) is on the requested minor; when the record has no
+//     acceptedTime yet, the decision then sets AcceptedTime: IBM took the request. Any other update (an IBM patch of
+//     the old minor, or masterState updating without a target on the requested minor) records nothing, since row 11
+//     would take its end for a failure of CAPIBM's request, and a refusal of that request that CurrentUpToDate holds is
+//     kept.
 //   - Row 2. status.versionUpdateRequest names a minor the control plane reached, or another minor than spec.version
 //     while the control plane runs spec.version (the spec was set back after a failed update): clear it, continue.
 //   - Row 3. The control plane runs the minor of spec.version: UpToDate, whatever patch IBM runs, mentioning an
@@ -255,10 +256,11 @@ type controlPlaneVersions struct {
 //   - Row 4. A CA rotation before rotation_complete, or a CA rotation status CAPIBM does not know
 //     (CARotationBlocksVersionUpdate, fail safe): BlockedByCARotation, with a message for the step IBM reports
 //     (caRotationBlockMessage); for ready_for_rotation it names what the cluster's owner runs next.
-//   - Row 5. A state in VersionUpdateBlockedStates, or a masterState IBM takes no update in (ControlPlaneAcceptsUpdate:
-//     a control plane IBM refreshes, which it refused with 400 Ef9cc, or still deploys): BlockedByClusterState. IBM's
-//     control plane health never blocks (Confirmed by the IKS API team, 2026-11-23: it does not mean that the control
-//     plane is unusable).
+//   - Row 5. A state in VersionUpdateBlockedStates, or a masterState IBM takes no update in
+//     (ControlPlaneAcceptsUpdate): in practice a control plane IBM still deploys; a control plane IBM refreshes
+//     (refused with 400 Ef9cc) is decided earlier, by row 4 during a CA rotation step and by row 1 otherwise:
+//     BlockedByClusterState. IBM's control plane health never blocks (Confirmed by the IKS API team, 2026-11-23: it
+//     does not mean that the control plane is unusable).
 //     unsupported, scaled_down and update_canceled are not blocked: IBM accepts an update in all three.
 //   - Row 6. spec.version below the control plane's minor: DowngradeNotAllowed (IBM cannot roll back).
 //   - Row 7. More than one minor above: VersionSkipNotAllowed.

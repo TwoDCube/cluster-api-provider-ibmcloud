@@ -441,8 +441,8 @@ func TestControlPlaneVersionUpdateRequest(t *testing.T) {
 }
 
 func TestControlPlaneVersionUpdateBackoff(t *testing.T) {
-	// D3 (confirmed by the IKS API team): a control plane update that failed cannot be fixed without IBM, so it is
-	// never requested again. IBM took this one (204), the control plane stays on the old minor and IBM shows nothing in
+	// Confirmed by the IKS API team: a control plane update that failed cannot be fixed without IBM, so it is never
+	// requested again. IBM took this one (204), the control plane stays on the old minor and IBM shows nothing in
 	// progress:
 	// after the grace that is a failed update, reported once and never retried.
 	t.Run("no second UpdateControlPlaneVersion within the grace and none ever after IBM took the update", func(t *testing.T) {
@@ -1180,7 +1180,7 @@ func TestControlPlaneVersionUpdateProgress(t *testing.T) {
 		g.Expect(available).NotTo(BeNil())
 		g.Expect(available.Status).To(Equal(metav1.ConditionTrue))
 		g.Expect(available.Message).To(Equal(`IBM is updating the control plane of cluster iksclusterid00000001 (masterState updating, ` +
-			`masterStatus "Version update in progress."); IBM keeps the control plane serving during an update, so the probe of its API ` +
+			`update in progress); IBM keeps the control plane serving during an update, so the probe of its API ` +
 			`server decides Available`))
 		upToDate, rolling := f.controlPlaneConditions()
 		g.Expect(upToDate.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason))
