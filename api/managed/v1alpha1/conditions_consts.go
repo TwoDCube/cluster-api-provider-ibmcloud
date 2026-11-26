@@ -171,8 +171,20 @@ const (
 	// connected, before any cordon.
 	IBMCloudManagedMachinePoolWorkerPoolReadyWaitingForWorkloadClusterReason = "WaitingForWorkloadCluster"
 
-	// IBMCloudManagedMachinePoolWorkerPoolReadyDrainingNodeReason surfaces while a scale-down drains the predicted victims.
+	// IBMCloudManagedMachinePoolWorkerPoolReadyDrainingNodeReason surfaces while a scale-down drains the workers it removes.
 	IBMCloudManagedMachinePoolWorkerPoolReadyDrainingNodeReason = "DrainingNode"
+
+	// IBMCloudManagedMachinePoolWorkerPoolReadyWorkerOperationStuckReason surfaces while a scale-down waits for IBM to
+	// remove the workers it asked IBM to remove more than an hour ago. It is a report only: CAPIBM keeps waiting, with
+	// the Nodes cordoned and the Cluster's disruption token held, because IBM retries an accepted worker operation until
+	// it is done.
+	IBMCloudManagedMachinePoolWorkerPoolReadyWorkerOperationStuckReason = "WorkerOperationStuck"
+
+	// IBMCloudManagedMachinePoolWorkerPoolReadyAutoRebalanceDisabledReason surfaces while a zone of the IBM pool holds
+	// fewer workers than the pool's size per zone, IBM changes none of them, and IBM's auto-rebalance is off in that
+	// zone, so IBM does not add the missing workers (a worker removed by name, for example with `ibmcloud ks worker rm`,
+	// turns it off). `ibmcloud ks worker-pool rebalance` adds them and turns auto-rebalance back on.
+	IBMCloudManagedMachinePoolWorkerPoolReadyAutoRebalanceDisabledReason = "AutoRebalanceDisabled"
 )
 
 // WorkersUpToDate reports whether the pool's workers run the newest fix pack of the control plane minor. It is not
@@ -327,6 +339,8 @@ const (
 	// IBMCloudManagedMachinePoolDeletingWaitingForWorkerRemovalReason surfaces while a deletion that leaves the IBM pool
 	// alone (another object still claims it, or it has another flavor) waits for IBM to remove the workers that this
 	// pool's unfinished scale-down or replacement already asked IBM to remove: their Nodes stay cordoned until IBM has
-	// removed them or 60 minutes have passed since the call, then CAPIBM reverts the cordons and the finalizer goes.
+	// removed them, however long that takes, then the finalizer goes. After an hour the message adds
+	// WorkerOperationStuck and names the way out for a call IBM never took: remove CAPIBM's drain-owner annotation from
+	// those Nodes, and CAPIBM reverts its cordons and load-balancer exclusions and removes the finalizer.
 	IBMCloudManagedMachinePoolDeletingWaitingForWorkerRemovalReason = "WaitingForWorkerRemoval"
 )

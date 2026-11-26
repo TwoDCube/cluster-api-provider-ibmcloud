@@ -154,6 +154,8 @@ var managedMachinePoolConditionCatalogue = []conditionCatalogue{
 			infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyWaitingForDisruptionTokenReason,
 			infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyWaitingForWorkloadClusterReason,
 			infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyDrainingNodeReason,
+			infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyWorkerOperationStuckReason,
+			infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyAutoRebalanceDisabledReason,
 		},
 	},
 	{

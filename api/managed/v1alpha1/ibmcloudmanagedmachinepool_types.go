@@ -306,8 +306,8 @@ type WorkerDisruptionOperation string
 const (
 	// WorkerDisruptionOperationReplace replaces one worker (rollout).
 	WorkerDisruptionOperationReplace WorkerDisruptionOperation = "Replace"
-	// WorkerDisruptionOperationScaleDown shrinks the pool: a resize, or the removal of chosen workers followed by a
-	// resize.
+	// WorkerDisruptionOperationScaleDown shrinks the pool: CAPIBM removes the workers it chose by name, then resizes the
+	// pool to the size its zones hold, which removes no worker.
 	WorkerDisruptionOperationScaleDown WorkerDisruptionOperation = "ScaleDown"
 	// WorkerDisruptionOperationDeletePool removes the whole pool.
 	WorkerDisruptionOperationDeletePool WorkerDisruptionOperation = "DeletePool"
@@ -343,8 +343,8 @@ type WorkerDisruptionStatus struct {
 	// +required
 	Phase WorkerDisruptionPhase `json:"phase,omitempty"`
 
-	// workerIDs are the IBM workers being removed (one for Replace; the predicted or chosen victims for ScaleDown; all
-	// for DeletePool).
+	// workerIDs are the IBM workers being removed (one for Replace; the workers CAPIBM chose for ScaleDown; all for
+	// DeletePool).
 	// +required
 	// +listType=set
 	// +kubebuilder:validation:MinItems=1

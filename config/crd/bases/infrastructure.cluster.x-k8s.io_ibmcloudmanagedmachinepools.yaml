@@ -319,8 +319,8 @@ spec:
                     type: string
                   workerIDs:
                     description: |-
-                      workerIDs are the IBM workers being removed (one for Replace; the predicted or chosen victims for ScaleDown; all
-                      for DeletePool).
+                      workerIDs are the IBM workers being removed (one for Replace; the workers CAPIBM chose for ScaleDown; all for
+                      DeletePool).
                     items:
                       maxLength: 128
                       type: string
