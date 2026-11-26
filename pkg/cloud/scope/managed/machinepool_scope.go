@@ -142,9 +142,6 @@ type MachinePoolScope struct {
 	// workersListed tells whether one succeeded (an empty list is an answer too); see ListedWorkers.
 	listedWorkers []kubernetesservice.Worker
 	workersListed bool
-	// scaleDownMode is ScaleDownMode. It is a field so that the tests of this package can run the ScaleDownResizeOnly
-	// fallback, which the constant leaves unreachable unless IBM Cloud turns out not to remove the predicted victims.
-	scaleDownMode ScaleDownStrategy
 	// rolloutRecheckAt is RolloutRecheckAt: when the worker rollout of this reconcile decides differently without a
 	// watched change; zero for never.
 	rolloutRecheckAt time.Time
@@ -192,14 +189,13 @@ func NewMachinePoolScope(params *ScopeParams, in MachinePoolScopeInput) (*Machin
 		return nil, errors.New("managed: MachinePoolScope: " + strings.Join(problems, "; "))
 	}
 	return &MachinePoolScope{
-		params:        params,
-		Cluster:       in.Cluster,
-		MachinePool:   in.MachinePool,
-		Pool:          in.Pool,
-		firstSeen:     in.TransitionalSince,
-		dropAfter:     in.ProviderIDDropAfter,
-		persist:       in.Persist,
-		scaleDownMode: ScaleDownMode,
+		params:      params,
+		Cluster:     in.Cluster,
+		MachinePool: in.MachinePool,
+		Pool:        in.Pool,
+		firstSeen:   in.TransitionalSince,
+		dropAfter:   in.ProviderIDDropAfter,
+		persist:     in.Persist,
 	}, nil
 }
 

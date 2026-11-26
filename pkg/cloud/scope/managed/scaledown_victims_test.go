@@ -33,10 +33,10 @@ func victimWorker(id, zone, state, health, actual string) kubernetesservice.Work
 		KubeVersionActual: actual}
 }
 
-// TestPredictScaleDownVictimsOrder checks every priority level of IBM's documented order
-// (worker-pool-scaledown.md:37-41): the workers are given in an order that IBM's ranking reverses, and with IDs that
-// sort against it, so growing k must take them exactly in the expected order.
-func TestPredictScaleDownVictimsOrder(t *testing.T) {
+// TestCompareScaleDownOrder checks every priority level of IBM's documented order (worker-pool-scaledown.md:37-41),
+// which CAPIBM's own order follows after the workers IBM is already removing: the workers are given in an order that
+// IBM's ranking reverses, and with IDs that sort against it, so sorting must restore exactly the expected order.
+func TestCompareScaleDownOrder(t *testing.T) {
 	const deployed, normal, v = "deployed", "normal", "1.36.5_1540"
 	testCases := []struct {
 		name string
@@ -95,21 +95,15 @@ func TestPredictScaleDownVictimsOrder(t *testing.T) {
 			g := NewWithT(t)
 			given := slices.Clone(tc.expected)
 			slices.Reverse(given)
-			for k := 0; k <= len(tc.expected); k++ {
-				var want []string
-				for _, w := range tc.expected[:k] {
-					want = append(want, w.ID)
-				}
-				slices.Sort(want)
-				victims, err := PredictScaleDownVictims(given, "p1", []string{"z1"}, k)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(victims).To(ConsistOf(want), "k=%d", k)
-			}
+			slices.SortFunc(given, compareScaleDownOrder)
+			g.Expect(given).To(Equal(tc.expected))
 		})
 	}
 }
 
-func TestPredictScaleDownVictims(t *testing.T) {
+// TestSelectScaleDownVictimsPerZone covers the choice per zone on pools without a worker IBM is already removing, where
+// CAPIBM's order is IBM's.
+func TestSelectScaleDownVictimsPerZone(t *testing.T) {
 	const deployed, normal, v = "deployed", "normal", "1.36.5_1540"
 	steady := func(id, zone string) kubernetesservice.Worker { return victimWorker(id, zone, deployed, normal, v) }
 	testCases := []struct {
@@ -165,7 +159,7 @@ func TestPredictScaleDownVictims(t *testing.T) {
 			want:  []string{"a1"},
 		},
 		{
-			name:    "k 0 predicts no victim",
+			name:    "k 0 chooses no victim",
 			workers: []kubernetesservice.Worker{steady("a1", "z1")},
 			zones:   []string{"z1"},
 			k:       0,
@@ -181,27 +175,27 @@ func TestPredictScaleDownVictims(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-			victims, err := PredictScaleDownVictims(tc.workers, "p1", tc.zones, tc.k)
+			victims, err := SelectScaleDownVictims(tc.workers, "p1", tc.zones, tc.k)
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(victims).To(Equal(tc.want))
 		})
 	}
 }
 
-// TestPredictScaleDownVictimsLiveCapture runs the prediction on the scrubbed ROKS capture from IBM Cloud: two deployed,
+// TestSelectScaleDownVictimsLiveCapture runs the choice on the scrubbed ROKS capture from IBM Cloud: two deployed,
 // normal workers on the same fix pack in one zone, so the older ID goes.
-func TestPredictScaleDownVictimsLiveCapture(t *testing.T) {
+func TestSelectScaleDownVictimsLiveCapture(t *testing.T) {
 	g := NewWithT(t)
 	workers := loadWorkers(t, "roks-getWorkers-normal.json")
 	g.Expect(workers).To(HaveLen(2))
-	victims, err := PredictScaleDownVictims(workers, workers[0].PoolID, []string{workers[0].Zone}, 1)
+	victims, err := SelectScaleDownVictims(workers, workers[0].PoolID, []string{workers[0].Zone}, 1)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(victims).To(Equal([]string{"kube-roksclusterid0000002-exampletest-default-000001ec"}))
 }
 
-// TestPredictScaleDownVictimsIsStable checks over generated inputs that the prediction does not depend on the order of
-// the listing and takes min(k, workers) per zone.
-func TestPredictScaleDownVictimsIsStable(t *testing.T) {
+// TestSelectScaleDownVictimsIsStable checks over generated inputs that the choice does not depend on the order of the
+// listing and takes min(k, workers) per zone.
+func TestSelectScaleDownVictimsIsStable(t *testing.T) {
 	g := NewWithT(t)
 	rng := rand.New(rand.NewPCG(19, 3)) //nolint:gosec // G404: reproducible test inputs, not security relevant
 	states := []string{"provision_failed", "deleting", "provisioning", "deployed", "deployed", "deleted", "something_new"}
@@ -221,7 +215,7 @@ func TestPredictScaleDownVictimsIsStable(t *testing.T) {
 			workers = append(workers, w)
 		}
 		k := rng.IntN(4)
-		victims, err := PredictScaleDownVictims(workers, "p1", zones, k)
+		victims, err := SelectScaleDownVictims(workers, "p1", zones, k)
 		g.Expect(err).NotTo(HaveOccurred())
 		wantCount := 0
 		for _, zone := range zones {
@@ -230,13 +224,13 @@ func TestPredictScaleDownVictimsIsStable(t *testing.T) {
 		g.Expect(victims).To(HaveLen(wantCount), "case %d", i)
 		g.Expect(slices.IsSorted(victims)).To(BeTrue(), "case %d", i)
 		rng.Shuffle(len(workers), func(a, b int) { workers[a], workers[b] = workers[b], workers[a] })
-		again, err := PredictScaleDownVictims(workers, "p1", zones, k)
+		again, err := SelectScaleDownVictims(workers, "p1", zones, k)
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(again).To(Equal(victims), "case %d", i)
 	}
 }
 
-func TestPredictScaleDownVictimsRejects(t *testing.T) {
+func TestSelectScaleDownVictimsRejects(t *testing.T) {
 	testCases := []struct {
 		name    string
 		poolID  string
@@ -252,7 +246,7 @@ func TestPredictScaleDownVictimsRejects(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-			victims, err := PredictScaleDownVictims(nil, tc.poolID, tc.zones, tc.k)
+			victims, err := SelectScaleDownVictims(nil, tc.poolID, tc.zones, tc.k)
 			g.Expect(err).To(MatchError(ContainSubstring(tc.wantErr)))
 			g.Expect(victims).To(BeNil())
 		})
