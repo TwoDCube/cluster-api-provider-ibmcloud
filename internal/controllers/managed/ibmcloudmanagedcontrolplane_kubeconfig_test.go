@@ -1439,7 +1439,7 @@ func TestControlPlaneKubeconfigRefresh(t *testing.T) {
 		condition := expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition, metav1.ConditionTrue,
 			controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyReason)
 		g.Expect(condition.Message).To(HavePrefix("AdminCertificateExpiring: IBM's admin certificate in Secret dev-kubeconfig expires at "))
-		// What renews the certificate (answer C1), and what the owner does when IBM still serves the old one.
+		// What renews the certificate (confirmed by the IKS API team), and what the owner does when IBM still serves the old one.
 		const guidance = "and IBM still serves the same certificate, although IBM issues a new one once 15% of its lifetime " +
 			"is left and CAPIBM asks for it daily; contact IBM support, or rotate the cluster CA, which re-issues it"
 		g.Expect(condition.Message).To(HaveSuffix(guidance))

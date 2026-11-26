@@ -543,8 +543,9 @@ const masterStateRefreshing = "updating"
 // which IBM reported masterState "updating" (263 on IKS, 177 on ROKS), the admin certificate getKubeconfig had returned
 // at the start of the step authenticated, masterHealth was "normal" and masterURL unchanged; without this rule
 // IsMasterReady would report the master not ready for 33 to 50 minutes per step. Any other masterState, for example a
-// failed refresh, is not accepted. A refresh that is not part of a CA rotation is not yet verified against IBM Cloud
-// and keeps the master not ready (default); fallback: accept it too. nil is not refreshing.
+// failed refresh, is not accepted. A refresh that is not part of a CA rotation is not accepted here (IsMasterReady stays
+// false); for a control plane CAPIBM has initialized, IsMasterUpdatingInService covers it (see its not-yet-verified
+// default and fallback). nil is not refreshing.
 //
 // Parameters:
 //   - c: the cluster as GetCluster returned it.
@@ -561,11 +562,18 @@ func IsMasterRefreshingForCA(c *kubernetesservice.Cluster) bool {
 // e2e lane reported masterState updating with it (2026-11-17 and 2026-11-18).
 const masterStatusVersionUpdate = "Version update"
 
+// masterStatusRefresh starts the masterStatus IBM reports for a refresh of the master: "Refresh requested." while
+// masterState is still deployed, then "Refresh in progress." with masterState updating. Observed on IBM Cloud 2026-11-26
+// (IKS 1.36 and ROKS 4.22 in eu-de, the refreshes of the CA rotation steps): "Refresh requested." with masterState
+// deployed for 25 to 40 seconds, then "Refresh in progress." with masterState updating until the step's refresh ended.
+const masterStatusRefresh = "Refresh"
+
 // IsMasterUpdatingInService reports whether IBM is updating a master that keeps serving its API: masterURL set, the
 // master not ready by IsMasterReady (which already accepts the refresh of a CA rotation step), masterState "deployed"
 // or "updating", and IBM shows an update: IsMasterUpdatePending (its " (pending)" marker or a newer targetVersion), a
-// masterStatus starting with "Version update" (masterStatusVersionUpdate), or masterState "updating". Not keyed on
-// masterState alone, because the first phase of an update ("Version update requested.") still shows deployed.
+// masterStatus starting with "Version update" (masterStatusVersionUpdate) or "Refresh" (masterStatusRefresh), or
+// masterState "updating". Not keyed on masterState alone, because the first phase
+// of an update or a refresh ("Version update requested.", "Refresh requested.") still shows deployed.
 //
 // For a control plane CAPIBM has initialized, reconcileAccess treats such a master as usable: it keeps probing the
 // stored kubeconfig, whose result decides Available, and starts no kubeconfig refresh and no endpoint change while the
@@ -574,13 +582,16 @@ const masterStatusVersionUpdate = "Version update"
 //
 // Observed on IBM Cloud: during the IKS e2e lane's master update 1.35 -> 1.36 (2026-11-17 and 2026-11-18, masterState
 // updating for about 18 minutes) the workload API answered throughout, with /version alternating between the old and the
-// new Kubernetes version (wp22-6ro monitor.log 2026-11-17T18:05:54Z-18:08:09Z); during the ROKS 4.21 -> 4.22 update in
+// new Kubernetes version (2026-11-17, from 18:05Z to 18:08Z every probe passed while /version answered v1.35.9 and
+// v1.36.5 in turn); during the ROKS 4.21 -> 4.22 update in
 // ca-mon (2026-11-26, 38 minutes) the old master URL answered 200 to every 30-second probe until IBM reported the master
 // Ready again, and the kubeconfig server and the admin certificate did not change during the update. Confirmed by the
-// IKS API team (2026-11-23): "Everything is highly available", and a masterHealth other than normal never means that
-// the master is unusable. Not yet verified against IBM Cloud: a refresh outside a CA rotation and outside a version
-// update (masterState updating with another masterStatus); default: it counts as an update in service (the probe
-// decides Available); fallback: require masterStatusVersionUpdate. nil is not updating.
+// IKS API team (2026-11-23) only that a masterHealth other than normal never means that the master is unusable; how the
+// API server behaves during an update was not known to the team, so the in-service behaviour rests on the observations
+// above. Not yet verified against IBM Cloud: a refresh outside a CA rotation (masterStatus "Refresh requested." with
+// masterState deployed, or masterState updating with a masterStatus other than a version update); default: it counts as
+// an update in service for an initialized control plane (the probe decides Available) and never as IsMasterReady;
+// fallback: require masterStatusVersionUpdate. nil is not updating.
 //
 // Parameters:
 //   - c: the cluster as GetCluster returned it.
@@ -591,8 +602,9 @@ func IsMasterUpdatingInService(c *kubernetesservice.Cluster) bool {
 	if c.MasterState != masterStateDeployed && c.MasterState != masterStateRefreshing {
 		return false
 	}
-	return IsMasterUpdatePending(c) || strings.HasPrefix(strings.TrimSpace(c.MasterStatus), masterStatusVersionUpdate) ||
-		c.MasterState == masterStateRefreshing
+	status := strings.TrimSpace(c.MasterStatus)
+	return IsMasterUpdatePending(c) || strings.HasPrefix(status, masterStatusVersionUpdate) ||
+		strings.HasPrefix(status, masterStatusRefresh) || c.MasterState == masterStateRefreshing
 }
 
 // IsCARotationInProgress reports whether IBM works on a step of a CA rotation: create_in_progress or rotating. IBM
@@ -708,7 +720,9 @@ const clusterStateUpdating = "updating"
 // minutes later. Observed on IBM Cloud 2026-11-26 (eu-de, IKS 1.36 and ROKS 4.22): IBM also reports masterState
 // updating ("Refresh in progress.") for the 33 to 50 minutes of each CA rotation step it works on, with no version
 // change; such a master (IsMasterRefreshingForCA) is not pending, so that row 4 of DecideMasterAction, not row 1, holds
-// a master update then and worker rollouts are not held for a CA step. Not yet verified against IBM Cloud: what IBM
+// a master update then. MasterUpdateHoldsWorkers, which reads only the control plane's status (no CA rotation status,
+// no masterURL), still holds worker rollouts during such a step; that is the safe side, because IBM wants the workers
+// replaced only at ready_for_rotation, where it reports the master deployed. Not yet verified against IBM Cloud: what IBM
 // shows while it applies a master patch of its own; default: the marker without an arrow, "<actual> (pending)", or a
 // newer targetVersion, both of which count; fallback: a parser tweak of ibmversion's pendingMarker. It is fail-safe: a
 // masterKubeVersion or targetVersion that does not parse counts as pending, because "pending" only delays worker

@@ -354,7 +354,9 @@ func (s *ControlPlaneScope) observe(ctx context.Context, decision BindingDecisio
 // is unusable (Confirmed by the IKS API team, 2026-11-23), so reportAvailable only names it. The cluster's ingress
 // status is never consulted: IBM reports it as warning or critical without a public gateway or with fewer than two
 // workers per zone. It covers the reconciles before the kubeconfig step (the master not ready yet, the one that
-// records the endpoint); reportAvailable reports the rest. c is the cluster GetCluster returned.
+// records the endpoint); reportAvailable reports the rest. For a control plane CAPIBM has initialized, a master IBM
+// updates in service (IsMasterUpdatingInService) never gets here: reconcileAccess probes it and reportAvailable reports
+// it. c is the cluster GetCluster returned.
 func (s *ControlPlaneScope) reportMaster(c *kubernetesservice.Cluster) Outcome {
 	reason := controlplanev1.IBMCloudManagedControlPlaneAvailableMasterNotReadyReason
 	switch {
