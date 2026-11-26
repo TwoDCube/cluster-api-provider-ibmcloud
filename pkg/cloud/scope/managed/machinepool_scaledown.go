@@ -810,8 +810,8 @@ func (sd *scaleDown) observation(ctx context.Context) (DisruptionObservation, er
 		return DisruptionObservation{}, err
 	}
 	// The pre-call gate reads the IBM cluster state again before CheckDisruption without the settle delay: the Gated step
-	// reads it only before the first cordon, and a long drain can outlive it. A cluster that turned unavailable or
-	// scaled_down meanwhile gets no resize, because IBM's refusal would otherwise be classified as an invalid
+	// reads it only before the first cordon, and a long drain can outlive it. A cluster that turned scaled_down or
+	// unsupported meanwhile gets no resize, because IBM's refusal would otherwise be classified as an invalid
 	// configuration (PoolMutationAllowed).
 	preCall, err := sd.runner.preCallGate(sd.check)
 	if err != nil {
