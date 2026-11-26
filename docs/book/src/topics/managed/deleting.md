@@ -181,6 +181,19 @@ deleting the Cluster removes the finalizer with a Warning event `IBMClusterNotDe
 \<name\> (ID \<id\>, created \<date\>) was not deleted: CAPIBM cannot prove it created it for this Cluster"). Delete it
 in IBM Cloud yourself if it is yours.
 
+If a create request of CAPIBM's had an unknown outcome (a timeout, a 5xx or a 429 during the create) and IBM still lists
+no cluster of that name 30 minutes after it, the deletion removes the finalizer as well, with a Warning event
+`IBMClusterNotDeleted` ("IBM Cloud lists no cluster named \<name\> in resource group \<id\>, so CAPIBM deleted none,
+but a create request CAPIBM sent at \<time\> has an unknown outcome ..."). IBM documents no maximum delay before it lists
+a new cluster, and during an IBM incident a create can stay queued, so a cluster of that name can still appear later; if
+it does, it was created for this Cluster: delete it in IBM Cloud.
+
+The same holds for a create IBM accepted (it returned the cluster ID) but never listed: 30 minutes after the create
+request the deletion removes the finalizer with a Warning event `IBMClusterNotDeleted` ("IBM accepted the create
+request CAPIBM sent at \<time\> for cluster \<name\> (ID \<id\>) in resource group \<group\>, but never listed the
+cluster, and IBM Cloud reports no cluster \<id\> now, so CAPIBM deleted none; ..."), and no `LeftoverResources` event,
+since that cluster may never have existed. If a cluster with that ID appears later, delete it in IBM Cloud.
+
 Likewise, deleting a pool object leaves the IBM pool alone, with the Warning event `WorkerPoolNotRemoved`, when another
 `IBMCloudManagedMachinePool` of the Cluster that is not being deleted itself still claims the same `poolName` (so
 deleting every claimant removes the IBM pool), or when the IBM pool has another flavor and so is not this object's pool

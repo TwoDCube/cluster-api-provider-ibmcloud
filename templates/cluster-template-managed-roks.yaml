@@ -70,8 +70,8 @@ metadata:
   name: "${CLUSTER_NAME}-default"
 spec:
   clusterName: "${CLUSTER_NAME}"
-  # Workers in total, a multiple of the zone count: 6 = 2 per zone, IBM's HA topology and the ROKS minimum for
-  # three zones. See https://cluster-api-ibmcloud.sigs.k8s.io/topics/managed/topology.html
+  # Workers in total, a multiple of the zone count: 6 = 2 per zone, IBM's HA topology (ROKS itself needs at least 2
+  # workers in total). See https://cluster-api-ibmcloud.sigs.k8s.io/topics/managed/topology.html
   replicas: ${WORKER_MACHINE_COUNT:=6}
   template:
     spec:
