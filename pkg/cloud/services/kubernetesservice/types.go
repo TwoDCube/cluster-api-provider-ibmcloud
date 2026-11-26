@@ -218,20 +218,27 @@ type CACertificate struct {
 // PersistentStorage is what DeleteCluster asks IBM to do with the persistent storage of the cluster it deletes. It is
 // IBM's deleteResources query parameter as a named choice, so that a call site says which one it makes: the zero value
 // is neither and DeleteCluster refuses it, because a deletion of data must never be the result of a forgotten argument.
+// Either way IBM deletes nothing that the cluster does not own (confirmed by the IKS API team, 2026-11-23), and the
+// choice is about storage only: IBM removed the VPC load balancers of the cluster's LoadBalancer Services with either
+// value (observed on IBM Cloud 2026-11-26, ROKS 4.22 in eu-de, within 5 minutes of the cluster's 404).
 type PersistentStorage string
 
 const (
 	// RetainPersistentStorage sends deleteResources=false: IBM keeps the storage of the cluster's persistent volumes.
+	// Observed on IBM Cloud 2026-11-26 (ROKS 4.22, eu-de): every VPC Block volume, VPC File share (with its mount
+	// target) and VPC Block snapshot that the cluster had created stayed, whatever the reclaimPolicy of its storage
+	// class or the deletionPolicy of its VolumeSnapshotClass.
 	RetainPersistentStorage PersistentStorage = "Retain"
 	// DeletePersistentStorage sends deleteResources=true, the API form of "ibmcloud ks cluster rm --delete-storage":
 	// it asks IBM to delete the cluster's persistent storage (on VPC nothing else: IBM removes subnets with a cluster
-	// only on classic infrastructure), and deleted data cannot be recovered. IBM's documentation conflicts on what it
-	// deletes: its page "Removing Block Storage for VPC" (last updated 2026-05-14) says the storage that a storage class
-	// with reclaimPolicy Delete provisioned goes with the cluster, while its newer page "Removing clusters" (last
-	// updated 2026-08-03) says that VPC Block Storage is not removed automatically, even with such a storage class.
-	// Observed on IBM Cloud (IKS 1.36, a volume of ibmc-vpc-block-10iops-tier, reclaimPolicy Delete): the volume was
-	// gone when IBM reported the cluster deleted. Other storage (static, reclaimPolicy Retain, an unhealthy cluster)
-	// may remain, so callers must not report the storage as deleted.
+	// only on classic infrastructure), and deleted data cannot be recovered. IBM deletes only what the cluster owns
+	// (confirmed by the IKS API team, 2026-11-23). Observed on IBM Cloud (IKS 1.36 on 2026-11-18 for a volume of
+	// ibmc-vpc-block-10iops-tier; ROKS 4.22 in eu-de on 2026-11-26 for the rest): by the time IBM reported the cluster
+	// deleted, it had deleted the VPC Block volumes and VPC File shares that storage classes with reclaimPolicy Delete
+	// provisioned, and it kept those of storage classes with reclaimPolicy Retain and every VPC Block snapshot, also
+	// one of a VolumeSnapshotClass with deletionPolicy Delete. Statically provisioned storage is not the cluster's, and
+	// IBM's documentation says that the storage of a cluster deleted in an unhealthy state may remain, so callers must
+	// not report the storage as deleted.
 	DeletePersistentStorage PersistentStorage = "Delete"
 )
 
