@@ -1083,25 +1083,48 @@ func TestMachinePoolScopeRolloutAborts(t *testing.T) {
 		g.Expect(f.lease()).To(BeNil())
 		g.Expect(f.pool.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
 	})
-	// E10: IBM retries an accepted worker operation until it is done, so the replace never gives up on its call because
-	// of the time alone; past WorkerStuckAfter the wait is only reported.
-	t.Run("without the refusal record the replace waits for IBM however long, and reports it", func(t *testing.T) {
+	// E10: IBM retries an accepted worker operation until it is done, so the replace never gives up on a call IBM took
+	// because of the time alone; past WorkerStuckAfter the wait is only reported.
+	t.Run("a call IBM's listing shows it took is waited out however long, and reported", func(t *testing.T) {
+		g := NewWithT(t)
+		f := automatic(t)
+		f.afterCall(poolTestNow.Add(-time.Minute))
+		f.workers = withPendingDelete(f.workers, "w0")
+		f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyManual
+		f.expect()
+		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonReplacingWorker))))
+		g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1"}), "IBM removes the worker")
+		f.expect()
+		f.clock.Step(WorkerStuckAfter)
+		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonWorkerOperationStuck))))
+		g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1"}), "time alone never uncordons a worker IBM may still remove")
+		g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWorkerOperationStuck)))
+		g.Expect(f.upToDate().Message).To(ContainSubstring("IBM has not removed the workers 60 minutes after the call"))
+		g.Expect(f.pool.Status.Disruption.Operation).To(Equal(infrav1.WorkerDisruptionOperationReplace))
+		g.Expect(f.lease()).NotTo(BeNil(), "the disruption token stays held")
+	})
+	// A replace IBM accepted shows pendingOperation "delete" on its victim at once (observed on IBM Cloud), so a victim
+	// without it DisruptionSettleDelay after the call was never taken (a server error or timeout whose request went
+	// nowhere): a replace that is no longer wanted is then given up instead of waiting for ever.
+	t.Run("without the refusal record a call IBM's listing shows it never took is given up after DisruptionSettleDelay", func(t *testing.T) {
 		g := NewWithT(t)
 		f := automatic(t)
 		f.afterCall(poolTestNow.Add(-time.Minute))
 		f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyManual
 		f.expect()
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonReplacingWorker))))
-		g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1"}), "IBM may still act on the call")
+		g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1"}), "IBM's listing may not show the call yet")
 		g.Expect(f.upToDate().Message).To(ContainSubstring("no second call is made, and the Nodes stay cordoned until IBM has removed the workers"))
+		f.events()
+
+		f.clock.Step(DisruptionSettleDelay)
 		f.expect()
-		f.clock.Step(WorkerStuckAfter)
-		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonWorkerOperationStuck))))
-		g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1"}), "time alone never uncordons a worker IBM may still remove")
-		g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWorkerOperationStuck)))
-		g.Expect(f.upToDate().Message).To(ContainSubstring("IBM has shown no effect of it for more than 60 minutes"))
-		g.Expect(f.pool.Status.Disruption.Operation).To(Equal(infrav1.WorkerDisruptionOperationReplace))
-		g.Expect(f.lease()).NotTo(BeNil(), "the disruption token stays held")
+		f.reconcile()
+		g.Expect(f.cordoned()).To(BeEmpty())
+		g.Expect(f.events()).To(ConsistOf(HavePrefix("Normal NodeUncordoned reverted CAPIBM's cordon of 1 Nodes of pool workers: " +
+			"the reason for the removal went away, and IBM's listing shows that IBM never took the call of")))
+		g.Expect(f.lease()).To(BeNil())
+		g.Expect(f.pool.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
 	})
 	t.Run("restart_idempotency_a_worker_already_deleting_gets_no_call", func(t *testing.T) {
 		g := NewWithT(t)
