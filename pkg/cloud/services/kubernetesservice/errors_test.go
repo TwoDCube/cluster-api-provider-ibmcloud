@@ -80,6 +80,14 @@ func TestClassify(t *testing.T) {
 		{name: "409 on ReplaceWorker has no specific meaning", op: OpReplaceWorker, err: apiError(OpReplaceWorker, http.StatusConflict, ""), expected: ClassUnknown},
 
 		{name: "400 E1437 on RemoveWorkerPool", op: OpRemoveWorkerPool, err: apiError(OpRemoveWorkerPool, http.StatusBadRequest, "E1437"), expected: ClassClusterMinimum},
+		{name: "400 E1437 on RemoveWorker", op: OpRemoveWorker, err: apiError(OpRemoveWorker, http.StatusBadRequest, "E1437"), expected: ClassClusterMinimum},
+		{
+			name:     "documented autoscaled 403 on RemoveWorker",
+			op:       OpRemoveWorker,
+			err:      &APIError{Operation: OpRemoveWorker, StatusCode: http.StatusForbidden, Description: "Forbidden. The request will not be permitted."},
+			expected: ClassAutoscaled,
+		},
+		{name: "409 on RemoveWorker has no specific meaning", op: OpRemoveWorker, err: apiError(OpRemoveWorker, http.StatusConflict, ""), expected: ClassUnknown},
 		{
 			name:     "documented autoscaled 403 on RemoveWorkerPool",
 			op:       OpRemoveWorkerPool,

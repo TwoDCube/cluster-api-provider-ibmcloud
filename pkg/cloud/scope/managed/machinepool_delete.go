@@ -219,11 +219,14 @@ func (s *MachinePoolScope) poolToRemove(ctx context.Context, clients *poolClient
 // pool could never drain them (drain.ErrDrainOwnerConflict). It returns how many Nodes it reverted and true when the
 // finalizer may go; otherwise the outcome to return.
 //
-// A removal whose IBM call went out less than WorkerStuckAfter ago is waited out first, as DecideDisruptionStep waits out
-// a removal whose reason went away after its call: IBM may still remove those workers, and their Nodes must stay
-// drained until it has. The wait ends early once no Node carries the marker (IBM removed the workers, and their Nodes
-// with them). While the workload cluster is not connected the markers cannot be read: a removal that status.disruption
-// records waits for the connection, unless both exclusion annotations say that the pool needs nothing from the workload
+// A removal whose IBM call went out is waited out first, however long it takes, as DecideDisruptionStep waits out a
+// removal whose reason went away after its call: IBM may still remove those workers (it retries an accepted worker
+// operation until it is done, which during a large IBM disruption can take hours, as the IKS API team confirmed), and
+// their Nodes must stay drained until it has. The wait ends once no Node carries the marker (IBM removed the workers,
+// and their Nodes with them, or a human removed the marker after checking that IBM never took the call); once the call
+// is older than WorkerStuckAfter, the message says so and names that way out. Time alone never reverts the cordons.
+// While the workload cluster is not connected the markers cannot be read: a removal that status.disruption records
+// waits for the connection, unless both exclusion annotations say that the pool needs nothing from the workload
 // cluster; without a recorded removal nothing is known to revert, and the finalizer goes.
 //
 // Parameters:
@@ -258,14 +261,20 @@ func (s *MachinePoolScope) releaseOwnDrain(ctx context.Context) (int, Outcome, b
 	if len(marked) == 0 {
 		return s.dropOwnDrain(ctx, 0)
 	}
-	if sent := disruption.IBMRequestTime.Time; !sent.IsZero() && s.params.Clock.Now().Before(sent.Add(WorkerStuckAfter)) {
+	if sent := disruption.IBMRequestTime.Time; !sent.IsZero() {
 		// Deleting's own reason: the removal's reason (Resizing, ReplacingWorker) belongs to WorkerPoolReady and
 		// WorkersUpToDate, and would say that the pool is resized or a worker replaced while the deletion only waits.
 		reason := infrav1.IBMCloudManagedMachinePoolDeletingWaitingForWorkerRemovalReason
-		s.report(reason, fmt.Sprintf("IBM worker pool %s stays, and the %s removal of this pool asked IBM at %s to remove "+
-			"workers; their %d Nodes stay cordoned until IBM has removed them or %s passes, then CAPIBM reverts the cordons "+
-			"and removes the finalizer", s.Pool.Spec.PoolName, disruption.Operation, sent.UTC().Format(time.RFC3339), len(marked),
-			sent.Add(WorkerStuckAfter).UTC().Format(time.RFC3339)))
+		message := fmt.Sprintf("IBM worker pool %s stays, and the %s removal of this pool asked IBM at %s to remove "+
+			"workers; their %d Nodes stay cordoned until IBM has removed them, then CAPIBM removes the finalizer",
+			s.Pool.Spec.PoolName, disruption.Operation, sent.UTC().Format(time.RFC3339), len(marked))
+		if s.params.Clock.Now().Sub(sent) > WorkerStuckAfter {
+			message += fmt.Sprintf("; %s: IBM has shown no end of it for more than %d minutes. IBM retries an accepted "+
+				"call until it is done; if IBM never took it, remove the annotation %s%s from those Nodes to let CAPIBM revert "+
+				"its cordons and remove the finalizer", ReasonWorkerOperationStuck, int(WorkerStuckAfter.Minutes()),
+				infrav1.NodeAnnotationPrefix, drain.MarkerDrainOwner)
+		}
+		s.report(reason, message)
 		return 0, NotDone(IntervalPoolTransition, reason), false
 	}
 	helper := &drain.Helper{Client: workload, Clock: s.params.Clock, EvictionBudget: EvictionBudgetPerReconcile,
@@ -510,7 +519,7 @@ func (r *poolRemoval) observation(ctx context.Context) (DisruptionObservation, e
 // check is CheckDisruption for removing every ready worker of the pool. skipSettleDelay selects the pre-call gate,
 // which leaves out the settle delay. Both the gate and the pre-call gate get the controller's first-seen times
 // (MachinePoolScopeInput.TransitionalSince), so that a worker IBM has left transitional for longer than
-// WorkerStuckAfter, in any pool, no longer holds the deletion.
+// WorkerStuckAfter, in any pool, is reported as WorkerOperationStuck; it still holds the deletion.
 func (r *poolRemoval) check(skipSettleDelay bool) (DisruptionCheckResult, error) {
 	ready := 0
 	for _, w := range r.workers {
