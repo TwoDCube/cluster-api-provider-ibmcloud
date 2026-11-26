@@ -248,11 +248,12 @@ type BindingDecision struct {
 //     attempt: Wait (read-after-create lag).
 //   - 4: row 1 or 2 got a 404 otherwise: Terminal(IBMClusterNotFound); a cluster that existed is never recreated.
 //   - 5: no ID; the same-named cluster passes the candidate checks, spec.controlPlaneEndpoint is set and matches it
-//     (EndpointMatches, only while AdoptByEndpointMatch is on), and the proof passes: Known.
+//     (EndpointMatches, while AdoptByEndpointMatch is on), and the proof passes: Known.
 //   - 6: no ID; the same-named cluster passes the candidate checks, the endpoint is not set, and IBM created it within
 //     the window of CAPIBM's create attempts of unknown outcome: Known (CAPIBM's own create whose response was lost).
 //   - 7: no ID; a same-named cluster in any other case: Terminal(ClusterNameConflict); in delete mode, with an attempt
-//     of unknown outcome recorded, PossibleOwnClusterFound.
+//     of unknown outcome recorded, PossibleOwnClusterFound. When the endpoint is set but matches none of the cluster's
+//     URLs, the message says that IBM can change a control plane URL, so the cluster may still be the recorded one.
 //   - 8: no ID; the lookup by name gets a 404, and the endpoint is set: Terminal(IBMClusterNotFound).
 //   - 9: no ID; 404; a create attempt of unknown outcome within CreateGracePeriod (DeleteLookupGracePeriod in delete
 //     mode): Wait.
@@ -390,8 +391,9 @@ func (in BindingInput) proofFailure() (string, bool) {
 // group.
 //
 // Parameters:
-//   - adoptByEndpointMatch: enables row 5. DecideBinding passes AdoptByEndpointMatch, which stays false until it is
-//     verified on IBM Cloud that control plane URLs are unique and stable; the tests pass true to cover the row.
+//   - adoptByEndpointMatch: enables row 5. DecideBinding passes AdoptByEndpointMatch (true since the IKS API team
+//     confirmed that a control plane URL is never reused by another cluster); the tests pass false as well, to cover
+//     the switch.
 func (in BindingInput) decideByName(adoptByEndpointMatch bool) BindingDecision {
 	first, last, unknown := in.unknownOutcomeWindow()
 	endpointSet := in.Endpoint != controlplanev1.APIEndpoint{}
@@ -439,7 +441,32 @@ func (in BindingInput) decideByName(adoptByEndpointMatch bool) BindingDecision {
 		// Row 6: our own create whose response was lost.
 		return BindingDecision{Action: BindingKnown, Row: "6", ClusterID: in.Found.ID, Cluster: in.Found}
 	}
-	return in.nameConflict(unknown, first, last)
+	decision := in.nameConflict(unknown, first, last)
+	if len(problems) == 0 && endpointSet && adoptByEndpointMatch {
+		// Row 5 missed only because the recorded endpoint matches none of the cluster's URLs. IBM never gives a control
+		// plane URL to another cluster but can change a cluster's own, so a stale endpoint (an object restored from
+		// before an update that moved the control plane) does not rule the cluster out; the message says so, and the
+		// remedy stays the one row 7 names.
+		decision.Message += " " + StaleEndpointNote(in.Endpoint, in.Found)
+	}
+	return decision
+}
+
+// StaleEndpointNote explains a recorded spec.controlPlaneEndpoint that matches none of a same-named cluster's URLs
+// (row 7 after row 5 missed): IBM never gives a control plane URL to another cluster, but it can change a cluster's own
+// (confirmed by the IKS API team, 2026-11-23), so the cluster may still be the one the endpoint was recorded for.
+//
+// Parameters:
+//   - endpoint: spec.controlPlaneEndpoint; set.
+//   - c: the same-named cluster IBM returned; its masterURL is named when IBM reports one.
+func StaleEndpointNote(endpoint controlplanev1.APIEndpoint, c *kubernetesservice.Cluster) string {
+	current := "the control plane URL IBM reports for it"
+	if c != nil && c.ControlPlaneURL != "" {
+		current = "its control plane URL " + c.ControlPlaneURL
+	}
+	return fmt.Sprintf("(spec.controlPlaneEndpoint %s does not match %s; IBM never gives a control plane URL to another "+
+		"cluster, but it can move a cluster's control plane, for example to port 443 when an OpenShift control plane goes from 4.21 to "+
+		"4.22, so it may still be the cluster this control plane recorded)", bindingEndpoint(endpoint), current)
 }
 
 // nameConflict returns row 7: a same-named cluster that CAPIBM cannot prove it created. In delete mode, while an
@@ -607,11 +634,15 @@ func bindingEndpoint(e controlplanev1.APIEndpoint) string {
 }
 
 // EndpointMatches reports whether an IBM cluster serves the API endpoint a control plane recorded (row 5 of
-// DecideBinding): whether the host:port of its masterURL, its public service endpoint URL or its private service
-// endpoint URL equals the host:port of spec.controlPlaneEndpoint or of the server recorded on the kubeconfig Secret,
-// which follows IBM's URL changes. Hosts compare without case; a URL without a port means 443. It is never proof on
-// its own: row 5 also needs ProvesOwnership, and stays off (AdoptByEndpointMatch) until it is verified on IBM Cloud
-// that control plane URLs are unique per cluster and stable over upgrades.
+// DecideBinding): whether the host:port of its masterURL, its public or private service endpoint URL or its virtual
+// private endpoint (VPE) URL equals the host:port of spec.controlPlaneEndpoint or of the server recorded on the
+// kubeconfig Secret, which follows IBM's URL changes. The VPE URL counts because a user-provided Secret may name it (a
+// management cluster inside the cluster's VPC), and its host names the cluster ID (observed on IBM Cloud,
+// <cluster>.vpe.private.<region-domain> in eu-de), so it is as specific to the cluster as the control plane URL. Hosts
+// compare without case; a URL without a port means 443. It is never proof on its own: row 5 also needs
+// ProvesOwnership. A match names the cluster that recorded the endpoint, because IBM never gives a control plane URL to
+// another cluster; a miss does not rule a cluster out, because IBM can change a cluster's control plane URL (both
+// confirmed by the IKS API team, 2026-11-23; AdoptByEndpointMatch, StaleEndpointNote).
 //
 // Parameters:
 //   - c: the IBM cluster; nil never matches.
@@ -628,7 +659,7 @@ func EndpointMatches(c *kubernetesservice.Cluster, endpoint controlplanev1.APIEn
 	if hostPort, ok := bindingURLHostPort(secretServer); ok {
 		recorded[hostPort] = true
 	}
-	for _, ibmURL := range []string{c.ControlPlaneURL, c.PublicServiceEndpointURL, c.PrivateServiceEndpointURL} {
+	for _, ibmURL := range []string{c.ControlPlaneURL, c.PublicServiceEndpointURL, c.PrivateServiceEndpointURL, c.VirtualPrivateEndpointURL} {
 		if hostPort, ok := bindingURLHostPort(ibmURL); ok && recorded[hostPort] {
 			return true
 		}

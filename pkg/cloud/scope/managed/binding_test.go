@@ -33,7 +33,8 @@ import (
 )
 
 // The binding tests run every row of DecideBinding on scrubbed getCluster captures of live IKS and ROKS clusters
-// (2026-11-16), whose createdDate uses IBM's layout, for example 2026-11-16T03:05:33+0000.
+// (2026-11-16), whose createdDate uses IBM's layout, for example 2026-11-16T03:05:33+0000, and the control plane move
+// on the captures of a ROKS cluster in ca-mon before and after IBM moved its control plane to port 443 (2026-11-26).
 
 // bindingFixtureExtra holds the getCluster fields that loadCluster (assumptions_test.go) does not copy but the
 // candidate checks and EndpointMatches read.
@@ -46,6 +47,7 @@ type bindingFixtureExtra struct {
 		Public  string `json:"publicServiceEndpointURL"`
 		Private string `json:"privateServiceEndpointURL"`
 	} `json:"serviceEndpoints"`
+	VirtualPrivateEndpointURL string `json:"virtualPrivateEndpointURL"`
 }
 
 // bindingCluster decodes a getCluster capture with every field the binding reads.
@@ -62,6 +64,7 @@ func bindingCluster(t *testing.T, name string) *kubernetesservice.Cluster {
 	}
 	c.Name, c.Type, c.Provider, c.ResourceGroupID = extra.Name, extra.Type, extra.Provider, extra.ResourceGroup
 	c.PublicServiceEndpointURL, c.PrivateServiceEndpointURL = extra.ServiceEndpoints.Public, extra.ServiceEndpoints.Private
+	c.VirtualPrivateEndpointURL = extra.VirtualPrivateEndpointURL
 	return &c
 }
 
@@ -283,8 +286,9 @@ func TestDecideBinding(t *testing.T) {
 			}},
 
 		// Rows 5 to 7: found by name without an ID.
-		{name: "row5_is_off_by_default_so_a_matching_endpoint_is_a_conflict", action: BindingTerminal, row: "7",
-			reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedClusterNameConflictReason,
+		// Row 5 is on (AdoptByEndpointMatch): a control plane URL is never reused by another cluster (confirmed by the
+		// IKS API team, 2026-11-23), and the proof of possession stays the gate.
+		{name: "row5_matching_endpoint_with_proof_binds", action: BindingKnown, row: "5", clusterID: iksID,
 			in: func() BindingInput {
 				in := bindingIKSInput(iks)
 				in.Endpoint, in.Proof = endpoint, OwnershipProofProven
@@ -376,7 +380,8 @@ func TestDecideBinding(t *testing.T) {
 			message: []string{"IBM Cloud cluster example-test-cluster-probe-iks (ID iksclusterid00000001, created 2026-11-16T03:05:33+0000) already exists",
 				"different spec.ibmCloudClusterName", "Recovering ownership"},
 			in: func() BindingInput { return bindingIKSInput(iks) }},
-		{name: "row7_endpoint_set_disables_row6", action: BindingTerminal, row: "7",
+		// A matching endpoint without the proof asks for the proof (row 5) and never falls back to row 6.
+		{name: "row7_endpoint_set_disables_row6", action: BindingTerminal, row: "7", proofNeeded: true,
 			reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedClusterNameConflictReason,
 			in: func() BindingInput {
 				in := bindingIKSInput(iks)
@@ -487,15 +492,139 @@ func TestDecideBinding(t *testing.T) {
 	}
 }
 
-// TestDecideBindingRow5 covers row 5 with the endpoint-match switch on, as it will be once it is verified on IBM Cloud
-// that control plane URLs are unique per cluster and stable over upgrades; DecideBinding passes AdoptByEndpointMatch,
-// which is false today.
+// The ca-mon captures of 2026-11-26 are one ROKS cluster before and right after IBM moved its control plane from a
+// NodePort to port 443 on the update from 4.21 to 4.22 (A5: a control plane URL is never reused by another cluster, but
+// can change).
+// masterURL and both service endpoint URLs changed in the same getCluster answer: the public one only in its port
+// (30089 to 443), the private one in host and port (<cluster>.private. to <cluster>.api.private.).
+const (
+	// bindingCaMonBefore is the capture before the update.
+	bindingCaMonBefore = "roks-ca-mon-getCluster-4.21-normal.json"
+	// bindingCaMonAfter is the first capture after the update, with the moved URLs.
+	bindingCaMonAfter = "roks-ca-mon-getCluster-4.22-switched.json"
+)
+
+var (
+	// bindingCaMonNodePort is the endpoint CAPIBM recorded from the control plane URL before the move.
+	bindingCaMonNodePort = controlplanev1.APIEndpoint{Host: "roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com", Port: 30089}
+	// bindingCaMon443 is the endpoint CAPIBM follows to after the move: the same host on port 443.
+	bindingCaMon443 = controlplanev1.APIEndpoint{Host: "roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com", Port: 443}
+)
+
+// bindingCaMonInput returns the input of a control plane whose name, resource group and distribution match the ca-mon
+// captures, with the endpoint CAPIBM recorded from the control plane URL before the move, the clock two hours after the
+// creation (2026-11-25T23:49:11+0000) and nothing else set.
+func bindingCaMonInput(found *kubernetesservice.Cluster) BindingInput {
+	return BindingInput{
+		Name:            "example-test-cluster-nep-roks",
+		ResourceGroupID: "0123456789abcdef0123456789abcdef",
+		Distribution:    controlplanev1.DistributionOpenShift,
+		Found:           found,
+		Endpoint:        bindingCaMonNodePort,
+		Now:             time.Date(2026, 11, 26, 1, 49, 11, 0, time.UTC),
+	}
+}
+
+// TestDecideBindingAfterControlPlaneMove covers rows 5 and 7 for a cluster whose control plane IBM moved from a
+// NodePort to port 443 after the control plane recorded its endpoint. A recorded endpoint that IBM no longer reports
+// never binds by itself and is explained; the Secret's recorded server, which follows IBM, still matches; a followed
+// endpoint binds with the proof.
+func TestDecideBindingAfterControlPlaneMove(t *testing.T) {
+	before, moved := bindingCluster(t, bindingCaMonBefore), bindingCluster(t, bindingCaMonAfter)
+	testCases := []struct {
+		name        string
+		in          func() BindingInput
+		action      BindingAction
+		row         string
+		proofNeeded bool
+		message     []string
+	}{
+		{name: "NodePort_endpoint_binds_with_proof_before_the_move", action: BindingKnown, row: "5",
+			in: func() BindingInput {
+				in := bindingCaMonInput(before)
+				in.Proof = OwnershipProofProven
+				return in
+			}},
+		{name: "stale_NodePort_endpoint_is_a_conflict_that_names_the_move", action: BindingTerminal, row: "7",
+			message: []string{"Recovering ownership",
+				"(spec.controlPlaneEndpoint roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com:30089 does not match its " +
+					"control plane URL https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com:443; IBM never gives a control plane " +
+					"URL to another cluster, but it can move a cluster's control plane"},
+			in: func() BindingInput {
+				in := bindingCaMonInput(moved)
+				in.Proof = OwnershipProofProven
+				return in
+			}},
+		{name: "secret_server_on_the_new_URL_binds_with_proof", action: BindingKnown, row: "5",
+			in: func() BindingInput {
+				in := bindingCaMonInput(moved)
+				in.SecretServer, in.Proof = moved.ControlPlaneURL, OwnershipProofProven
+				return in
+			}},
+		{name: "secret_server_on_the_old_private_URL_is_a_conflict", action: BindingTerminal, row: "7",
+			message: []string{"does not match its control plane URL"},
+			in: func() BindingInput {
+				in := bindingCaMonInput(moved)
+				in.SecretServer, in.Proof = before.PrivateServiceEndpointURL, OwnershipProofProven
+				return in
+			}},
+		{name: "endpoint_followed_to_443_binds_with_proof", action: BindingKnown, row: "5",
+			in: func() BindingInput {
+				in := bindingCaMonInput(moved)
+				in.Endpoint, in.Proof = bindingCaMon443, OwnershipProofProven
+				return in
+			}},
+		{name: "endpoint_followed_to_443_without_proof_asks_for_it", action: BindingTerminal, row: "7", proofNeeded: true,
+			message: []string{"the control plane URL matches spec.controlPlaneEndpoint"},
+			in: func() BindingInput {
+				in := bindingCaMonInput(moved)
+				in.Endpoint = bindingCaMon443
+				return in
+			}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			in := tc.in()
+			got, err := DecideBinding(in)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(got.Action).To(Equal(tc.action))
+			g.Expect(got.Row).To(Equal(tc.row))
+			g.Expect(got.ProofNeeded).To(Equal(tc.proofNeeded))
+			for _, part := range tc.message {
+				g.Expect(got.Message).To(ContainSubstring(part))
+			}
+			switch got.Action {
+			case BindingKnown:
+				g.Expect(got.ClusterID).To(Equal("roksclusterid0000002"))
+			case BindingTerminal:
+				g.Expect(got.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedClusterNameConflictReason))
+			}
+		})
+	}
+}
+
+// TestStaleEndpointNote covers the explanation row 7 adds when the recorded endpoint matches none of the cluster's URLs.
+func TestStaleEndpointNote(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect(StaleEndpointNote(bindingCaMonNodePort, bindingCluster(t, bindingCaMonAfter))).To(Equal("(spec.controlPlaneEndpoint " +
+		"roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com:30089 does not match its control plane URL " +
+		"https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com:443; IBM never gives a control plane URL to another cluster, " +
+		"but it can move a cluster's control plane, for example to port 443 when an OpenShift control plane goes from 4.21 to 4.22, so it " +
+		"may still be the cluster this control plane recorded)"))
+	g.Expect(StaleEndpointNote(bindingCaMonNodePort, nil)).To(ContainSubstring("does not match the control plane URL IBM reports for it;"))
+}
+
+// TestDecideBindingRow5 covers row 5 through decideByName with the endpoint-match switch on (AdoptByEndpointMatch, true
+// since the IKS API team confirmed that a control plane URL is never reused by another cluster) and off, so that
+// turning the switch off again stays a one-line change.
 func TestDecideBindingRow5(t *testing.T) {
 	iks := bindingCluster(t, "iks-getCluster-normal.json")
 	endpoint := controlplanev1.APIEndpoint{Host: "c111.eu-de.containers.cloud.ibm.com", Port: 30101}
 	testCases := []struct {
 		name        string
 		mutate      func(*BindingInput)
+		adoptOff    bool // runs decideByName with the switch off
 		action      BindingAction
 		row         string
 		reason      string
@@ -531,6 +660,15 @@ func TestDecideBindingRow5(t *testing.T) {
 		{name: "row5_wrong_name_is_a_conflict", action: BindingTerminal, row: "7",
 			reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedClusterNameConflictReason,
 			mutate: func(in *BindingInput) { in.Name, in.Proof = "other-name", OwnershipProofProven }},
+		{name: "row5_switched_off_a_proven_match_is_a_conflict_without_the_stale_note", adoptOff: true, action: BindingTerminal, row: "7",
+			reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedClusterNameConflictReason,
+			mutate: func(in *BindingInput) { in.Proof = OwnershipProofProven }},
+		{name: "row5_endpoint_mismatch_names_a_possible_control_plane_move", action: BindingTerminal, row: "7",
+			reason:  controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedClusterNameConflictReason,
+			message: "(spec.controlPlaneEndpoint c999.eu-de.containers.cloud.ibm.com:30101 does not match its control plane URL https://c111.eu-de.containers.cloud.ibm.com:30101;",
+			mutate: func(in *BindingInput) {
+				in.Endpoint = controlplanev1.APIEndpoint{Host: "c999.eu-de.containers.cloud.ibm.com", Port: 30101}
+			}},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -539,7 +677,10 @@ func TestDecideBindingRow5(t *testing.T) {
 			in.Endpoint = endpoint
 			tc.mutate(&in)
 			g.Expect(in.validate()).To(Succeed())
-			got := in.decideByName(true)
+			got := in.decideByName(!tc.adoptOff)
+			if tc.adoptOff {
+				g.Expect(got.Message).NotTo(ContainSubstring("does not match"), "the stale-endpoint note belongs to the switch")
+			}
 			g.Expect(got.Action).To(Equal(tc.action))
 			g.Expect(got.Row).To(Equal(tc.row))
 			g.Expect(got.Reason).To(Equal(tc.reason))
@@ -682,6 +823,27 @@ func TestEndpointMatches(t *testing.T) {
 		{name: "deploying cluster has no URLs", cluster: bindingCluster(t, "iks-getCluster-deploying.json"),
 			endpoint: controlplanev1.APIEndpoint{Host: "c111.eu-de.containers.cloud.ibm.com", Port: 30101}, want: false},
 		{name: "nil cluster", cluster: nil, endpoint: controlplanev1.APIEndpoint{Host: "c111.eu-de.containers.cloud.ibm.com", Port: 30101}, want: false},
+		// IBM moved the ROKS control plane from NodePort 30089 to port 443 (A5), captured in ca-mon before and after
+		// the move.
+		{name: "NodePort endpoint matches before the move", cluster: bindingCluster(t, bindingCaMonBefore),
+			endpoint: bindingCaMonNodePort, want: true},
+		{name: "NodePort endpoint recorded before the move no longer matches", cluster: bindingCluster(t, bindingCaMonAfter),
+			endpoint: bindingCaMonNodePort, want: false},
+		{name: "443 endpoint matches the moved control plane URL", cluster: bindingCluster(t, bindingCaMonAfter),
+			endpoint: bindingCaMon443, want: true},
+		{name: "secret server without a port matches the moved control plane URL with :443", cluster: bindingCluster(t, bindingCaMonAfter),
+			endpoint: bindingCaMonNodePort, recordedServer: "https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com", want: true},
+		{name: "443 endpoint matches the moved private service endpoint", cluster: bindingCluster(t, bindingCaMonAfter),
+			endpoint: controlplanev1.APIEndpoint{Host: "roksclusterid0000002.api.private.ca-mon.containers.cloud.ibm.com", Port: 443}, want: true},
+		{name: "old private service endpoint no longer matches", cluster: bindingCluster(t, bindingCaMonAfter),
+			endpoint: controlplanev1.APIEndpoint{Host: "roksclusterid0000002.private.ca-mon.containers.cloud.ibm.com", Port: 30089}, want: false},
+		// The VPE URL names a host of its own outside regions with per-cluster hosts (eu-de captures).
+		{name: "secret server on the VPE URL matches", cluster: roks, endpoint: controlplanev1.APIEndpoint{Host: "old.example.com", Port: 6443},
+			recordedServer: "https://roksclusterid0000002.vpe.private.eu-de.containers.cloud.ibm.com:30102", want: true},
+		{name: "endpoint on the IKS VPE URL matches", cluster: iks,
+			endpoint: controlplanev1.APIEndpoint{Host: "iksclusterid00000001.vpe.private.eu-de.containers.cloud.ibm.com", Port: 30101}, want: true},
+		{name: "another cluster's VPE URL does not match", cluster: iks,
+			endpoint: controlplanev1.APIEndpoint{Host: "roksclusterid0000002.vpe.private.eu-de.containers.cloud.ibm.com", Port: 30102}, want: false},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
