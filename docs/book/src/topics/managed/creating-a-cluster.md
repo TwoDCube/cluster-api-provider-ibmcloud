@@ -191,8 +191,16 @@ private-only.
 
 Verified on IBM Cloud: a private-only IKS cluster created, managed and deleted by CAPIBM running on an IKS management
 cluster in another zone and subnet of the same VPC. IBM's `masterURL` named the private service endpoint with its port,
-and the management cluster reached it without any security group rule added for it. Private-only OpenShift clusters,
-and management clusters that reach the private URL from outside the VPC, are **not verified** yet.
+and the management cluster reached it without any security group rule added for it.
+
+Observed on IBM Cloud for a private-only ROKS 4.22 cluster, from a pod of another cluster in the same VPC: IBM's
+`masterURL` is a private host of its own (`c<NNN>-e.private.<region>.containers.cloud.ibm.com`, with the port of the
+private service endpoint), not the private service endpoint, and it serves a publicly trusted certificate, as the
+public ROKS master does; IBM's admin certificate passed CAPIBM's cluster-admin access review there. CAPIBM uses that
+URL and that trust for every ROKS cluster, so a private-only ROKS cluster needs no setting beyond
+`publicServiceEndpoint: Disabled`, and CAPIBM's trust defaults apply unchanged. CAPIBM managing a private-only
+OpenShift cluster end to end, and management clusters that reach the private URL from outside the VPC, are **not
+verified** yet.
 
 ## ROKS specifics
 

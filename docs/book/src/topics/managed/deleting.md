@@ -49,36 +49,70 @@ Pool deletions are never rejected; see [Worker pools](./worker-pools.md#removing
 ## Persistent storage
 
 `spec.deletion.persistentStorage` of the `IBMCloudManagedControlPlane` says what CAPIBM asks IBM to do with the
-cluster's persistent storage, such as the VPC Block volumes of its persistent volumes, when CAPIBM deletes the IBM
-cluster:
+cluster's persistent storage, such as the VPC Block volumes, VPC File shares and VPC Block snapshots of its persistent
+volumes, when CAPIBM deletes the IBM cluster:
 
 | Value | IBM's `DELETE` | What CAPIBM asks for |
 |---|---|---|
 | `Retain` (also when omitted) | `deleteResources=false` | Keep the storage: it stays in your account, and is billed, until you delete it. |
-| `Delete` | `deleteResources=true`, as `ibmcloud ks cluster rm --delete-storage` | Delete the cluster's persistent storage. **Deleted data cannot be recovered.** VPC Block volumes may remain all the same (below), so check for them after the deletion. |
+| `Delete` | `deleteResources=true`, as `ibmcloud ks cluster rm --delete-storage` | Delete the storage that the cluster owns. **Deleted data cannot be recovered.** Storage of storage classes with `reclaimPolicy: Retain` and VPC Block snapshots were observed to remain ([below](#what-ibm-deletes)), so check for them after the deletion. |
 
-IBM's documentation conflicts on what `Delete` removes:
+### What IBM deletes
 
-* [IBM: Removing Block Storage for VPC](https://cloud.ibm.com/docs/containers?topic=containers-storage-block-vpc-remove)
-  (last updated 2026-05-14) says that a cluster deleted with its persistent storage takes along the storage that a
-  storage class with `reclaimPolicy: Delete` provisioned.
-* [IBM: Removing clusters](https://cloud.ibm.com/docs/containers?topic=containers-remove) (last updated 2026-08-03), the
-  newer page, says in its removal steps: "VPC Block Storage is not removed automatically, even if you used a `Delete`
-  storage class."
+IBM never deletes anything that the cluster does not own, with either value: volumes, file shares and snapshots that
+you or another cluster created stay, and so does statically provisioned storage. For what the cluster itself created,
+this is what IBM did when healthy clusters on VPC were deleted in `eu-de`, with the storage classes named in the table,
+which IBM installs, and with VPC Block snapshots taken through `VolumeSnapshotClass`es of the test's own, one per
+`deletionPolicy` (observed on IBM Cloud with ROKS 4.22 on 2026-11-26, and for the first row also with IKS 1.36 on
+2026-11-18):
 
-Both pages say that statically provisioned storage and storage of a storage class with `reclaimPolicy: Retain` remain,
-and are billed (IBM deletes only their PersistentVolume and PersistentVolumeClaim); the first adds that the storage of a
-cluster deleted in an unhealthy state may remain as well. Observed on IBM Cloud (IKS 1.36 on VPC, a volume of IBM's
-default storage class `ibmc-vpc-block-10iops-tier` with `reclaimPolicy: Delete`): with `Delete` the volume was gone
-when IBM reported the cluster deleted; with `Retain` it remained, unattached. That covers one storage class on a healthy
-cluster, so treat `Delete` as a request, not a guarantee: before you delete the Cluster, list its persistent
-volumes on the workload cluster, and after the deletion delete the VPC Block volumes that remain. The IBM VPC Block CSI
-driver names each volume after its PersistentVolume (`pvc-<uid>`), and the PersistentVolume's volume handle is the
-volume's ID:
+| Created by the cluster | `Retain` | `Delete` |
+|---|---|---|
+| VPC Block volume of a storage class with `reclaimPolicy: Delete` (`ibmc-vpc-block-10iops-tier`) | stays, unattached | deleted by the time IBM stops listing the cluster |
+| VPC Block volume of a storage class with `reclaimPolicy: Retain` (`ibmc-vpc-block-retain-10iops-tier`) | stays, unattached | stays, unattached |
+| VPC File share of a storage class with `reclaimPolicy: Delete` (`ibmc-vpc-file-500-iops`) | stays, with its mount target | deleted by the time IBM stops listing the cluster |
+| VPC File share of a storage class with `reclaimPolicy: Retain` (`ibmc-vpc-file-retain-500-iops`) | stays, with its mount target | stays, with its mount target |
+| VPC Block snapshot of a `VolumeSnapshot`, `deletionPolicy: Delete` or `Retain` | stays | stays, also with `deletionPolicy: Delete` and after its source volume is deleted |
+| VPC load balancer of a `Service` of type `LoadBalancer` | removed within minutes ([below](#what-stays-behind)) | removed within minutes ([below](#what-stays-behind)) |
+
+So, with the classes in the table, `Delete` removed exactly the volumes and file shares that IBM's storage drivers
+created for a storage class with `reclaimPolicy: Delete`. Everything else in the storage rows remained and is billed
+until you delete it. The load balancers are not storage: IBM removes them with either value. IKS uses the same IBM
+storage drivers on VPC, but only the first row was observed there. IBM's documentation adds that the storage of a
+cluster deleted in an unhealthy state may remain as well; on the first row it contradicts itself
+([Removing Block Storage for VPC](https://cloud.ibm.com/docs/containers?topic=containers-storage-block-vpc-remove) and
+[Removing clusters](https://cloud.ibm.com/docs/containers?topic=containers-remove)), and the table shows what IBM did.
+
+The table follows the reclaim policy of the storage class that the volume or file share was provisioned with: IBM's
+storage drivers recorded it on the VPC resource as the tag `reclaimpolicy:<value>` (observed on ROKS 4.22). Not
+observed, so check after the deletion:
+
+* storage classes not in the table (your own classes, other tiers);
+* a PersistentVolume whose reclaim policy was changed after it was provisioned: to keep a volume or file share of a
+  `reclaimPolicy: Delete` storage class, delete the cluster with `Retain`, or copy or snapshot its data first;
+* VPC File snapshots, and snapshots taken through IBM's own `VolumeSnapshotClass`es.
+
+Before you delete the Cluster, list its storage on the workload cluster, so that you can find what remains
+afterwards. IBM's storage drivers name each volume and file share after its PersistentVolume (`pvc-<uid>`). A
+PersistentVolume's volume handle is the VPC Block volume's ID, or for a file share `<share ID>#<mount target ID>`; a
+VolumeSnapshotContent's snapshot handle is the VPC snapshot's CRN, which ends with `snapshot:<snapshot ID>`. Read the
+reclaim policy that the table goes by from the storage class, not from the PersistentVolume:
 
 ```console
-kubectl get pv -o custom-columns=NAME:.metadata.name,VOLUME_ID:.spec.csi.volumeHandle
+kubectl get pv -o custom-columns=NAME:.metadata.name,CLASS:.spec.storageClassName,HANDLE:.spec.csi.volumeHandle
+kubectl get storageclass -o custom-columns=NAME:.metadata.name,RECLAIM:.reclaimPolicy
+kubectl get volumesnapshotcontent -o custom-columns=NAME:.metadata.name,POLICY:.spec.deletionPolicy,HANDLE:.status.snapshotHandle
 ```
+
+After the deletion, when the workload cluster can no longer be asked, the volumes and file shares can still be found
+by a tag: IBM's storage drivers also tagged each of them `clusterid:<clusterID>` (observed on ROKS 4.22; not checked on
+IKS). The VPC Block snapshots carried no tags, so only the listing made before the deletion names them.
+
+A VPC File share that remains keeps its mount target, a network interface in the cluster's security group
+`kube-<clusterID>` and in the subnet, so IBM cannot remove the cluster's security groups
+([below](#what-stays-behind)), and the subnet cannot be deleted, until that mount target is deleted (observed on ROKS
+4.22). To keep the share and its data, delete only its mount target: VPC File Storage deletes a mount target on its own
+and leaves the share ([IBM: Managing file shares](https://cloud.ibm.com/docs/vpc?topic=vpc-file-storage-managing)).
 
 On VPC, `Delete` asks for nothing else: IBM removes subnets with a cluster only on classic infrastructure
 ([IBM: Removing clusters](https://cloud.ibm.com/docs/containers?topic=containers-remove)), and CAPIBM never deletes VPC
@@ -105,9 +139,10 @@ storage.
 
 **Kept on purpose:**
 
-* With `spec.deletion.persistentStorage: Retain` (the default), the storage of the cluster's persistent volumes, such
-  as their VPC Block volumes. With `Delete`, the storage that IBM does not delete, which may include VPC Block volumes
-  ([above](#persistent-storage)).
+* With `spec.deletion.persistentStorage: Retain` (the default), the storage of the cluster's persistent volumes: its
+  VPC Block volumes, VPC File shares and VPC Block snapshots. With `Delete`, the storage that IBM does not delete:
+  statically provisioned storage and, as observed, that of storage classes with `reclaimPolicy: Retain` and VPC Block
+  snapshots ([above](#what-ibm-deletes)).
 * For ROKS, the internal registry bucket in your Cloud Object Storage instance, with either value: IBM's `DELETE` can
   delete it (`deleteOpenShiftRegistryCOSBucket`), but the IBM Cloud Kubernetes Service SDK that CAPIBM uses cannot send
   that parameter yet. Delete the bucket yourself when you no longer need the registry's images.
@@ -119,23 +154,32 @@ from one that IBM refused (for example with `403`) before the cluster was delete
 or the cluster was deleted elsewhere. If the IBM cluster was deleted outside CAPIBM before CAPIBM sent any `DELETE`, for
 example in the IBM Cloud console, the event says that whoever deleted the cluster decided what happened to its storage.
 
-**Removed by IKS within about 10 minutes** of the cluster's disappearance (measured: all were gone at the first sample
-10 minutes after the 404, while nothing else in the VPC changed for 3 hours):
+**Removed by IKS within about 10 minutes** of the cluster's disappearance (measured on IKS: all were gone at the first
+sample 10 minutes after the 404, while nothing else in the VPC changed for 3 hours; on ROKS 4.22 the load balancers
+within 5 and the VPE gateway within 10 minutes):
 
-* the VPC load balancers `kube-<clusterID>-*`;
+* the VPC load balancers `kube-<clusterID>-*`, including those of `Service`s of type `LoadBalancer`;
 * the security groups `kube-<clusterID>`, `kube-lbaas-<clusterID>` and `kube-vpegw-<clusterID>`;
 * the cluster's VPE gateway `iks-<clusterID>`.
 
-Until IKS has removed them, deleting the cluster's subnets or the VPC fails with `409`. Wait and retry.
+IKS removes the security groups only once nothing uses them any more. A VPC File share of the cluster that remains
+(every share with `Retain`, a share of a `reclaimPolicy: Retain` storage class with `Delete`) keeps its mount target in
+`kube-<clusterID>`, and with it all three groups: on ROKS 4.22 they stayed until the share's mount target was deleted
+(37 minutes after the cluster was gone, in that test), and IKS removed them within about 7 minutes after that.
 
-**Never removed by IBM** (shared by every cluster in the VPC):
+Until IKS has removed them, deleting the cluster's subnets or the VPC fails with `409`. Wait and retry, after you have
+deleted the mount targets of the file shares you keep and the shares you no longer need.
+
+**Never removed by IBM** (shared by every cluster in the VPC; observed to stay 3 hours after the VPC's last IKS cluster
+and 30 minutes after its last ROKS cluster was deleted):
 
 * the VPE gateways `iks-api-<vpcID>`, `iks-cos-<vpcID>`, `iks-cos-config-<vpcID>`, `iks-riaas-<vpcID>` and
   `iks-registry-<vpcID>`;
 * the security group `kube-vpegw-<vpcID>`;
 * possibly a VPE gateway for IAM: since November 2026 IKS adds one to every VPC that contains a cluster
   ([IBM](https://cloud.ibm.com/docs/containers?topic=containers-vpc-iam-vpe-gateway)). IBM documents neither its name
-  nor whether it is ever deleted, so look for it among the VPC's VPE gateways.
+  nor whether it is ever deleted, and none had appeared in `eu-de` by 2026-11-26, neither with IKS 1.36 nor with ROKS
+  4.22 clusters, so look for it among the VPC's VPE gateways.
 
 IBM: "These shared VPE Gateways are not deleted, even if all the clusters in a VPC are deleted, in case other resources
 are using them. If you no longer have any VPC clusters in the VPC, and if no other resources are using these shared VPE

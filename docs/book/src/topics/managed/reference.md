@@ -86,10 +86,13 @@ field back to it ..." when the Secret already names IBM's URL (someone else wrot
 master, or someone else wrote the field) ..." when no CAPIBM-owned Secret tells); `IBMCreateWarnings` (Warning, one per
 non-critical create error, with
 IBM's code, description, recovery hint and incident ID), `LeftoverResources` (Warning, once the IBM cluster is gone: the
-VPC resources IKS leaves behind, and what CAPIBM's last `DELETE` asked IBM to do with the cluster's storage, never what
-IBM did with it: with `spec.deletion.persistentStorage: Delete` it adds that VPC Block volumes may remain and must be
-checked, with either value that whoever deleted the cluster decided if that `DELETE` failed, and when CAPIBM sent no
-`DELETE` only that whoever deleted the cluster decided; CAPIBM never asks IBM to delete the ROKS registry bucket; see
+VPC resources IKS leaves behind, including that the mount target of a remaining VPC File share keeps the cluster's
+security groups and its subnet, and what CAPIBM's last `DELETE` asked IBM to do with the cluster's storage, never what
+IBM did with it: with `spec.deletion.persistentStorage: Delete` it adds what such a `DELETE` was observed to leave,
+which must be checked (storage of `reclaimPolicy: Retain` storage classes, statically provisioned storage and VPC Block
+snapshots), and the `clusterid:<clusterID>` tag that IBM's storage drivers were seen to put on the volumes and file
+shares; with either value, that whoever deleted the cluster decided if that `DELETE` failed; when CAPIBM sent no
+`DELETE`, only that whoever deleted the cluster decided; CAPIBM never asks IBM to delete the ROKS registry bucket; see
 [Deleting a cluster](./deleting.md#what-stays-behind)), `IBMClusterNotDeleted` (Warning, a same-named IBM cluster the
 deletion leaves alone, or a create request of unknown outcome, or one IBM accepted but never listed, whose cluster IBM may still list after the deletion), `AdminCertificateExpiring` (Warning, once 10% of the admin certificate's lifetime is left while IBM still serves it, although IBM issues a new one from 15% left),
 `ManagedKubernetesDisabled` (Warning, the feature gate is off).
