@@ -282,6 +282,102 @@ func TestControlPlaneVersionUpdateRequest(t *testing.T) {
 		g.Expect(rolling.Status).To(Equal(metav1.ConditionTrue))
 	})
 
+	// IBM's refusals of a request while a CA rotation starts or the control plane refreshes (observed on IBM Cloud
+	// 2026-11-26):
+	// IBM took nothing. The record of the request stays with the Held condition until IBM's state shows the hold, which
+	// drops it, and once that state has passed the request goes out as the first attempt, without the grace or the
+	// backoff of a request IBM took.
+	for _, tc := range []struct {
+		name, code, wantReason, wantMessage, during string
+		status                                      int
+	}{
+		{name: "409_E27fd_during_a_CA_rotation_is_BlockedByCARotation_and_its_record_goes_once_IBM_shows_the_hold", code: "E27fd", status: http.StatusConflict,
+			wantReason: "BlockedByCARotation", during: "iks-getCluster-ca-create_in_progress-control_plane_updating.json",
+			wantMessage: "IBM refused the control plane update to 1.37 because a CA rotation of the cluster is in progress (IBM code E27fd); " +
+				"IBM holds control plane updates until the rotation completes, and CAPIBM requests the update again then"},
+		{name: "400_Ef9cc_while_the_control_plane_refreshes_is_BlockedByClusterState_and_its_record_goes_once_IBM_shows_the_hold", code: "Ef9cc", status: http.StatusBadRequest,
+			wantReason: "BlockedByClusterState", during: "iks-getCluster-ca-rotating-control_plane_updating.json",
+			wantMessage: "IBM refused the control plane update to 1.37 because the control plane is not in the deployed state (IBM code Ef9cc), " +
+				"for example while IBM refreshes it; CAPIBM requests the update again once IBM reports the control plane deployed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			f := newControlPlaneFixture(t, "1.37", nil)
+			f.expectVersions()
+			f.expectRequest(cpCluster("normal"), nil, "1.37", ibmError(kubernetesservice.OpUpdateControlPlaneVersion, tc.status, tc.code))
+
+			result, err := f.reconcile()
+
+			g.Expect(err).NotTo(HaveOccurred(), "IBM's refusal of a passing state is never an error")
+			expectRequeue(g, result, time.Minute)
+			expectVersionUpdate(g, f.controlPlane().Status.VersionUpdateRequest, controlPlaneRecorded("1.37", 0, 1))
+			upToDate, rolling := f.controlPlaneConditions()
+			g.Expect(upToDate.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(upToDate.Reason).To(Equal(tc.wantReason))
+			g.Expect(upToDate.Message).To(Equal(tc.wantMessage))
+			g.Expect(rolling.Status).To(Equal(metav1.ConditionFalse))
+
+			// The next poll sees IBM's CA rotation step, holds without a call and drops the record of the held request.
+			_, err = f.reconcileAt(time.Minute, func() { f.expectObserve(withLiveControlPlane(t, cpCluster("normal"), tc.during)) })
+			g.Expect(err).NotTo(HaveOccurred())
+			upToDate, _ = f.controlPlaneConditions()
+			g.Expect(upToDate.Reason).To(Equal("BlockedByCARotation"))
+			g.Expect(f.controlPlane().Status.VersionUpdateRequest).To(BeZero(), "IBM took nothing, so the record goes once IBM shows the hold")
+
+			// After rotation_complete the request goes out at once, as the first attempt.
+			_, err = f.reconcileAt(2*time.Hour, func() {
+				f.expectVersions() // the hourly listing of the offered versions
+				f.expectRequest(withLiveControlPlane(t, cpCluster("normal"), "iks-getCluster-ca-rotation_complete.json"), nil, "1.37", nil)
+			})
+			g.Expect(err).NotTo(HaveOccurred())
+			expectVersionUpdate(g, f.controlPlane().Status.VersionUpdateRequest, controlPlaneRecorded("1.37", 2*time.Hour, 1))
+			upToDate, _ = f.controlPlaneConditions()
+			g.Expect(upToDate.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason))
+		})
+	}
+
+	// The status writes of a Held answer start the next reconcile at once (the watch of the control plane has no
+	// generation filter), and its GetCluster may still not show the state IBM held the request for: here IBM's empty
+	// caCertRotationStatus of its error path during a rotation, with the control plane deployed. Nothing is sent until
+	// a minute after the request, which then goes out again as the same attempt.
+	t.Run("a_Held_answer_sends_nothing_for_a_minute_whatever_starts_the_reconcile", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newControlPlaneFixture(t, "1.37", nil)
+		e27fd := ibmError(kubernetesservice.OpUpdateControlPlaneVersion, http.StatusConflict, "E27fd")
+		f.expectVersions()
+		f.expectRequest(cpCluster("normal"), nil, "1.37", e27fd)
+
+		result, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		expectRequeue(g, result, time.Minute)
+		patches := len(f.patches())
+		for _, after := range []time.Duration{0, time.Second, 5 * time.Second, 30 * time.Second, 59 * time.Second} {
+			result, err = f.reconcileAt(after, func() { f.expectObserve(cpCluster("normal")) }) // no ListWorkers, no UpdateControlPlaneVersion
+			g.Expect(err).NotTo(HaveOccurred(), "after %s", after)
+			expectRequeueWithin(g, result, (time.Minute-after)*11/10+time.Second) // the end of the hold, with the jitter
+		}
+		g.Expect(f.patches()).To(HaveLen(patches), "the hold writes nothing, so it starts no reconcile of its own")
+		expectVersionUpdate(g, f.controlPlane().Status.VersionUpdateRequest, controlPlaneRecorded("1.37", 0, 1))
+		upToDate, rolling := f.controlPlaneConditions()
+		g.Expect(upToDate.Reason).To(Equal("BlockedByCARotation"))
+		g.Expect(upToDate.Message).To(HavePrefix("IBM refused the control plane update to 1.37 because a CA rotation of the cluster is in progress"))
+		g.Expect(rolling.Status).To(Equal(metav1.ConditionFalse))
+
+		// A minute after the request it goes out again as the same attempt; IBM holds it again, and later takes it.
+		_, err = f.reconcileAt(time.Minute, func() { f.expectRequest(cpCluster("normal"), nil, "1.37", e27fd) })
+		g.Expect(err).NotTo(HaveOccurred())
+		expectVersionUpdate(g, f.controlPlane().Status.VersionUpdateRequest, controlPlaneRecorded("1.37", time.Minute, 1))
+		_, err = f.reconcileAt(time.Minute+time.Second, func() { f.expectObserve(cpCluster("normal")) })
+		g.Expect(err).NotTo(HaveOccurred())
+		_, err = f.reconcileAt(2*time.Minute, func() { f.expectRequest(cpCluster("normal"), nil, "1.37", nil) })
+		g.Expect(err).NotTo(HaveOccurred())
+		expectVersionUpdate(g, f.controlPlane().Status.VersionUpdateRequest, controlPlaneRecorded("1.37", 2*time.Minute, 1))
+		upToDate, rolling = f.controlPlaneConditions()
+		g.Expect(upToDate.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason))
+		g.Expect(rolling.Status).To(Equal(metav1.ConditionTrue))
+	})
+
 	t.Run("intent patch failure sends no UpdateControlPlaneVersion", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.37", nil)
@@ -604,15 +700,15 @@ func TestControlPlaneVersionCallBudget(t *testing.T) {
 
 	t.Run("a 429 of a kubeconfig refresh holds every call of the step until Retry-After", func(t *testing.T) {
 		g := NewWithT(t)
-		// The Secret is CAPIBM's own and due for a refresh by age (a two-year certificate 366 days old, past half its
-		// lifetime), so the kubeconfig step asks IBM for the admin kubeconfig, and IBM answers 429.
-		stored := newKubeconfigCredentials(t, 366*24*time.Hour)
+		// The Secret is CAPIBM's own and due for a refresh by age (a two-year certificate past the 15%-remaining point
+		// from which IBM issues a new one), so the kubeconfig step asks IBM for the admin kubeconfig, and IBM answers 429.
+		stored := newKubeconfigCredentials(t, cpTestAgingAge)
 		value := buildTestKubeconfig(t, cpTestServer, managedkubeconfig.ClusterCA, stored)
 		f, prober := newBoundFixture(t, func(objs *cpObjects) {
 			objs.cp.Generation = controlPlaneTestGeneration
 			objs.cp.Status.Initialization.ControlPlaneInitialized = ptr.To(true)
 			objs.cp.Spec.Version = "1.37"
-			objs.extra = append(objs.extra, ownedKubeconfigSecret(t, value, cpTestStart.Add(-366*24*time.Hour), caFetchedRecently()))
+			objs.extra = append(objs.extra, ownedKubeconfigSecret(t, value, cpTestStart.Add(-cpTestAgingAge), caFetchedRecently()))
 		})
 		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
 		rateLimited := &kubernetesservice.APIError{Operation: kubernetesservice.OpGetAdminKubeconfig, StatusCode: http.StatusTooManyRequests,
@@ -898,13 +994,76 @@ func TestControlPlaneVersionGuards(t *testing.T) {
 			wantStatus: metav1.ConditionFalse, wantReason: "BlockedByWorkerSkew", wantRequeue: 5 * time.Minute,
 			wantMessage: "IBM refuses a control plane update to 1.37 while a worker runs more than 2 minor(s) below it: worker w1; the update " +
 				"waits until CAPIBM has replaced them with workers of the control plane's minor", wantAvailable: []string{"1.37"}},
-		{name: "a CA rotation with an unknown status blocks the request", desired: "1.37",
-			cluster:    func(c *kubernetesservice.Cluster) { c.CARotationStatus = "something IBM has not documented" },
+		// Row 4 at every step of a CA rotation, with IBM's exact values: the steps IBM works on poll every minute, the step
+		// that waits for the owner's ca rotate and an unknown status poll at the steady interval, and rotation_complete,
+		// which stays for good after a rotation, holds nothing.
+		{name: "IBM creating a new CA blocks the request and polls every minute", desired: "1.37",
+			cluster: func(c *kubernetesservice.Cluster) {
+				c.CARotationStatus, c.CARotationTriggerDate = "create_in_progress", "2026-11-16T03:00:00+0000"
+			},
 			wantStatus: metav1.ConditionFalse, wantReason: "BlockedByCARotation", wantRequeue: time.Minute,
-			wantMessage:   "IBM reports a CA certificate rotation that has not completed; the control plane update to 1.37 waits until it completes",
+			wantMessage: "IBM is creating a new CA for cluster iksclusterid00000001 (CA rotation status create_in_progress); IBM " +
+				"holds control plane updates during a CA rotation, so the update to 1.37 waits until the rotation completes",
 			wantAvailable: []string{"1.37"}},
+		{name: "IBM waiting for the owner's ca rotate blocks the request and polls at the steady interval", desired: "1.37",
+			cluster: func(c *kubernetesservice.Cluster) {
+				c.CARotationStatus, c.CARotationTriggerDate, c.CARotationCompletedDate = "ready_for_rotation",
+					"2026-11-16T02:00:00+0000", "2026-11-16T02:06:00+0000"
+			},
+			wantStatus: metav1.ConditionFalse, wantReason: "BlockedByCARotation", wantRequeue: 5 * time.Minute,
+			wantMessage: "IBM created a new CA for cluster iksclusterid00000001 and waits for its rotation (CA rotation status " +
+				"ready_for_rotation): replace every worker of the cluster (set spec.rollout.after on each of its " +
+				"IBMCloudManagedMachinePools; IBM refuses the rotate until all are replaced), then run " +
+				"`ibmcloud ks cluster ca rotate --cluster iksclusterid00000001`; IBM holds control plane updates until the rotation " +
+				"completes, so the update to 1.37 waits",
+			wantAvailable: []string{"1.37"}},
+		{name: "IBM rotating blocks the request and polls every minute", desired: "1.37",
+			cluster: func(c *kubernetesservice.Cluster) {
+				c.CARotationStatus, c.CARotationTriggerDate = "rotating", "2026-11-16T03:00:00+0000"
+			},
+			wantStatus: metav1.ConditionFalse, wantReason: "BlockedByCARotation", wantRequeue: time.Minute,
+			wantMessage: "IBM is rotating cluster iksclusterid00000001 to its new CA (CA rotation status rotating); the control plane " +
+				"update to 1.37 waits until the rotation completes",
+			wantAvailable: []string{"1.37"}},
+		// IBM refreshes the control plane during the steps it works on (live captures of 2026-11-26, masterState
+		// updating): the control plane stays available, and row 4 names the CA rotation.
+		{name: "IBM refreshing the control plane for a CA rotation blocks the request and polls every minute", desired: "1.37",
+			cluster: func(c *kubernetesservice.Cluster) {
+				withLiveControlPlane(t, c, "iks-getCluster-ca-rotating-control_plane_updating.json")
+			},
+			wantStatus: metav1.ConditionFalse, wantReason: "BlockedByCARotation", wantRequeue: time.Minute,
+			wantMessage: "IBM is rotating cluster iksclusterid00000001 to its new CA (CA rotation status rotating); the control plane " +
+				"update to 1.37 waits until the rotation completes",
+			wantAvailable: []string{"1.37"}},
+		// A control plane IBM refreshes outside a CA rotation takes no update (IBM answered 400 Ef9cc to one,
+		// 2026-11-26).
+		{name: "a control plane IBM refreshes outside a CA rotation blocks the request", desired: "1.37",
+			cluster: func(c *kubernetesservice.Cluster) {
+				c.ControlPlaneState, c.ControlPlaneStatus = "updating", "Refresh in progress."
+			},
+			wantStatus: metav1.ConditionFalse, wantReason: "BlockedByClusterState", wantRequeue: time.Minute,
+			wantMessage: "IBM reports masterState updating for cluster iksclusterid00000001; IBM takes no control plane update while " +
+				"it refreshes or deploys the control plane, so the update to 1.37 waits",
+			wantAvailable: []string{"1.37"}},
+		{name: "a CA rotation with an unknown status blocks the request and polls at the steady interval", desired: "1.37",
+			cluster:    func(c *kubernetesservice.Cluster) { c.CARotationStatus = "rotation_paused" },
+			wantStatus: metav1.ConditionFalse, wantReason: "BlockedByCARotation", wantRequeue: 5 * time.Minute,
+			wantMessage: `IBM reports CA rotation status "rotation_paused" for cluster iksclusterid00000001, which CAPIBM does ` +
+				"not know; the control plane update to 1.37 waits until IBM reports rotation_complete or another known status",
+			wantAvailable: []string{"1.37"}},
+		{name: "a completed CA rotation does not block the request", desired: "1.37",
+			cluster: func(c *kubernetesservice.Cluster) {
+				c.CARotationStatus, c.CARotationTriggerDate, c.CARotationCompletedDate = "rotation_complete",
+					"2026-11-01T10:00:00+0000", "2026-11-01T10:09:00+0000"
+			},
+			expect: func(f *cpFixture) {
+				gomock.InOrder(f.expectVersions(), f.expectWorkers(nil), f.expectUpdateControlPlaneVersion("1.37", nil))
+			},
+			wantStatus: metav1.ConditionFalse, wantReason: "UpgradePending", wantRequeue: 2 * time.Minute, wantAvailable: []string{"1.37"}},
 		{name: "an up-to-date control plane during a CA rotation is UpToDate", desired: "1.36",
-			cluster:    func(c *kubernetesservice.Cluster) { c.CARotationStatus = "CA certificate rotation in progress" },
+			cluster: func(c *kubernetesservice.Cluster) {
+				c.CARotationStatus, c.CARotationTriggerDate = "rotating", "2026-11-16T03:00:00+0000"
+			},
 			wantStatus: metav1.ConditionTrue, wantReason: "UpToDate", wantRequeue: 5 * time.Minute, wantAvailable: []string{"1.37"}},
 		{name: "a deny-listed state blocks the request", desired: "1.37",
 			cluster:    func(c *kubernetesservice.Cluster) { c.State = "critical" },

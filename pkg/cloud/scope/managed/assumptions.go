@@ -1137,6 +1137,30 @@ func IsVersionUpdateCanceled(c *kubernetesservice.Cluster) (string, bool) {
 // replaces the earlier backoff of 1 to 24 hours, which retried failed updates too.
 const VersionUpdateResendAfter = time.Hour
 
+// ControlPlaneAcceptsUpdate reports whether IBM takes an updateMaster request in the control plane's lifecycle state:
+// not while IBM refreshes the control plane (masterState "updating", controlPlaneStateRefreshing) or still deploys it
+// ("deploying"), the states in which CAPIBM sends none (BlockedByClusterState) and requests the update once IBM reports
+// another. Observed on IBM Cloud 2026-11-26 (IKS 1.36 in eu-de): while IBM refreshed the control plane (masterState
+// "updating", "Refresh in progress."), updateMaster answered 400 Ef9cc "The cluster could not be updated. The master
+// must be in the deployed state to perform and update.", while the cluster state stayed normal. "deploying" is the
+// control plane IBM is creating, which no update can target. Every other masterState accepts, and so does one IBM does
+// not report ("", never seen on IBM Cloud): IBM's Ef9cc for a state it refuses, which CAPIBM classifies as a Held
+// answer, still holds the request then.
+// A canceled update (update_canceled) needs the cluster's owner to fix its cause, badly behaving webhooks or
+// ClusterOperators with Upgradeable=False on ROKS (Confirmed by the IKS API team, 2026-11-23), and the update is then
+// requested again, so holding it here would hold it for good. nil does not accept.
+//
+// Parameters:
+//   - c: the cluster as GetCluster returned it.
+func ControlPlaneAcceptsUpdate(c *kubernetesservice.Cluster) bool {
+	return c != nil && c.ControlPlaneState != controlPlaneStateRefreshing && c.ControlPlaneState != controlPlaneStateDeploying
+}
+
+// controlPlaneStateDeploying is the masterState of a control plane IBM is still creating. Observed on IBM Cloud: the
+// masterState of the IKS and ROKS clusters the probes created, until the control plane was deployed (testdata
+// *-getCluster-deploying.json).
+const controlPlaneStateDeploying = "deploying"
+
 // VersionUpdateBlockedStates returns the cluster states in which CAPIBM sends no updateMaster (BlockedByClusterState).
 // unsupported and update_canceled are not in it: in both IBM says the control plane must be updated (update_canceled is
 // reported first, see IsVersionUpdateCanceled), and the failure states of IsVersionUpdateFailed are decided before it.

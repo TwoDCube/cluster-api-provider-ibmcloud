@@ -57,11 +57,14 @@ import (
 //     becomes the condition the refusal row keeps, an accepted request the UpgradePending of row 10. The conditions
 //     this reconcile writes are therefore the ones the next reconcile computes from the same state, so the controller's
 //     own status patch starts no second one, and a repeated refusal writes nothing, because the messages carry IBM's
-//     error code only, never the incident ID that changes with every answer.
-//   - The decision's RecheckAt (the end of the pending grace, or the resend time a message names) goes to the controller
-//     through ControlPlaneVersionRequeueAfter, which requeues no later than it: a request IBM refused with 403 or
-//     canceled is sent again at that time without a spec change or a manual trigger; a failed update is never sent
-//     again.
+//     error code only, never the incident ID that changes with every answer. A Held answer (IBM took nothing: a CA
+//     rotation in progress, or a control plane that is not deployed) keeps the record with its own condition, which
+//     holds the next request for controlPlaneHeldRetry however soon the next reconcile starts
+//     (heldControlPlaneRequest); it never gets an acceptedTime.
+//   - The decision's RecheckAt (the end of the pending grace, the resend time a message names, or the end of a Held
+//     answer's hold) goes to the controller through ControlPlaneVersionRequeueAfter, which requeues no later than it: a
+//     request IBM refused with 403, canceled or held is sent again at that time without a spec change or a manual
+//     trigger; a failed update is never sent again.
 //   - A call for an input that IBM answers definitively after a raise of spec.version (a 403, 400 or 404 to
 //     ListVersions or ListWorkers) sets VersionUpToDate=False with PermissionDenied or IBMAPIError
 //     (controlPlaneInputFailure), so the condition no longer says the control plane runs the minor the spec asks for;
@@ -149,7 +152,7 @@ func (s *ControlPlaneScope) controlPlaneVersion(ctx context.Context, c *kubernet
 		return s.requestVersionUpdate(ctx, in, action)
 	}
 	s.applyControlPlaneAction(action)
-	return controlPlaneVersionStep{outcome: controlPlaneWaitOutcome(action), recheckAt: action.RecheckAt}
+	return controlPlaneVersionStep{outcome: controlPlaneWaitOutcome(action, in.Cluster.CARotationStatus), recheckAt: action.RecheckAt}
 }
 
 // controlPlaneInput returns the ControlPlaneVersionInput of this reconcile without the inputs that cost a call: the
@@ -401,10 +404,42 @@ func (s *ControlPlaneScope) requestVersionUpdate(ctx context.Context, in Control
 		// IBM's description are for IBM support.
 		logIBMRefusal(ctx, failure)
 	}
+	if result.Held {
+		return s.heldControlPlaneRequest(action.VersionUpdateRequest, result)
+	}
 	if result.Terminal {
 		conditions.Set(cp, controlPlaneCondition(result.Reason, result.Message))
 	}
 	return s.afterControlPlaneRequest(ctx, in, action, result, failure)
+}
+
+// heldControlPlaneRequest handles IBM's refusal of an UpdateControlPlaneVersion request for a state that passes on its
+// own, which took nothing (VersionUpdateCallResult.Held: a CA rotation in progress, 409 E27fd, or a control plane that
+// is not deployed, 400 Ef9cc; both observed on IBM Cloud 2026-11-26). The GetCluster of this reconcile did not show
+// that state (rows 4 and 5 would have held the request otherwise), either because IBM's answer is newer or because
+// IBM's two answers disagree (for example IBM's empty caCertRotationStatus of its error path during a rotation).
+//
+// It keeps status.versionUpdateRequest as requestVersionUpdate wrote it (this version, the time of the refused request,
+// its attempts) and sets VersionUpToDate=False with the hold's reason and message, which is the record of IBM's answer
+// (heldRefusal), and RollingOut=False. The record is what holds the next request: the status writes of this reconcile
+// enqueue the control plane again at once, and DecideControlPlaneAction sends nothing for controlPlaneHeldRetry after
+// the refused request while the Held condition is current, whatever starts the reconcile, then requests again as the
+// same attempt.
+// Once IBM's state shows the hold (rows 4 and 5), or another row decides, DecideControlPlaneAction drops the record, so
+// that the grace and failure rows never hold a request IBM never took. The step asks to be looked at again at the end
+// of the hold. Should the deferred patch store only part of this, the stored record either still carries UpgradePending
+// (the grace row then holds the request, the safe side, as in requestVersionUpdate) or the Held condition.
+//
+// Parameters:
+//   - request is the status.versionUpdateRequest requestVersionUpdate wrote before the call
+//     (ControlPlaneAction.VersionUpdateRequest).
+//   - result is VersionUpdateCallOutcome's Held answer.
+func (s *ControlPlaneScope) heldControlPlaneRequest(request controlplanev1.VersionUpdateRequest, result VersionUpdateCallResult) controlPlaneVersionStep {
+	cp := s.ControlPlane
+	conditions.Set(cp, controlPlaneCondition(result.Reason, result.Message))
+	conditions.Set(cp, controlPlaneRollingOut(false, ""))
+	return controlPlaneVersionStep{outcome: NotDone(IntervalCARotation, result.Reason),
+		recheckAt: request.LastRequestTime.Add(controlPlaneHeldRetry)}
 }
 
 // afterControlPlaneRequest decides again with the request and IBM's answer on record, so that this reconcile writes
@@ -474,14 +509,19 @@ func (s *ControlPlaneScope) applyControlPlaneAction(action ControlPlaneAction) {
 // controlPlaneWaitOutcome returns the outcome of a decision that requests nothing, for the controller's requeue (the
 // named intervals of outcome.go): versionUpdatePoll while IBM shows an update or a request awaits it (row 1, row 10);
 // Done for an up-to-date control plane; Terminal for what only a human fixes (a spec IBM cannot reach, rows 6-8, a kept
-// refusal, and a failed update, rows F and 11, which only IBM support repairs); the CA rotation poll while a rotation
-// blocks the update (row 4); the steady interval for the other holds (rows C, 5 and 9) and for a control plane version
-// that does not parse (Unknown), which change on IBM's schedule. RecheckAt, which the controller applies as well,
-// brings a resend time forward.
+// refusal, and a failed update, rows F and 11, which only IBM support repairs); the CA rotation poll while a step of a
+// CA rotation that IBM works on blocks the update (row 4, IsCARotationInProgress); the steady interval for the other
+// holds (row 4 while IBM waits for the owner's `ca rotate` or reports an unknown status, which can last for days, and
+// rows C, 5 and
+//  9. and for a control plane version that does not parse (Unknown), which change on IBM's or the owner's schedule.
+//     RecheckAt,
+//
+// which the controller applies as well, brings a resend time or the end of a Held answer's hold forward.
 //
 // Parameters:
 //   - action is DecideControlPlaneAction's answer; RequestUpdate is false.
-func controlPlaneWaitOutcome(action ControlPlaneAction) Outcome {
+//   - caRotationStatus is the caCertRotationStatus.status DecideControlPlaneAction decided on.
+func controlPlaneWaitOutcome(action ControlPlaneAction, caRotationStatus string) Outcome {
 	reason := action.UpToDate.Reason
 	switch {
 	case action.UpdatePending:
@@ -499,7 +539,10 @@ func controlPlaneWaitOutcome(action ControlPlaneAction) Outcome {
 	case controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason:
 		return NotDone(IntervalVersionUpdate, reason)
 	case controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason:
-		return NotDone(IntervalCARotation, reason)
+		if IsCARotationInProgress(caRotationStatus) {
+			return NotDone(IntervalCARotation, reason)
+		}
+		return NotDone(IntervalSteadyState, reason)
 	default:
 		return NotDone(IntervalSteadyState, reason)
 	}

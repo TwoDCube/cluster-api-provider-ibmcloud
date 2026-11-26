@@ -45,10 +45,12 @@ type KubernetesService interface {
 	DeleteCluster(ctx context.Context, clusterID, resourceGroupID string, persistentStorage PersistentStorage) error
 	// UpdateControlPlaneVersion requests a control plane minor update to version ("1.37", "4.22_openshift"; that IBM
 	// accepts a minor without a patch here is not yet verified against IBM Cloud); force is never set, so IBM's own
-	// checks stay in force. IBM answers 409 when the version is already requested (ClassVersionUpdateAlreadyRequested).
-	// Classify makes a 403 ClassPermissionDenied, most likely a missing Kubernetes Service IAM role, because CAPIBM
-	// requests only the observed minor + 1 and so never provokes IBM's version-skip refusal; only an IBM code recorded
-	// as identifying that refusal (none observed yet) makes a 403 ClassVersionSkipNotAllowed. SDK
+	// checks stay in force. IBM answers 409 when the version is already requested (ClassVersionUpdateAlreadyRequested),
+	// and, observed on IBM Cloud 2026-11-26, 409 E27fd during a CA rotation (ClassCARotationInProgress) and 400 Ef9cc
+	// while the control plane is not deployed (ClassControlPlaneNotDeployed), both without taking the request. Classify
+	// makes a 403 ClassPermissionDenied, most likely a missing Kubernetes Service IAM role, because CAPIBM requests
+	// only the observed minor + 1 and so never provokes IBM's version-skip refusal; only an IBM code recorded as
+	// identifying that refusal (none observed yet) makes a 403 ClassVersionSkipNotAllowed. SDK
 	// V2UpdateMasterWithContext (POST /v2/updateMaster).
 	UpdateControlPlaneVersion(ctx context.Context, clusterID, version string) error
 	// ListVersions returns the offered Kubernetes and OpenShift versions. SDK GetVersionsWithContext

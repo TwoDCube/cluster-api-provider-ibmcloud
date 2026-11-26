@@ -65,7 +65,9 @@ const (
 	IntervalDrainRetry Interval = "DrainRetry"
 	// IntervalSteadyState is steadyStatePoll: nothing is in progress; IBM may still change things on its own.
 	IntervalSteadyState Interval = "SteadyState"
-	// IntervalCARotation is caRotationPoll: a CA rotation is in progress.
+	// IntervalCARotation is caRotationPoll: IBM works on a step of a CA rotation (IsCARotationInProgress: creating the new
+	// CA, or rotating to it), or IBM has just held a control plane update request for a CA rotation or a control plane
+	// refresh (VersionUpdateCallResult.Held). A step that waits for the cluster's owner polls at IntervalSteadyState.
 	IntervalCARotation Interval = "CARotation"
 	// IntervalGuarded is guardedPoll: a disruption waits for the cluster minimum, the settled gate, capacity or the
 	// disruption token.

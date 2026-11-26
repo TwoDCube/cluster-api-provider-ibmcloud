@@ -54,6 +54,7 @@ func TestControlPlaneWaitOutcome(t *testing.T) {
 	testCases := []struct {
 		name         string
 		action       ControlPlaneAction
+		caRotation   string
 		wantKind     OutcomeKind
 		wantInterval Interval
 	}{
@@ -69,8 +70,18 @@ func TestControlPlaneWaitOutcome(t *testing.T) {
 		// A canceled update waits for the user's fix; RecheckAt brings the resend.
 		{name: "canceled update waits at the steady interval", wantKind: OutcomeNotDone, wantInterval: IntervalSteadyState,
 			action: ControlPlaneAction{UpToDate: condition(metav1.ConditionFalse, "UpgradeCanceled")}},
-		{name: "CA rotation", wantKind: OutcomeNotDone, wantInterval: IntervalCARotation,
-			action: ControlPlaneAction{UpToDate: condition(metav1.ConditionFalse, "BlockedByCARotation")}},
+		// Row 4 polls every minute only while IBM works on a step of the CA rotation; while IBM waits for the owner's
+		// ca rotate, or reports a status CAPIBM does not know, the hold can last for days and polls at the steady interval.
+		{name: "CA rotation: IBM creates the new CA", caRotation: CARotationStatusCreateInProgress, wantKind: OutcomeNotDone,
+			wantInterval: IntervalCARotation, action: ControlPlaneAction{UpToDate: condition(metav1.ConditionFalse, "BlockedByCARotation")}},
+		{name: "CA rotation: IBM waits for the owner", caRotation: CARotationStatusReadyForRotation, wantKind: OutcomeNotDone,
+			wantInterval: IntervalSteadyState, action: ControlPlaneAction{UpToDate: condition(metav1.ConditionFalse, "BlockedByCARotation")}},
+		{name: "CA rotation: IBM rotates", caRotation: CARotationStatusRotating, wantKind: OutcomeNotDone,
+			wantInterval: IntervalCARotation, action: ControlPlaneAction{UpToDate: condition(metav1.ConditionFalse, "BlockedByCARotation")}},
+		{name: "CA rotation: unknown status", caRotation: "rotation_paused", wantKind: OutcomeNotDone,
+			wantInterval: IntervalSteadyState, action: ControlPlaneAction{UpToDate: condition(metav1.ConditionFalse, "BlockedByCARotation")}},
+		{name: "a finished CA rotation does not shorten another hold", caRotation: CARotationStatusComplete, wantKind: OutcomeNotDone,
+			wantInterval: IntervalSteadyState, action: ControlPlaneAction{UpToDate: condition(metav1.ConditionFalse, "BlockedByClusterState")}},
 		{name: "cluster state", wantKind: OutcomeNotDone, wantInterval: IntervalSteadyState,
 			action: ControlPlaneAction{UpToDate: condition(metav1.ConditionFalse, "BlockedByClusterState")}},
 		{name: "worker skew", wantKind: OutcomeNotDone, wantInterval: IntervalSteadyState,
@@ -83,7 +94,7 @@ func TestControlPlaneWaitOutcome(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-			got := controlPlaneWaitOutcome(tc.action)
+			got := controlPlaneWaitOutcome(tc.action, tc.caRotation)
 			g.Expect(got.Kind).To(Equal(tc.wantKind))
 			g.Expect(got.Interval).To(Equal(tc.wantInterval))
 			if tc.wantKind == OutcomeTerminal {

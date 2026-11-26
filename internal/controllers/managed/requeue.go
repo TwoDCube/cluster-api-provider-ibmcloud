@@ -53,7 +53,10 @@ func requeueInterval(interval managedscope.Interval) (time.Duration, error) {
 		// deadlines change; five minutes stays below the default --sync-period of ten minutes.
 		return 5 * time.Minute, nil
 	case managedscope.IntervalCARotation:
-		// CA rotation moves through several states within minutes (not yet verified against IBM Cloud).
+		// IBM works on a step of a CA rotation (creating the new CA, or rotating to it): 33 to 50 minutes each on IBM Cloud
+		// (IKS 1.36 and ROKS 4.22, 2026-11-26), so one minute is 35 to 50 GetCluster calls a step, and the kubeconfig
+		// follows the next step within a minute. A step that waits for the cluster's owner (ready_for_rotation) can last
+		// days and uses the steady interval instead.
 		return time.Minute, nil
 	case managedscope.IntervalGuarded:
 		// A disruption waits for the cluster minimum, the settled gate, capacity or the disruption token.

@@ -1,0 +1,6 @@
+{
+  "incidentID": "00000000-0000-4000-8000-0000000000f2",
+  "code": "E27fd",
+  "description": "The cluster master cannot be updated while a CA rotation is in progress.",
+  "type": ""
+}

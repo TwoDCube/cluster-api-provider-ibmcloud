@@ -125,6 +125,23 @@ func (f controlPlaneFixtures) input(d controlplanev1.Distribution, desired strin
 	}
 }
 
+// withCARotation returns in with the cluster's caCertRotationStatus set to status and its two dates (raw IBM values).
+func withCARotation(in ControlPlaneVersionInput, status, triggerDate, completedDate string) ControlPlaneVersionInput {
+	in.Cluster.CARotationStatus, in.Cluster.CARotationTriggerDate, in.Cluster.CARotationCompletedDate = status, triggerDate, completedDate
+	return in
+}
+
+// withLiveControlPlane returns in with the control plane's lifecycle and the CA rotation fields of a getCluster capture
+// of a CA rotation observed on IBM Cloud on 2026-11-26 (kubernetesservice testdata); the versions stay those of in.
+func withLiveControlPlane(t *testing.T, in ControlPlaneVersionInput, fixture string) ControlPlaneVersionInput {
+	t.Helper()
+	live := loadCluster(t, fixture)
+	in.Cluster.ControlPlaneState, in.Cluster.ControlPlaneStatus, in.Cluster.ControlPlaneHealth = live.ControlPlaneState, live.ControlPlaneStatus, live.ControlPlaneHealth
+	in.Cluster.CARotationStatus, in.Cluster.CARotationTriggerDate, in.Cluster.CARotationCompletedDate = live.CARotationStatus,
+		live.CARotationTriggerDate, live.CARotationCompletedDate
+	return in
+}
+
 // controlPlaneRequested returns a status.versionUpdateRequest for version, requested ago before controlPlaneNow,
 // attempts times.
 func controlPlaneRequested(version string, ago time.Duration, attempts int32) controlplanev1.VersionUpdateRequest {
@@ -171,6 +188,14 @@ func controlPlaneCurrent(reason, message string, generation int64) *metav1.Condi
 		LastTransitionTime: metav1.NewTime(controlPlaneNow.Add(-time.Hour))}
 }
 
+// controlPlaneHeld returns the VersionUpToDate condition of IBM's Held answer of class (ClassCARotationInProgress or
+// ClassControlPlaneNotDeployed) to the request status.versionUpdateRequest of in records, as heldControlPlaneRequest
+// writes it for generation: the record heldRefusal reads.
+func controlPlaneHeld(in ControlPlaneVersionInput, class kubernetesservice.ErrorClass, generation int64) *metav1.Condition {
+	held := versionUpdateOutcome(class, nil, in.VersionUpdateRequest, "the CAPIBM controller identity")
+	return controlPlaneCurrent(held.Reason, held.Message, generation)
+}
+
 func TestDecideControlPlaneAction(t *testing.T) {
 	fx := loadControlPlaneFixtures(t)
 	testCases := []struct {
@@ -209,8 +234,8 @@ func TestDecideControlPlaneAction(t *testing.T) {
 		{name: "up to date wins over a CA rotation and a blocked state", status: metav1.ConditionTrue,
 			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateReason,
 			in: func() ControlPlaneVersionInput {
-				in := fx.iks("1.36")
-				in.Cluster.CARotationStatus, in.Cluster.State = "CA certificate rotation in progress", "critical"
+				in := withCARotation(fx.iks("1.36"), "rotating", "2026-11-20T10:00:00+0000", "")
+				in.Cluster.State = "critical"
 				return in
 			}},
 		{name: "unsupported minor is named", status: metav1.ConditionTrue,
@@ -569,27 +594,109 @@ func TestDecideControlPlaneAction(t *testing.T) {
 				return in
 			}},
 
-		// Rows 4 and 5: guards before an update.
-		{name: "CA rotation blocks", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
-			message: []string{"CA certificate rotation that has not completed"},
+		// Rows 4 and 5: guards before an update. Row 4 holds the update in every step of a CA rotation before
+		// rotation_complete (IBM's documentation) and for a status CAPIBM does not know (fail-safe), with IBM's exact
+		// values and the dates IBM sets per step.
+		{name: "CA rotation: IBM creates the new CA", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
+			message: []string{"IBM is creating a new CA for cluster", "(CA rotation status create_in_progress)",
+				"the update to 1.37 waits until the rotation completes"},
 			in: func() ControlPlaneVersionInput {
-				in := fx.iks("1.37")
-				in.Cluster.CARotationStatus = "CA certificate rotation in progress"
-				return in
+				return withCARotation(fx.iks("1.37"), "create_in_progress", "2026-11-20T10:00:00+0000", "")
 			}},
-		{name: "unknown CA rotation status blocks fail-safe", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
+		{name: "CA rotation: IBM waits for the owner's ca rotate", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
+			message: []string{"IBM created a new CA for cluster", "(CA rotation status ready_for_rotation)",
+				"replace every worker of the cluster (set spec.rollout.after on each of its IBMCloudManagedMachinePools; " +
+					"IBM refuses the rotate until all are replaced)",
+				"then run `ibmcloud ks cluster ca rotate --cluster " + fx.iksCluster.ID + "`", "so the update to 1.37 waits"},
 			in: func() ControlPlaneVersionInput {
-				in := fx.iks("1.37")
-				in.Cluster.CARotationStatus = "Rotating root of trust (phase 2)"
-				return in
+				return withCARotation(fx.iks("1.37"), "ready_for_rotation", "2026-11-20T10:00:00+0000", "2026-11-20T10:06:00+0000")
 			}},
-		{name: "completed CA rotation does not block", request: true, rolling: true, attempts: 1,
+		{name: "CA rotation: ROKS waits for the owner's ca rotate", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
+			message: []string{"(CA rotation status ready_for_rotation)", "`ibmcloud ks cluster ca rotate --cluster " + fx.roksCluster.ID + "`",
+				"so the update to 4.22 waits"},
+			in: func() ControlPlaneVersionInput {
+				return withCARotation(fx.roks("4.22"), "ready_for_rotation", "2026-11-20T10:00:00+0000", "2026-11-20T10:06:00+0000")
+			}},
+		{name: "CA rotation: IBM rotates", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
+			message: []string{"IBM is rotating cluster", "to its new CA (CA rotation status rotating)",
+				"the control plane update to 1.37 waits until the rotation completes"},
+			in: func() ControlPlaneVersionInput {
+				return withCARotation(fx.iks("1.37"), "rotating", "2026-11-21T10:00:00+0000", "")
+			}},
+		{name: "CA rotation: an unknown status holds fail-safe", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
+			message: []string{`IBM reports CA rotation status "rotation_paused"`, "which CAPIBM does not know",
+				"waits until IBM reports rotation_complete or another known status"},
+			in: func() ControlPlaneVersionInput {
+				return withCARotation(fx.iks("1.37"), "rotation_paused", "2026-11-21T10:00:00+0000", "")
+			}},
+		{name: "CA rotation: the CLI's sentence is not an API value and holds fail-safe",
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
+			message: []string{`IBM reports CA rotation status "CA certificate rotation complete."`},
+			in: func() ControlPlaneVersionInput {
+				return withCARotation(fx.iks("1.37"), "CA certificate rotation complete.", "", "")
+			}},
+		// The bug the exact values fix: rotation_complete stays for good after a rotation and must not hold anything.
+		{name: "CA rotation complete does not hold", request: true, rolling: true, attempts: 1,
 			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
 			in: func() ControlPlaneVersionInput {
+				return withCARotation(fx.iks("1.37"), "rotation_complete", "2026-11-01T10:00:00+0000", "2026-11-01T10:09:00+0000")
+			}},
+		{name: "ROKS CA rotation complete does not hold", request: true, rolling: true, attempts: 1,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			in: func() ControlPlaneVersionInput {
+				return withCARotation(fx.roks("4.22"), "rotation_complete", "2026-11-01T10:00:00+0000", "2026-11-01T10:09:00+0000")
+			}},
+		// IBM refreshes the control plane during a CA step (live capture of 2026-11-26, masterState updating): row 4
+		// names the CA rotation, ahead of row 5's control plane state.
+		{name: "a control plane IBM refreshes for a CA rotation is held as a CA rotation", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
+			message: []string{"IBM is rotating cluster", "(CA rotation status rotating)", "the control plane update to 1.37 waits"},
+			in: func() ControlPlaneVersionInput {
+				return withLiveControlPlane(t, fx.iks("1.37"), "iks-getCluster-ca-rotating-control_plane_updating.json")
+			}},
+		// IBM takes no control plane update while it refreshes the control plane (400 Ef9cc, observed on IBM Cloud
+		// 2026-11-26). Outside a CA step masterState updating counts as an update IBM runs (IsVersionUpdatePending,
+		// fail-safe), so row 1 holds the request before row 5 can (integrator decision D-int-14).
+		{name: "a control plane IBM refreshes outside a CA rotation is held by row 1", rolling: true, pending: true,
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			message: []string{"IBM is updating the control plane from 1.36.5_1537 (masterState updating); the update to 1.37 waits"},
+			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.37")
-				in.Cluster.CARotationStatus = "CA certificate rotation complete. Rotated at 2026-11-01"
+				in.Cluster.ControlPlaneState, in.Cluster.ControlPlaneStatus = "updating", "Refresh in progress."
 				return in
 			}},
+		// Row 5: a control plane IBM still deploys takes no update either.
+		{name: "a control plane IBM still deploys is held by row 5", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByClusterStateReason,
+			message: []string{"IBM reports masterState deploying for cluster " + fx.iksCluster.ID,
+				"IBM takes no control plane update while it refreshes or deploys the control plane, so the update to 1.37 waits"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.ControlPlaneState, in.Cluster.ControlPlaneStatus = "deploying", "Deploy in progress."
+				return in
+			}},
+		// A refresh after a completed CA rotation is not a CA step (IsControlPlaneRefreshingForCA is false), so
+		// masterState updating counts as an update IBM runs (IsVersionUpdatePending, fail-safe) and row 1 holds the
+		// request before row 5.
+		{name: "a control plane IBM refreshes after a completed CA rotation is held by row 1", rolling: true, pending: true,
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			message: []string{"(masterState updating); the update to 4.22 waits until IBM finishes it"},
+			in: func() ControlPlaneVersionInput {
+				in := withCARotation(fx.roks("4.22"), "rotation_complete", "2026-11-26T02:04:33+0000", "2026-11-26T02:46:21+0000")
+				in.Cluster.ControlPlaneState = "updating"
+				return in
+			}},
+		// Row 5 holds only what IBM refuses: after a canceled update (masterState update_canceled) the owner fixes the cause
+		// and the update is requested again (answer D4), so nothing on record still means a request.
+		{name: "masterState update_canceled with nothing on record requests the update", request: true, rolling: true, attempts: 1,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			in: func() ControlPlaneVersionInput {
+				in := fx.roks("4.22")
+				in.Cluster.ControlPlaneState, in.Cluster.ControlPlaneStatus = "update_canceled", "Update canceled."
+				return in
+			}},
+		// "" is every cluster that never rotated and IBM's error path: fail-open (the live captures carry it).
+		{name: "IBM's empty CA rotation status does not hold", request: true, rolling: true, attempts: 1,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			in:     func() ControlPlaneVersionInput { return withCARotation(fx.iks("1.37"), "", "", "") }},
 		// IBM's control plane health never blocks an update (confirmed by the IKS API team).
 		{name: "unhealthy control plane does not block", request: true, rolling: true, attempts: 1,
 			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
@@ -874,6 +981,113 @@ func TestDecideControlPlaneAction(t *testing.T) {
 				in.VersionUpdateRequest = controlPlaneRequested("1.37", 15*time.Minute, 1)
 				in.CurrentUpToDate = controlPlaneCurrent(controlPlanePermissionDeniedReason, controlPlaneDenied, controlPlaneGeneration)
 				in.CurrentUpToDate.Status, in.Generation = metav1.ConditionTrue, controlPlaneGeneration
+				return in
+			}},
+
+		// The Held row: IBM refused the request on record for a state that passes on its own and took nothing (409 E27fd, 400
+		// Ef9cc, observed on IBM Cloud 2026-11-26), while this GetCluster does not show that state. Nothing is sent for
+		// controlPlaneHeldRetry after the request, whatever starts the reconcile (its status writes start the next one
+		// at once); then the request goes out again as the same attempt.
+		{name: "a Held CA rotation answer sends nothing for a minute", recheckAt: controlPlaneNow.Add(59 * time.Second),
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
+			message: []string{"IBM refused the control plane update to 1.37 because a CA rotation of the cluster is in progress"},
+			in: func() ControlPlaneVersionInput {
+				in := withCARotation(fx.iks("1.37"), "", "", "") // IBM's empty answer of its error path
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", time.Second, 1)
+				in.CurrentUpToDate, in.Generation = controlPlaneHeld(in, kubernetesservice.ClassCARotationInProgress, controlPlaneGeneration), controlPlaneGeneration
+				return in
+			}},
+		{name: "a Held control-plane-not-deployed answer sends nothing for a minute", recheckAt: controlPlaneNow.Add(30 * time.Second),
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByClusterStateReason,
+			message: []string{"IBM refused the control plane update to 4.22_openshift because the control plane is not in the deployed state"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.roks("4.22")
+				in.VersionUpdateRequest = controlPlaneRequested("4.22_openshift", 30*time.Second, 3)
+				in.CurrentUpToDate, in.Generation = controlPlaneHeld(in, kubernetesservice.ClassControlPlaneNotDeployed, controlPlaneGeneration), controlPlaneGeneration
+				return in
+			}},
+		{name: "a Held answer of an earlier generation still holds: IBM held it for its own state", recheckAt: controlPlaneNow.Add(50 * time.Second),
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", 10*time.Second, 1)
+				in.CurrentUpToDate, in.Generation = controlPlaneHeld(in, kubernetesservice.ClassCARotationInProgress, controlPlaneGeneration), controlPlaneGeneration+1
+				return in
+			}},
+		{name: "a Held answer is requested again after a minute as the same attempt", request: true, rolling: true, attempts: 2, clear: true,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", time.Minute, 2)
+				in.CurrentUpToDate, in.Generation = controlPlaneHeld(in, kubernetesservice.ClassCARotationInProgress, controlPlaneGeneration), controlPlaneGeneration
+				return in
+			}},
+		// Once IBM's state shows the hold, rows 4 and 5 hold without a call and drop the record, so the request after the
+		// state has passed is a first attempt, without the grace and backoff of a request IBM took.
+		{name: "row 4 drops the record of a Held answer", clear: true,
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
+			message: []string{"IBM is rotating cluster", "the control plane update to 1.37 waits until the rotation completes"},
+			in: func() ControlPlaneVersionInput {
+				in := withLiveControlPlane(t, fx.iks("1.37"), "iks-getCluster-ca-rotating-control_plane_updating.json")
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", 20*time.Second, 1)
+				in.CurrentUpToDate, in.Generation = controlPlaneHeld(in, kubernetesservice.ClassCARotationInProgress, controlPlaneGeneration), controlPlaneGeneration
+				return in
+			}},
+		{name: "row 5 drops the record of a Held answer", clear: true,
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByClusterStateReason,
+			message: []string{"IBM reports masterState deploying for cluster " + fx.iksCluster.ID},
+			in: func() ControlPlaneVersionInput {
+				// deploying: outside a CA step masterState updating is row 1's (D-int-14), which drops the record as well.
+				in := fx.iks("1.37")
+				in.Cluster.ControlPlaneState, in.Cluster.ControlPlaneStatus = "deploying", "Deploy in progress."
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", 20*time.Second, 1)
+				in.CurrentUpToDate, in.Generation = controlPlaneHeld(in, kubernetesservice.ClassControlPlaneNotDeployed, controlPlaneGeneration), controlPlaneGeneration
+				return in
+			}},
+		{name: "row 1 drops the record of a Held answer while IBM applies a patch of its own", rolling: true, pending: true, clear: true,
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			message: []string{"IBM is applying control plane patch 1.36.6_1540", "the update to 1.37 waits until IBM finishes it"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.TargetVersion = "1.36.6_1540"
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", 20*time.Second, 1)
+				in.CurrentUpToDate, in.Generation = controlPlaneHeld(in, kubernetesservice.ClassControlPlaneNotDeployed, controlPlaneGeneration), controlPlaneGeneration
+				return in
+			}},
+		// IBM shows an update to the requested minor, so IBM took that update (someone else requested it): row 1 records its
+		// acceptance (requestInFlight requires IBM's target on the requested minor) and keeps the record for row 2.
+		{name: "row 1 keeps the record of a Held answer while IBM shows the requested minor", rolling: true, pending: true, accepted: true,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.ControlPlaneKubeVersion, in.Cluster.TargetVersion = "1.37.1_1517 (pending)", "1.37.1_1517"
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", 20*time.Second, 1)
+				in.CurrentUpToDate, in.Generation = controlPlaneHeld(in, kubernetesservice.ClassCARotationInProgress, controlPlaneGeneration), controlPlaneGeneration
+				return in
+			}},
+		// Only IBM's Held answer to the request on record is one: row 4's own message, or a Held answer that names another
+		// version, leaves the record to the grace and failure rows. A request IBM never took (no acceptedTime) is sent again
+		// after the grace as the next attempt; a Held record would be sent again as the same attempt.
+		{name: "row 4's BlockedByCARotation is no Held answer", request: true, rolling: true, attempts: 2,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", 15*time.Minute, 1)
+				in.CurrentUpToDate = controlPlaneCurrent(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
+					"IBM is rotating cluster "+fx.iksCluster.ID+" to its new CA (CA rotation status rotating); the control plane update "+
+						"to 1.37 waits until the rotation completes", controlPlaneGeneration)
+				in.Generation = controlPlaneGeneration
+				return in
+			}},
+		{name: "a Held answer for another version is not kept", rolling: true, recheckAt: controlPlaneNow.Add(4*time.Minute + 30*time.Second),
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			message: []string{"waiting for IBM to show it"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.VersionUpdateRequest = controlPlaneRequested("1.36", 30*time.Second, 1)
+				held := controlPlaneHeld(in, kubernetesservice.ClassCARotationInProgress, controlPlaneGeneration)
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", 30*time.Second, 1)
+				in.CurrentUpToDate, in.Generation = held, controlPlaneGeneration
 				return in
 			}},
 
@@ -1387,6 +1601,7 @@ func TestVersionUpdateCallOutcome(t *testing.T) {
 		handled  bool
 		accepted bool
 		terminal bool
+		held     bool
 		reason   string
 		message  []string
 	}{
@@ -1411,6 +1626,18 @@ func TestVersionUpdateCallOutcome(t *testing.T) {
 		{name: "429 is rate limited", class: kubernetesservice.ClassRateLimited,
 			err: &kubernetesservice.APIError{Operation: kubernetesservice.OpUpdateControlPlaneVersion, StatusCode: http.StatusTooManyRequests}},
 		{name: "network error is transient", class: kubernetesservice.ClassTransient, err: errors.New("connection reset")},
+		// IBM's answers during a CA rotation (live fixtures, observed on IBM Cloud 2026-11-26): IBM took nothing, so the
+		// request is held, never "already requested".
+		{name: "409 E27fd during a CA rotation is held as BlockedByCARotation", class: kubernetesservice.ClassCARotationInProgress,
+			err:     liveAPIError(t, "error-E27fd-updateMaster-ca-rotation.json", kubernetesservice.OpUpdateControlPlaneVersion, http.StatusConflict),
+			handled: true, held: true, reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
+			message: []string{"IBM refused the control plane update to 1.37 because a CA rotation of the cluster is in progress (IBM code E27fd)",
+				"CAPIBM requests the update again then"}},
+		{name: "400 Ef9cc while the control plane refreshes is held as BlockedByClusterState", class: kubernetesservice.ClassControlPlaneNotDeployed,
+			err:     liveAPIError(t, "error-Ef9cc-updateMaster-control-plane-not-deployed.json", kubernetesservice.OpUpdateControlPlaneVersion, http.StatusBadRequest),
+			handled: true, held: true, reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByClusterStateReason,
+			message: []string{"IBM refused the control plane update to 1.37 because the control plane is not in the deployed state (IBM code Ef9cc)",
+				"once IBM reports the control plane deployed"}},
 	}
 	// A message names the credentials only by Identity.Description: no IAM ID, e-mail, key fingerprint or certificate
 	// subject. The character classes keep the patterns themselves from matching a search of the source tree for such
@@ -1432,6 +1659,7 @@ func TestVersionUpdateCallOutcome(t *testing.T) {
 			g.Expect(got.Handled).To(Equal(tc.handled))
 			g.Expect(got.Accepted).To(Equal(tc.accepted))
 			g.Expect(got.Terminal).To(Equal(tc.terminal))
+			g.Expect(got.Held).To(Equal(tc.held))
 			g.Expect(got.Reason).To(Equal(tc.reason))
 			for _, part := range tc.message {
 				g.Expect(got.Message).To(ContainSubstring(part))

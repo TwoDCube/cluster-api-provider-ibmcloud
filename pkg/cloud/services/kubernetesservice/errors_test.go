@@ -119,6 +119,9 @@ func TestClassify(t *testing.T) {
 		{name: "429 on ResizeWorkerPool", op: OpResizeWorkerPool, err: apiError(OpResizeWorkerPool, http.StatusTooManyRequests, ""), expected: ClassRateLimited},
 
 		{name: "UpdateControlPlaneVersion 409 is VersionUpdateAlreadyRequested", op: OpUpdateControlPlaneVersion, err: apiError(OpUpdateControlPlaneVersion, http.StatusConflict, ""), expected: ClassVersionUpdateAlreadyRequested},
+		{name: "UpdateControlPlaneVersion 409 E27fd is CARotationInProgress", op: OpUpdateControlPlaneVersion, err: apiError(OpUpdateControlPlaneVersion, http.StatusConflict, "E27fd"), expected: ClassCARotationInProgress},
+		{name: "UpdateControlPlaneVersion 400 Ef9cc is ControlPlaneNotDeployed", op: OpUpdateControlPlaneVersion, err: apiError(OpUpdateControlPlaneVersion, http.StatusBadRequest, "Ef9cc"), expected: ClassControlPlaneNotDeployed},
+		{name: "E27fd on another operation has no meaning", op: OpReplaceWorker, err: apiError(OpReplaceWorker, http.StatusConflict, "E27fd"), expected: ClassUnknown},
 		// An UpdateControlPlaneVersion 403 is PermissionDenied unless its code is a recorded version-skip code (none
 		// observed yet); TestClassifyUpdateControlPlaneVersion shows where such a code maps.
 		{name: "UpdateControlPlaneVersion 403 without code is PermissionDenied", op: OpUpdateControlPlaneVersion, err: apiError(OpUpdateControlPlaneVersion, http.StatusForbidden, ""), expected: ClassPermissionDenied},
@@ -193,10 +196,31 @@ func TestClassifyUpdateControlPlaneVersion(t *testing.T) {
 			expected:  ClassUnknown,
 		},
 		{
-			name:      "409 is VersionUpdateAlreadyRequested whatever the code",
+			name:      "409 with any code but E27fd is VersionUpdateAlreadyRequested",
 			apiErr:    &APIError{Operation: OpUpdateControlPlaneVersion, StatusCode: http.StatusConflict, Code: recordedSkipCode},
 			skipCodes: []string{recordedSkipCode},
 			expected:  ClassVersionUpdateAlreadyRequested,
+		},
+		// The two codes observed on IBM Cloud 2026-11-26 during a CA rotation; IBM took nothing with either.
+		{
+			name:     "409 E27fd is a CA rotation in progress, not an update already requested",
+			apiErr:   &APIError{Operation: OpUpdateControlPlaneVersion, StatusCode: http.StatusConflict, Code: "E27fd"},
+			expected: ClassCARotationInProgress,
+		},
+		{
+			name:     "E27fd is matched by its code whatever the status",
+			apiErr:   &APIError{Operation: OpUpdateControlPlaneVersion, StatusCode: http.StatusBadRequest, Code: "E27fd"},
+			expected: ClassCARotationInProgress,
+		},
+		{
+			name:     "400 Ef9cc is a control plane that is not deployed",
+			apiErr:   &APIError{Operation: OpUpdateControlPlaneVersion, StatusCode: http.StatusBadRequest, Code: "Ef9cc"},
+			expected: ClassControlPlaneNotDeployed,
+		},
+		{
+			name:     "a 400 with another code is left to the status rows",
+			apiErr:   &APIError{Operation: OpUpdateControlPlaneVersion, StatusCode: http.StatusBadRequest, Code: "E9999"},
+			expected: ClassUnknown,
 		},
 	}
 	for _, tc := range testCases {

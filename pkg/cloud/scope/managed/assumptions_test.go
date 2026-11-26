@@ -1039,6 +1039,35 @@ func TestUpdateRequestVersion(t *testing.T) {
 	g.Expect(UpdateRequestVersion("Other", ibmversion.Minor{Major: 1, Minor: 37})).To(BeEmpty(), "an unknown distribution sends nothing")
 }
 
+// TestControlPlaneAcceptsUpdate checks in which control plane states CAPIBM sends updateMaster: not while IBM refreshes
+// the control plane, over the captures of the CA rotations observed on IBM Cloud on 2026-11-26, during which IBM
+// refreshed the control plane (masterState "updating") and refused updateMaster with Ef9cc, and not while IBM still
+// deploys it; every other state leaves the answer to IBM.
+func TestControlPlaneAcceptsUpdate(t *testing.T) {
+	normal := loadCluster(t, "iks-getCluster-normal.json")
+	testCases := []struct {
+		name    string
+		cluster *kubernetesservice.Cluster
+		want    bool
+	}{
+		{name: "a deployed control plane (live capture)", cluster: &normal, want: true},
+		{name: "IKS refresh requested, still deployed (live capture)", cluster: ptr.To(loadCluster(t, "iks-getCluster-ca-create_in_progress.json")), want: true},
+		{name: "IKS control plane refreshing (live capture)", cluster: ptr.To(loadCluster(t, "iks-getCluster-ca-create_in_progress-control_plane_updating.json")), want: false},
+		{name: "IKS ready for rotation (live capture)", cluster: ptr.To(loadCluster(t, "iks-getCluster-ca-ready_for_rotation.json")), want: true},
+		{name: "ROKS control plane refreshing (live capture)", cluster: ptr.To(loadCluster(t, "roks-getCluster-ca-rotating-control_plane_updating.json")), want: false},
+		{name: "a control plane still deploying", cluster: withControlPlane(normal, "deploying", "Deploy in progress.", ""), want: false},
+		{name: "a canceled update is requested again once its cause is fixed", cluster: withControlPlane(normal, "update_canceled", "Update canceled.", normal.ControlPlaneURL), want: true},
+		{name: "a masterState CAPIBM does not know leaves the answer to IBM", cluster: withControlPlane(normal, "update_failed", "", normal.ControlPlaneURL), want: true},
+		{name: "a masterState IBM does not report leaves the answer to IBM", cluster: withControlPlane(normal, "", "", normal.ControlPlaneURL), want: true},
+		{name: "nil", cluster: nil, want: false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			NewWithT(t).Expect(ControlPlaneAcceptsUpdate(tc.cluster)).To(Equal(tc.want))
+		})
+	}
+}
+
 // TestVersionUpdateDecisionPoints pins the control plane update decision points: the pending grace, the resend time of
 // a refused or canceled request, and the cluster states that block an update.
 func TestVersionUpdateDecisionPoints(t *testing.T) {
