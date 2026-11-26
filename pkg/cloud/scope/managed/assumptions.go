@@ -214,7 +214,7 @@ func MinWorkersPerZoneAtCreate(d controlplanev1.Distribution) int64 {
 // MinWorkersAtCreate returns the smallest total number of workers CAPIBM accepts for the initial worker pool of
 // createCluster, across all its zones: 1 for Kubernetes and 2 for OpenShift. An unknown distribution gets the stricter
 // 2. Confirmed by the IKS API team (2026-11-23): "2 total", which is an OpenShift requirement (OpenShift needs at least
-// 2 workers), not a ROKS-specific one. Observed on IBM Cloud 2026-11-16 (probe-1, FINDINGS F11): resizeWorkerPool and
+// 2 workers), not a ROKS-specific one. Observed on IBM Cloud 2026-11-16 (raw API probe, IKS and ROKS in eu-de): resizeWorkerPool and
 // removeWorkerPool below 2 workers on ROKS and below 1 on IKS were refused with E1437, the same totals; a createCluster
 // below the minimum was not tried.
 //
