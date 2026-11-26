@@ -204,8 +204,9 @@ removed them, however long that takes: IBM retries a worker operation it accepte
 large IBM disruption can take hours. After 60 minutes the message says so (`WorkerOperationStuck`) and names the way
 out for a call IBM never took: remove the annotation
 `ibmcloudmanagedmachinepool.infrastructure.cluster.x-k8s.io/drain-owner` from those Nodes, and CAPIBM reverts its
-cordons and removes the finalizer. While the workload cluster is not connected the deletion waits
-in `WaitingForWorkloadCluster`, unless both [exclusion annotations](./worker-pools.md#drain-settings) are set.
+cordons and load-balancer exclusions (and its other drain annotations) on them and removes the finalizer. While the
+workload cluster is not connected the deletion waits in `WaitingForWorkloadCluster`, unless both
+[exclusion annotations](./worker-pools.md#drain-settings) are set.
 
 ## Keep the gate on until the deletion is done
 

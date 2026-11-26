@@ -50,7 +50,9 @@ condition reports whether the size is reached and every worker is ready.
 Rules checked before any IBM call (each a `WorkerPoolReady=False` reason, see the [reference](./reference.md)):
 
 * `replicas` must be a multiple of the zone count (`ReplicasNotDivisibleByZones`: "replicas=4 is not a multiple of 3
-  zones; use 3 or 6 (IBM sizes worker pools per zone)"). `replicas: 0` is not supported (`ZeroReplicasNotSupported`).
+  zones; use 3 or 6 (IBM sizes worker pools per zone)"). `replicas: 0` is not supported (`ZeroReplicasNotSupported`):
+  IBM lets an existing pool shrink to 0 while another pool keeps a worker, but whether it creates a pool with 0 workers
+  is not verified yet, and the same spec must mean the same on create and on update.
 * Every zone must be a zone of the `IBMCloudManagedCluster` (`UnknownZone`, or `WaitingForInfrastructure` while it is
   being resolved).
 * `entitlement` is OpenShift only (`InvalidForDistribution`).
@@ -98,10 +100,21 @@ kubectl scale machinepool my-iks-compute -n default --replicas=6
   ones, then the ones on the oldest version, then the oldest (the order IBM's own resize documents). It drains them,
   removes each of them by name (`removeWorker`), waits until IBM lists them deleted and then resizes the pool to the
   size its zones now hold, which removes no worker and turns IBM's auto-rebalance back on (a removal by name turns it
-  off for the worker's zone, so that IBM creates no replacement). If IBM removes or creates another worker of the pool
-  meanwhile, CAPIBM reports it once with the Warning event `UnexpectedScaleDownVictim`. Raising `replicas` again before
-  the removal call cancels the scale-down and uncordons what CAPIBM cordoned; so does raising it after a call that
-  IBM's worker list shows it never took.
+  off for the worker's zone, so that IBM creates no replacement). CAPIBM never relies on the order in which IBM's own
+  resize would pick workers. This is IBM's documented sequence, observed on IKS 1.36: IBM removes a named worker in about
+  a minute, and the final resize follows no earlier than 3 minutes after the removal call, while CAPIBM still holds the
+  [disruption token](#one-disruption-at-a-time). If IBM removes or creates another worker of the pool meanwhile, CAPIBM
+  reports it once with the Warning event `UnexpectedScaleDownVictim` and does nothing about it: a worker IBM created is
+  kept by the final resize and removed by the next scale-down. Raising `replicas` again before the removal call cancels
+  the scale-down and uncordons what CAPIBM cordoned; so does raising it after a call that IBM's worker list shows it
+  never took. Once IBM has taken the call, the scale-down runs to its end, the final resize included, even if the pool
+  object fails one of the rules above meanwhile. That includes a call IBM took for some of the workers only (for
+  example a server error between two removals, or a 404 for a worker IBM still lists): IBM keeps the pool's size and
+  leaves those zones short with auto-rebalance off, so CAPIBM sends the missing removals of the already drained
+  workers, no earlier than 3 minutes after the last attempt, and then the final resize; the pool then grows again if
+  `replicas` asks for more. If IBM refuses the final resize, `WorkerPoolReady` keeps IBM's answer until the next
+  attempt 3 minutes later. A pool that IBM reports as autoscaled by then gets no final resize: IBM's autoscaler owns
+  its size.
 * The cluster minimum is **1 worker on IKS and 2 on ROKS**. CAPIBM checks it before every removal and reports
   `WaitingForClusterMinimum`. IBM refuses a resize or a pool removal below it (`E1437`; CAPIBM then keeps the Nodes
   cordoned and retries at most once every 3 minutes), but not a removal by name: IBM removes even a cluster's last

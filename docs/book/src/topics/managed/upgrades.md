@@ -265,7 +265,7 @@ The value is an RFC 3339 time, for example `"2026-11-20T09:00:00Z"`; a time in t
 
 ## Capacity: the +1 worker a rollout needs
 
-A replacement first removes the worker (IBM deletes, then creates; there is no surge), so the ready workers that remain
+A replacement first removes the worker (IBM deletes, then creates; there is no surge yet), so the ready workers that remain
 during the replacement must still hold IBM's cluster minimum (1 on IKS, 2 on ROKS):
 
 * An **IKS** cluster needs at least **2** workers to roll a worker; a **ROKS** cluster at least **3**.
@@ -305,9 +305,12 @@ worker of the pool is not deployed, healthy and `Ready` for `minReadySeconds`, f
 a replacement completes only once every worker of the pool is, so it never starts next to a worker it would wait for
 indefinitely, and such a worker holds this pool's rollout without holding the disruption token of the other pools.
 Repair or replace that worker (`ibmcloud ks worker replace`). If a rollout is no longer wanted before CAPIBM's IBM call
-(policy set back to `Manual`, for example), CAPIBM uncordons the Node and stops. A replacement already in progress
-runs on while the pool grows, also when IBM refuses the growth or the cluster state forbids it; a growth IBM refuses is
-asked again 15 minutes later, at the time `WorkerPoolReady` names, not with every step of the replacement.
+(policy set back to `Manual`, for example), CAPIBM uncordons the Node and stops; so it does after a call that IBM refused,
+or that IBM's worker list still does not show 3 minutes later (IBM marks a worker it is asked to replace at once), for
+example a server error whose request never reached IBM. A replacement IBM has taken runs to its end. A replacement
+already in progress runs on while the pool grows, also when IBM refuses the growth or the cluster state forbids it; a
+growth IBM refuses is asked again 15 minutes later, at the time `WorkerPoolReady` names, not with every step of the
+replacement.
 
 ## Versions at a glance
 
