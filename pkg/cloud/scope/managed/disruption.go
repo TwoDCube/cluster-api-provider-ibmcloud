@@ -161,19 +161,22 @@ type DisruptionCheckResult struct {
 	// Reason is the reason of the first rule that failed; "" when Allowed.
 	Reason DisruptionReason
 
-	// Message explains the failure, or names the stuck workers when Allowed. It is deterministic (IDs are sorted) and
-	// carries no IBM free text, so a repeated reconcile writes the same condition.
+	// Message explains the failure; "" when Allowed. It is deterministic (IDs are sorted) and carries no IBM free text,
+	// so a repeated reconcile writes the same condition.
 	Message string
 
-	// StuckWorkerIDs lists, sorted, the transitional workers that no longer block because they have been transitional
-	// for longer than WorkerStuckAfter (reason WorkerOperationStuck in the caller's message).
+	// StuckWorkerIDs lists, sorted, the transitional workers that block rule 1 and have been transitional for longer
+	// than WorkerStuckAfter. They still block: the list only feeds the report (WorkerOperationStuck in Message), because
+	// IBM retries a worker that is not in a definitive failed state until it recovers, which during a large IBM
+	// disruption can take several hours (confirmed by the IKS API team, 2026-11-23). Empty unless rule 1 failed.
 	StuckWorkerIDs []string
 }
 
 // CheckDisruption decides whether a worker removal may start now. It is pure and applies three rules in order:
 //
-//  1. Settled cluster: no worker of the cluster is transitional (IsWorkerTransitional); a worker transitional for
-//     longer than WorkerStuckAfter is treated like a failed worker and no longer blocks. Else WaitingForSettledCluster.
+//  1. Settled cluster: no worker of the cluster is transitional (IsWorkerTransitional). Else WaitingForSettledCluster;
+//     a worker transitional for longer than WorkerStuckAfter is named as such in the message, but it blocks like any
+//     other: only a definitive failed state (TransitionalWorkerStates leaves those out) ends the wait.
 //  2. Settle delay: Now is at least DisruptionSettleDelay after the newest lastDisruptionTime of the Cluster's pools,
 //     which covers IBM's lag before a removal shows up in the worker list. Else WaitingForSettledCluster. Skipped with
 //     SkipSettleDelay.
@@ -192,30 +195,20 @@ func CheckDisruption(in DisruptionCheck) (DisruptionCheckResult, error) {
 	if err := in.validate(); err != nil {
 		return DisruptionCheckResult{}, err
 	}
-	var stuck []string
 	if in.RemovedReady > 0 {
-		var blocked *DisruptionCheckResult
-		if stuck, blocked = in.checkSettled(); blocked != nil {
+		if blocked := in.checkSettled(); blocked != nil {
 			return *blocked, nil
 		}
 		if !in.SkipSettleDelay {
 			if blocked := in.checkSettleDelay(); blocked != nil {
-				blocked.StuckWorkerIDs = stuck
 				return *blocked, nil
 			}
 		}
 	}
 	if blocked := in.checkCapacity(); blocked != nil {
-		blocked.StuckWorkerIDs = stuck
 		return *blocked, nil
 	}
-	result := DisruptionCheckResult{Allowed: true, StuckWorkerIDs: stuck}
-	if len(stuck) > 0 {
-		result.Message = fmt.Sprintf("%s: IBM has been changing %s for more than %d minutes; treated like a failed "+
-			"worker, it no longer blocks worker removals", ReasonWorkerOperationStuck, listWorkers(stuck),
-			int(WorkerStuckAfter.Minutes()))
-	}
-	return result, nil
+	return DisruptionCheckResult{Allowed: true}, nil
 }
 
 // validate returns an error naming the first invalid field of in.
@@ -240,9 +233,13 @@ func (in DisruptionCheck) validate() error {
 	return nil
 }
 
-// checkSettled applies rule 1. It returns the sorted IDs of stuck workers and, when a worker blocks, the result to
-// return.
-func (in DisruptionCheck) checkSettled() ([]string, *DisruptionCheckResult) {
+// checkSettled applies rule 1. It returns the result to return when a worker blocks, else nil. Every transitional worker
+// blocks, however long IBM has been changing it: IBM retries a worker that is not in a definitive failed state until it
+// recovers, which during a large IBM disruption can take several hours (confirmed by the IKS API team, 2026-11-23), and
+// a removal meanwhile could take away capacity the cluster is waiting for. The workers transitional for longer than
+// WorkerStuckAfter are only reported (StuckWorkerIDs, and the WorkerOperationStuck part of the message), so that the
+// operator learns why the removal has been waiting so long; nothing is done because of the time.
+func (in DisruptionCheck) checkSettled() *DisruptionCheckResult {
 	var blocking, stuck []string
 	activity := map[string]string{}
 	for _, w := range in.Workers {
@@ -251,7 +248,6 @@ func (in DisruptionCheck) checkSettled() ([]string, *DisruptionCheckResult) {
 		}
 		if since, found := in.TransitionalSince[w.ID]; found && in.Now.Sub(since) > WorkerStuckAfter {
 			stuck = append(stuck, w.ID)
-			continue
 		}
 		blocking = append(blocking, w.ID)
 		// The value of a pending operation is IBM free text, which no status message carries; only the state token goes
@@ -261,9 +257,8 @@ func (in DisruptionCheck) checkSettled() ([]string, *DisruptionCheckResult) {
 			activity[w.ID] = "running an IBM operation"
 		}
 	}
-	sort.Strings(stuck)
 	if len(blocking) == 0 {
-		return stuck, nil
+		return nil
 	}
 	sort.Strings(blocking)
 	message := fmt.Sprintf("worker %s is %s", blocking[0], activity[blocking[0]])
@@ -271,7 +266,13 @@ func (in DisruptionCheck) checkSettled() ([]string, *DisruptionCheckResult) {
 		message += fmt.Sprintf(" (and %d more changing workers)", len(blocking)-1)
 	}
 	message += "; workers are removed only while no worker of the cluster is changing"
-	return stuck, &DisruptionCheckResult{Reason: ReasonWaitingForSettledCluster, Message: message}
+	if len(stuck) > 0 {
+		sort.Strings(stuck)
+		message += fmt.Sprintf("; %s: IBM has been changing %s for more than %d minutes, which a large IBM disruption "+
+			"can cause: IBM retries until the worker recovers, and only a definitive failure (such as provision_failed) "+
+			"ends the wait", ReasonWorkerOperationStuck, listWorkers(stuck), int(WorkerStuckAfter.Minutes()))
+	}
+	return &DisruptionCheckResult{Reason: ReasonWaitingForSettledCluster, Message: message, StuckWorkerIDs: stuck}
 }
 
 // checkSettleDelay applies rule 2. It returns the result to return when the delay has not passed, else nil.
@@ -754,23 +755,16 @@ func (o DisruptionObservation) decideGated() DisruptionDecision {
 }
 
 // firstDrainMessage is the message of the step that starts the drain once every gate passed: what CAPIBM does to the
-// victim Nodes, followed by the stuck workers the disruption guard no longer counts.
-//
-// Under machine.cluster.x-k8s.io/exclude-node-draining nothing is cordoned and nothing is evicted, as for a CAPI
-// Machine, so the message says that and never says "cordoning". A worker that CheckDisruption let pass because it has
-// been transitional for longer than WorkerStuckAfter is named here: the gates are read only before the first cordon, so
-// this message is where the operator learns why a removal started while IBM was still changing a worker. Both parts are
-// deterministic, so a repeated reconcile writes the same message and no status.
+// victim Nodes. Under machine.cluster.x-k8s.io/exclude-node-draining nothing is cordoned and nothing is evicted, as for
+// a CAPI Machine, so the message says that and never says "cordoning". It is deterministic, so a repeated reconcile
+// writes the same message and no status. No gate lets a removal start while IBM is still changing a worker
+// (CheckDisruption rule 1 has no time limit), so there is no such worker to name here.
 func (o DisruptionObservation) firstDrainMessage() string {
-	message := "cordoning every victim Node, then evicting their pods"
 	if o.Drain.Excluded {
-		message = fmt.Sprintf("the drain is excluded (%s): CAPIBM leaves the victim Nodes schedulable and evicts no pod",
+		return fmt.Sprintf("the drain is excluded (%s): CAPIBM leaves the victim Nodes schedulable and evicts no pod",
 			clusterv1.ExcludeNodeDrainingAnnotation)
 	}
-	if gate := o.Gates.Disruption; gate.Allowed && len(gate.StuckWorkerIDs) > 0 && gate.Message != "" {
-		message += "; " + gate.Message
-	}
-	return message
+	return "cordoning every victim Node, then evicting their pods"
 }
 
 // failingGate returns the reason and message of the first gate that fails, or "" when all pass.
