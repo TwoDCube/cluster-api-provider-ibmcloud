@@ -108,7 +108,9 @@ kubectl scale machinepool my-iks-compute -n default --replicas=6
   kept by the final resize and removed by the next scale-down. Raising `replicas` again before the removal call cancels
   the scale-down and uncordons what CAPIBM cordoned; so does raising it after a call that IBM's worker list shows it
   never took. Once IBM has taken the call, the scale-down runs to its end, the final resize included, even if the pool
-  object fails one of the rules above meanwhile. That includes a call IBM took for some of the workers only (for
+  object fails one of the rules above meanwhile, except IBM's cluster state: while IBM reports `scaled_down` or
+  `unsupported`, the missing removals and the final resize wait (`WaitingForClusterState`), with the disruption token
+  held, until IBM reports another state. That includes a call IBM took for some of the workers only (for
   example a server error between two removals, or a 404 for a worker IBM still lists): IBM keeps the pool's size and
   leaves those zones short with auto-rebalance off, so CAPIBM sends the missing removals of the already drained
   workers, no earlier than 3 minutes after the last attempt, and then the final resize; the pool then grows again if
