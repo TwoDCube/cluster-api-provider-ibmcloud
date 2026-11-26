@@ -1036,13 +1036,23 @@ func TestControlPlaneVersionGuards(t *testing.T) {
 				"update to 1.37 waits until the rotation completes",
 			wantAvailable: []string{"1.37"}},
 		// A control plane IBM refreshes outside a CA rotation takes no update (IBM answered 400 Ef9cc to one,
-		// 2026-11-26).
-		{name: "a control plane IBM refreshes outside a CA rotation blocks the request", desired: "1.37",
+		// 2026-11-26): outside a CA step masterState updating counts as an update IBM runs (IsVersionUpdatePending,
+		// D-nca-124), so row 1 holds it.
+		{name: "a control plane IBM refreshes outside a CA rotation holds the request as an update IBM runs", desired: "1.37",
 			cluster: func(c *kubernetesservice.Cluster) {
 				c.ControlPlaneState, c.ControlPlaneStatus = "updating", "Refresh in progress."
 			},
+			wantStatus: metav1.ConditionFalse, wantReason: "UpgradePending", wantRequeue: time.Minute,
+			wantMessage: "IBM is updating the control plane from 1.36.5_1537 (masterState updating); the update to 1.37 waits until IBM " +
+				"finishes it",
+			wantAvailable: []string{"1.37"}},
+		// Row 5: a control plane IBM still deploys takes no update.
+		{name: "a control plane IBM still deploys blocks the request", desired: "1.37",
+			cluster: func(c *kubernetesservice.Cluster) {
+				c.ControlPlaneState, c.ControlPlaneStatus = "deploying", "Deploy in progress."
+			},
 			wantStatus: metav1.ConditionFalse, wantReason: "BlockedByClusterState", wantRequeue: time.Minute,
-			wantMessage: "IBM reports masterState updating for cluster iksclusterid00000001; IBM takes no control plane update while " +
+			wantMessage: "IBM reports masterState deploying for cluster iksclusterid00000001; IBM takes no control plane update while " +
 				"it refreshes or deploys the control plane, so the update to 1.37 waits",
 			wantAvailable: []string{"1.37"}},
 		{name: "a CA rotation with an unknown status blocks the request and polls at the steady interval", desired: "1.37",
