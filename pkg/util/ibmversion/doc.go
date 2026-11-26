@@ -20,11 +20,13 @@ limitations under the License.
 // Why a dedicated grammar: IBM's strings are not semantic versions. A fix pack is "1.36.5_1537" (a patch plus an IBM
 // build number after an underscore), ROKS appends "_openshift" ("4.21.35_1537_openshift"), create and master update
 // requests name the minor alone ("1.36", "4.21_openshift"); all of these forms were observed on IBM Cloud. While IBM
-// applies a master update, the master version is also assumed to carry a " (pending)" marker (Terraform's IBM provider
-// checks for "(pending)"). No live probe has seen that marker yet, so it is not yet verified against IBM Cloud
-// (fallback: a parser tweak of pendingMarker). A semver parser rejects the underscore forms or silently drops parts of
-// them, and the Kubernetes forms that kubelets and API servers report ("v1.36.5+IKS", "v1.34.9") are a different
-// grammar that this package deliberately does not accept.
+// has a master update queued or in progress, the master version carries a " (pending)" marker: "<actual> -->
+// <desired> (pending)" for an update requested with updateMaster ("1.35.9_1548 --> 1.36.5_1537 (pending)"), observed
+// on IBM Cloud in the IKS e2e lane and confirmed by the IKS API team. While IBM applies a master patch of its own, the
+// form is assumed to be "<actual> (pending)" (Terraform's IBM provider only checks for "(pending)"); that form is not
+// yet verified against IBM Cloud, and a parser tweak may be due once one is seen (see pendingMarker). A semver
+// parser rejects the underscore forms or silently drops parts of them, and the Kubernetes forms that kubelets and API
+// servers report ("v1.36.5+IKS", "v1.34.9") are a different grammar that this package deliberately does not accept.
 //
 // Why strict: the managed controllers decide the direction of a master update and whether a worker runs an older fix
 // pack from these strings. A string they do not understand must stop that decision with a clear error instead of being
