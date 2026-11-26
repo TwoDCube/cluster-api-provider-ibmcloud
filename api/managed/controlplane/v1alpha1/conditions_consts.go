@@ -48,9 +48,11 @@ const (
 // Available is the CAPI control plane contract condition; CAPI mirrors it to the Cluster's ControlPlaneAvailable.
 const (
 	// IBMCloudManagedControlPlaneAvailableCondition is True when the control plane is initialized, the last workload probe
-	// passed, the IBM cluster exists and the master health is not error or unavailable. Ingress health is never
-	// consulted: IBM Cloud was observed to report it as warning or critical on healthy clusters with fewer than two
-	// workers per zone or without a public gateway. It is Unknown while CAPIBM cannot read the IBM cluster of an
+	// passed and the IBM cluster exists. IBM's master health is never consulted, because a health other than normal does
+	// not mean that the master is unusable (IBM's health monitoring may only fail to reach it); a health of error or
+	// unavailable is named in the message of the True condition. Ingress health is never consulted either: IBM Cloud was
+	// observed to report it as warning or critical on healthy clusters with fewer than two workers per zone or without a
+	// public gateway. It is Unknown while CAPIBM cannot read the IBM cluster of an
 	// initialized control plane, or cannot use the master URL that IBM reports for it, because neither says whether
 	// that control plane is up.
 	IBMCloudManagedControlPlaneAvailableCondition = clusterv1.AvailableCondition
@@ -74,8 +76,8 @@ const (
 	// names what failed and what to fix, and the condition is True or False again once CAPIBM can check the cluster.
 	IBMCloudManagedControlPlaneAvailableIBMAPIErrorReason = "IBMAPIError"
 
-	// IBMCloudManagedControlPlaneAvailableMasterNotReadyReason surfaces when IBM does not report the master ready, or
-	// reports its health as error or unavailable.
+	// IBMCloudManagedControlPlaneAvailableMasterNotReadyReason surfaces when IBM does not report the master ready. IBM's
+	// master health never sets it: a health other than normal does not mean that the master is unusable.
 	IBMCloudManagedControlPlaneAvailableMasterNotReadyReason = "MasterNotReady"
 
 	// IBMCloudManagedControlPlaneAvailableWorkloadAPIUnreachableReason surfaces when the probe with the stored kubeconfig
@@ -205,6 +207,12 @@ const (
 	// time.
 	IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradeFailedReason = "UpgradeFailed"
 
+	// IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradeCanceledReason surfaces when IBM canceled the master update
+	// (cluster state update_canceled) because the cluster was not healthy enough for it: badly behaving admission
+	// webhooks, or on OpenShift ClusterOperators with Upgradeable=False. The user must fix that first; CAPIBM sends the
+	// update again at the time the message names, never in a tight loop.
+	IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradeCanceledReason = "UpgradeCanceled"
+
 	// IBMCloudManagedControlPlaneMasterVersionUpToDateVersionSkipNotAllowedReason surfaces when spec.version is
 	// more than one minor above the master.
 	IBMCloudManagedControlPlaneMasterVersionUpToDateVersionSkipNotAllowedReason = "VersionSkipNotAllowed"
@@ -238,7 +246,7 @@ const (
 	IBMCloudManagedControlPlaneMasterVersionUpToDateBlockedByWorkerSkewReason = "BlockedByWorkerSkew"
 
 	// IBMCloudManagedControlPlaneMasterVersionUpToDateBlockedByClusterStateReason surfaces while the IBM cluster state
-	// blocks master updates.
+	// blocks master updates. IBM's master health never blocks them: it does not mean that the master is unusable.
 	IBMCloudManagedControlPlaneMasterVersionUpToDateBlockedByClusterStateReason = "BlockedByClusterState"
 
 	// IBMCloudManagedControlPlaneMasterVersionUpToDatePermissionDeniedReason surfaces when IBM refused UpdateMaster with

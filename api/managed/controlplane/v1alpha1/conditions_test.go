@@ -128,6 +128,7 @@ func TestConditionCatalogueIsValid(t *testing.T) {
 				controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateReason,
 				controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradePendingReason,
 				controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradeFailedReason,
+				controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradeCanceledReason,
 				controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateVersionSkipNotAllowedReason,
 				controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateDowngradeNotAllowedReason,
 				controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateVersionNotAvailableReason,
