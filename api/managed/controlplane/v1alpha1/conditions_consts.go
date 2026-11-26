@@ -48,8 +48,10 @@ const (
 // Available is the CAPI control plane contract condition; CAPI mirrors it to the Cluster's ControlPlaneAvailable.
 const (
 	// IBMCloudManagedControlPlaneAvailableCondition is True when the control plane is initialized, the last workload probe
-	// passed, the IBM cluster exists and the control plane health is not error or unavailable. Ingress health is never
-	// consulted: IBM Cloud was observed to report it as warning or critical on healthy clusters with fewer than two
+	// passed and the IBM cluster exists. IBM's control plane health is never consulted, because a health other than
+	// normal does not mean that the control plane is unusable (IBM's health monitoring may only fail to reach it); a
+	// health of error or unavailable is named in the message of the True condition. Ingress health is never consulted
+	// either: IBM Cloud was observed to report it as warning or critical on healthy clusters with fewer than two
 	// workers per zone or without a public gateway. It is Unknown while CAPIBM cannot read the IBM cluster of an
 	// initialized control plane, or cannot use the control plane URL that IBM reports for it, because neither says
 	// whether that control plane is up.
@@ -76,7 +78,8 @@ const (
 	IBMCloudManagedControlPlaneAvailableIBMAPIErrorReason = "IBMAPIError"
 
 	// IBMCloudManagedControlPlaneAvailableControlPlaneNotReadyReason surfaces when IBM does not report the control
-	// plane ready, or reports its health as error or unavailable.
+	// plane ready. IBM's control plane health never sets it: a health other than normal does not mean that the control
+	// plane is unusable.
 	IBMCloudManagedControlPlaneAvailableControlPlaneNotReadyReason = "ControlPlaneNotReady"
 
 	// IBMCloudManagedControlPlaneAvailableWorkloadAPIUnreachableReason surfaces when the probe with the stored kubeconfig
@@ -207,6 +210,12 @@ const (
 	// the retry time.
 	IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason = "UpgradeFailed"
 
+	// IBMCloudManagedControlPlaneVersionUpToDateUpgradeCanceledReason surfaces when IBM canceled the control plane
+	// update (cluster state update_canceled) because the cluster was not healthy enough for it: badly behaving
+	// admission webhooks, or on OpenShift ClusterOperators with Upgradeable=False. The user must fix that first; CAPIBM
+	// sends the update again at the time the message names, never in a tight loop.
+	IBMCloudManagedControlPlaneVersionUpToDateUpgradeCanceledReason = "UpgradeCanceled"
+
 	// IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason surfaces when spec.version is
 	// more than one minor above the control plane.
 	IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason = "VersionSkipNotAllowed"
@@ -240,7 +249,8 @@ const (
 	IBMCloudManagedControlPlaneVersionUpToDateBlockedByWorkerSkewReason = "BlockedByWorkerSkew"
 
 	// IBMCloudManagedControlPlaneVersionUpToDateBlockedByClusterStateReason surfaces while the IBM cluster state
-	// blocks control plane updates.
+	// blocks control plane updates. IBM's control plane health never blocks them: it does not mean that the control
+	// plane is unusable.
 	IBMCloudManagedControlPlaneVersionUpToDateBlockedByClusterStateReason = "BlockedByClusterState"
 
 	// IBMCloudManagedControlPlaneVersionUpToDatePermissionDeniedReason surfaces when IBM refused updateMaster with

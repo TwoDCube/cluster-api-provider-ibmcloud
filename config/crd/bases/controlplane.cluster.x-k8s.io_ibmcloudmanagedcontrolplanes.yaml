@@ -493,12 +493,24 @@ spec:
               versionUpdateRequest:
                 description: |-
                   versionUpdateRequest records the latest control plane minor update CAPIBM requested. It is written BEFORE
-                  updateMaster is sent, so a failed or lost update is retried with backoff instead of on every poll.
+                  updateMaster is sent, so that a request whose answer was lost is sent again only after VersionUpdatePendingGrace,
+                  never on every poll; a request IBM refused with HTTP 403 or canceled is sent again an hour later, and an update
+                  IBM took (acceptedTime) and that then failed is never requested again.
                 minProperties: 1
                 properties:
+                  acceptedTime:
+                    description: |-
+                      acceptedTime is when CAPIBM first saw IBM take the latest request for this version: IBM answered it with 204 or
+                      409, or showed the update pending. A control plane that is back on the old minor after that, with no update in
+                      progress, had its update fail at IBM, which only IBM can repair, so CAPIBM never requests this version again
+                      (VersionUpToDate UpgradeFailed). Empty while CAPIBM does not know that IBM took the request.
+                    format: date-time
+                    type: string
                   attempts:
-                    description: attempts counts the requests sent for this version;
-                      the retry backoff doubles with each.
+                    description: |-
+                      attempts counts the requests sent for this version. A request IBM did not take (a call that failed in transit) is
+                      sent again once the pending grace has passed; one IBM refused with HTTP 403 or canceled (update_canceled) an hour
+                      after it was sent; one IBM took and whose update then failed never again.
                     format: int32
                     minimum: 1
                     type: integer

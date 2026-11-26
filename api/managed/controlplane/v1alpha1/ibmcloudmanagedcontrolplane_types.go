@@ -92,10 +92,14 @@ const (
 
 // TODO: the distribution rule below admits only OpenShift 4.x, and the spec.version documentation says to raise
 // it by exactly one minor. IBM's OpenShift line forks after 4.22 into 4.23 and 5.0, so the next version is no longer
-// the next minor in IBM's /versions list but a node of an upgrade graph. IBM is developing a per-cluster upgrade-path
-// endpoint for it (GraphQL, currently https://containers.cloud.ibm.com/unsafe/graphql). Once it is stable, admit
-// OpenShift 5.x here and describe the step as "a version IBM offers as the next upgrade" (see the TODO on
-// ibmversion.Minor.Next for the code that assumes the next minor).
+// the next minor in IBM's /versions list but a node of an upgrade graph. IBM's per-cluster upgrade-path endpoint
+// lists it; today that is the GraphQL endpoint https://containers.cloud.ibm.com/unsafe/graphql, which CAPIBM does not
+// call (nothing under /unsafe is a stable API). The IKS API team confirmed (2026-11-23) that the endpoint becomes a
+// stable API, the same without /unsafe, once OpenShift 4.23 and 5.0 are generally available, and that everything should
+// use it to determine the next version. Then, for both distributions, admit OpenShift 5.x here, describe the step as
+// "a version IBM's upgrade-path endpoint offers this cluster" and check spec.version against that endpoint instead of
+// the one-minor rule (see the TODO on ibmversion.Minor.Next for the code that assumes the next minor). Until then the
+// one-minor rule stays.
 
 // IBMCloudManagedControlPlaneSpec is one IKS or ROKS cluster on VPC Gen2. Its version is the CAPI contract's
 // spec.version, filled with the IBM product minor rather than a Kubernetes semantic version: IBM selects the patch, so
@@ -325,7 +329,9 @@ type IBMCloudManagedControlPlaneStatus struct {
 	DeletionRequestTime metav1.Time `json:"deletionRequestTime,omitempty,omitzero"`
 
 	// versionUpdateRequest records the latest control plane minor update CAPIBM requested. It is written BEFORE
-	// updateMaster is sent, so a failed or lost update is retried with backoff instead of on every poll.
+	// updateMaster is sent, so that a request whose answer was lost is sent again only after VersionUpdatePendingGrace,
+	// never on every poll; a request IBM refused with HTTP 403 or canceled is sent again an hour later, and an update
+	// IBM took (acceptedTime) and that then failed is never requested again.
 	// +optional
 	VersionUpdateRequest VersionUpdateRequest `json:"versionUpdateRequest,omitempty,omitzero"`
 
@@ -416,10 +422,19 @@ type VersionUpdateRequest struct {
 	// +required
 	LastRequestTime metav1.Time `json:"lastRequestTime,omitempty,omitzero"`
 
-	// attempts counts the requests sent for this version; the retry backoff doubles with each.
+	// attempts counts the requests sent for this version. A request IBM did not take (a call that failed in transit) is
+	// sent again once the pending grace has passed; one IBM refused with HTTP 403 or canceled (update_canceled) an hour
+	// after it was sent; one IBM took and whose update then failed never again.
 	// +required
 	// +kubebuilder:validation:Minimum=1
 	Attempts int32 `json:"attempts,omitempty"`
+
+	// acceptedTime is when CAPIBM first saw IBM take the latest request for this version: IBM answered it with 204 or
+	// 409, or showed the update pending. A control plane that is back on the old minor after that, with no update in
+	// progress, had its update fail at IBM, which only IBM can repair, so CAPIBM never requests this version again
+	// (VersionUpToDate UpgradeFailed). Empty while CAPIBM does not know that IBM took the request.
+	// +optional
+	AcceptedTime metav1.Time `json:"acceptedTime,omitempty,omitzero"`
 }
 
 // ControlPlaneVersionStatus holds the control plane's versions as IBM reports them (status.controlPlaneVersion).
