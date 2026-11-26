@@ -181,10 +181,11 @@ func TestIBMCloudManagedMachinePoolReconcileScaleDown(t *testing.T) {
 	t.Run("every phase is persisted and ResizeWorkerPool comes only after the drain", testScaleDownPersistsEveryPhase)
 	t.Run("a racing E1437 sends no second resize within DisruptionSettleDelay", testScaleDownRacingE1437)
 	t.Run("a mispredicted victim is reported and uncordoned", testScaleDownMispredicted)
-	t.Run("a shrink is allowed on an unsupported cluster", func(t *testing.T) {
+	// Worker operations are safe in every cluster state except unsupported and scaled_down (confirmed by the IKS API team).
+	t.Run("a shrink is allowed on an unavailable cluster", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newMachinePoolFixture(t)
-		f.cp.Status.State = "unsupported"
+		f.cp.Status.State = "unavailable"
 		workload := f.shrinkingMachinePool(t)
 		f.listings(2, sdTestWorkers(nil))
 		result, err := f.reconcile(f.reconciler())
@@ -193,10 +194,10 @@ func TestIBMCloudManagedMachinePoolReconcileScaleDown(t *testing.T) {
 		g.Expect(f.stored().Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseDraining))
 		g.Expect(workload.unschedulable(t)).To(Equal([]string{"10.0.0.1", "10.0.0.2"}))
 	})
-	t.Run("no shrink while the cluster is unavailable", func(t *testing.T) {
+	t.Run("no shrink while the cluster is unsupported", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newMachinePoolFixture(t)
-		f.cp.Status.State = "unavailable"
+		f.cp.Status.State = "unsupported"
 		workload := f.shrinkingMachinePool(t)
 		f.listings(2, sdTestWorkers(nil))
 		result, err := f.reconcile(f.reconciler())

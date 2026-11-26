@@ -526,8 +526,8 @@ func TestMachinePoolScopeScaleDownGates(t *testing.T) {
 			f.cp.Spec.Distribution = "OpenShift"
 			f.workers = withState(f.workers, "provision_failed", "o0", "o1", "w2", "w3")
 		}},
-		{name: "the cluster is unavailable", wantReason: ReasonWaitingForClusterState, modify: func(f *scaleDownFixture) {
-			f.cp.Status.State = "unavailable"
+		{name: "the cluster is unsupported", wantReason: ReasonWaitingForClusterState, modify: func(f *scaleDownFixture) {
+			f.cp.Status.State = "unsupported"
 		}},
 		{name: "the cluster is scaled_down", wantReason: ReasonWaitingForClusterState, modify: func(f *scaleDownFixture) {
 			f.cp.Status.State = "scaled_down"
@@ -619,7 +619,8 @@ func TestMachinePoolScopeScaleDownAllowed(t *testing.T) {
 		modify      func(f *scaleDownFixture)
 		wantMessage string
 	}{
-		{name: "a shrink is allowed on an unsupported cluster", modify: func(f *scaleDownFixture) { f.cp.Status.State = "unsupported" },
+		// Worker operations are safe in unavailable (confirmed by the IKS API team).
+		{name: "a shrink is allowed on an unavailable cluster", modify: func(f *scaleDownFixture) { f.cp.Status.State = "unavailable" },
 			wantMessage: "scale-down of pool workers removing workers w0, w1: cordoning every victim Node, then evicting their pods"},
 		{name: "a worker of another pool changing for more than WorkerStuckAfter no longer blocks",
 			modify: func(f *scaleDownFixture) {
@@ -1061,7 +1062,7 @@ func TestMachinePoolScopeScaleDownWithoutVictims(t *testing.T) {
 		wantReason string
 	}{
 		{name: "the cluster state forbids it", wantReason: string(ReasonWaitingForClusterState),
-			modify: func(f *scaleDownFixture) { f.cp.Status.State = "unavailable" }},
+			modify: func(f *scaleDownFixture) { f.cp.Status.State = "scaled_down" }},
 		{name: "IBM's minimum would be broken", wantReason: string(ReasonWaitingForClusterMinimum),
 			modify: func(f *scaleDownFixture) { f.workers = nil }},
 		{name: "a failed persist", modify: func(f *scaleDownFixture) { f.persistErr = errors.New("conflict") }},
@@ -1223,9 +1224,9 @@ func TestMachinePoolScopeScaleDownZones(t *testing.T) {
 }
 
 // TestMachinePoolScopeScaleDownPreCallClusterState checks that the pre-call gate reads the IBM cluster state again: a
-// cluster that turns unavailable during a long drain gets no resize (PoolMutationAllowed).
+// cluster that turns scaled_down or unsupported during a long drain gets no resize (PoolMutationAllowed).
 func TestMachinePoolScopeScaleDownPreCallClusterState(t *testing.T) {
-	for _, state := range []string{"unavailable", "scaled_down"} {
+	for _, state := range []string{"scaled_down", "unsupported"} {
 		t.Run("no_resize_when_the_cluster_turned_"+state+"_during_the_drain", func(t *testing.T) {
 			g := NewWithT(t)
 			f := newScaleDownFixture(t, nil)
@@ -1236,8 +1237,8 @@ func TestMachinePoolScopeScaleDownPreCallClusterState(t *testing.T) {
 			// gomock fails on a ResizeWorkerPool.
 			g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForClusterState))))
 			g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM))
-			g.Expect(f.ready().Message).To(ContainSubstring("IBM cluster " + poolTestClusterID + " is " + state +
-				"; IBM accepts no worker pool change in that state; the drained Nodes stay cordoned"))
+			g.Expect(f.ready().Message).To(ContainSubstring(clusterStateMessage(poolTestClusterID, state) +
+				"; the drained Nodes stay cordoned"))
 			g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1", "10.0.0.2"}))
 			g.Expect(f.persisted).To(BeEmpty(), "nothing is persisted for a call that is not sent")
 		})
@@ -1520,15 +1521,15 @@ func TestScaleDownRunner(t *testing.T) {
 	t.Run("a planned scale-down runs on the plan's victims with the resize to its target", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, nil)
-		f.cp.Status.State = "unsupported"
+		f.cp.Status.State = "unavailable"
 		sd := newScaleDown(f, 1)
 		runner := sd.runner
 		g.Expect(runner.operation).To(Equal(infrav1.WorkerDisruptionOperationScaleDown))
 		g.Expect(runner.victims).To(Equal(sd.plan.Victims))
 		g.Expect(runner.victims).To(HaveLen(2))
 		g.Expect(runner.victimNodes).To(HaveLen(2))
-		g.Expect(runner.clusterState).To(Equal("unsupported"))
-		g.Expect(runner.clusterStateCheck().Allowed).To(BeTrue(), "a shrink is allowed on an unsupported cluster")
+		g.Expect(runner.clusterState).To(Equal("unavailable"))
+		g.Expect(runner.clusterStateCheck().Allowed).To(BeTrue(), "a shrink is allowed on an unavailable cluster")
 		g.Expect(runner.drain).NotTo(BeNil())
 		g.Expect(runner.drainsNothing).To(BeFalse())
 		g.Expect(runner.call.op).To(Equal(kubernetesservice.OpResizeWorkerPool))
