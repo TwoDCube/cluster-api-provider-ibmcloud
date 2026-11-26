@@ -298,7 +298,9 @@ or `RollingOut` between workers, with a message such as "replaced 2 of 6; ...". 
 `WaitingForDisruptionToken`, `WaitingForClusterState`, `WaitingForWorkloadCluster`), and reports `AutoRebalanceDisabled`
 (IBM auto-rebalance is off in the worker's zone, so IBM would create no replacement; fix: `ibmcloud ks worker-pool
 rebalance`), `ReplacementNotCreated` (no new worker 30 minutes after the old one was deleted) and
-`WorkerOperationStuck`. A replacement also waits to start, with `WorkersNotReady` naming the worker, while another
+`WorkerOperationStuck` (IBM has not finished the replacement 60 minutes after the call). Both only report: the
+replacement keeps waiting, because IBM retries a worker that is not in a definitive failed state until it recovers. A
+replacement also waits to start, with `WorkersNotReady` naming the worker, while another
 worker of the pool is not deployed, healthy and `Ready` for `minReadySeconds`, for example one IBM failed to provision:
 a replacement completes only once every worker of the pool is, so it never starts next to a worker it would wait for
 indefinitely, and such a worker holds this pool's rollout without holding the disruption token of the other pools.
