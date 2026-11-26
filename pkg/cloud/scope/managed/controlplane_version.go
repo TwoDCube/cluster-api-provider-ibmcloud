@@ -48,15 +48,17 @@ import (
 //     ListVersions.
 //   - A request first writes status.masterUpdate with MasterVersionUpToDate=False/UpgradePending and RollingOut=True in
 //     a direct status patch (PersistFunc). Only when that write succeeded is UpdateMaster sent, so that every request IBM
-//     may have received is on record and the grace and backoff rows hold the next one.
+//     may have received is on record and the grace row holds the next one. When IBM takes it (204 or 409), or later shows
+//     it pending, status.masterUpdate.acceptedTime records that, so that a master that falls back to the old minor
+//     counts as a failed update, which CAPIBM never requests again (Confirmed by the IKS API team, 2026-11-23).
 //   - IBM's answer (MasterUpdateCallOutcome) is folded back into the inputs and decided once more: a Terminal refusal
 //     becomes the condition the refusal row keeps, an accepted request the UpgradePending of row 10. The conditions
 //     this reconcile writes are therefore the ones the next reconcile computes from the same state, so the controller's
 //     own status patch starts no second one, and a repeated refusal writes nothing, because the messages carry IBM's
 //     error code only, never the incident ID that changes with every answer.
-//   - The decision's RecheckAt (the end of the pending grace, or the retry time a message names) goes to the controller
-//     through MasterVersionRequeueAfter, which requeues no later than it: a refused or failed request is sent again at
-//     that time without a spec change or a manual trigger.
+//   - The decision's RecheckAt (the end of the pending grace, or the resend time a message names) goes to the controller
+//     through MasterVersionRequeueAfter, which requeues no later than it: a request IBM refused with 403 or canceled is
+//     sent again at that time without a spec change or a manual trigger; a failed update is never sent again.
 //   - A call for an input that IBM answers definitively after a raise of spec.version (a 403, 400 or 404 to
 //     ListVersions or ListWorkers) sets MasterVersionUpToDate=False with PermissionDenied or IBMAPIError
 //     (masterInputFailure), so the condition no longer says the master runs the minor the spec asks for; the call is
@@ -84,10 +86,9 @@ func (s *ControlPlaneScope) MasterVersionOutcome() Outcome {
 }
 
 // MasterVersionRequeueAfter returns how long from now the master version decision may change without any watched
-// change (MasterAction.RecheckAt: the end of MasterUpdatePendingGrace, or the retry time of an update that has not taken
-// effect or that IBM refused), or 0 when there is no such time. The controller requeues no later than this, so that a
-// held request is sent again at the retry time its message names (DecideMasterAction rows 10 and 11 and the refusal
-// row). A time already reached gives one second, the shortest wait that still lets the clock pass it.
+// change (MasterAction.RecheckAt: the end of MasterUpdatePendingGrace, or the resend time of an update that IBM refused
+// with 403 or canceled), or 0 when there is no such time. The controller requeues no later than this, so that a held
+// request is sent again at the resend time its message names (DecideMasterAction rows C and 10 and the refusal row). A time already reached gives one second, the shortest wait that still lets the clock pass it.
 func (s *ControlPlaneScope) MasterVersionRequeueAfter() time.Duration {
 	recheck := s.masterStep.recheckAt
 	if recheck.IsZero() {
@@ -105,8 +106,7 @@ func (s *ControlPlaneScope) MasterVersionRequeueAfter() time.Duration {
 //     kubeconfig refresh, fetchFailed). IBM's Retry-After is a lower bound for the next call, and the process-wide
 //     request limiter is a token bucket that does not know it, so the step's ListVersions, ListWorkers or
 //     UpdateMaster would go out inside IBM's wait. An UpdateMaster that IBM then refused with 429 would still be on
-//     record in status.masterUpdate, so the grace and backoff rows would hold the next request for an hour and report
-//     UpgradeFailed for a request IBM never took. The controller keeps the flow's Retry-After requeue
+//     record in status.masterUpdate, and the grace row would hold the next request for a request IBM never took. The controller keeps the flow's Retry-After requeue
 //     (resultWithMasterVersion), and the next reconcile runs the step from the persisted status and IBM's state, so
 //     nothing is lost by waiting.
 //
@@ -285,11 +285,14 @@ func (s *ControlPlaneScope) masterOfferedVersions(ctx context.Context, in Master
 // the versions, or the failed listing (callErr), or err when the IBM clients cannot be built.
 //
 // TODO: this lists what IBM offers for new clusters (/versions), and the master version step takes the master's next
-// minor in it as the only update. IBM is developing a per-cluster upgrade-path endpoint (GraphQL, currently
-// https://containers.cloud.ibm.com/unsafe/graphql), because after OpenShift 4.22 a master can move to 4.23 or to 5.0, so
-// the upgrades form a graph and the next version is no longer "the next minor in /versions". Once it is stable, list
-// the versions this cluster can move to there, for the update and for status.availableDistributionVersions; it is also
-// the way to see a master patch that IBM offers but has not applied (see the TODO on ibmversion.Minor.Next).
+// minor in it as the only update. After OpenShift 4.22 a master can move to 4.23 or to 5.0, so the upgrades form a graph
+// and the next version is no longer "the next minor in /versions". IBM's per-cluster upgrade-path endpoint lists the
+// versions a cluster can move to; today it is the GraphQL endpoint https://containers.cloud.ibm.com/unsafe/graphql,
+// which CAPIBM does not call (nothing under /unsafe is a stable API). The IKS API team confirmed (2026-11-23) that it
+// becomes a stable API, the same without /unsafe, once OpenShift 4.23 and 5.0 are generally available, and that
+// everything should use it to determine the next version. Then list the versions this cluster can move to there, for
+// both distributions, for the update and for status.availableDistributionVersions; it is also the way to see a master
+// patch that IBM offers but has not applied (see the TODO on ibmversion.Minor.Next).
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -354,8 +357,8 @@ func (s *ControlPlaneScope) masterInputFailed(ctx context.Context, in MasterVers
 // not record a request that was never made; the error brings the next attempt through controller-runtime's backoff.
 // The conditions stay as decided: they say that CAPIBM requests the update, which the next attempt does. The patch
 // helper writes the conditions and the rest of status in separate requests, so a failed write may have stored either
-// part. A stored record without a call only delays the request by the grace and backoff rows; it never sends a second
-// one, so the failure stays on the safe side.
+// part. A stored record without a call only delays the request by the grace row; it never sends a second one, and it
+// carries no acceptedTime, so it is never taken for a failed update: the failure stays on the safe side.
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -396,10 +399,11 @@ func (s *ControlPlaneScope) requestMasterUpdate(ctx context.Context, in MasterVe
 }
 
 // afterMasterRequest decides again with the request and IBM's answer on record, so that this reconcile writes what the
-// next one computes: the refusal row keeps a Terminal answer, row 10 an accepted or failed request. It returns the
-// outcome of the answer: Terminal for a refusal (the controller logs it; the control plane's own poll and the retry time
-// bring the next look), the master update poll for an accepted request, and masterCallFailed's handling for any other
-// answer, whose retry follows the grace and backoff rows because status.masterUpdate records the attempt.
+// next one computes: the refusal row keeps a Terminal answer, row 10 an accepted or failed request. An accepted request
+// (204, or 409 for an update IBM already has) gets status.masterUpdate.acceptedTime, the record that IBM took it. It
+// returns the outcome of the answer: Terminal for a refusal (the controller logs it; the control plane's own poll and
+// the resend time bring the next look), the master update poll for an accepted request, and masterCallFailed's handling
+// for any other answer, whose next request follows the grace row because status.masterUpdate records the attempt.
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -409,6 +413,10 @@ func (s *ControlPlaneScope) requestMasterUpdate(ctx context.Context, in MasterVe
 //   - failure is the failed call, used when result is not Handled.
 func (s *ControlPlaneScope) afterMasterRequest(ctx context.Context, in MasterVersionInput, action MasterAction,
 	result MasterUpdateCallResult, failure *controlPlaneCallError) masterVersionStep {
+	if result.Accepted {
+		action.MasterUpdate.AcceptedTime = s.now()
+		s.ControlPlane.Status.MasterUpdate.AcceptedTime = action.MasterUpdate.AcceptedTime
+	}
 	in.MasterUpdate = action.MasterUpdate
 	in.CurrentUpToDate = masterConditionCopy(s.ControlPlane, controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateCondition)
 	after, err := DecideMasterAction(in)
@@ -430,8 +438,9 @@ func (s *ControlPlaneScope) afterMasterRequest(ctx context.Context, in MasterVer
 }
 
 // applyMasterAction writes a decision into the control plane: MasterVersionUpToDate and RollingOut (util/conditions
-// keeps their transition times), and the removal of status.masterUpdate once the master reached its minor
-// (DecideMasterAction row 2). The record of a new request is written by requestMasterUpdate.
+// keeps their transition times), the removal of status.masterUpdate once the master reached its minor or the spec
+// went back to the master's minor (DecideMasterAction row 2), and status.masterUpdate.acceptedTime once IBM shows the
+// requested update (row 1). The record of a new request is written by requestMasterUpdate.
 //
 // Parameters:
 //   - action is DecideMasterAction's answer.
@@ -439,6 +448,9 @@ func (s *ControlPlaneScope) applyMasterAction(action MasterAction) {
 	cp := s.ControlPlane
 	if action.ClearMasterUpdate {
 		cp.Status.MasterUpdate = controlplanev1.MasterUpdateRequest{}
+	}
+	if !action.AcceptedTime.IsZero() && cp.Status.MasterUpdate.Version != "" {
+		cp.Status.MasterUpdate.AcceptedTime = action.AcceptedTime
 	}
 	if action.UpToDate.Type != "" {
 		conditions.Set(cp, action.UpToDate)
@@ -450,10 +462,11 @@ func (s *ControlPlaneScope) applyMasterAction(action MasterAction) {
 
 // masterWaitOutcome returns the outcome of a decision that requests nothing, for the controller's requeue (the named
 // intervals of outcome.go): masterUpdatePoll while IBM shows an update or a request awaits it (row 1, row 10); Done for
-// an up-to-date master; Terminal for what only a human fixes (a spec IBM cannot reach, rows 6-8, and a kept refusal);
-// the CA rotation poll while a rotation blocks the update (row 4); the steady interval for the other holds (rows 5, 9
-// and 11) and for a master version that does not parse (Unknown), which change on IBM's schedule. RecheckAt, which the
-// controller applies as well, brings a retry time forward.
+// an up-to-date master; Terminal for what only a human fixes (a spec IBM cannot reach, rows 6-8, a kept refusal, and a
+// failed update, rows F and 11, which only IBM support repairs); the CA rotation poll while a rotation blocks the update
+// (row 4); the steady interval for the other holds (rows C, 5 and 9) and for a master version that does not parse
+// (Unknown), which change on IBM's schedule. RecheckAt, which the controller applies as well, brings a resend time
+// forward.
 //
 // Parameters:
 //   - action is DecideMasterAction's answer; RequestUpdate is false.
@@ -469,7 +482,8 @@ func masterWaitOutcome(action MasterAction) Outcome {
 	case controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateDowngradeNotAllowedReason,
 		controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateVersionSkipNotAllowedReason,
 		controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateVersionNotAvailableReason,
-		controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDatePermissionDeniedReason:
+		controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDatePermissionDeniedReason,
+		controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradeFailedReason:
 		return Terminal(reason, action.UpToDate.Message)
 	case controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradePendingReason:
 		return NotDone(IntervalMasterUpdate, reason)
@@ -483,7 +497,7 @@ func masterWaitOutcome(action MasterAction) Outcome {
 // masterCallFailed returns how to go on after a failed IBM call of the master version step (ListVersions, ListWorkers,
 // or an UpdateMaster answer MasterUpdateCallOutcome leaves to the caller), by the class that kubernetesservice.Classify
 // gives it. It writes no condition itself: masterInputFailed sets MasterVersionUpToDate for a failed input call before
-// it calls this, the grace and backoff rows report a failed UpdateMaster, and IBMClusterProvisioned, which reports the
+// it calls this, the grace row reports a failed UpdateMaster, and IBMClusterProvisioned, which reports the
 // calls of the binding, was set True by the GetCluster of this reconcile, so flipping it here would move its
 // transition time on every reconcile. The outcome's reason is MasterVersionUpToDate's. The classes:
 //
@@ -495,8 +509,8 @@ func masterWaitOutcome(action MasterAction) Outcome {
 //     included, and the step asks for terminalRecheck. The controller merges that with the flow's requeue
 //     (resultWithMasterVersion), so the step in fact runs again at the next poll of the control plane, usually the
 //     5 m steady poll, and no later than RecheckAt when the decision named one: a failed ListVersions or ListWorkers
-//     is then made again. An UpdateMaster answer of this kind is not sent again then; the grace and backoff rows hold
-//     it, because status.masterUpdate records the attempt.
+//     is then made again. An UpdateMaster answer of this kind is not sent again then; the grace row holds it, because
+//     status.masterUpdate records the attempt.
 //
 // Parameters:
 //   - ctx carries the reconcile's logger.

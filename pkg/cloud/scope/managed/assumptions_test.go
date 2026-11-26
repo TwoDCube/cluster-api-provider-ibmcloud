@@ -843,18 +843,85 @@ func TestMasterUpdateVersion(t *testing.T) {
 	g.Expect(MasterUpdateVersion("Other", ibmversion.Minor{Major: 1, Minor: 37})).To(BeEmpty(), "an unknown distribution sends nothing")
 }
 
-// TestMasterUpdateDecisionPoints pins the master update decision points: the pending grace, the retry backoff and
-// the cluster states that block an update.
+// TestMasterUpdateDecisionPoints pins the master update decision points: the pending grace, the resend time of a
+// refused or canceled request, and the cluster states that block an update.
 func TestMasterUpdateDecisionPoints(t *testing.T) {
 	g := NewWithT(t)
 	g.Expect(MasterUpdatePendingGrace).To(Equal(5 * time.Minute))
-	g.Expect(MasterUpdateRetryAfter).To(Equal(time.Hour))
-	g.Expect(MasterUpdateRetryMax).To(Equal(24 * time.Hour))
+	g.Expect(MasterUpdateResendAfter).To(Equal(time.Hour))
 	blocked := MasterUpdateBlockedStates()
-	g.Expect(blocked).To(ConsistOf("requested", "deploying", "updating", "update_failed", "scaled_down", "unavailable",
-		"critical", "deleting", "deleted", "aborted", "delete_failed", "deploy_failed", "create_failed"))
-	// IBM says the master must be updated in these states, so they never block.
-	g.Expect(blocked).NotTo(ContainElements("unsupported", "update_canceled", "normal", "warning", "pending", "deployed"))
+	g.Expect(blocked).To(ConsistOf("requested", "deploying", "updating", "unavailable", "critical", "deleting", "deleted",
+		"aborted", "delete_failed", "deploy_failed", "create_failed"))
+	// IBM accepts an update in these states (scaled_down: confirmed by the IKS API team), so they never block; the
+	// failed and canceled states are decided before the blocked ones.
+	g.Expect(blocked).NotTo(ContainElements("unsupported", "update_canceled", "scaled_down", "update_failed", "normal",
+		"warning", "pending", "deployed"))
+}
+
+// TestIsMasterUpdateFailed pins the broad detection of a failed master update: the state IBM reports it as is not
+// known, so update_failed counts in the cluster state and in masterState, and deploy_failed in masterState.
+func TestIsMasterUpdateFailed(t *testing.T) {
+	normal := loadCluster(t, "iks-getCluster-normal.json")
+	with := func(state, masterState string) *kubernetesservice.Cluster {
+		c := normal
+		c.State, c.MasterState = state, masterState
+		return &c
+	}
+	testCases := []struct {
+		name    string
+		cluster *kubernetesservice.Cluster
+		want    string
+	}{
+		{name: "live capture is not failed", cluster: &normal},
+		{name: "cluster state update_failed", cluster: with("update_failed", "deployed"), want: "cluster state update_failed"},
+		{name: "cluster state in IBM's display case", cluster: with("Update_failed", "deployed"), want: "cluster state Update_failed"},
+		{name: "masterState update_failed", cluster: with("normal", "update_failed"), want: "masterState update_failed"},
+		{name: "masterState deploy_failed", cluster: with("normal", "deploy_failed"), want: "masterState deploy_failed"},
+		{name: "masterState updating is not failed", cluster: with("normal", "updating")},
+		{name: "cluster state deploy_failed is the create failure, not this", cluster: with("deploy_failed", "deployed")},
+		{name: "update_canceled is not failed", cluster: with("update_canceled", "deployed")},
+		{name: "nil", cluster: nil},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			got, failed := IsMasterUpdateFailed(tc.cluster)
+			g.Expect(failed).To(Equal(tc.want != ""))
+			g.Expect(got).To(Equal(tc.want))
+		})
+	}
+}
+
+// TestIsMasterUpdateCanceled pins the detection of a canceled master update: both spellings, either field, any case.
+func TestIsMasterUpdateCanceled(t *testing.T) {
+	normal := loadCluster(t, "iks-getCluster-normal.json")
+	with := func(state, masterState string) *kubernetesservice.Cluster {
+		c := normal
+		c.State, c.MasterState = state, masterState
+		return &c
+	}
+	testCases := []struct {
+		name    string
+		cluster *kubernetesservice.Cluster
+		want    string
+	}{
+		{name: "live capture is not canceled", cluster: &normal},
+		{name: "cluster state update_canceled", cluster: with("update_canceled", "deployed"), want: "cluster state update_canceled"},
+		{name: "British spelling as the IKS API team wrote it", cluster: with("Update_cancelled", "deployed"),
+			want: "cluster state Update_cancelled"},
+		{name: "masterState update_canceled", cluster: with("normal", "update_canceled"), want: "masterState update_canceled"},
+		{name: "masterState update_cancelled", cluster: with("normal", "update_cancelled"), want: "masterState update_cancelled"},
+		{name: "update_failed is not canceled", cluster: with("update_failed", "deployed")},
+		{name: "nil", cluster: nil},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			got, canceled := IsMasterUpdateCanceled(tc.cluster)
+			g.Expect(canceled).To(Equal(tc.want != ""))
+			g.Expect(got).To(Equal(tc.want))
+		})
+	}
 }
 
 // TestRolloutDecisionPoints pins the rollout decision points: how long IBM's own replace drain honours budgets, and

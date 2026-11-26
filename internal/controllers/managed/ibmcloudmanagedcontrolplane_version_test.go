@@ -342,7 +342,10 @@ func TestControlPlaneMasterUpdateRequest(t *testing.T) {
 }
 
 func TestControlPlaneMasterUpdateBackoff(t *testing.T) {
-	t.Run("no second UpdateMaster within the grace and retries back off 1h then 2h", func(t *testing.T) {
+	// D3 (confirmed by the IKS API team): a master update that failed cannot be fixed without IBM, so it is never
+	// requested again. IBM took this one (204), the master stays on the old minor and IBM shows nothing in progress:
+	// after the grace that is a failed update, reported once and never retried.
+	t.Run("no second UpdateMaster within the grace and none ever after IBM took the update", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newMasterFixture(t, "1.37", nil)
 		f.kube.EXPECT().ListVersions(gomock.Any()).Return(masterTestVersions(), nil).AnyTimes()
@@ -363,12 +366,9 @@ func TestControlPlaneMasterUpdateBackoff(t *testing.T) {
 			{after: 0, expect: request("1.37"), wantReason: "UpgradePending", wantAttempts: 1, wantRequeueBy: 2 * time.Minute * 11 / 10},
 			{after: time.Minute, expect: observeOnly, wantReason: "UpgradePending", wantAttempts: 1, wantRequeueBy: 2 * time.Minute * 11 / 10},
 			{after: 4 * time.Minute, expect: observeOnly, wantReason: "UpgradePending", wantAttempts: 1, wantRequeueBy: time.Minute * 11 / 10},
-			{after: 5 * time.Minute, expect: observeOnly, wantReason: "UpgradeFailed", wantAttempts: 1, wantRequeueBy: 5 * time.Minute * 11 / 10},
-			{after: 59 * time.Minute, expect: observeOnly, wantReason: "UpgradeFailed", wantAttempts: 1, wantRequeueBy: time.Minute * 11 / 10},
-			{after: time.Hour, expect: request("1.37"), wantReason: "UpgradePending", wantAttempts: 2, wantRequeueBy: 2 * time.Minute * 11 / 10},
-			{after: time.Hour + 6*time.Minute, expect: observeOnly, wantReason: "UpgradeFailed", wantAttempts: 2, wantRequeueBy: 5 * time.Minute * 11 / 10},
-			{after: 3*time.Hour - time.Second, expect: observeOnly, wantReason: "UpgradeFailed", wantAttempts: 2, wantRequeueBy: 2 * time.Second},
-			{after: 3 * time.Hour, expect: request("1.37"), wantReason: "UpgradePending", wantAttempts: 3, wantRequeueBy: 2 * time.Minute * 11 / 10},
+			{after: 5 * time.Minute, expect: observeOnly, wantReason: "UpgradeFailed", wantAttempts: 1, wantRequeueBy: 15 * time.Minute * 11 / 10},
+			{after: time.Hour, expect: observeOnly, wantReason: "UpgradeFailed", wantAttempts: 1, wantRequeueBy: 15 * time.Minute * 11 / 10},
+			{after: 48 * time.Hour, expect: observeOnly, wantReason: "UpgradeFailed", wantAttempts: 1, wantRequeueBy: 15 * time.Minute * 11 / 10},
 		} {
 			result, err := f.reconcileAt(step.after, step.expect)
 			g.Expect(err).NotTo(HaveOccurred(), "after %s", step.after)
@@ -377,28 +377,48 @@ func TestControlPlaneMasterUpdateBackoff(t *testing.T) {
 			g.Expect(upToDate.Reason).To(Equal(step.wantReason), "after %s: %s", step.after, upToDate.Message)
 			g.Expect(f.controlPlane().Status.MasterUpdate.Attempts).To(Equal(step.wantAttempts), "after %s", step.after)
 		}
-		upToDate, _ := f.masterConditions()
-		g.Expect(upToDate.Message).To(Equal("CAPIBM requested the master update to 1.37 at 2026-11-16T06:05:30Z; waiting for IBM to show it"))
+		g.Expect(f.controlPlane().Status.MasterUpdate.AcceptedTime.Equal(&metav1.Time{Time: cpTestStart})).To(BeTrue(),
+			"the 204 recorded that IBM took the request: %s", f.controlPlane().Status.MasterUpdate.AcceptedTime)
+		upToDate, rolling := f.masterConditions()
+		g.Expect(upToDate.Message).To(ContainSubstring("the update failed at IBM"))
+		g.Expect(upToDate.Message).To(ContainSubstring("open an IBM support case for cluster " + cpIKSClusterID))
+		g.Expect(rolling.Status).To(Equal(metav1.ConditionFalse))
 	})
 
-	t.Run("failed update back on the old minor names the retry time", func(t *testing.T) {
+	t.Run("a request IBM never took is sent again after the grace", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newMasterFixture(t, "1.37", func(objs *cpObjects) {
 			objs.cp.Status.MasterUpdate = masterRecorded("1.37", -10*time.Minute, 1)
 		})
-		f.expectVersions()
-		f.expectObserve(cpCluster("normal"))
+		f.kube.EXPECT().ListVersions(gomock.Any()).Return(masterTestVersions(), nil).AnyTimes()
+		f.expectRequest(cpCluster("normal"), nil, "1.37", nil)
 
-		result, err := f.reconcile()
+		_, err := f.reconcile()
 
 		g.Expect(err).NotTo(HaveOccurred())
-		expectRequeue(g, result, 5*time.Minute)
+		expectMasterUpdate(g, f.controlPlane().Status.MasterUpdate, masterRecorded("1.37", 0, 2))
+		upToDate, _ := f.masterConditions()
+		g.Expect(upToDate.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradePendingReason))
+	})
+
+	t.Run("IBM showing the requested update records that it took it", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newMasterFixture(t, "1.37", func(objs *cpObjects) {
+			objs.cp.Status.MasterUpdate = masterRecorded("1.37", -time.Minute, 1)
+		})
+		updating := cpCluster("normal")
+		updating.MasterKubeVersion, updating.TargetVersion = "1.36.5_1537 --> 1.37.1_1550 (pending)", "1.37.1_1550"
+		f.kube.EXPECT().ListVersions(gomock.Any()).Return(masterTestVersions(), nil).AnyTimes()
+		f.expectObserve(updating)
+
+		_, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		accepted := f.controlPlane().Status.MasterUpdate.AcceptedTime
+		g.Expect(accepted.Equal(&metav1.Time{Time: cpTestStart})).To(BeTrue(), "acceptedTime %s", accepted)
 		upToDate, rolling := f.masterConditions()
-		g.Expect(upToDate.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradeFailedReason))
-		g.Expect(upToDate.Message).To(Equal("the master update to 1.37 that CAPIBM requested at 2026-11-16T02:55:30Z has not taken " +
-			"effect: the master still runs 1.36.5_1537 and IBM shows no update in progress; CAPIBM requests it again at " +
-			"2026-11-16T03:55:30Z"))
-		g.Expect(rolling.Status).To(Equal(metav1.ConditionFalse))
+		g.Expect(upToDate.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradePendingReason))
+		g.Expect(rolling.Status).To(Equal(metav1.ConditionTrue))
 	})
 }
 
@@ -1139,10 +1159,13 @@ func TestControlPlaneMasterVersionInputFailures(t *testing.T) {
 
 	t.Run("after a ListVersions 403 a recorded request returns to its hold", func(t *testing.T) {
 		g := NewWithT(t)
-		// A request is on record; its retry time is 50 minutes away. The 403 of the listing is no refusal of UpdateMaster,
-		// so once the listing works again the backoff row reports the request, not the listing's refusal.
+		// A request IBM took is on record and the master is back on the old minor: a failed update. The 403 of the
+		// listing is no refusal of UpdateMaster, so once the listing works again row 11 reports the failed update, not the
+		// listing's refusal, and sends nothing.
+		recorded := masterRecorded("1.37", -10*time.Minute, 1)
+		recorded.AcceptedTime = recorded.LastRequestTime
 		f := newMasterFixture(t, "1.37", func(objs *cpObjects) {
-			objs.cp.Status.MasterUpdate = masterRecorded("1.37", -10*time.Minute, 1)
+			objs.cp.Status.MasterUpdate = recorded
 		})
 		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().ListVersions(gomock.Any()).
 			Return(nil, ibmErrorWithIncident(kubernetesservice.OpListVersions, http.StatusForbidden, "E3c1a", "incident-a")))
@@ -1152,7 +1175,7 @@ func TestControlPlaneMasterVersionInputFailures(t *testing.T) {
 		g.Expect(upToDate.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDatePermissionDeniedReason))
 
 		// The next poll after the VersionsCache's hold of the failed listing lists the versions again. No ListWorkers and no
-		// UpdateMaster: the backoff row holds the request (gomock fails the test on a call).
+		// UpdateMaster: a failed update is never requested again (gomock fails the test on a call).
 		result, err := f.reconcileAt(managedscope.VersionsFailureHold, func() {
 			gomock.InOrder(f.expectObserve(cpCluster("normal")), f.expectVersions())
 		})
@@ -1161,9 +1184,8 @@ func TestControlPlaneMasterVersionInputFailures(t *testing.T) {
 		expectRequeue(g, result, 5*time.Minute)
 		upToDate, _ = f.masterConditions()
 		g.Expect(upToDate.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradeFailedReason))
-		g.Expect(upToDate.Message).To(Equal("the master update to 1.37 that CAPIBM requested at 2026-11-16T02:55:30Z has not " +
-			"taken effect: the master still runs 1.36.5_1537 and IBM shows no update in progress; CAPIBM requests it again at " +
-			"2026-11-16T03:55:30Z"))
+		g.Expect(upToDate.Message).To(HavePrefix("IBM took the master update to 1.37 of IBM cluster " + cpIKSClusterID +
+			" at 2026-11-16T02:55:30Z, but the master still runs 1.36.5_1537 and IBM shows no update in progress"))
 		expectMasterUpdate(g, f.controlPlane().Status.MasterUpdate, masterRecorded("1.37", -10*time.Minute, 1))
 	})
 

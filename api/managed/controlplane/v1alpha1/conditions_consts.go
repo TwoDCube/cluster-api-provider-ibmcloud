@@ -202,9 +202,12 @@ const (
 	// flight at IBM.
 	IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradePendingReason = "UpgradePending"
 
-	// IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradeFailedReason surfaces when a requested minor update has not
-	// taken effect (the master is still on the old minor and IBM shows no update in progress); the message names the retry
-	// time.
+	// IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradeFailedReason surfaces while the master is below
+	// spec.version and IBM reports a failed master update or deployment (cluster state or masterState update_failed, or
+	// masterState deploy_failed), or IBM took the update CAPIBM requested and the master is back on the old minor with
+	// no update in progress. Only IBM can repair a failed master update, so CAPIBM never requests it again and the
+	// message asks for an IBM support case. A failure IBM reports while the master runs spec.version leaves the
+	// condition True and is named in its message.
 	IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradeFailedReason = "UpgradeFailed"
 
 	// IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradeCanceledReason surfaces when IBM canceled the master update
@@ -251,9 +254,10 @@ const (
 
 	// IBMCloudManagedControlPlaneMasterVersionUpToDatePermissionDeniedReason surfaces when IBM refused UpdateMaster with
 	// HTTP 403: the credentials lack the Kubernetes Service role (CAPIBM never requests more than one minor step, so a 403
-	// is not a version-skip refusal); the update is requested again on the retry backoff. It also surfaces when, after a
-	// raise of spec.version, IBM refused with HTTP 403 a call that the update needs before it can be requested
-	// (listing the offered versions or the workers); that call is made again at the next poll of the control plane.
+	// is not a version-skip refusal); the update is requested again an hour after the refused request. It also surfaces
+	// when, after a raise of spec.version, IBM refused with HTTP 403 a call that the update needs before it can be
+	// requested (listing the offered versions or the workers); that call is made again at the next poll of the control
+	// plane.
 	IBMCloudManagedControlPlaneMasterVersionUpToDatePermissionDeniedReason = "PermissionDenied"
 )
 

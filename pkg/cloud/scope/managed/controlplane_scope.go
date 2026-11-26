@@ -338,10 +338,10 @@ func (s *ControlPlaneScope) observe(ctx context.Context, decision BindingDecisio
 		access := s.reconcileAccess(ctx, c)
 		// The master version step, after the steps that may initialize the control plane; it does nothing before
 		// initialization. It runs whatever else the kubeconfig steps returned, also while IBM reports the master as not
-		// ready, which it may well do while it updates the master (IBM's states during a master update are not yet
-		// verified against IBM Cloud): RollingOut must say so then (DecideMasterAction row 1). After a 429 of those
-		// steps it waits for IBM's Retry-After (reconcileMasterVersion). Its outcome goes to the controller separately
-		// (MasterVersionOutcome).
+		// ready, which it does while it updates the master (observed on IBM Cloud, IKS e2e lane, 2026-11-17 and
+		// 2026-11-18: masterState updating while the cluster state stayed normal): RollingOut must say so then
+		// (DecideMasterAction row 1). After a 429 of those steps it waits for IBM's Retry-After (reconcileMasterVersion).
+		// Its outcome goes to the controller separately (MasterVersionOutcome).
 		s.reconcileMasterVersion(ctx, c, access)
 		return access
 	}

@@ -37,7 +37,9 @@ import (
 // missing role, not a version skip: CAPIBM requests only the master's next minor, so IBM's documented refusal to skip
 // versions cannot be the cause. IBM shows nothing after it refuses a call, so the refusal outlives the reconcile that
 // made the call only in the condition the caller wrote from that answer: DecideMasterAction reads it back
-// (MasterVersionInput.CurrentUpToDate) and keeps it until the retry, instead of reporting an update IBM never took. The
+// (MasterVersionInput.CurrentUpToDate) and keeps it until the resend time, instead of reporting an update IBM never
+// took. An update IBM took and that then failed is never requested again (Confirmed by the IKS API team, 2026-11-23:
+// only IBM can repair it); the condition asks for an IBM support case. The
 // inputs that may cost a call, the offered versions (VersionsCache) and the worker listing, are asked for only when a
 // row needs them; the worker listing is therefore made only right before a request. (The caller reads the offered
 // versions on every run anyway, for the newer minors in status; the VersionsCache asks IBM for them at most once an
@@ -133,7 +135,7 @@ type MasterAction struct {
 
 	// NeedsWorkers is true when the decision would request the update and WorkersListed is false: the caller lists the
 	// workers (one ListWorkers call), sets Workers and WorkersListed, and decides again. No other field is set then. It
-	// is never set for a minor IBM does not offer, or for a request that waits out its grace, backoff or refusal, so
+	// is never set for a minor IBM does not offer, or for a request that waits out its grace or refusal, or failed, so
 	// those reconciles make no ListWorkers call.
 	NeedsWorkers bool
 
@@ -143,8 +145,8 @@ type MasterAction struct {
 	RequestUpdate bool
 
 	// UpdateVersion is the version UpdateMaster sends, MasterUpdateVersion(distribution, desired minor), for example
-	// "1.37" or "4.22_openshift" (that IBM accepts this minor-only form is not yet verified against IBM Cloud); set
-	// with RequestUpdate.
+	// "1.37" or "4.22_openshift" (the minor-only form IBM intends, confirmed by the IKS API team); set with
+	// RequestUpdate.
 	UpdateVersion string
 
 	// MasterUpdate is the status.masterUpdate to write before the call: this version, now, and the attempts for this
@@ -169,9 +171,15 @@ type MasterAction struct {
 	RollingOut metav1.Condition
 
 	// RecheckAt is when the decision may change without any watched change: the end of MasterUpdatePendingGrace
-	// (UpgradePending), or the retry time (UpgradeFailed, or a kept PermissionDenied refusal). The zero time means the
-	// caller's own interval.
+	// (UpgradePending), or the resend time of a kept PermissionDenied refusal or of a canceled update (UpgradeCanceled).
+	// The zero time means the caller's own interval.
 	RecheckAt time.Time
+
+	// AcceptedTime is set when IBM shows the update of status.masterUpdate pending, with a target on the requested minor
+	// (requestInFlight), while the record has no acceptedTime yet (row 1): the caller writes it to
+	// status.masterUpdate.acceptedTime, so that a master that later falls back to the old minor counts as a failed update
+	// even when the answer to the request itself was lost. The zero time otherwise.
+	AcceptedTime metav1.Time
 }
 
 // masterVersions holds the parsed versions of a MasterVersionInput.
@@ -194,35 +202,61 @@ type masterVersions struct {
 }
 
 // DecideMasterAction decides the master minor update by the rows below, in this order (the code and its tests cite the
-// row numbers; the refusal row and row 9 are out of numeric order on purpose, see below):
+// row numbers; the failure rows, the refusal row and row 9 are out of numeric order on purpose, see below):
 //
-//   - IBM's masterKubeVersion does not parse (IBM's form of masterKubeVersion during an update is not yet verified
-//     against IBM Cloud, so a form the parser does not know is possible): CAPIBM cannot tell which minor the master
-//     runs, so MasterVersionUpToDate is Unknown with the reason UnparsableMasterVersion and the version IBM reported,
-//     nothing is requested, and RollingOut is left as it is. A True of an earlier reconcile would claim a minor CAPIBM
-//     no longer knows.
-//   - Row 1. IBM shows an update (IsMasterUpdatePending: " (pending)", state updating, or targetVersion above the
-//     master, including a patch IBM applies on its own): wait, RollingOut=True MasterUpdateInProgress naming the
-//     target.
-//   - Row 2. status.masterUpdate names a minor the master reached: clear it, continue.
+//   - IBM's masterKubeVersion does not parse (every form IBM was seen to report parses, the pending
+//     "<actual> --> <desired> (pending)" included, but a form the parser does not know is still possible): CAPIBM
+//     cannot tell which minor the master runs, so MasterVersionUpToDate is Unknown with the reason
+//     UnparsableMasterVersion and the version IBM reported, nothing is requested, and RollingOut is left as it is. A
+//     True of an earlier reconcile would claim a minor CAPIBM no longer knows.
+//   - Row F. IBM reports a failed master update (IsMasterUpdateFailed) and the master is not on spec.version:
+//     UpgradeFailed, terminal: only IBM can repair it, so the message asks for an IBM support case and nothing is
+//     requested while IBM reports it. It comes before row 1 because IBM may keep showing the update as pending after it
+//     failed. On spec.version a reported failure (of a patch IBM applied, for example) cannot concern an update of
+//     CAPIBM's, so row 3 decides and its True message names the failure: the condition means "observed minor =
+//     spec.version", and no request is made on spec.version anyway.
+//   - Row C. IBM reports a canceled master update (IsMasterUpdateCanceled) and the master is not on spec.version:
+//     UpgradeCanceled, naming what the user must fix (admission webhooks; on OpenShift also ClusterOperators with
+//     Upgradeable=False) and when CAPIBM sends the update again, MasterUpdateResendAfter after the canceled request. It
+//     does not hold a request sent less than MasterUpdatePendingGrace ago (row 10 reports it), and once the resend time
+//     has passed the rows below request the update again. Without a request of CAPIBM's for this version on record
+//     (IBM canceled an update of its own) the rows below request it at once.
+//   - Row 1. IBM shows an update (IsMasterUpdatePending: " (pending)", state or masterState updating, or targetVersion
+//     above the master, including a patch IBM applies on its own) and reports no failed or canceled update (rows F and
+//     C; IBM may keep its pending markers after either, and neither runs): wait, RollingOut=True
+//     MasterUpdateInProgress naming the target. The update is the one status.masterUpdate records only when IBM's
+//     target (the <desired> of "<actual> --> <desired> (pending)", else targetVersion) is on the requested minor; when
+//     the record has no acceptedTime yet, the decision then sets AcceptedTime: IBM took the request. Any other update
+//     (an IBM patch of the old minor, or masterState updating without a target on the requested minor) records nothing,
+//     since row 11 would take its end for a failure of CAPIBM's request, and a refusal of that request that
+//     CurrentUpToDate holds is kept.
+//   - Row 2. status.masterUpdate names a minor the master reached, or another minor than spec.version while the master
+//     runs spec.version (the spec was set back after a failed update): clear it, continue.
 //   - Row 3. The master runs the minor of spec.version: UpToDate, whatever patch IBM runs, mentioning an
-//     end of support within 45 days, and for state unsupported that IBM no longer supports the minor. This row is
+//     end of support within 45 days, for state unsupported that IBM no longer supports the minor, and a failure IBM
+//     reports (IsMasterUpdateFailed) with the IBM support case it needs. This row is
 //     checked before the guards below because they only block an update, and UpToDate means "observed minor =
 //     spec.version"; a CA rotation or a cluster state must not make an up-to-date master look outdated.
 //   - Row 4. A CA rotation in progress (IsCARotationInProgress, fail safe): BlockedByCARotation.
-//   - Row 5. A state in MasterUpdateBlockedStates or master health in UnhealthyMasterHealth: BlockedByClusterState.
-//     unsupported and update_canceled are not blocked: in both IBM says the master must be updated.
+//   - Row 5. A state in MasterUpdateBlockedStates: BlockedByClusterState. IBM's master health never blocks (Confirmed
+//     by the IKS API team, 2026-11-23: it does not mean that the master is unusable). unsupported, scaled_down and
+//     update_canceled are not blocked: IBM accepts an update in all three.
 //   - Row 6. spec.version below the master's minor: DowngradeNotAllowed (IBM cannot roll back).
 //   - Row 7. More than one minor above: VersionSkipNotAllowed.
 //   - Row 8. The next minor, not offered by IBM: VersionNotAvailable.
 //   - Refusal. status.masterUpdate is for this version and CurrentUpToDate holds IBM's terminal answer to it, written
-//     for this generation: keep it, no call; a PermissionDenied until the retry time of row 11, a version-skip refusal
-//     until the spec changes.
-//   - Row 10. Requested less than MasterUpdatePendingGrace ago: UpgradePending, no call.
-//   - Row 11. Requested before, nothing pending, master still on the old minor, within the retry backoff (1 h doubling
-//     per attempt, at most 24 h): UpgradeFailed, no call.
+//     for this generation: keep it, no call; a PermissionDenied until MasterUpdateResendAfter after the refused
+//     request, a version-skip refusal until the spec changes.
+//   - Row 10. Requested, or taken by IBM, less than MasterUpdatePendingGrace ago: UpgradePending, no call.
+//   - Row 11. IBM took the request (status.masterUpdate.acceptedTime), nothing is pending and the master is still on
+//     the old minor: the update failed at IBM, which returns such a master to its previous version. UpgradeFailed,
+//     terminal, no call ever again for this version (Confirmed by the IKS API team, 2026-11-23: a failed update cannot
+//     be fixed without IBM, do not retry). The message says how to request it again once IBM has repaired the master:
+//     set spec.version back to the master's minor (row 2 clears the record), then raise it again.
 //   - Row 9. A worker more than masterMaxWorkerSkew minors below the target: BlockedByWorkerSkew (never force).
-//   - Row 12. Otherwise: request the update (RequestUpdate).
+//   - Row 12. Otherwise: request the update (RequestUpdate). After the rows above, a request on record that gets here
+//     is one IBM never took (the call failed in transit, or its answer was lost and IBM shows nothing), one whose
+//     refusal or cancellation reached its resend time, or one for another version.
 //
 // Row 9 comes after the rows that hold a request (refusal, 10, 11) because it needs a ListWorkers call and protects
 // only a request: those rows send nothing, and row 9 is evaluated again before every request, so the order changes no
@@ -242,11 +276,22 @@ func DecideMasterAction(in MasterVersionInput) (MasterAction, error) {
 	if !v.masterParsed {
 		return MasterAction{UpToDate: in.unparsableMasterCondition(v)}, nil
 	}
-	if IsMasterUpdatePending(in.Cluster) {
+	failure, failed := IsMasterUpdateFailed(in.Cluster)
+	if failed && v.desired != v.observed {
+		return in.decideFailed(v, failure), nil
+	}
+	if canceled, ok := in.decideCanceled(v); ok {
+		return canceled, nil
+	}
+	// A failed or canceled update is not in progress, whatever pending markers IBM keeps after it (IBM shows them while
+	// its desired version differs from the running one, and nothing says that a failure or a cancellation clears it):
+	// row 1 would wait for it forever, and a canceled update would never be sent again.
+	_, canceled := IsMasterUpdateCanceled(in.Cluster)
+	if !failed && !canceled && IsMasterUpdatePending(in.Cluster) {
 		return in.decidePending(v), nil
 	}
 	action := MasterAction{
-		ClearMasterUpdate: v.requestedOK && v.requested.Compare(v.observed) <= 0,
+		ClearMasterUpdate: v.requestedOK && (v.requested.Compare(v.observed) <= 0 || v.desired == v.observed),
 		RollingOut:        masterRollingOut(false, ""),
 	}
 	if v.desired == v.observed {
@@ -264,11 +309,6 @@ func DecideMasterAction(in MasterVersionInput) (MasterAction, error) {
 		action.UpToDate = masterCondition(controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateBlockedByClusterStateReason,
 			fmt.Sprintf("IBM cluster state %s does not allow a master update; the update to %s waits", in.Cluster.State, target))
 		return action, nil
-	case IsMasterUnhealthy(in.Cluster):
-		action.UpToDate = masterCondition(controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateBlockedByClusterStateReason,
-			fmt.Sprintf("IBM reports master health %s; the master update to %s waits until it recovers",
-				in.Cluster.MasterHealth, target))
-		return action, nil
 	}
 	if condition, ok := in.specProblem(v); ok {
 		// Rows 6 and 7: the spec asks for something IBM cannot do.
@@ -276,6 +316,69 @@ func DecideMasterAction(in MasterVersionInput) (MasterAction, error) {
 		return action, nil
 	}
 	return in.decideUpdate(v, action), nil
+}
+
+// decideFailed decides row F: IBM reports a failed master update while the master is not on spec.version. Only IBM
+// can repair it (Confirmed by the IKS API team, 2026-11-23), so the condition asks for a support case, nothing is
+// requested, and status.masterUpdate is kept as the record of what CAPIBM asked for. It names the update CAPIBM
+// requested for spec.version when one is on record; otherwise a master update, or a deployment of the master for
+// masterState deploy_failed, which IBM reports for any master deployment.
+//
+// Parameters:
+//   - v: the parsed versions.
+//   - failure: the field and value that report the failure (IsMasterUpdateFailed), for example "cluster state
+//     update_failed".
+func (in MasterVersionInput) decideFailed(v masterVersions, failure string) MasterAction {
+	update := "a master update"
+	switch {
+	case v.requestedOK && v.requested == v.desired:
+		update = "the master update to " + v.requested.String()
+	case strings.HasSuffix(strings.ToLower(failure), "deploy_failed"):
+		update = "a deployment of the master"
+	}
+	id := in.Cluster.ID
+	return MasterAction{
+		RollingOut: masterRollingOut(false, ""),
+		UpToDate: masterCondition(controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradeFailedReason,
+			fmt.Sprintf("IBM reports that %s of IBM cluster %s failed (%s); the master runs %s. Only IBM can repair "+
+				"it: IBM is notified, and if it persists for more than a day, open an IBM support case for cluster %s. "+
+				"CAPIBM requests no master update while IBM reports the failure", update, id, failure, v.master, id)),
+	}
+}
+
+// decideCanceled decides row C: IBM canceled a master update and the master is not on spec.version. ok is false, and
+// the rows after it decide, when IBM reports no cancellation, the master runs spec.version, spec.version is one IBM
+// cannot reach (rows 6 and 7 report that), no request of CAPIBM's for spec.version is on record (the request rows
+// then send one), the request on record was sent less than MasterUpdatePendingGrace ago (IBM may not have left the
+// canceled state yet), or its resend time has passed (the request rows send it again).
+//
+// Parameters:
+//   - v: the parsed versions.
+func (in MasterVersionInput) decideCanceled(v masterVersions) (MasterAction, bool) {
+	where, canceled := IsMasterUpdateCanceled(in.Cluster)
+	if !canceled || v.desired == v.observed || in.MasterUpdate.Version != MasterUpdateVersion(in.Distribution, v.desired) {
+		return MasterAction{}, false
+	}
+	if _, problem := in.specProblem(v); problem {
+		return MasterAction{}, false
+	}
+	requested := in.MasterUpdate.LastRequestTime.Time
+	resend := requested.Add(MasterUpdateResendAfter)
+	if in.Now.Before(requested.Add(MasterUpdatePendingGrace)) || !in.Now.Before(resend) {
+		return MasterAction{}, false
+	}
+	blockers := "admission webhooks of the cluster that fail or time out"
+	if in.Distribution == controlplanev1.DistributionOpenShift {
+		blockers += ", or ClusterOperators with Upgradeable=False (oc get clusteroperators)"
+	}
+	return MasterAction{
+		RollingOut: masterRollingOut(false, ""),
+		RecheckAt:  resend,
+		UpToDate: masterCondition(controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradeCanceledReason,
+			fmt.Sprintf("IBM canceled the master update to %s of IBM cluster %s (%s), because the cluster was not healthy "+
+				"enough for it; the master still runs %s. Fix what blocks the update first: %s. CAPIBM requests the update "+
+				"again at %s", v.desired, in.Cluster.ID, where, v.master, blockers, bindingTime(resend))),
+	}, true
 }
 
 // parse validates in and parses its versions. CAPIBM's own inputs (spec.version, status.masterUpdate) are
@@ -373,14 +476,27 @@ func (in MasterVersionInput) specProblem(v masterVersions) (metav1.Condition, bo
 }
 
 // upToDateMessage is the message of MasterVersionUpToDate=True: the IBM version the master runs, and, when they apply,
-// that IBM no longer supports the minor (state unsupported) or ends its support within 45 days (supportNote), and the
-// newer minors IBM offers (availableNote).
+// a failure IBM reports (failureNote), that IBM no longer supports the minor (state unsupported) or ends its support
+// within 45 days (supportNote), and the newer minors IBM offers (availableNote).
 //
 // Parameters:
 //   - v: the parsed versions.
 func (in MasterVersionInput) upToDateMessage(v masterVersions) string {
 	return fmt.Sprintf("the master runs %s, minor %s as spec.version asks; IBM applies master patches itself",
-		v.master, v.observed) + in.supportNote(v) + availableNote(in.Available)
+		v.master, v.observed) + in.failureNote() + in.supportNote(v) + availableNote(in.Available)
+}
+
+// failureNote returns the part of the True MasterVersionUpToDate message about a failed master update or deployment
+// that IBM reports while the master runs spec.version (IsMasterUpdateFailed; a failed patch IBM applied, for example),
+// or "" when IBM reports none. The condition stays True, because the master runs the minor the spec asks for and CAPIBM
+// requests nothing then; the note says that only IBM can repair it and when to open a support case, as row F does.
+func (in MasterVersionInput) failureNote() string {
+	failure, failed := IsMasterUpdateFailed(in.Cluster)
+	if !failed {
+		return ""
+	}
+	return fmt.Sprintf("; IBM reports a failed master update or deployment (%s), which only IBM can repair: IBM is "+
+		"notified, and if it persists for more than a day, open an IBM support case for cluster %s", failure, in.Cluster.ID)
 }
 
 // supportNote returns the part of the True MasterVersionUpToDate message about the end of IBM's support of the master's
@@ -511,13 +627,16 @@ func availableMinorNames(minors []ibmversion.Minor) []string {
 // Parameters:
 //   - v: the parsed versions.
 func (in MasterVersionInput) decidePending(v masterVersions) MasterAction {
-	// The requested minor is in flight while the master is below it, or already names it with the marker (whether a
-	// pending masterKubeVersion names the old or the new version is not yet verified against IBM Cloud).
-	inFlight := v.requestedOK && v.requested == v.desired &&
-		(v.requested.Compare(v.observed) > 0 || (v.requested == v.observed && v.marked))
+	inFlight := in.requestInFlight(v)
 	action := MasterAction{UpdatePending: true, RollingOut: masterRollingOut(true, in.pendingMessage(v, inFlight))}
+	if inFlight && in.MasterUpdate.AcceptedTime.IsZero() {
+		// IBM shows the update CAPIBM requested, so IBM took the request; recorded for row 11 even when the answer to the
+		// request itself was lost.
+		action.AcceptedTime = metav1.NewTime(in.Now)
+	}
 	rolling := action.RollingOut.Message
 	problem, isProblem := in.specProblem(v)
+	refusal, refused := in.refusal()
 	switch {
 	case inFlight:
 		action.UpToDate = masterCondition(controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradePendingReason, rolling)
@@ -525,6 +644,10 @@ func (in MasterVersionInput) decidePending(v masterVersions) MasterAction {
 		action.UpToDate = in.upToDateCondition(v)
 	case isProblem:
 		action.UpToDate = problem
+	case refused && in.MasterUpdate.Version == MasterUpdateVersion(in.Distribution, v.desired):
+		// IBM refused CAPIBM's request and now runs another update (an IBM patch): the refusal still says what the user
+		// must fix, and the refusal row reads it back once IBM has finished, so it is kept rather than overwritten.
+		action.UpToDate = masterCondition(refusal.Reason, refusal.Message)
 	default:
 		action.UpToDate = masterCondition(controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradePendingReason,
 			fmt.Sprintf("%s; the update to %s waits until IBM finishes it", rolling, v.desired))
@@ -532,21 +655,61 @@ func (in MasterVersionInput) decidePending(v masterVersions) MasterAction {
 	return action
 }
 
-// pendingMessage names the master update IBM shows (row 1: the message names the target; for an IBM patch it says "IBM
-// is applying master patch <target>"). Every version in it is without the " (pending)" marker.
+// requestInFlight reports whether the master update IBM shows (row 1) is the one status.masterUpdate records for
+// spec.version: IBM's target (pendingTarget) is on the requested minor, and the master is below that minor, or already
+// names it with the " (pending)" marker. Only then does row 1 record that IBM took the request (AcceptedTime), so an
+// update IBM runs for another reason, such as a patch of the old minor, or masterState updating with no target on the
+// requested minor, is never taken for it: when such an update ended, row 11 would report CAPIBM's request as failed at
+// IBM, a terminal condition only IBM support or a spec change clears, for a request IBM may never have received.
+//
+// Parameters:
+//   - v: the parsed versions.
+func (in MasterVersionInput) requestInFlight(v masterVersions) bool {
+	if !v.requestedOK || v.requested != v.desired {
+		return false
+	}
+	if v.requested.Compare(v.observed) <= 0 && (v.requested != v.observed || !v.marked) {
+		return false
+	}
+	target, ok := in.pendingTarget()
+	return ok && target.MinorVersion() == v.requested
+}
+
+// pendingTarget returns the version IBM shows the master moving to: the <desired> of the masterKubeVersion form
+// "<actual> --> <desired> (pending)" (observed on IBM Cloud for an update requested with updateMaster), else
+// targetVersion when it parses. ok is false when neither names a version.
+func (in MasterVersionInput) pendingTarget() (ibmversion.Version, bool) {
+	if master, err := ibmversion.Parse(in.Cluster.MasterKubeVersion); err == nil {
+		if target, ok := master.PendingTarget(); ok {
+			return target, true
+		}
+	}
+	if target, err := ibmversion.Parse(in.Cluster.TargetVersion); err == nil {
+		return target, true
+	}
+	return ibmversion.Version{}, false
+}
+
+// pendingMessage names the master update IBM shows (row 1: the message names the target, pendingTarget; for an IBM
+// patch it says "IBM is applying master patch <target>"; without a newer target, the marker or the field that reports
+// "updating"). Every version in it is without the " (pending)" marker.
 //
 // Parameters:
 //   - v: the parsed versions.
 //   - inFlight: whether the update is the minor CAPIBM requested.
 func (in MasterVersionInput) pendingMessage(v masterVersions, inFlight bool) string {
-	target, err := ibmversion.Parse(in.Cluster.TargetVersion)
+	target, ok := in.pendingTarget()
 	switch {
-	case err == nil && isNewerIBMVersion(target, v.master) && target.MinorVersion() == v.observed && !inFlight:
+	case ok && isNewerIBMVersion(target, v.master) && target.MinorVersion() == v.observed && !inFlight:
 		return fmt.Sprintf("IBM is applying master patch %s", target.WithoutPending())
-	case err == nil && isNewerIBMVersion(target, v.master):
+	case ok && isNewerIBMVersion(target, v.master):
 		return fmt.Sprintf("IBM is updating the master to %s", target.WithoutPending())
 	case v.marked:
 		return fmt.Sprintf("IBM shows master version %s as pending", v.master)
+	case in.Cluster.State != clusterStateUpdating && in.Cluster.MasterState == clusterStateUpdating:
+		// IBM was observed to report a master update in masterState while the cluster state stayed normal, so the field
+		// that says "updating" is named, never a cluster state that does not.
+		return fmt.Sprintf("IBM is updating the master from %s (masterState %s)", v.master, in.Cluster.MasterState)
 	default:
 		return fmt.Sprintf("IBM is updating the master from %s (cluster state %s)", v.master, in.Cluster.State)
 	}
@@ -599,32 +762,39 @@ func (in MasterVersionInput) decideUpdate(v masterVersions, action MasterAction)
 
 // holdRequest decides the rows that hold the request status.masterUpdate records for the desired version, while IBM
 // shows nothing pending and the master is still on the old minor: IBM's refusal of it, the pending grace (row 10) and
-// the retry backoff (row 11). ok is false when none of them holds, and the update is then requested again.
+// the failed update (row 11). ok is false when none of them holds, and the update is then requested again: a request
+// IBM never took, one whose refusal reached its resend time, or one IBM canceled whose resend time row C let pass.
 //
 // Parameters:
 //   - v: the parsed versions.
 //   - action: the decision so far (ClearMasterUpdate and RollingOut set).
 func (in MasterVersionInput) holdRequest(v masterVersions, action MasterAction) (MasterAction, bool) {
-	requestedAt := in.MasterUpdate.LastRequestTime.Time
-	retry := masterRetryTime(in.MasterUpdate)
+	request := in.MasterUpdate
+	requestedAt := request.LastRequestTime.Time
+	resend := requestedAt.Add(MasterUpdateResendAfter)
 	if refusal, ok := in.refusal(); ok {
 		// IBM refused the call, so it shows nothing pending, and rows 10 and 11 would report an update IBM never took.
-		// A missing role is retried on the backoff of row 11, so that a role granted later takes effect without a spec
-		// change; a version skip only after the spec changes.
+		// A missing role is asked again MasterUpdateResendAfter after the refused request, so that a role granted later
+		// takes effect without a spec change; a version skip only after the spec changes.
 		kept := masterCondition(refusal.Reason, refusal.Message)
 		switch {
 		case refusal.Reason == controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateVersionSkipNotAllowedReason:
 			action.UpToDate = kept
 			return action, true
-		case in.Now.Before(retry):
-			action.UpToDate, action.RecheckAt = kept, retry
+		case in.Now.Before(resend):
+			action.UpToDate, action.RecheckAt = kept, resend
 			return action, true
 		default:
-			// The retry time has passed (and with it the grace and the backoff): request the update again.
+			// The resend time has passed (and with it the grace): request the update again.
 			return MasterAction{}, false
 		}
 	}
-	if grace := requestedAt.Add(MasterUpdatePendingGrace); in.Now.Before(grace) {
+	// The grace runs from the request, or from when IBM took it if that came later (row 1 recorded it).
+	seen := requestedAt
+	if accepted := request.AcceptedTime.Time; accepted.After(seen) {
+		seen = accepted
+	}
+	if grace := seen.Add(MasterUpdatePendingGrace); in.Now.Before(grace) {
 		action.UpToDate = masterCondition(controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradePendingReason,
 			fmt.Sprintf("CAPIBM requested the master update to %s at %s; waiting for IBM to show it", v.desired,
 				bindingTime(requestedAt)))
@@ -632,16 +802,25 @@ func (in MasterVersionInput) holdRequest(v masterVersions, action MasterAction) 
 		action.RecheckAt = grace
 		return action, true
 	}
-	if in.Now.Before(retry) {
-		// The message names no cause, because this state follows an update IBM took and rolled back as well as a call
-		// that failed in transit (Transient, RateLimited) or a refusal recorded for an earlier generation.
+	if _, canceled := IsMasterUpdateCanceled(in.Cluster); canceled {
+		// Row C held this canceled request until its resend time, which has passed: request it again.
+		return MasterAction{}, false
+	}
+	if !request.AcceptedTime.IsZero() {
+		// Row 11: IBM took the update and the master is back on the old minor with nothing pending, which is how IBM
+		// documents a failed update ("the master returns to deployed on the previous version"). Only IBM can repair it.
+		id := in.Cluster.ID
 		action.UpToDate = masterCondition(controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradeFailedReason,
-			fmt.Sprintf("the master update to %s that CAPIBM requested at %s has not taken effect: the master still runs "+
-				"%s and IBM shows no update in progress; CAPIBM requests it again at %s", v.desired, bindingTime(requestedAt),
-				v.master, bindingTime(retry)))
-		action.RecheckAt = retry
+			fmt.Sprintf("IBM took the master update to %s of IBM cluster %s at %s, but the master still runs %s and IBM "+
+				"shows no update in progress: the update failed at IBM, which returns a master whose update failed to its "+
+				"previous version. Only IBM can repair it: open an IBM support case for cluster %s. CAPIBM does not request "+
+				"this update again; to request it once IBM has repaired the master, set spec.version to %s and, once "+
+				"MasterVersionUpToDate is True, back to %s", v.desired, id, bindingTime(request.AcceptedTime.Time), v.master,
+				id, v.observed, v.desired))
 		return action, true
 	}
+	// IBM never took the request (the call failed in transit, or its answer was lost and IBM shows nothing; IBM shows
+	// an update it took at once, as the IKS API team confirmed): request it again.
 	return MasterAction{}, false
 }
 
@@ -651,7 +830,7 @@ func (in MasterVersionInput) holdRequest(v masterVersions, action MasterAction) 
 //
 // A PermissionDenied counts only when its message starts with masterUpdateDeniedPrefix of that version: a 403 to the
 // ListVersions call of this step has the same reason (masterInputFailure), and taking it for IBM's refusal of
-// UpdateMaster would keep its message, which names a listing that may work again by now, until the retry time, instead
+// UpdateMaster would keep its message, which names a listing that may work again by now, until the resend time, instead
 // of rows 10 and 11. The message is the record because status has no field for IBM's answer, as with the removal
 // runner's refusalRecord.
 func (in MasterVersionInput) refusal() (metav1.Condition, bool) {
@@ -686,15 +865,6 @@ func (in MasterVersionInput) keptVersionSkip(v masterVersions) bool {
 	}
 	refusal, ok := in.refusal()
 	return ok && refusal.Reason == controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateVersionSkipNotAllowedReason
-}
-
-// masterRetryTime returns when CAPIBM requests the update of a status.masterUpdate again while the master stays on the
-// old minor: its lastRequestTime plus masterRetryDelay of its attempts (row 11).
-//
-// Parameters:
-//   - request: status.masterUpdate.
-func masterRetryTime(request controlplanev1.MasterUpdateRequest) time.Time {
-	return request.LastRequestTime.Add(masterRetryDelay(request.Attempts))
 }
 
 // offers reports whether IBM offers minor for the distribution (row 8).
@@ -764,21 +934,6 @@ func (in MasterVersionInput) skewedWorkers(target ibmversion.Minor) []string {
 	return skewed
 }
 
-// masterRetryDelay returns how long after the attempts-th request for a version CAPIBM requests it again while the
-// master stays on the old minor: MasterUpdateRetryAfter, doubled for every attempt after the first, at most
-// MasterUpdateRetryMax (1 h, 2 h, 4 h, ..., 24 h; these defaults are not yet verified against IBM Cloud). The doubling
-// stops at the cap, so a large count cannot overflow.
-//
-// Parameters:
-//   - attempts: status.masterUpdate.attempts; values below 1 count as 1.
-func masterRetryDelay(attempts int32) time.Duration {
-	delay := MasterUpdateRetryAfter
-	for i := int32(1); i < attempts && delay < MasterUpdateRetryMax; i++ {
-		delay *= 2
-	}
-	return min(delay, MasterUpdateRetryMax)
-}
-
 // masterProduct names the IBM product of a distribution in messages.
 //
 // Parameters:
@@ -822,7 +977,7 @@ type MasterUpdateCallResult struct {
 
 	// Handled is false when the caller applies its common error handling for Class (Transient, RateLimited,
 	// Unauthorized with InvalidateAuthenticator, BadRequest, NotFound); status.masterUpdate already records the attempt,
-	// so the retry follows the grace and backoff rows of DecideMasterAction.
+	// so the next request follows the grace row of DecideMasterAction: IBM took no request it answered this way.
 	Handled bool
 
 	// Accepted is true when IBM took the request (204) or already had it (409, ClassMasterUpdateAlreadyRequested):
@@ -832,7 +987,7 @@ type MasterUpdateCallResult struct {
 	// Terminal is true when a human must act (ClassPermissionDenied, ClassVersionSkipNotAllowed): the caller sets
 	// MasterVersionUpToDate=False with Reason and Message in place of the UpgradePending of MasterAction.UpToDate, and
 	// decides again with the request on record. From then on the refusal row of DecideMasterAction reads that condition
-	// back (MasterVersionInput.CurrentUpToDate) and keeps it, with no call: a missing role until the retry time the
+	// back (MasterVersionInput.CurrentUpToDate) and keeps it, with no call: a missing role until the resend time the
 	// Message names, which the decision returns as MasterAction.RecheckAt, so that the control plane is requeued no
 	// later than that time and requests the update again then; a version skip until the spec changes, looked at again
 	// at the control plane's own polls.
@@ -857,7 +1012,7 @@ type MasterUpdateCallResult struct {
 // Parameters:
 //   - err: the error UpdateMaster returned; nil for success.
 //   - request: the status.masterUpdate written before the call (MasterAction.MasterUpdate): its version is the one
-//     requested, and its lastRequestTime and attempts give the retry time a refusal message names.
+//     requested, and its lastRequestTime gives the resend time a refusal message names.
 //   - identityDescription: credentials.Identity.Description of the identity the call used, for example "the CAPIBM
 //     controller identity".
 //
@@ -909,7 +1064,7 @@ func masterUpdateOutcome(class kubernetesservice.ErrorClass, err error, request 
 		result.Message = masterUpdateDeniedPrefix(version) + fmt.Sprintf("%s: the credentials of %s need the Administrator "+
 			"platform role and the Manager service role of Kubernetes Service on the cluster's resource group. CAPIBM "+
 			"requests one minor at a time, so this is not IBM's refusal to skip versions; CAPIBM requests the update "+
-			"again at %s", masterIBMReference(err), identityDescription, bindingTime(masterRetryTime(request)))
+			"again at %s", masterIBMReference(err), identityDescription, bindingTime(request.LastRequestTime.Add(MasterUpdateResendAfter)))
 	case kubernetesservice.ClassVersionSkipNotAllowed:
 		result.Terminal = true
 		result.Reason = controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateVersionSkipNotAllowedReason
@@ -970,13 +1125,14 @@ func masterCallDefinitive(class kubernetesservice.ErrorClass) bool {
 //   - an input that DecideMasterAction itself rejects or reports (parse);
 //   - IBM's version-skip refusal of the request on record, which the refusal row keeps until the spec changes
 //     (keptVersionSkip). The version listing comes before that row (row 8), so a failed listing would otherwise replace
-//     the record: once the listing worked again, the refusal row would no longer find it, and row 11 would send
-//     UpdateMaster once more at its retry time, only for IBM to refuse it again. The failure is still logged
+//     the record: once the listing worked again, the refusal row would no longer find it, and row 12 would send
+//     UpdateMaster once more, only for IBM to refuse it again. The failure is still logged
 //     (masterCallFailed), and the call is made again at the next poll.
 //
 // A kept PermissionDenied refusal of UpdateMaster, by contrast, is replaced, and the condition then names the input
-// call that fails now: the refusal row keeps that record only until the retry time of row 11, and once the listing
-// works again rows 10 and 11 hold the request until that same time, so losing the record costs no UpdateMaster.
+// call that fails now: the refusal row keeps that record only until its resend time (MasterUpdateResendAfter after the
+// refused request), so losing it costs at most one UpdateMaster before that time once the listing works again, which
+// IBM refuses with 403 again while the role is still missing.
 //
 // Parameters:
 //   - in: the input of the decision that asked for the call.
