@@ -950,6 +950,7 @@ func (ro *workerRollout) observation(ctx context.Context) (DisruptionObservation
 		Now:                      ro.s.params.Clock.Now(),
 		IBMRequestTime:           ro.s.Pool.Status.Disruption.IBMRequestTime.Time,
 		LastCallRefused:          ro.lastCallRefused(),
+		CallNotTaken:             ro.callNotTaken(),
 		TriggerActive:            ro.triggerActive,
 		Token:                    tokenStatus.State,
 		WorkloadClusterConnected: ro.runner.drain != nil,
@@ -1032,11 +1033,29 @@ func (ro *workerRollout) check(skipSettleDelay bool) (DisruptionCheckResult, err
 // replaceRefusalMessage, which no other step writes), and IBM shows no effect of it: the victim is listed and IBM is
 // not removing it. A replace whose trigger went away after such a refusal is then given up at once. Without the record
 // (a later step reported over it, or its status patch was lost) this is false, and the replace waits for IBM as after
-// any other call attempt, however long, which fails closed.
+// any other call attempt: until IBM removes the victim, however long that takes, or until callNotTaken shows that IBM
+// never took the call.
 func (ro *workerRollout) lastCallRefused() bool {
 	victim, listed := workerByID(ro.workers, ro.victim)
 	return !ro.s.Pool.Status.Disruption.IBMRequestTime.IsZero() && listed && !WorkerBeingRemoved(victim) &&
 		ro.runner.recordedRefusal() != ""
+}
+
+// callNotTaken is DisruptionObservation.CallNotTaken for the replace: a ReplaceWorker was sent DisruptionSettleDelay or
+// more ago, and IBM's listing still shows the victim with no removal (no lifecycle.pendingOperation, not deleting or
+// deleted). Observed on IBM Cloud 2026-11-26, IKS 1.36 in eu-de: IBM set the victim's pendingOperation to "delete"
+// (and desiredState to "deleted") within seconds of replaceWorker's 204, before it drained or deleted the worker, and
+// kept it until the worker was deleting; so a victim without it DisruptionSettleDelay after the call was never taken,
+// for example after a server error or a timeout whose request never reached IBM. A replace whose trigger went away is
+// then given up at once (uncordon, token released) instead of waiting for ever for a removal IBM never received; while
+// the trigger holds, the replace is sent again (DecideDisruptionStep never repeats it within DisruptionSettleDelay).
+func (ro *workerRollout) callNotTaken() bool {
+	sent := ro.s.Pool.Status.Disruption.IBMRequestTime.Time
+	if sent.IsZero() || ro.s.params.Clock.Now().Before(sent.Add(DisruptionSettleDelay)) {
+		return false
+	}
+	victim, listed := workerByID(ro.workers, ro.victim)
+	return listed && !WorkerBeingRemoved(victim)
 }
 
 // zoneAutobalance returns autobalanceEnabled of the zone of IBM's pool; false when IBM does not list the zone, so that
@@ -1100,8 +1119,7 @@ func (ro *workerRollout) apply(ctx context.Context, d DisruptionDecision) Outcom
 	case StepAbort:
 		return ro.abort(ctx, d)
 	default:
-		// StepHandOver and StepStop belong to a pool or Cluster deletion, which never reach the normal flow;
-		// StepCorrectVictims belongs to a scale-down.
+		// StepHandOver and StepStop belong to a pool or Cluster deletion, which never reach the normal flow.
 		return Transient(fmt.Errorf("managed: step %s is not a step of a worker replace (programming error)", d.Step))
 	}
 }
