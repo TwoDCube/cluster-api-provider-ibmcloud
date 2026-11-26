@@ -412,7 +412,8 @@ func TestAdminKubeconfigAndTrust(t *testing.T) {
 	g := NewWithT(t)
 	g.Expect(AdminKubeconfigFormat).To(Equal("json"))
 	g.Expect(CATrustFor(controlplanev1.DistributionKubernetes)).To(Equal(managedkubeconfig.ClusterCA), "IKS needs the cluster CA: the cluster CA issues the API server certificate")
-	g.Expect(CATrustFor(controlplanev1.DistributionOpenShift)).To(Equal(managedkubeconfig.SystemRoots), "ROKS -e serves a public certificate")
+	g.Expect(CATrustFor(controlplanev1.DistributionOpenShift)).To(Equal(managedkubeconfig.SystemRoots),
+		"ROKS's -e masterURL serves a publicly trusted certificate, on the public master and on a private-only one alike")
 	g.Expect(CATrustFor("Other")).To(Equal(managedkubeconfig.ClusterCA), "an unknown distribution gets the narrower trust")
 }
 
@@ -453,6 +454,15 @@ func TestManagementServerURL(t *testing.T) {
 		c.MasterURL = masterURL
 		return &c
 	}
+	// privateOnly is base as IBM reports it without a public service endpoint: the URLs are the ones observed on IBM
+	// Cloud for a private-only IKS 1.36 cluster (2026-11-17) and a private-only ROKS 4.22 cluster (2026-11-26), both in
+	// eu-de.
+	privateOnly := func(base kubernetesservice.Cluster, masterURL, privateServiceEndpointURL string) *kubernetesservice.Cluster {
+		base.MasterURL = masterURL
+		base.PublicServiceEndpointURL = ""
+		base.PrivateServiceEndpointURL = privateServiceEndpointURL
+		return &base
+	}
 	testCases := []struct {
 		name         string
 		distribution controlplanev1.Distribution
@@ -472,6 +482,25 @@ func TestManagementServerURL(t *testing.T) {
 			cluster: withURL("https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com:443"), want: "https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com:443"},
 		{name: "ROKS port-443 hostname without a port", distribution: controlplanev1.DistributionOpenShift,
 			cluster: withURL("https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com"), want: "https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com:443"},
+		{
+			// On private-only IKS, masterURL is the private service endpoint URL itself.
+			name: "private-only IKS uses masterURL, which is the private service endpoint URL", distribution: controlplanev1.DistributionKubernetes,
+			cluster: privateOnly(iks, "https://c106.private.eu-de.containers.cloud.ibm.com:31328", "https://c106.private.eu-de.containers.cloud.ibm.com:31328"),
+			want:    "https://c106.private.eu-de.containers.cloud.ibm.com:31328",
+		},
+		{
+			// On private-only ROKS, masterURL is the private "-e" host, which serves the publicly trusted certificate
+			// that CATrustFor expects; the private service endpoint URL serves the cluster's own certificate and must
+			// not be chosen.
+			name: "private-only ROKS uses masterURL, not the private service endpoint URL", distribution: controlplanev1.DistributionOpenShift,
+			cluster: privateOnly(roks, "https://c100-e.private.eu-de.containers.cloud.ibm.com:32352", "https://c100.private.eu-de.containers.cloud.ibm.com:32352"),
+			want:    "https://c100-e.private.eu-de.containers.cloud.ibm.com:32352",
+		},
+		{
+			name: "private-only ROKS without masterURL waits for it, even with a private service endpoint URL", distribution: controlplanev1.DistributionOpenShift,
+			cluster: privateOnly(roks, "", "https://c100.private.eu-de.containers.cloud.ibm.com:32352"),
+			wantErr: "reports no masterURL",
+		},
 		{name: "trailing slash is accepted", distribution: controlplanev1.DistributionKubernetes, cluster: withURL("https://c111.eu-de.containers.cloud.ibm.com:30101/"), want: "https://c111.eu-de.containers.cloud.ibm.com:30101"},
 		{name: "IPv6 host keeps its brackets", distribution: controlplanev1.DistributionKubernetes, cluster: withURL("https://[fd00::1]"), want: "https://[fd00::1]:443"},
 		{name: "empty master URL", distribution: controlplanev1.DistributionKubernetes, cluster: withURL(""), wantErr: "reports no masterURL"},
