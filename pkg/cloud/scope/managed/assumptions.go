@@ -697,19 +697,19 @@ func WorkerHasNewerFixPack(w kubernetesservice.Worker) bool {
 }
 
 // PoolOperation is a change to an IBM worker pool that the cluster state may forbid (PoolMutationAllowed).
-// Not yet verified against IBM Cloud (see PoolMutationAllowed).
+// Confirmed by the IKS API team (2026-11-23, see PoolMutationAllowed).
 type PoolOperation string
 
 const (
-	// PoolOperationCreate creates a pool. Not yet verified against IBM Cloud.
+	// PoolOperationCreate creates a pool. Confirmed by the IKS API team (see PoolMutationAllowed).
 	PoolOperationCreate PoolOperation = "Create"
-	// PoolOperationGrow resizes a pool up. Not yet verified against IBM Cloud.
+	// PoolOperationGrow resizes a pool up. Confirmed by the IKS API team (see PoolMutationAllowed).
 	PoolOperationGrow PoolOperation = "Grow"
-	// PoolOperationShrink resizes a pool down. Not yet verified against IBM Cloud.
+	// PoolOperationShrink resizes a pool down. Confirmed by the IKS API team (see PoolMutationAllowed).
 	PoolOperationShrink PoolOperation = "Shrink"
-	// PoolOperationReplace replaces a worker. Not yet verified against IBM Cloud.
+	// PoolOperationReplace replaces a worker. Confirmed by the IKS API team (see PoolMutationAllowed).
 	PoolOperationReplace PoolOperation = "Replace"
-	// PoolOperationRemove removes a pool. Not yet verified against IBM Cloud.
+	// PoolOperationRemove removes a pool. Confirmed by the IKS API team (see PoolMutationAllowed).
 	PoolOperationRemove PoolOperation = "Remove"
 )
 
@@ -717,19 +717,28 @@ const (
 // (https://cloud.ibm.com/docs/containers?topic=containers-cluster-states-reference); none was observed in the live
 // probes.
 const (
-	// clusterStateUnavailable blocks every pool mutation. Not yet verified against IBM Cloud.
+	// clusterStateUnavailable blocks master updates (MasterUpdateBlockedStates) but no pool mutation.
+	// Confirmed by the IKS API team (2026-11-23): worker operations are safe in it, although IBM's documentation
+	// says that "actions like resizing a worker pool are temporarily unavailable" then.
 	clusterStateUnavailable = "unavailable"
-	// clusterStateScaledDown blocks every pool mutation. Not yet verified against IBM Cloud.
+	// clusterStateScaledDown blocks every pool mutation. Confirmed by the IKS API team (2026-11-23): worker operations
+	// are not safe while the cluster is scaled down. IBM's documentation (containers-cluster-states-reference): the
+	// master is scaled to zero while etcd is restored from a backup.
 	clusterStateScaledDown = "scaled_down"
-	// clusterStateUnsupported blocks adding and reloading workers. Not yet verified against IBM Cloud.
+	// clusterStateUnsupported blocks every pool mutation. Confirmed by the IKS API team (2026-11-23): worker operations
+	// are not safe on an unsupported version; IBM's documentation adds that it neither adds nor reloads workers then.
 	clusterStateUnsupported = "unsupported"
 )
 
-// PoolMutationAllowed reports whether CAPIBM may send a pool operation in a cluster state: no operation in unavailable
-// or scaled_down; in unsupported no create, grow or replace (IBM: "you can't add or reload worker nodes"), while
-// shrink and remove stay allowed so a user can still reduce cost; every other state allows everything. An unknown
-// operation is never allowed. Without this gate IBM's refusal would be classified as an invalid configuration.
-// Not yet verified against IBM Cloud: the update and failure states; fallback: adjust the table.
+// PoolMutationAllowed reports whether CAPIBM may send a pool operation in a cluster state: no operation in unsupported
+// or scaled_down, every operation in every other state, the update and failure states and unavailable included. An
+// unknown operation is never allowed. Confirmed by the IKS API team (2026-11-23): "everything is highly available",
+// and worker operations are safe unless the cluster is unsupported or scaled down. In unsupported CAPIBM sends no
+// worker operation at all, shrink and pool removal included: the answer names the state as not safe without
+// distinguishing operations, IBM's documentation already forbids adding and reloading workers there, and the way out
+// (upgrading the master) is the same for all of them; deleting the whole Cluster is not affected, because the pool
+// deletions of a deleted Cluster leave the IBM pools to the cluster deletion. Without this gate IBM's refusal would be
+// classified as an invalid configuration.
 //
 // Parameters:
 //   - state: the IBM cluster state (IBMCloudManagedControlPlane status.state).
@@ -740,14 +749,7 @@ func PoolMutationAllowed(state string, op PoolOperation) bool {
 	default:
 		return false
 	}
-	switch state {
-	case clusterStateUnavailable, clusterStateScaledDown:
-		return false
-	case clusterStateUnsupported:
-		return op == PoolOperationShrink || op == PoolOperationRemove
-	default:
-		return true
-	}
+	return state != clusterStateUnsupported && state != clusterStateScaledDown
 }
 
 // Scale-down.

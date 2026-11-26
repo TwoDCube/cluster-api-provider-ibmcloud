@@ -585,20 +585,20 @@ func (s *MachinePoolScope) clusterStateGate(op PoolOperation) (Outcome, bool) {
 }
 
 // clusterStateMessage is the WaitingForClusterState message of a pool operation that PoolMutationAllowed denies in
-// state: unavailable and scaled_down accept no pool change at all, while unsupported refuses only the operations
-// that add or reload workers (create, grow, replace), so its message says that and names the fix. Every
-// cluster-state gate of the pool, before a mutation and in the pre-call gate of a removal, uses it, so that one state
-// always reads the same.
+// state: scaled_down and unsupported accept no worker operation at all (Confirmed by the IKS API team, 2026-11-23),
+// and the message of unsupported names the fix, a master upgrade. Every cluster-state gate of the pool, before a
+// mutation and in the pre-call gate of a removal, uses it, so that one state always reads the same.
 //
 // Parameters:
 //   - clusterID is the IBM cluster ID.
 //   - state is the IBM cluster state that denied the operation.
 func clusterStateMessage(clusterID, state string) string {
 	if state == clusterStateUnsupported {
-		return fmt.Sprintf("IBM cluster %s runs an unsupported version: IBM does not add or reload workers on an "+
-			"unsupported version; upgrade the master first", clusterID)
+		return fmt.Sprintf("IBM cluster %s runs an unsupported version: worker operations are not safe on an unsupported "+
+			"version, and IBM adds or reloads no workers on it; upgrade the master first", clusterID)
 	}
-	return fmt.Sprintf("IBM cluster %s is %s; IBM accepts no worker pool change in that state", clusterID, state)
+	return fmt.Sprintf("IBM cluster %s is %s; worker operations are not safe in that state, so CAPIBM waits until IBM "+
+		"reports another state", clusterID, state)
 }
 
 // observe lists the workers of the cluster and publishes what the pool listing and the worker listing say:
