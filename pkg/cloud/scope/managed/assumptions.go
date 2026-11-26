@@ -306,16 +306,22 @@ const DeleteReissueAfter = 10 * time.Minute
 // cluster CA. kubernetesservice sends this value; the constant records the decision with the other live facts.
 const AdminKubeconfigFormat = "json"
 
-// CATrustFor returns how the API server certificate of a distribution's control plane is verified.
+// CATrustFor returns how the API server certificate of a distribution's control plane is verified at its masterURL
+// (ManagementServerURL).
 // Observed on IBM Cloud: IKS serves a certificate of the cluster CA, so the system roots fail and ClusterCA is used,
 // on the public control plane and on the private service endpoint of a private-only cluster alike; ROKS's "-e" public
 // control plane serves a publicly trusted certificate that getCACert's CA does not validate, so SystemRoots is used.
 // Observed on IBM Cloud 2026-11-26 (ca-mon, ROKS 4.21->4.22): the per-cluster <cluster>.api.<region-domain> control
 // plane serves a publicly trusted certificate too, the same one on its NodePort before and on port 443 after IBM moved
-// the control plane, and IBM's admin kubeconfig carries no CA data before or after, so a move needs no other trust. Not
-// yet verified against IBM Cloud: the certificate of a private-only ROKS control plane; default: SystemRoots, as for
-// the public control plane; fallback: the caller tries the other mode when this one fails and records the winner. An
-// unknown distribution gets ClusterCA, the narrower trust.
+// the control plane, and IBM's admin kubeconfig carries no CA data before or after, so a move needs no other trust.
+// Observed on IBM Cloud 2026-11-26 (ROKS 4.22, eu-de, private-only): masterURL is the private "-e" host
+// (c<NNN>-e.private.<region>.containers.cloud.ibm.com), which serves a publicly trusted certificate for
+// *.private.<region>.containers.cloud.ibm.com; from inside the cluster's VPC it verified with the system roots and not
+// with getCACert's CA, so SystemRoots holds for a private-only ROKS control plane too. IBM's front end picks the
+// certificate by host name: the same cluster's private service endpoint URL (c<NNN>.private...), which CAPIBM does not
+// use, served the cluster's own certificate, which only getCACert's CA verified. That, and a masterURL that can change
+// (confirmed by the IKS API team, 2026-11-23), is why the callers still try the other mode after a TLS failure and
+// record the winner. An unknown distribution gets ClusterCA, the narrower trust.
 //
 // Parameters:
 //   - d: the control plane's spec.distribution.
@@ -412,12 +418,17 @@ const defaultControlPlanePort = "443"
 // kept its host and moved from NodePort 30089 to 443, the private one moved host and port
 // (<cluster>.private.<region-domain>:30089 to <cluster>.api.private.<region-domain>:443), and the admin certificate
 // stayed the same. So the caller reads it on every reconcile and keeps spec.controlPlaneEndpoint and the kubeconfig
-// Secret on it. Not yet verified against IBM Cloud: masterURL of a private-only ROKS cluster; default: masterURL, as
-// for IKS; fallback: the private service endpoint URL.
+// Secret on it.
+// Observed on IBM Cloud 2026-11-26 (ROKS 4.22, eu-de, private-only): masterURL is set once the control plane is
+// deployed and equals the admin kubeconfig's server, but it is not the private service endpoint URL: it is a third
+// host, the private "-e" front end with the same port (https://c100-e.private.eu-de.containers.cloud.ibm.com:32352 next
+// to the private service endpoint https://c100.private.eu-de.containers.cloud.ibm.com:32352), and it serves the
+// certificate that CATrustFor expects for OpenShift, while the private service endpoint serves one that the system
+// roots do not verify. So both distributions use masterURL, public or private-only, and never fall back to getCluster's
+// privateServiceEndpointURL field, which on private-only ROKS names a host that serves the cluster's own certificate.
 //
 // Parameters:
-//   - d: the control plane's spec.distribution; both distributions use masterURL today, and the private-only ROKS
-//     check may change that for OpenShift.
+//   - d: the control plane's spec.distribution; both distributions use masterURL, so it only rejects an unknown one.
 //   - c: the cluster as GetCluster returned it.
 //
 // It returns an error naming the URL and what is wrong when the distribution is unknown, c is nil, masterURL is empty

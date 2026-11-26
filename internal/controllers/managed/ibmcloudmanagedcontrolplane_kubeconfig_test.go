@@ -2166,8 +2166,8 @@ func TestControlPlaneKubeconfigRefreshBackoff(t *testing.T) {
 	})
 }
 
-// TestControlPlaneKubeconfigTLSRecheck checks the trust re-check of a stored kubeconfig whose probe fails TLS (the
-// trust of a private-only OpenShift control plane is not yet verified against IBM Cloud): both trust modes are tried
+// TestControlPlaneKubeconfigTLSRecheck checks the trust re-check of a stored kubeconfig whose probe fails TLS (IBM's
+// front end picks the certificate by host name and masterURL can change; see CATrustFor): both trust modes are tried
 // with the stored credential, the CA comes from getCACert and no credential is fetched, and a re-check that fails waits
 // ten minutes before the next one.
 func TestControlPlaneKubeconfigTLSRecheck(t *testing.T) {
