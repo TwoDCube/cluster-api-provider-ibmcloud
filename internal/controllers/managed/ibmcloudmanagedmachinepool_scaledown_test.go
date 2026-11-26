@@ -208,7 +208,7 @@ func TestIBMCloudManagedMachinePoolReconcileScaleDown(t *testing.T) {
 	})
 }
 
-// testScaleDownPersistsEveryPhase follows one scale-down (ScaleDownMode: removal of chosen workers) through Reconcile.
+// testScaleDownPersistsEveryPhase follows one scale-down (the removal of the chosen workers by name) through Reconcile.
 // gomock.InOrder proves that RemoveWorker is sent for w0 and w1 only in the third reconcile, after the drain and the
 // detach wait, and that the resize comes only once IBM lists both deleted, to the 1 worker per zone the zones then hold;
 // the DoAndReturn of the removals proves that the victims' pods are gone and that phase WaitingForIBM is already

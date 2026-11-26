@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -60,8 +61,8 @@ func sdWorker(id, poolID, zone string) kubernetesservice.Worker {
 }
 
 // sdWorkers are the four ready workers w0..w3 of the test pool (w0, w2 in us-south-1; w1, w3 in us-south-2) and the two
-// ready workers o0, o1 of another pool, which keep IBM's minimum. IBM's order picks w0 and w1 when the pool shrinks by
-// one worker per zone.
+// ready workers o0, o1 of another pool, which keep IBM's minimum. CAPIBM's order chooses w0 and w1, the oldest of each
+// zone, when the pool shrinks by one worker per zone.
 func sdWorkers() []kubernetesservice.Worker {
 	return append(readyWorkers(4), sdWorker("o0", "other-pool", "us-south-1"), sdWorker("o1", "other-pool", "us-south-2"))
 }
@@ -94,7 +95,7 @@ func TestPlanScaleDown(t *testing.T) {
 		in   ScaleDownPlanInput
 		want ScaleDownPlan
 	}{
-		{name: "a new plan predicts one victim per zone",
+		{name: "a new plan chooses one victim per zone, the oldest of each",
 			in:   ScaleDownPlanInput{Workers: sdWorkers(), PoolID: poolTestPoolID, Zones: zones, SizePerZone: 2, Desired: 1},
 			want: ScaleDownPlan{Victims: []string{"w0", "w1"}, Target: 1, TriggerActive: true, RemovedReady: 2}},
 		{name: "a new plan to zero takes every worker",
@@ -125,10 +126,10 @@ func TestPlanScaleDown(t *testing.T) {
 			in: ScaleDownPlanInput{Workers: sdWorkers(), PoolID: poolTestPoolID, Zones: zones, SizePerZone: 2, Desired: 0,
 				Victims: []string{"w0", "w1"}},
 			want: ScaleDownPlan{Victims: []string{"w0", "w1"}, Target: 1, TriggerActive: true, RemovedReady: 2}},
-		{name: "victims in one zone only: the only safe target removes nothing, so the plan is redone",
+		{name: "victims in one zone only would unbalance the zones, so the plan is redone",
 			in: ScaleDownPlanInput{Workers: sdWorkers(), PoolID: poolTestPoolID, Zones: zones, SizePerZone: 2, Desired: 1,
 				Victims: []string{"w0"}},
-			want: ScaleDownPlan{Victims: []string{"w0"}, Target: 2, RemovedReady: 0}},
+			want: ScaleDownPlan{Victims: []string{"w0"}, Target: 2, RemovedReady: 1}},
 		{name: "a smaller zone gives all its workers",
 			in: ScaleDownPlanInput{Workers: readyWorkers(3), PoolID: poolTestPoolID, Zones: zones, SizePerZone: 2, Desired: 0,
 				Victims: []string{"w0", "w1", "w2"}},
@@ -138,7 +139,7 @@ func TestPlanScaleDown(t *testing.T) {
 				Zones: zones, SizePerZone: 2, Desired: 1, Victims: []string{"w0", "w1"}},
 			want: ScaleDownPlan{Victims: []string{"w0", "w1"}, Target: 1, RemovedReady: 0}},
 
-		// IBM's resize leaves Target workers in every zone, so a short zone loses fewer.
+		// A scale-down leaves Target workers in every zone, so a short zone loses fewer.
 		{name: "an unbalanced pool: the short zone gives no victim",
 			in:   ScaleDownPlanInput{Workers: unbalanced, PoolID: poolTestPoolID, Zones: zones, SizePerZone: 2, Desired: 1},
 			want: ScaleDownPlan{Victims: []string{"w0"}, Target: 1, TriggerActive: true, RemovedReady: 1}},
@@ -146,15 +147,15 @@ func TestPlanScaleDown(t *testing.T) {
 			in: ScaleDownPlanInput{Workers: unbalanced, PoolID: poolTestPoolID, Zones: zones, SizePerZone: 2, Desired: 1,
 				Victims: []string{"w0"}},
 			want: ScaleDownPlan{Victims: []string{"w0"}, Target: 1, TriggerActive: true, RemovedReady: 1}},
-		{name: "an unbalanced pool in flight whose victims cover the short zone too would leave one cordoned",
+		{name: "an unbalanced pool in flight whose victims cover the short zone too would empty it, so the plan is redone",
 			in: ScaleDownPlanInput{Workers: unbalanced, PoolID: poolTestPoolID, Zones: zones, SizePerZone: 2, Desired: 1,
 				Victims: []string{"w0", "w1"}},
-			want: ScaleDownPlan{Victims: []string{"w0", "w1"}, Target: 1, RemovedReady: 1}},
+			want: ScaleDownPlan{Victims: []string{"w0", "w1"}, Target: 1, RemovedReady: 2}},
 		{name: "a zone above the pool size gives its extra workers",
 			in: ScaleDownPlanInput{Workers: append(sdWorkers(), sdWorker("w4", poolTestPoolID, "us-south-1")), PoolID: poolTestPoolID,
 				Zones: zones, SizePerZone: 2, Desired: 1},
 			want: ScaleDownPlan{Victims: []string{"w0", "w1", "w2"}, Target: 1, TriggerActive: true, RemovedReady: 3}},
-		{name: "no zone above Desired: no victims, the resize removes nothing",
+		{name: "no zone above Desired: no victims",
 			in:   ScaleDownPlanInput{Workers: withState(sdWorkers(), WorkerStateDeleted, "w2", "w3"), PoolID: poolTestPoolID, Zones: zones, SizePerZone: 2, Desired: 1},
 			want: ScaleDownPlan{Victims: []string{}, Target: 1}},
 		{name: "every zone of IBM's pool, also one spec.zones leaves out",
@@ -162,25 +163,19 @@ func TestPlanScaleDown(t *testing.T) {
 				PoolID: poolTestPoolID, Zones: []string{"us-south-1", "us-south-2", "us-south-3"}, SizePerZone: 2, Desired: 1},
 			want: ScaleDownPlan{Victims: []string{"w0", "w1", "w4"}, Target: 1, TriggerActive: true, RemovedReady: 3}},
 
-		// ChooseVictims (ScaleDownRemoveChosenWorkers): CAPIBM's order picks the victims, and RemovedReady is exact.
+		// CAPIBM's order picks the victims, and RemovedReady is exact.
 		{name: "chosen victims: a provisioning worker goes before a ready one and takes no ready capacity",
 			in: ScaleDownPlanInput{Workers: withState(sdWorkers(), "provisioning", "w2"), PoolID: poolTestPoolID, Zones: zones,
-				SizePerZone: 2, Desired: 1, ChooseVictims: true},
+				SizePerZone: 2, Desired: 1},
 			want: ScaleDownPlan{Victims: []string{"w1", "w2"}, Target: 1, TriggerActive: true, RemovedReady: 1}},
-		{name: "chosen victims: the same workers as IBM's order on a steady pool",
-			in:   ScaleDownPlanInput{Workers: sdWorkers(), PoolID: poolTestPoolID, Zones: zones, SizePerZone: 2, Desired: 1, ChooseVictims: true},
-			want: ScaleDownPlan{Victims: []string{"w0", "w1"}, Target: 1, TriggerActive: true, RemovedReady: 2}},
 		{name: "chosen victims: a worker IBM already removes is chosen first",
 			in: ScaleDownPlanInput{Workers: withState(withState(sdWorkers(), WorkerStateDeleting, "w2"), "provision_failed", "w0"),
-				PoolID: poolTestPoolID, Zones: zones, SizePerZone: 2, Desired: 1, ChooseVictims: true},
+				PoolID: poolTestPoolID, Zones: zones, SizePerZone: 2, Desired: 1},
 			want: ScaleDownPlan{Victims: []string{"w1", "w2"}, Target: 1, TriggerActive: true, RemovedReady: 1}},
 		{name: "chosen victims in flight: RemovedReady counts the ready victims only",
 			in: ScaleDownPlanInput{Workers: withState(sdWorkers(), WorkerStateDeleting, "w0"), PoolID: poolTestPoolID, Zones: zones,
-				SizePerZone: 2, Desired: 1, Victims: []string{"w0", "w1"}, ChooseVictims: true},
+				SizePerZone: 2, Desired: 1, Victims: []string{"w0", "w1"}},
 			want: ScaleDownPlan{Victims: []string{"w0", "w1"}, Target: 1, TriggerActive: true, RemovedReady: 1}},
-		{name: "chosen victims: an unbalanced pool gives no victim in the short zone",
-			in:   ScaleDownPlanInput{Workers: unbalanced, PoolID: poolTestPoolID, Zones: zones, SizePerZone: 2, Desired: 1, ChooseVictims: true},
-			want: ScaleDownPlan{Victims: []string{"w0"}, Target: 1, TriggerActive: true, RemovedReady: 1}},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -223,128 +218,21 @@ func TestScaleDownZones(t *testing.T) {
 		To(Equal([]string{"us-south-1", "us-south-2"}), "a zone without an ID is no zone")
 }
 
-func TestVerifyScaleDownVictims(t *testing.T) {
-	victims := []string{"w0", "w1"}
-	called := poolTestNow.Add(-5 * time.Minute)
-	staleCall := poolTestNow.Add(-WorkerStuckAfter - time.Minute)
-	beforeCall := map[string]time.Time{"w2": called.Add(-WorkerStuckAfter)}
-	afterCall := map[string]time.Time{"w2": called.Add(time.Minute)}
-	testCases := []struct {
-		name      string
-		workers   []kubernetesservice.Worker
-		victims   []string
-		published []string
-		called    time.Time
-		since     map[string]time.Time
-		// size is IBM's workerCount of the pool; 0 means 2, the size before IBM took the resize to 1.
-		size int64
-		want ScaleDownVictimsResult
-	}{
-		{name: "before IBM acts", workers: sdWorkers(), published: victims, called: called,
-			want: ScaleDownVictimsResult{}},
-		{name: "IBM removes every victim", workers: withState(sdWorkers(), WorkerStateDeleting, "w0", "w1"), published: victims,
-			called: called, want: ScaleDownVictimsResult{Progress: RemovalProgress{Removing: true}, IBMVictims: victims}},
-		{name: "IBM removed every victim", workers: withState(sdWorkers(), WorkerStateDeleted, "w0", "w1"), called: called,
-			want: ScaleDownVictimsResult{Progress: RemovalProgress{Removing: true, Removed: true}, IBMVictims: victims}},
-		{name: "a victim no longer listed counts as removed by IBM", workers: withState(sdWorkers()[1:], WorkerStateDeleting, "w1"),
-			published: []string{"w0"}, called: called,
-			want: ScaleDownVictimsResult{Progress: RemovalProgress{Removing: true}, IBMVictims: victims}},
-		{name: "IBM removes another worker than a predicted victim",
-			workers: withState(sdWorkers(), WorkerStateDeleting, "w1", "w2"), published: victims, called: called,
-			want: ScaleDownVictimsResult{Progress: RemovalProgress{UnexpectedVictims: true}, Spared: []string{"w0"},
-				Unexpected: []string{"w2"}, IBMVictims: []string{"w1", "w2"}}},
-		{name: "IBM has not picked its full set in any zone yet: no victim is spared",
-			workers: withState(sdWorkers(), WorkerStateDeleting, "w0"), victims: []string{"w0", "w1", "w2", "w3"},
-			published: []string{"w0", "w1", "w2", "w3"}, called: called, want: ScaleDownVictimsResult{}},
-		{name: "IBM picks another worker of one zone first: that zone is decided, the other one is not",
-			workers: withState(sdWorkers(), WorkerStateDeleting, "w2"), published: victims, called: called,
-			want: ScaleDownVictimsResult{Progress: RemovalProgress{UnexpectedVictims: true}, Spared: []string{"w0"},
-				Unexpected: []string{"w2"}, IBMVictims: []string{"w1", "w2"}}},
-		{name: "each zone is decided by its own picks",
-			workers: withState(sdWorkers(), WorkerStateDeleting, "w0", "w3"), published: victims, called: called,
-			want: ScaleDownVictimsResult{Progress: RemovalProgress{UnexpectedVictims: true}, Spared: []string{"w1"},
-				Unexpected: []string{"w3"}, IBMVictims: []string{"w0", "w3"}}},
-		{name: "a pick in one zone never spares a victim of another zone",
-			workers: withState(sdWorkers(), WorkerStateDeleting, "w0", "w2"), published: victims, called: called, since: afterCall,
-			want: ScaleDownVictimsResult{Progress: RemovalProgress{UnexpectedVictims: true}, Unexpected: []string{"w2"},
-				IBMVictims: []string{"w0", "w1", "w2"}}},
-		{name: "a worker IBM was already removing before the resize is no pick",
-			workers: withState(sdWorkers(), WorkerStateDeleting, "w0", "w2"), published: victims, called: called, since: beforeCall,
-			want: ScaleDownVictimsResult{IBMVictims: victims}},
-		{name: "a worker IBM was already removing before the resize does not decide its zone",
-			workers: withState(sdWorkers(), WorkerStateDeleting, "w2"), published: victims, called: called, since: beforeCall,
-			want: ScaleDownVictimsResult{}},
-		{name: "IBM removes more workers than predicted",
-			workers: withState(sdWorkers(), WorkerStateDeleting, "w0", "w1", "w2"), published: victims, called: called,
-			want: ScaleDownVictimsResult{Progress: RemovalProgress{Removing: true, UnexpectedVictims: true},
-				Unexpected: []string{"w2"}, IBMVictims: []string{"w0", "w1", "w2"}}},
-		// E10: time alone decides no zone; only IBM's listing does.
-		{name: "long after the call a victim IBM keeps is not spared while IBM's pool has not taken the resize",
-			workers: withState(sdWorkers(), WorkerStateDeleting, "w1"), published: victims, called: staleCall,
-			want: ScaleDownVictimsResult{IBMVictims: victims}},
-		{name: "long after the call with nothing removed nothing is decided", workers: sdWorkers(), published: victims,
-			called: staleCall, want: ScaleDownVictimsResult{}},
-		{name: "IBM took the resize but has not acted in a zone yet: nothing is spared", workers: sdWorkers(), published: victims,
-			called: called, size: 1, want: ScaleDownVictimsResult{}},
-		{name: "IBM took the resize and a zone holds the target without the victim: the victim is spared",
-			// w2 went from deployed to deleted between two listings, so it never showed deleting.
-			workers: withState(withState(sdWorkers(), WorkerStateDeleting, "w1"), WorkerStateDeleted, "w2"), published: victims,
-			called: called, size: 1,
-			want: ScaleDownVictimsResult{Progress: RemovalProgress{UnexpectedVictims: true}, Spared: []string{"w0"},
-				IBMVictims: []string{"w1"}}},
-		{name: "IBM took the resize and both zones settled without any victim: every victim is spared",
-			workers: withState(sdWorkers(), WorkerStateDeleted, "w2", "w3"), published: victims, called: called, size: 1,
-			want: ScaleDownVictimsResult{Progress: RemovalProgress{UnexpectedVictims: true}, Spared: victims}},
-		{name: "IBM's pool shows the target before the call was recorded: nothing is decided by it",
-			workers: withState(sdWorkers(), WorkerStateDeleted, "w2", "w3"), published: victims, size: 1,
-			want: ScaleDownVictimsResult{}},
-		{name: "an old deleted worker and another pool's deleting worker are ignored",
-			workers: append(withState(sdWorkers(), WorkerStateDeleting, "o0"),
-				poolWorker("w9", "us-south-1", WorkerStateDeleted, "normal")),
-			published: victims, called: called, want: ScaleDownVictimsResult{}},
-	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			g := NewWithT(t)
-			size := tc.size
-			if size == 0 {
-				size = 2
-			}
-			in := ScaleDownVictimsInput{Workers: tc.workers, PoolID: poolTestPoolID, Victims: victims,
-				StillPublished: tc.published, IBMRequestTime: tc.called, TransitionalSince: tc.since, Target: 1, PoolSizePerZone: size}
-			if tc.victims != nil {
-				in.Victims = tc.victims
-			}
-			result, err := VerifyScaleDownVictims(in)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(result).To(Equal(tc.want))
-		})
-	}
-	for _, tc := range []struct {
-		name string
-		in   ScaleDownVictimsInput
-		want string
-	}{
-		{name: "no pool ID", in: ScaleDownVictimsInput{Victims: victims}, want: "PoolID is empty"},
-		{name: "no victims", in: ScaleDownVictimsInput{PoolID: poolTestPoolID}, want: "Victims is empty"},
-		{name: "a negative target", in: ScaleDownVictimsInput{PoolID: poolTestPoolID, Victims: victims, Target: -1},
-			want: "Target -1 and PoolSizePerZone 0"},
-	} {
-		t.Run("rejects "+tc.name, func(t *testing.T) {
-			_, err := VerifyScaleDownVictims(tc.in)
-			NewWithT(t).Expect(err).To(MatchError(ContainSubstring(tc.want)))
-		})
-	}
-}
-
-func TestRefusalMessageAndWorkerLists(t *testing.T) {
+func TestRefusalMessage(t *testing.T) {
 	g := NewWithT(t)
-	g.Expect(refusalMessage(ReasonWaitingForClusterMinimum)).To(Equal("IBM refused the resize because the cluster would " +
-		"fall below its minimum workers (E1437); the victim Nodes stay as they are, and the resize is sent again at most once " +
-		"every 3 minutes while CAPIBM's own guards allow it"))
-	g.Expect(refusalMessage(ReasonExternallyAutoscaled)).To(HavePrefix("IBM refused the resize because its cluster autoscaler owns this pool"))
-	g.Expect(noneIfEmptyWorkers(nil)).To(Equal("no worker"))
-	g.Expect(noneIfEmptyWorkers([]string{"w0", "w1"})).To(Equal("workers w0, w1"))
+	g.Expect(refusalMessage(ReasonWaitingForClusterMinimum)).To(Equal("IBM refused to shrink the pool because the cluster " +
+		"would fall below its minimum workers (E1437); the victim Nodes stay as they are, and the call is sent again at most " +
+		"once every 3 minutes while CAPIBM's own guards allow it"))
+	g.Expect(refusalMessage(ReasonExternallyAutoscaled)).To(HavePrefix("IBM refused to shrink the pool because its cluster " +
+		"autoscaler owns this pool"))
+	g.Expect(settleRefusalMessage(ReasonWaitingForClusterMinimum)).To(Equal("IBM refused the final resize of the scale-down, to " +
+		"the size the pool's zones hold, which removes no worker, because the cluster would fall below its minimum workers " +
+		"(E1437); the chosen workers are removed, and the resize is sent again at most once every 3 minutes"))
+	g.Expect(settleRefusalMessage(ReasonExternallyAutoscaled)).To(ContainSubstring("because its cluster autoscaler owns this pool"))
+	for _, reason := range []DisruptionReason{ReasonWaitingForClusterMinimum, ReasonExternallyAutoscaled} {
+		g.Expect(settleRefusalMessage(reason)).NotTo(ContainSubstring(refusalMessage(reason)),
+			"a refusal of the removal is never taken for one of the final resize, or the other way round")
+	}
 }
 
 // scaleDownFixture is a pool fixture whose MachinePool asks for one worker per zone (replicas 2) while IBM's pool has
@@ -392,15 +280,6 @@ func (f *scaleDownFixture) expect() []any {
 		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return([]kubernetesservice.WorkerPool{f.ibmPool}, nil),
 		f.ibm.EXPECT().ListWorkers(gomock.Any(), poolTestClusterID).Return(f.workers, nil),
 	}
-}
-
-// scope returns a new scope in ScaleDownPredictThenResize mode: the tests of this file cover the resize-based
-// scale-down, the fallback of ScaleDownMode; machinepool_scaledown_chosen_test.go covers the default,
-// ScaleDownRemoveChosenWorkers.
-func (f *scaleDownFixture) scope() *MachinePoolScope {
-	scope := f.poolFixture.scope()
-	scope.scaleDownMode = ScaleDownPredictThenResize
-	return scope
 }
 
 // reconcile runs ReconcileNormal once with a new scope, as the controller does.
@@ -468,94 +347,31 @@ func (f *scaleDownFixture) cordonVictims(drained bool) {
 	f.calls.all()
 }
 
-// afterResize sets the IBM pool to one worker per zone and the scale-down to phase WaitingForRemoval with the call sent
-// five minutes ago, with the victims drained.
-func (f *scaleDownFixture) afterResize() {
+// afterRemoval records the scale-down of w0 and w1 in phase WaitingForRemoval with the removal call sent five minutes
+// ago and the victims drained. IBM's pool keeps its two workers per zone, as it does on a removal by name, and IBM lists
+// both victims with pendingOperation "delete" (observed on IBM Cloud 2026-11-26 right after removeWorker's 204).
+func (f *scaleDownFixture) afterRemoval() {
 	f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForRemoval)
 	f.pool.Status.Disruption.IBMRequestTime = metav1.NewTime(poolTestNow.Add(-5 * time.Minute))
 	f.pool.Status.LastDisruptionTime = f.pool.Status.Disruption.IBMRequestTime
-	f.ibmPool = ibmPool("workers", 1, "us-south-1", "us-south-2")
+	f.workers = withPendingDelete(f.workers, "w0", "w1")
 	f.cordonVictims(true)
 }
 
-func TestMachinePoolScopeScaleDown(t *testing.T) {
-	t.Run("shrink drains the predicted victims then resizes in order", testScaleDownDrainsThenResizes)
-}
-
-// testScaleDownDrainsThenResizes follows one scale-down reconcile by reconcile. gomock.InOrder proves that
-// ResizeWorkerPool comes only in the reconcile after the drain and the volume detach wait, and its DoAndReturn that the
-// victims' pods are gone and phase WaitingForIBM is persisted when it is sent; the phases run Draining →
-// WaitingForVolumeDetach → WaitingForIBM → WaitingForRemoval.
-func testScaleDownDrainsThenResizes(t *testing.T) {
-	g := NewWithT(t)
-	f := newScaleDownFixture(t, nil)
-	removing := withState(sdWorkers(), WorkerStateDeleting, "w0", "w1")
-	removed := withState(sdWorkers(), WorkerStateDeleted, "w0", "w1")
-	smaller := []kubernetesservice.WorkerPool{ibmPool("workers", 1, "us-south-1", "us-south-2")}
-	listings := append(append(f.expect(), f.expect()...), f.expect()...)
-	resize := f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).DoAndReturn(
-		func(context.Context, string, string, int64) error {
-			g.Expect(f.persisted).To(HaveLen(1), "status is persisted before the call")
-			g.Expect(f.persisted[0].Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM))
-			g.Expect(f.persisted[0].IBMRequestTime.Time).To(Equal(poolTestNow.Add(40 * time.Second)))
-			pods := &corev1.PodList{}
-			g.Expect(f.workload.List(context.Background(), pods, client.MatchingFields{"spec.nodeName": "10.0.0.1"})).To(Succeed())
-			g.Expect(pods.Items).To(BeEmpty(), "no resize while a victim still runs evictable pods")
-			return nil
-		})
-	after := []any{
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(smaller, nil),
-		f.ibm.EXPECT().ListWorkers(gomock.Any(), poolTestClusterID).Return(removing, nil),
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(smaller, nil),
-		f.ibm.EXPECT().ListWorkers(gomock.Any(), poolTestClusterID).Return(removed, nil),
+// withPendingDelete returns workers with the workers ids as IBM lists them right after it accepted their removal:
+// lifecycle.pendingOperation "delete" while still deployed.
+//
+// Parameters:
+//   - workers are the workers; they are copied.
+//   - ids are the workers to change.
+func withPendingDelete(workers []kubernetesservice.Worker, ids ...string) []kubernetesservice.Worker {
+	changed := append([]kubernetesservice.Worker(nil), workers...)
+	for i := range changed {
+		if slices.Contains(ids, changed[i].ID) {
+			changed[i].PendingOperation = "delete"
+		}
 	}
-	gomock.InOrder(append(append(listings, resize), after...)...)
-
-	// 1. Every gate passes, the token is taken, both victims are cordoned before the first eviction; the other workers
-	//    of the pool and the other pool's Nodes are untouched.
-	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNode))))
-	g.Expect(f.calls.all()).To(Equal([]string{"list nodes", "cordon 10.0.0.1", "cordon 10.0.0.2",
-		"list pods 10.0.0.1", "evict apps/web-w0", "list pods 10.0.0.2", "evict apps/web-w1"}))
-	g.Expect(f.lease().Spec.HolderIdentity).To(Equal(ptr.To(DisruptionTokenHolder(f.pool))))
-	g.Expect(f.pool.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{
-		Operation: infrav1.WorkerDisruptionOperationScaleDown, Phase: infrav1.WorkerDisruptionPhaseDraining,
-		WorkerIDs: []string{"w0", "w1"}, DrainStartTime: metav1.NewTime(poolTestNow),
-	}))
-	g.Expect(f.ready().Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyDrainingNodeReason))
-	g.Expect(f.ready().Message).To(Equal("scale-down of pool workers removing workers w0, w1: cordoning every victim Node, then evicting their pods"))
-	g.Expect(f.draining().Status).To(Equal(metav1.ConditionTrue))
-	g.Expect(f.draining().Message).To(ContainSubstring("Node 10.0.0.1: Drain not completed yet"))
-	g.Expect(f.events()).To(ConsistOf("Normal DrainStarted cordoning 2 Nodes of pool workers, then evicting their pods"))
-
-	// 2. The pods are gone: on to the volume detach wait.
-	f.clock.Step(20 * time.Second)
-	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNode))))
-	g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach))
-	g.Expect(f.events()).To(ConsistOf("Normal DrainCompleted the 2 Nodes of pool workers are drained"))
-
-	// 3. Volumes detached, the pre-call gate passes: WaitingForIBM is persisted, then ResizeWorkerPool(1) is sent once.
-	f.clock.Step(20 * time.Second)
-	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonResizing))))
-	g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForRemoval))
-	g.Expect(f.pool.Status.Disruption.IBMRequestTime.Time).To(Equal(poolTestNow.Add(40 * time.Second)))
-	g.Expect(f.pool.Status.LastDisruptionTime.Time).To(Equal(poolTestNow.Add(40 * time.Second)))
-	g.Expect(f.draining().Status).To(Equal(metav1.ConditionFalse))
-	g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1", "10.0.0.2"}), "the victims stay cordoned")
-
-	// 4. IBM removes the victims: wait, no second call.
-	f.clock.Step(30 * time.Second)
-	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonResizing))))
-	g.Expect(f.pool.Spec.ProviderIDList).To(ContainElement(providerIDOf("w0")), "a deleting worker stays published")
-
-	// 5. IBM lists them deleted: they leave spec.providerIDList, the token is released and status.disruption cleared.
-	f.clock.Step(30 * time.Second)
-	g.Expect(f.reconcile()).To(Equal(Done()))
-	g.Expect(f.pool.Spec.ProviderIDList).To(Equal([]string{providerIDOf("w2"), providerIDOf("w3")}))
-	g.Expect(f.pool.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
-	g.Expect(f.lease()).To(BeNil())
-	g.Expect(f.ready().Status).To(Equal(metav1.ConditionTrue))
-	g.Expect(f.draining().Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolNotDrainingReason))
-	g.Expect(f.resolver.holders).To(HaveEach(BeAssignableToTypeOf(&infrav1.IBMCloudManagedCluster{})), "every holder is the InfraCluster")
+	return changed
 }
 
 func TestMachinePoolScopeScaleDownGates(t *testing.T) {
@@ -573,8 +389,10 @@ func TestMachinePoolScopeScaleDownGates(t *testing.T) {
 			f.workers = withState(f.workers, "provisioning", "o1")
 		}},
 		{name: "IBM's minimum", wantReason: ReasonWaitingForClusterMinimum, modify: func(f *scaleDownFixture) {
+			// OpenShift needs 2 ready workers; only w0 and w2 are ready, and CAPIBM's order takes w0 in us-south-1 (the
+			// failed w1 in us-south-2), which would leave 1.
 			f.cp.Spec.Distribution = "OpenShift"
-			f.workers = withState(f.workers, "provision_failed", "o0", "o1", "w2", "w3")
+			f.workers = withState(f.workers, "provision_failed", "o0", "o1", "w1", "w3")
 		}},
 		{name: "the cluster is unsupported", wantReason: ReasonWaitingForClusterState, modify: func(f *scaleDownFixture) {
 			f.cp.Status.State = "unsupported"
@@ -606,7 +424,7 @@ func TestMachinePoolScopeScaleDownGates(t *testing.T) {
 			f := newScaleDownFixture(t, nil)
 			tc.modify(f)
 			f.expect()
-			// gomock fails on a ResizeWorkerPool.
+			// gomock fails on a RemoveWorker or a ResizeWorkerPool.
 			g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(tc.wantReason))))
 			g.Expect(f.ready().Reason).To(Equal(string(tc.wantReason)))
 			g.Expect(f.ready().Message).To(HavePrefix("scale-down of pool workers removing workers "))
@@ -699,13 +517,16 @@ func TestMachinePoolScopeScaleDownAllowed(t *testing.T) {
 	}
 }
 
+// TestMachinePoolScopeScaleDownClusterMinimum covers IBM's refusals of the removal by name. IBM applied no cluster
+// minimum to removeWorker when observed on IBM Cloud, so E1437 here stands for any refusal that IBM may add; it is held
+// with the Nodes cordoned and never as an error storm.
 func TestMachinePoolScopeScaleDownClusterMinimum(t *testing.T) {
-	t.Run("a racing E1437 holds with the Nodes cordoned and sends no second resize within DisruptionSettleDelay", func(t *testing.T) {
+	t.Run("an E1437 holds with the Nodes cordoned and sends no second removal within DisruptionSettleDelay", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, nil)
 		f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 		f.cordonVictims(true)
-		e1437 := apiError(kubernetesservice.OpResizeWorkerPool, http.StatusBadRequest, ClusterMinimumErrorCode)
+		e1437 := apiError(kubernetesservice.OpRemoveWorker, http.StatusBadRequest, ClusterMinimumErrorCode)
 		refusal := "scale-down of pool workers removing workers w0, w1: " + refusalMessage(ReasonWaitingForClusterMinimum)
 		holds := func(when string) {
 			t.Helper()
@@ -715,9 +536,9 @@ func TestMachinePoolScopeScaleDownClusterMinimum(t *testing.T) {
 			g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1", "10.0.0.2"}), when+": the Nodes stay cordoned")
 		}
 
-		// 1. IBM refuses: hold in WaitingForIBM, never an error.
+		// 1. IBM refuses the first removal: hold in WaitingForIBM, never an error, and the second victim is not sent.
 		f.expect()
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).Return(e1437)
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").Return(e1437)
 		holds("the refusal")
 		g.Expect(f.ready().Message).To(Equal(refusal))
 		g.Expect(f.persisted).To(HaveLen(1))
@@ -731,10 +552,10 @@ func TestMachinePoolScopeScaleDownClusterMinimum(t *testing.T) {
 		f.expect()
 		holds("within the settle delay")
 
-		// 3. After DisruptionSettleDelay the resize is sent again while CAPIBM's own gate passes ...
+		// 3. After DisruptionSettleDelay the removal is sent again while CAPIBM's own gate passes ...
 		f.clock.Step(2 * time.Minute)
 		f.expect()
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).Return(e1437)
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").Return(e1437)
 		holds("the retry")
 		g.Expect(f.pool.Status.Disruption.IBMRequestTime.Time).To(Equal(poolTestNow.Add(4 * time.Minute)))
 
@@ -745,30 +566,32 @@ func TestMachinePoolScopeScaleDownClusterMinimum(t *testing.T) {
 		holds("CAPIBM's own gate")
 		g.Expect(f.ready().Message).To(ContainSubstring("below IBM's minimum"))
 	})
-	t.Run("a refused resize of an autoscaled pool holds as ExternallyAutoscaled", func(t *testing.T) {
+	t.Run("a refused removal from an autoscaled pool holds as ExternallyAutoscaled", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, nil)
 		f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 		f.cordonVictims(true)
 		f.ibmPool.AutoscaleEnabled = true
 		f.expect()
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).Return(&kubernetesservice.APIError{
-			Operation: kubernetesservice.OpResizeWorkerPool, StatusCode: http.StatusForbidden, Description: "Forbidden. The request will not be permitted."})
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").Return(&kubernetesservice.APIError{
+			Operation: kubernetesservice.OpRemoveWorker, StatusCode: http.StatusForbidden, Description: "Forbidden. The request will not be permitted."})
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonExternallyAutoscaled))))
 		f.expect()
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonExternallyAutoscaled))), "no second call; the hold stays")
 		g.Expect(f.ready().Status).To(Equal(metav1.ConditionFalse))
+		g.Expect(f.ready().Message).To(ContainSubstring(refusalMessage(ReasonExternallyAutoscaled)))
 	})
 }
 
 func TestMachinePoolScopeScaleDownCallFailures(t *testing.T) {
-	t.Run("no resize when status cannot be persisted", func(t *testing.T) {
+	t.Run("no removal when status cannot be persisted", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, nil)
 		f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 		f.cordonVictims(true)
 		f.persistErr = errors.New("conflict")
 		f.expect()
+		// gomock fails on a RemoveWorker.
 		g.Expect(f.reconcile().Kind).To(Equal(OutcomeTransient))
 	})
 	t.Run("an unknown outcome is never repeated within DisruptionSettleDelay", func(t *testing.T) {
@@ -777,8 +600,8 @@ func TestMachinePoolScopeScaleDownCallFailures(t *testing.T) {
 		f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 		f.cordonVictims(true)
 		f.expect()
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).
-			Return(apiError(kubernetesservice.OpResizeWorkerPool, http.StatusInternalServerError, ""))
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").
+			Return(apiError(kubernetesservice.OpRemoveWorker, http.StatusInternalServerError, ""))
 		g.Expect(f.reconcile().Kind).To(Equal(OutcomeTransient))
 		g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM))
 
@@ -787,30 +610,30 @@ func TestMachinePoolScopeScaleDownCallFailures(t *testing.T) {
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonResizing))))
 		g.Expect(f.ready().Message).To(ContainSubstring("the IBM call was sent at 2026-11-16T12:00:00Z"))
 	})
-	t.Run("a refused resize needs a role", func(t *testing.T) {
+	t.Run("a refused removal needs a role", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, nil)
 		f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 		f.cordonVictims(true)
 		f.expect()
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).
-			Return(apiError(kubernetesservice.OpResizeWorkerPool, http.StatusForbidden, ""))
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").
+			Return(apiError(kubernetesservice.OpRemoveWorker, http.StatusForbidden, ""))
 		g.Expect(f.reconcile().Kind).To(Equal(OutcomeTerminal))
 		g.Expect(f.ready().Reason).To(Equal(MachinePoolIBMAPIErrorReason))
-		g.Expect(f.ready().Message).To(ContainSubstring("while shrinking worker pool workers of IBM cluster " + poolTestClusterID +
-			" to 1 workers per zone; grant it " + poolKubernetesServiceRoles))
+		g.Expect(f.ready().Message).To(ContainSubstring("while removing the chosen workers w0, w1 of worker pool workers of IBM " +
+			"cluster " + poolTestClusterID + "; grant it " + poolKubernetesServiceRoles))
 	})
-	t.Run("a refused resize keeps its report while it waits out DisruptionSettleDelay", func(t *testing.T) {
+	t.Run("a refused removal keeps its report while it waits out DisruptionSettleDelay", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, nil)
 		f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 		f.cordonVictims(true)
 		f.expect()
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).
-			Return(apiError(kubernetesservice.OpResizeWorkerPool, http.StatusForbidden, "E3e8a"))
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").
+			Return(apiError(kubernetesservice.OpRemoveWorker, http.StatusForbidden, "E3e8a"))
 		g.Expect(f.reconcile().Kind).To(Equal(OutcomeTerminal))
 		refused := f.ready().DeepCopy()
-		g.Expect(refused.Message).To(ContainSubstring("(HTTP 403, code E3e8a) while shrinking worker pool workers"))
+		g.Expect(refused.Message).To(ContainSubstring("(HTTP 403, code E3e8a) while removing the chosen workers w0, w1"))
 
 		// The reconcile that the status patch triggers a second later sends no call and keeps the cause in view.
 		f.clock.Step(time.Second)
@@ -826,78 +649,31 @@ func TestMachinePoolScopeScaleDownCallFailures(t *testing.T) {
 		f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 		f.clusterCache = clustercache.NewFakeEmptyClusterCache()
 		f.expect()
-		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForWorkloadCluster))), "no ResizeWorkerPool")
+		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForWorkloadCluster))), "no RemoveWorker")
 		g.Expect(f.draining().Reason).To(Equal(string(ReasonWaitingForWorkloadCluster)))
 	})
 }
 
-func TestMachinePoolScopeScaleDownVerifies(t *testing.T) {
-	t.Run("IBM deletes another worker: the spared victim is uncordoned", func(t *testing.T) {
+// TestMachinePoolScopeScaleDownFollowsIBM covers the wait after the removal call: CAPIBM follows IBM's listing, sends no
+// second call while IBM removes the victims, and gives up on nothing because of time alone (E10).
+func TestMachinePoolScopeScaleDownFollowsIBM(t *testing.T) {
+	t.Run("one victim deleted, the other still deleting: wait, no second call", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, nil)
-		f.afterResize()
-		f.workers = withState(f.workers, WorkerStateDeleting, "w1", "w2")
+		f.afterRemoval()
+		f.workers = withState(withState(f.workers, WorkerStateDeleted, "w0"), WorkerStateDeleting, "w1")
 		f.expect()
-		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonResizing))))
-		g.Expect(f.events()).To(ConsistOf("Warning UnexpectedScaleDownVictim IBM's resize of pool workers removes workers w1, w2, " +
-			"not the predicted workers w0, w1; CAPIBM waits for the workers IBM removes and uncordoned the Nodes of the spared worker w0"))
-		g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.2"}), "the spared victim is uncordoned, the removed one stays cordoned")
-		spared := &corev1.Node{}
-		g.Expect(f.workload.Get(context.Background(), client.ObjectKey{Name: "10.0.0.1"}, spared)).To(Succeed())
-		g.Expect(spared.Annotations).NotTo(HaveKey(infrav1.NodeAnnotationPrefix+drain.MarkerDrainOwner), "no marker is left behind")
-		g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w1", "w2"}))
-		g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForRemoval))
-
-		// The removal now waits for IBM's workers and ends when they are deleted, with no second warning.
-		f.expect()
+		// gomock fails on a RemoveWorker or a ResizeWorkerPool.
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonResizing))))
 		g.Expect(f.events()).To(BeEmpty())
-		f.workers = withState(f.workers, WorkerStateDeleted, "w1", "w2")
-		f.expect()
-		g.Expect(f.reconcile()).To(Equal(Done()))
-		g.Expect(f.pool.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
-		g.Expect(f.lease()).To(BeNil())
-	})
-	t.Run("IBM lists its picks one by one: a zone without its pick yet is not corrected", func(t *testing.T) {
-		g := NewWithT(t)
-		f := newScaleDownFixture(t, nil)
-		f.afterResize()
-		f.workers = withState(f.workers, WorkerStateDeleting, "w0")
-		f.expect()
-		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonResizing))))
-		g.Expect(f.events()).To(BeEmpty())
-		g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1", "10.0.0.2"}), "w1 is not spared before IBM picks in us-south-2")
 		g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0", "w1"}))
+		g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1", "10.0.0.2"}))
 	})
-	t.Run("a spared victim waits for the workload cluster to be uncordoned", func(t *testing.T) {
-		g := NewWithT(t)
-		f := newScaleDownFixture(t, nil)
-		f.afterResize()
-		f.clusterCache = clustercache.NewFakeEmptyClusterCache()
-		f.workers = withState(f.workers, WorkerStateDeleting, "w1", "w2")
-		f.expect()
-		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForWorkloadCluster))))
-		g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0", "w1"}), "nothing is given up yet")
-		g.Expect(f.events()).To(BeEmpty())
-	})
-	t.Run("IBM's resize settled both zones without the victims: every victim is uncordoned and the scale-down ends", func(t *testing.T) {
-		g := NewWithT(t)
-		f := newScaleDownFixture(t, nil)
-		f.afterResize()
-		// IBM removed w2 and w3 between two listings, so neither ever showed deleting.
-		f.workers = withState(f.workers, WorkerStateDeleted, "w2", "w3")
-		f.expect()
-		g.Expect(f.reconcile()).To(Equal(Done()))
-		g.Expect(f.events()).To(ConsistOf(ContainSubstring("removes no worker, not the predicted workers w0, w1")))
-		g.Expect(f.cordoned()).To(BeEmpty())
-		g.Expect(f.pool.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
-		g.Expect(f.lease()).To(BeNil())
-	})
-	// E10: IBM carries a resize it took out however long that takes, so time alone never spares a victim.
+	// E10: IBM carries out a removal it accepted however long that takes, so time alone never gives one up.
 	t.Run("IBM removed nothing for WorkerStuckAfter: the victims stay cordoned and the wait is reported", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, nil)
-		f.afterResize()
+		f.afterRemoval()
 		f.pool.Status.Disruption.IBMRequestTime = metav1.NewTime(poolTestNow.Add(-WorkerStuckAfter - time.Minute))
 		f.expect()
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonWorkerOperationStuck))))
@@ -907,10 +683,10 @@ func TestMachinePoolScopeScaleDownVerifies(t *testing.T) {
 		g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0", "w1"}))
 		g.Expect(f.lease()).NotTo(BeNil())
 	})
-	t.Run("raised replicas after the resize do not stop the removal", func(t *testing.T) {
+	t.Run("raised replicas after the removal call do not stop the removal", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, nil)
-		f.afterResize()
+		f.afterRemoval()
 		f.machinePool.Spec.Replicas = ptr.To[int32](4)
 		f.workers = withState(f.workers, WorkerStateDeleting, "w0", "w1")
 		f.expect()
@@ -921,7 +697,7 @@ func TestMachinePoolScopeScaleDownVerifies(t *testing.T) {
 }
 
 func TestMachinePoolScopeScaleDownAborts(t *testing.T) {
-	t.Run("replicas raised before the resize: uncordon and release", func(t *testing.T) {
+	t.Run("replicas raised before the removal call: uncordon and release", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, nil)
 		f.inPhase(infrav1.WorkerDisruptionPhaseDraining)
@@ -995,7 +771,7 @@ func TestMachinePoolScopeScaleDownResumes(t *testing.T) {
 		g.Expect(f.cordoned()).To(BeEmpty())
 		g.Expect(f.events()).To(ConsistOf(HavePrefix("Normal NodeUncordoned reverted CAPIBM's cordon of 2 Nodes of pool workers")))
 	})
-	t.Run("Node markers that a resize would not cover are reverted and the scale-down is planned anew", func(t *testing.T) {
+	t.Run("Node markers that would unbalance the zones are reverted and the scale-down is planned anew", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, nil)
 		helper := &drain.Helper{Client: f.workload, Clock: f.clock, EvictionBudget: time.Second, AnnotationPrefix: infrav1.NodeAnnotationPrefix}
@@ -1023,49 +799,6 @@ func TestMachinePoolScopeScaleDownResumes(t *testing.T) {
 		g.Expect(f.cordoned()).To(Equal([]string{sdNodeName("w3")}), "the scale-down's victims are not touched")
 		g.Expect(f.pool.Status.Disruption.Operation).To(Equal(infrav1.WorkerDisruptionOperationReplace))
 		g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w3"}))
-	})
-}
-
-func TestMachinePoolScopeScaleDownResizeOnly(t *testing.T) {
-	t.Run("the fallback resizes without a drain and says so", func(t *testing.T) {
-		g := NewWithT(t)
-		f := newScaleDownFixture(t, nil)
-		f.clusterCache = clustercache.NewFakeEmptyClusterCache()
-		reconcile := func() Outcome {
-			scope := f.scope()
-			scope.scaleDownMode = ScaleDownResizeOnly
-			return scope.ReconcileNormal(context.Background())
-		}
-		warning := "scale-down of pool workers (ScaleDownMode ResizeOnly; IBM is expected to remove workers w0, " +
-			"w1): IBM picks the workers and CAPIBM does not drain them first, so their PodDisruptionBudgets may not be honoured; "
-
-		f.expect()
-		g.Expect(reconcile()).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNode))))
-		g.Expect(f.ready().Reason).To(Equal(string(ReasonResizing)))
-		g.Expect(f.ready().Message).To(Equal(warning + "moving on to the resize"))
-		g.Expect(f.draining().Status).To(Equal(metav1.ConditionFalse))
-		g.Expect(f.lease()).NotTo(BeNil(), "one removal per Cluster still holds")
-
-		f.clock.Step(20 * time.Second)
-		f.expect()
-		reconcile()
-		g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach))
-
-		f.clock.Step(20 * time.Second)
-		f.expect()
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).Return(nil)
-		g.Expect(reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonResizing))))
-		g.Expect(f.ready().Message).To(HavePrefix(warning))
-		g.Expect(f.calls.all()).To(BeEmpty(), "no Node is touched")
-		g.Expect(f.events()).To(BeEmpty(), "no drain events")
-
-		// IBM removes other workers: they are recorded without a warning, since nothing was drained.
-		f.ibmPool = ibmPool("workers", 1, "us-south-1", "us-south-2")
-		f.workers = withState(f.workers, WorkerStateDeleting, "w2", "w3")
-		f.expect()
-		reconcile()
-		g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w2", "w3"}))
-		g.Expect(f.events()).To(BeEmpty())
 	})
 }
 
@@ -1147,10 +880,10 @@ func TestMachinePoolScopeScaleDownWithoutVictims(t *testing.T) {
 }
 
 // TestMachinePoolScopeScaleDownDrainLimits covers the MachinePool's drain knobs in a scale-down: a blocking
-// PodDisruptionBudget holds the resize until the drain time limit, which then names the pods left; a time limit also
+// PodDisruptionBudget holds the removal until the drain time limit, which then names the pods left; a time limit also
 // runs out while the workload cluster is gone; and both exclusions need no workload cluster.
 func TestMachinePoolScopeScaleDownDrainLimits(t *testing.T) {
-	t.Run("a blocking budget holds the resize until the time limit", func(t *testing.T) {
+	t.Run("a blocking budget holds the removal until the time limit", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, map[string]error{"web-w0": pdbRefusal()})
 		f.machinePool.Spec.Template.Spec.Deletion.NodeDrainTimeoutSeconds = ptr.To[int32](60)
@@ -1162,7 +895,7 @@ func TestMachinePoolScopeScaleDownDrainLimits(t *testing.T) {
 		f.clock.Step(20 * time.Second)
 		f.calls.all()
 		f.expect()
-		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNode))), "no resize while a budget blocks")
+		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNode))), "no removal while a budget blocks")
 		g.Expect(f.calls.count("evict apps/web-w0")).To(Equal(1), "the eviction is retried, never forced")
 		g.Expect(f.draining().Reason).To(Equal(string(ReasonDrainBlocked)))
 		g.Expect(f.events()).To(BeEmpty(), "DrainBlocked is not announced again")
@@ -1179,7 +912,10 @@ func TestMachinePoolScopeScaleDownDrainLimits(t *testing.T) {
 
 		f.clock.Step(20 * time.Second)
 		f.expect()
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).Return(nil)
+		gomock.InOrder(
+			f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").Return(nil),
+			f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w1").Return(nil),
+		)
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonResizing))))
 		g.Expect(f.events()).To(BeEmpty(), "the timeout is announced once")
 	})
@@ -1245,9 +981,9 @@ func (f *scaleDownFixture) addWorker(id, zone, nodeName string) {
 	g.Expect(f.workload.Create(context.Background(), workloadPod("web-"+id, nodeName))).To(Succeed())
 }
 
-// TestMachinePoolScopeScaleDownZones checks that the scale-down plans over every zone IBM's resize changes: the zones
-// of IBM's pool, which can be more than spec.zones for a hand-made pool the object took over by name, and an unbalanced
-// zone, which IBM's resize shrinks by fewer workers. No worker the resize removes may go undrained.
+// TestMachinePoolScopeScaleDownZones checks that the scale-down plans over every zone of IBM's pool, which can be more
+// than spec.zones for a hand-made pool the object took over by name, and over an unbalanced zone, which gives fewer
+// workers. No zone may keep more workers than the final resize asks for, or IBM's resize would remove one undrained.
 func TestMachinePoolScopeScaleDownZones(t *testing.T) {
 	t.Run("an adopted pool with a zone more than spec.zones drains the victims of every IBM zone", func(t *testing.T) {
 		g := NewWithT(t)
@@ -1260,7 +996,7 @@ func TestMachinePoolScopeScaleDownZones(t *testing.T) {
 		g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0", "w1", "w4"}))
 		g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1", "10.0.0.2", "10.0.0.5"}))
 	})
-	t.Run("workers listed only in a zone outside spec.zones are drained, never resized away undrained", func(t *testing.T) {
+	t.Run("workers listed only in a zone outside spec.zones are chosen and drained, never resized away undrained", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, nil)
 		f.ibmPool = ibmPool("workers", 2, "us-south-1", "us-south-2", "us-south-3")
@@ -1268,7 +1004,7 @@ func TestMachinePoolScopeScaleDownZones(t *testing.T) {
 		f.addWorker("w4", "us-south-3", "10.0.0.5")
 		f.addWorker("w5", "us-south-3", "10.0.0.6")
 		f.expect()
-		// gomock fails on a ResizeWorkerPool: the worker IBM removes is drained first.
+		// gomock fails on a RemoveWorker or a ResizeWorkerPool: the chosen worker is drained first.
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNode))))
 		g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w4"}))
 		g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.5"}))
@@ -1287,17 +1023,17 @@ func TestMachinePoolScopeScaleDownZones(t *testing.T) {
 }
 
 // TestMachinePoolScopeScaleDownPreCallClusterState checks that the pre-call gate reads the IBM cluster state again: a
-// cluster that turns scaled_down or unsupported during a long drain gets no resize (PoolMutationAllowed).
+// cluster that turns scaled_down or unsupported during a long drain gets no removal call (PoolMutationAllowed).
 func TestMachinePoolScopeScaleDownPreCallClusterState(t *testing.T) {
 	for _, state := range []string{"scaled_down", "unsupported"} {
-		t.Run("no_resize_when_the_cluster_turned_"+state+"_during_the_drain", func(t *testing.T) {
+		t.Run("no_removal_when_the_cluster_turned_"+state+"_during_the_drain", func(t *testing.T) {
 			g := NewWithT(t)
 			f := newScaleDownFixture(t, nil)
 			f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 			f.cordonVictims(true)
 			f.cp.Status.State = state
 			f.expect()
-			// gomock fails on a ResizeWorkerPool.
+			// gomock fails on a RemoveWorker.
 			g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForClusterState))))
 			g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM))
 			g.Expect(f.ready().Message).To(ContainSubstring(clusterStateMessage(poolTestClusterID, state) +
@@ -1308,17 +1044,18 @@ func TestMachinePoolScopeScaleDownPreCallClusterState(t *testing.T) {
 	}
 }
 
-// TestMachinePoolScopeScaleDownRefusedThenRaised checks that raising spec.replicas after IBM refused the resize gives
-// the scale-down up at once (the refusal left IBM's pool as it was, so the Nodes are uncordoned and the token released,
-// as before the call), while a call whose outcome is unknown keeps the Nodes cordoned until WorkerStuckAfter.
+// TestMachinePoolScopeScaleDownRefusedThenRaised checks that raising spec.replicas after IBM refused the removal gives
+// the scale-down up at once (IBM removed no victim, so the Nodes are uncordoned and the token released, as before the
+// call), while a call whose outcome is unknown keeps the Nodes cordoned until IBM's listing shows that IBM never took
+// it (CallNotTaken), however long that takes.
 func TestMachinePoolScopeScaleDownRefusedThenRaised(t *testing.T) {
 	refusals := []struct {
 		name string
 		err  error
 		auto bool
 	}{
-		{name: "E1437", err: apiError(kubernetesservice.OpResizeWorkerPool, http.StatusBadRequest, ClusterMinimumErrorCode)},
-		{name: "autoscaled_403", auto: true, err: &kubernetesservice.APIError{Operation: kubernetesservice.OpResizeWorkerPool,
+		{name: "E1437", err: apiError(kubernetesservice.OpRemoveWorker, http.StatusBadRequest, ClusterMinimumErrorCode)},
+		{name: "autoscaled_403", auto: true, err: &kubernetesservice.APIError{Operation: kubernetesservice.OpRemoveWorker,
 			StatusCode: http.StatusForbidden, Description: "Forbidden. The request will not be permitted."}},
 	}
 	for _, tc := range refusals {
@@ -1329,7 +1066,7 @@ func TestMachinePoolScopeScaleDownRefusedThenRaised(t *testing.T) {
 			f.cordonVictims(true)
 			f.ibmPool.AutoscaleEnabled = tc.auto
 			f.expect()
-			f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).Return(tc.err)
+			f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").Return(tc.err)
 			g.Expect(f.reconcile().Kind).To(Equal(OutcomeNotDone))
 			f.events()
 
@@ -1345,14 +1082,14 @@ func TestMachinePoolScopeScaleDownRefusedThenRaised(t *testing.T) {
 			g.Expect(f.ready().Status).To(Equal(metav1.ConditionTrue))
 		})
 	}
-	t.Run("replicas raised after an unknown answer whose resize IBM's pool does not show: abort", func(t *testing.T) {
+	t.Run("replicas raised after an unknown answer whose removals IBM's listing does not show: abort", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, nil)
 		f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 		f.cordonVictims(true)
 		f.expect()
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).
-			Return(apiError(kubernetesservice.OpResizeWorkerPool, http.StatusInternalServerError, ""))
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").
+			Return(apiError(kubernetesservice.OpRemoveWorker, http.StatusInternalServerError, ""))
 		g.Expect(f.reconcile().Kind).To(Equal(OutcomeTransient))
 		f.events()
 
@@ -1373,8 +1110,8 @@ func TestMachinePoolScopeScaleDownRefusedThenRaised(t *testing.T) {
 		f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 		f.cordonVictims(true)
 		f.expect()
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).
-			Return(apiError(kubernetesservice.OpResizeWorkerPool, http.StatusInternalServerError, ""))
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").
+			Return(apiError(kubernetesservice.OpRemoveWorker, http.StatusInternalServerError, ""))
 		g.Expect(f.reconcile().Kind).To(Equal(OutcomeTransient))
 
 		f.clock.Step(time.Minute)
@@ -1385,35 +1122,56 @@ func TestMachinePoolScopeScaleDownRefusedThenRaised(t *testing.T) {
 		g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1", "10.0.0.2"}), "IBM's listing may not show the call yet")
 		g.Expect(f.lease()).NotTo(BeNil())
 	})
-	t.Run("replicas raised after an unknown answer whose resize IBM's pool shows: wait for IBM however long", func(t *testing.T) {
+	t.Run("replicas raised after an unknown answer whose removal IBM's listing shows for every victim: wait for IBM however long", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, nil)
 		f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 		f.cordonVictims(true)
 		f.expect()
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).
-			Return(apiError(kubernetesservice.OpResizeWorkerPool, http.StatusInternalServerError, ""))
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").
+			Return(apiError(kubernetesservice.OpRemoveWorker, http.StatusInternalServerError, ""))
 		g.Expect(f.reconcile().Kind).To(Equal(OutcomeTransient))
 
 		f.clock.Step(2 * WorkerStuckAfter)
-		f.ibmPool = ibmPool("workers", 1, "us-south-1", "us-south-2")
+		f.workers = withPendingDelete(f.workers, "w0", "w1")
 		f.machinePool.Spec.Replicas = ptr.To[int32](4)
 		f.expect()
+		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonResizing))))
+		f.expect()
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonWorkerOperationStuck))))
-		g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1", "10.0.0.2"}), "IBM took the resize and will remove the workers")
+		g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1", "10.0.0.2"}), "IBM took the removal and will carry it out")
 		g.Expect(f.lease()).NotTo(BeNil())
 	})
-	// The record of a refusal is the WorkerPoolReady condition; whenever it no longer proves that IBM took nothing,
-	// the removal waits as for a call IBM may still carry out (fails closed), unless IBM's pool shows that IBM never took
-	// the resize (CallNotTaken).
-	t.Run("E1437_then_replicas_raised_aborts_when_the_record_is_gone_but_IBM's_pool_shows_the_old_size", func(t *testing.T) {
+	t.Run("replicas raised after an unknown answer whose removal IBM's listing shows for one victim: the removal is completed", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, nil)
 		f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 		f.cordonVictims(true)
 		f.expect()
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).
-			Return(apiError(kubernetesservice.OpResizeWorkerPool, http.StatusBadRequest, ClusterMinimumErrorCode))
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").
+			Return(apiError(kubernetesservice.OpRemoveWorker, http.StatusInternalServerError, ""))
+		g.Expect(f.reconcile().Kind).To(Equal(OutcomeTransient))
+
+		// IBM took w0, so its zone stays short; w1's removal is sent once IBM has settled w0 (rule 1 of the pre-call gate).
+		f.clock.Step(2 * WorkerStuckAfter)
+		f.workers = withPendingDelete(f.workers, "w0")
+		f.machinePool.Spec.Replicas = ptr.To[int32](4)
+		f.expect()
+		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForSettledCluster))))
+		g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1", "10.0.0.2"}))
+		g.Expect(f.lease()).NotTo(BeNil())
+	})
+	// The record of a refusal is the WorkerPoolReady condition; whenever it no longer proves that IBM took nothing,
+	// the removal waits as for a call IBM may still carry out (fails closed), unless IBM's listing shows that IBM never
+	// took a removal (CallNotTaken); a removal IBM took for some victims only is completed (partlyTaken).
+	t.Run("E1437_then_replicas_raised_aborts_when_the_record_is_gone_but_no_victim_is_being_removed", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newScaleDownFixture(t, nil)
+		f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
+		f.cordonVictims(true)
+		f.expect()
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").
+			Return(apiError(kubernetesservice.OpRemoveWorker, http.StatusBadRequest, ClusterMinimumErrorCode))
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForClusterMinimum))))
 		// The capacity rule of the pre-call gate reports over the refusal record.
 		f.clock.Step(DisruptionSettleDelay)
@@ -1435,46 +1193,47 @@ func TestMachinePoolScopeScaleDownRefusedThenRaised(t *testing.T) {
 		name   string
 		modify func(f *scaleDownFixture)
 	}{
-		{name: "IBM's pool already has the size the resize asked for", modify: func(f *scaleDownFixture) {
-			f.ibmPool = ibmPool("workers", 1, "us-south-1", "us-south-2")
+		{name: "IBM lists a victim as being removed", modify: func(f *scaleDownFixture) {
+			f.workers = withPendingDelete(f.workers, "w0")
 		}},
 	}
 	for _, tc := range notProven {
-		t.Run("E1437_then_replicas_raised_waits_when_"+tc.name, func(t *testing.T) {
+		t.Run("E1437_then_replicas_raised_completes_the_removal_when_"+tc.name, func(t *testing.T) {
 			g := NewWithT(t)
 			f := newScaleDownFixture(t, nil)
 			f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 			f.cordonVictims(true)
 			f.expect()
-			f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).
-				Return(apiError(kubernetesservice.OpResizeWorkerPool, http.StatusBadRequest, ClusterMinimumErrorCode))
+			f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").
+				Return(apiError(kubernetesservice.OpRemoveWorker, http.StatusBadRequest, ClusterMinimumErrorCode))
 			g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForClusterMinimum))))
 			tc.modify(f)
 
 			f.clock.Step(time.Minute)
 			f.machinePool.Spec.Replicas = ptr.To[int32](4)
 			f.expect()
-			g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonResizing))))
-			g.Expect(f.ready().Message).To(ContainSubstring("no second call is made"))
+			g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForClusterMinimum))))
+			g.Expect(f.ready().Message).To(ContainSubstring(refusalMessage(ReasonWaitingForClusterMinimum)), "the missing removal is sent again")
 			g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1", "10.0.0.2"}))
 			g.Expect(f.lease()).NotTo(BeNil())
 		})
 	}
 }
 
-// TestMachinePoolScopeScaleDownPreexistingRemoval checks that a worker IBM was already removing before the resize is
-// no pick of the resize (VerifyScaleDownVictims with the controller's first-seen times): a victim of another zone is
-// not spared, and the scale-down does not wait for that worker.
+// TestMachinePoolScopeScaleDownPreexistingRemoval checks that a worker IBM was already removing before the removal call
+// is no change of the scale-down (PlanChosenRemoval with the controller's first-seen times): it is not reported as
+// unexpected, and the scale-down waits for its own victims only.
 func TestMachinePoolScopeScaleDownPreexistingRemoval(t *testing.T) {
 	g := NewWithT(t)
 	f := newScaleDownFixture(t, nil)
-	f.afterResize()
+	f.afterRemoval()
 	f.workers = withState(f.workers, WorkerStateDeleting, "w0", "w2")
 	f.transitionalSince = map[string]time.Time{"w2": poolTestNow.Add(-WorkerStuckAfter - time.Hour)}
 	f.expect()
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonResizing))))
 	g.Expect(f.events()).To(BeEmpty(), "no UnexpectedScaleDownVictim")
-	g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1", "10.0.0.2"}), "w1 is not spared before IBM picked in its zone")
+	g.Expect(f.ready().Message).NotTo(ContainSubstring("w2"))
+	g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1", "10.0.0.2"}))
 	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0", "w1"}))
 }
 
@@ -1512,10 +1271,10 @@ func TestMachinePoolScopeScaleDownGuardBlocked(t *testing.T) {
 			g.Expect(f.events()).To(ConsistOf(HavePrefix("Normal NodeUncordoned reverted CAPIBM's cordon of 2 Nodes")))
 		})
 	}
-	t.Run("after the call the removal follows IBM, then the guard is reported", func(t *testing.T) {
+	t.Run("after the call the removal follows IBM to its end, the final resize included, then the guard is reported", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, nil)
-		f.afterResize()
+		f.afterRemoval()
 		f.machinePool.Spec.Replicas = ptr.To[int32](3)
 		f.workers = withState(f.workers, WorkerStateDeleting, "w0", "w1")
 		f.expect()
@@ -1523,7 +1282,16 @@ func TestMachinePoolScopeScaleDownGuardBlocked(t *testing.T) {
 		g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1", "10.0.0.2"}))
 		g.Expect(f.ready().Message).To(ContainSubstring("replicas=3 is not a multiple of 2 zones"), "the guard is named")
 
+		// IBM removed the victims: the resize to the size the zones hold ends the removal IBM carried out. It neither adds
+		// nor removes a worker and does not follow the MachinePool's invalid size, so the guard does not stop it; without
+		// it the pool would keep auto-rebalance off in both zones.
 		f.workers = withState(f.workers, WorkerStateDeleted, "w0", "w1")
+		f.expect()
+		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).Return(nil)
+		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonResizing))))
+		g.Expect(f.lease()).NotTo(BeNil(), "the token is held until IBM's pool shows the size")
+
+		f.ibmPool = ibmPool("workers", 1, "us-south-1", "us-south-2")
 		f.expect()
 		outcome := f.reconcile()
 		g.Expect(outcome.Kind).To(Equal(OutcomeTerminal))
@@ -1626,8 +1394,8 @@ func TestMachinePoolScopeScaleDownReleasesAnIdleToken(t *testing.T) {
 }
 
 // TestScaleDownRunner checks how the scale-down parameterises the removal runner it shares with the pool deletion
-// (removal_runner.go): its operation and victims, the cluster state the control plane observed, the resize to the
-// plan's target, and its refusal record on WorkerPoolReady with refusalMessage. The scale-down's flow tests cover the
+// (removal_runner.go): its operation and victims, the cluster state the control plane observed, the removal of the
+// victims by name, and its refusal record on WorkerPoolReady with refusalMessage. The scale-down's flow tests cover the
 // steps themselves.
 func TestScaleDownRunner(t *testing.T) {
 	newScaleDown := func(f *scaleDownFixture, desired int64) *scaleDown {
@@ -1639,7 +1407,7 @@ func TestScaleDownRunner(t *testing.T) {
 		NewWithT(f.t).Expect(err).NotTo(HaveOccurred())
 		return sd
 	}
-	t.Run("a planned scale-down runs on the plan's victims with the resize to its target", func(t *testing.T) {
+	t.Run("a planned scale-down runs on the plan's victims and removes them by name", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, nil)
 		f.cp.Status.State = "unavailable"
@@ -1652,11 +1420,16 @@ func TestScaleDownRunner(t *testing.T) {
 		g.Expect(runner.clusterState).To(Equal("unavailable"))
 		g.Expect(runner.clusterStateCheck().Allowed).To(BeTrue(), "a shrink is allowed on an unavailable cluster")
 		g.Expect(runner.drain).NotTo(BeNil())
-		g.Expect(runner.drainsNothing).To(BeFalse())
-		g.Expect(runner.call.op).To(Equal(kubernetesservice.OpResizeWorkerPool))
-		g.Expect(runner.call.action).To(Equal("shrinking worker pool workers of IBM cluster " + poolTestClusterID + " to 1 workers per zone"))
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).Return(nil)
+		g.Expect(runner.call.op).To(Equal(kubernetesservice.OpRemoveWorker))
+		g.Expect(runner.call.action).To(Equal("removing the chosen workers w0, w1 of worker pool workers of IBM cluster " + poolTestClusterID))
+		gomock.InOrder(
+			f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").Return(nil),
+			f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w1").Return(nil),
+		)
 		g.Expect(runner.call.send(context.Background())).To(Succeed())
+		resize := sd.resizeCall(1)
+		g.Expect(resize.op).To(Equal(kubernetesservice.OpResizeWorkerPool))
+		g.Expect(resize.action).To(Equal("shrinking worker pool workers of IBM cluster " + poolTestClusterID + " to 1 workers per zone"))
 		g.Expect(runner.refusal.condition).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCondition))
 		g.Expect(runner.refusal.status).To(Equal(metav1.ConditionFalse))
 		g.Expect(runner.refusal.message(ReasonWaitingForClusterMinimum)).To(Equal(refusalMessage(ReasonWaitingForClusterMinimum)))
@@ -1673,18 +1446,6 @@ func TestScaleDownRunner(t *testing.T) {
 		f.pool.Status.Conditions[0].Message = "scale-down of pool workers removing workers w0, w1: " + refusalMessage(ReasonWaitingForClusterMinimum)
 		g.Expect(sd.runner.recordedRefusal()).To(Equal(ReasonWaitingForClusterMinimum))
 	})
-	t.Run("ResizeOnly drains nothing", func(t *testing.T) {
-		g := NewWithT(t)
-		f := newScaleDownFixture(t, nil)
-		scope := f.scope()
-		scope.ControlPlane = f.cp
-		scope.scaleDownMode = ScaleDownResizeOnly
-		sd, err := scope.newScaleDown(scaleDownInput{clients: &poolClients{kubernetes: f.ibm}, pool: &f.ibmPool, workers: f.workers,
-			desired: 1, workload: workloadNodes{client: f.workload, nodes: readNodes(t, f.workload)}})
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(sd.runner.drainsNothing).To(BeTrue())
-		g.Expect(sd.runner.drain).To(BeNil())
-	})
 	t.Run("a resize without victims has a runner too, for its gate and its call", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, nil)
@@ -1694,5 +1455,16 @@ func TestScaleDownRunner(t *testing.T) {
 		g.Expect(sd.runner).NotTo(BeNil())
 		g.Expect(sd.runner.victims).To(BeEmpty())
 		g.Expect(sd.token).To(BeNil(), "no token without victims")
+	})
+	t.Run("once every victim is removed, the runner's call is the final resize, with its own refusal record", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newScaleDownFixture(t, nil)
+		f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForRemoval)
+		f.workers = withState(f.workers, WorkerStateDeleted, "w0", "w1")
+		sd := newScaleDown(f, 1)
+		g.Expect(sd.chosen.Progress).To(Equal(RemovalProgress{Removing: true, Removed: true}))
+		g.Expect(sd.runner.call.op).To(Equal(kubernetesservice.OpResizeWorkerPool))
+		g.Expect(sd.runner.call.action).To(Equal(sd.resizeCall(1).action), "refusalHold finds IBM's answer to the resize by it")
+		g.Expect(sd.runner.refusal.message(ReasonWaitingForClusterMinimum)).To(Equal(settleRefusalMessage(ReasonWaitingForClusterMinimum)))
 	})
 }

@@ -26,18 +26,18 @@ import (
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
 )
 
-// This file is the pure part of the scale-down that removes workers CAPIBM chooses (ScaleDownRemoveChosenWorkers): which
-// workers go, and, from IBM's latest listing, which IBM call the scale-down sends next. resizeWorkerPool cannot name the
-// workers it removes, so the resize-based scale-down has to predict IBM's picks (scaledown_victims.go); IBM's
-// removeWorker removes exactly the worker it names, so CAPIBM chooses its victims itself, drains them, removes each of
-// them by name and then resizes the pool to the size its zones hold, which removes no worker.
+// This file is the pure part of the scale-down: which workers go, and, from IBM's latest listing, which IBM call the
+// scale-down sends next. resizeWorkerPool cannot name the workers it removes, and the IKS API team asked CAPIBM not to
+// rely on the order in which it picks them (2026-11-23); IBM's removeWorker removes exactly the worker it names, so
+// CAPIBM chooses its victims itself, drains them, removes each of them by name and then resizes the pool to the size its
+// zones hold, which removes no worker.
 //
 // Cluster API's own order for Machines is: Machines already being deleted, then the ones a user marked with
 // cluster.x-k8s.io/delete-machine, then the ones being updated, then the unhealthy ones, then the oldest
 // (core/reconcilers/machineset/machineset_deletion_order.go, Cluster API v1.14.4). CAPIBM's MachinePool has no Machine
 // objects, so there is no Machine to mark; its order is that of Cluster API without the marker, told by IBM's worker
-// facts, and it is the order IBM's own resize documents (worker-pool-scaledown.md:35-42), so that a scale-down removes
-// the same workers whichever way it runs:
+// facts, and it is the order IBM's own resize documents (worker-pool-scaledown.md:35-42, scaledown_victims.go), so
+// that users see the same workers go as with a plain `ibmcloud ks worker-pool resize`:
 //
 //  0. workers IBM is already removing (WorkerBeingRemoved), which go anyway;
 //  1. failed and changing workers (lifecycle.actualState: provision_failed, deploy_failed, deleting,
@@ -49,9 +49,8 @@ import (
 // IBM pools are sized per zone and a pool must stay balanced, so the order applies within each zone: a zone loses
 // exactly the workers it holds above the target size, never a worker of another zone.
 
-// SelectScaleDownVictims chooses the workers a scale-down that removes workers by name takes out of the pool: k per zone,
-// in CAPIBM's order (see the top of this file). It is pure and takes the same arguments as PredictScaleDownVictims, which
-// predicts IBM's own picks instead.
+// SelectScaleDownVictims chooses the workers a scale-down takes out of the pool by name: k per zone, in CAPIBM's order
+// (see the top of this file). It is pure.
 //
 // Parameters:
 //   - workers: every worker of the cluster from one ListWorkers call (all pools); only the pool's workers that IBM
@@ -149,8 +148,7 @@ type ChosenRemovalInput struct {
 // ChosenRemovalStep is PlanChosenRemoval's answer: how far the scale-down is, and the one IBM call it sends next.
 type ChosenRemovalStep struct {
 	// Progress is DisruptionObservation.IBM for the scale-down. Removing holds when every victim is being removed or
-	// no longer listed, so DecideDisruptionStep skips the call; Removed when no victim is published any more. A chosen
-	// victim is never spared, so UnexpectedVictims stays false.
+	// no longer listed, so DecideDisruptionStep skips the call; Removed when no victim is published any more.
 	Progress RemovalProgress
 
 	// Remove are the victims IBM is not removing yet, sorted: the removeWorker calls of the next IBM call. Empty when
@@ -163,13 +161,12 @@ type ChosenRemovalStep struct {
 	// unexpected it is the target of the scale-down.
 	SettleSize int64
 
-	// Resize is true when every victim is removed and IBM's pool still asks for more workers per zone than SettleSize:
-	// the scale-down resizes the pool to SettleSize, which removes no worker, keeps IBM's size equal to what the pool
-	// holds, and turns the pool's auto-rebalance back on.
+	// Resize is true when every victim is removed and IBM's pool still asks for more workers per zone than SettleSize
+	// (and ScaleDownSettleResize): the scale-down resizes the pool to SettleSize, which removes no worker, keeps IBM's
+	// size equal to what the pool holds, and turns the pool's auto-rebalance back on.
 	Resize bool
 
-	// Done is true when every victim is removed and IBM's pool asks for at most SettleSize workers per zone: the
-	// scale-down is complete.
+	// Done is true when every victim is removed and Resize is false: the scale-down is complete.
 	Done bool
 
 	// ReAdded are the workers of the pool, sorted, that are not victims, are still being created (workerCreationStates),
@@ -189,12 +186,22 @@ type ChosenRemovalStep struct {
 // listing it derives which victims still need their removeWorker call, whether every victim is removed, and whether the
 // pool is then resized to the size its zones hold. It is pure.
 //
-// The sequence, IBM's documented one (ts-worker-autorebalance.md:37-50, cluster-scaling-classic-vpc.md:94) and the one
-// observed on IBM Cloud on 2026-11-26 (ScaleDownRemoveChosenWorkers): (1) removeWorker for every victim IBM is not
-// removing yet, after the drain; IBM keeps the pool's size per zone and turns auto-rebalance off for the victim's zone,
-// so it does not create replacements; (2) wait until every victim is removed; (3) resize the pool to SettleSize, which
-// removes nothing because no zone holds more workers, makes the pool balanced and turns auto-rebalance back on; (4) done
-// once IBM's pool asks for SettleSize. A different IBM behaviour changes this function only.
+// The sequence is IBM's documented one (ts-worker-autorebalance.md:37-50, cluster-scaling-classic-vpc.md:94,
+// app-resiliency.md:89-123): (1) removeWorker for every victim IBM is not removing yet, after the drain; IBM keeps the
+// pool's size per zone and turns auto-rebalance off for the victim's zone, so it does not create replacements; (2) wait
+// until every victim is removed; (3) resize the pool to SettleSize, which removes nothing because no zone holds more
+// workers, makes the pool balanced and turns auto-rebalance back on; (4) done once IBM's pool asks for SettleSize. A
+// different IBM behaviour changes this function only.
+//
+// Observed on IBM Cloud 2026-11-26 (IKS 1.36 in eu-de, one pool over two zones, five removals in three runs):
+// removeWorker answered 204 and IBM listed the worker with desiredState deleted and pendingOperation "delete" at once,
+// deleting after 9 to 17 seconds and deleted 42 to 51 seconds after the call, its Node gone at the same moment; the
+// pool's size per zone stayed as it was, autobalanceEnabled went off for the victim's zone only, and IBM created no
+// replacement in the 9.5 minutes watched. A resize to the size the zones then held removed and added no worker in 3 of
+// 3 runs, also when the chosen worker was the newest of its zone, which IBM's own resize order would have kept, and it
+// turned autobalanceEnabled back on in every zone and made the pool balanced. Growing the pool by one worker per zone,
+// then draining and removing the old workers by name and resizing back (the surge of a later rollout, SurgeSupported)
+// left exactly the new workers.
 //
 // Parameters:
 //   - in: the observation; see ChosenRemovalInput.
@@ -234,8 +241,9 @@ func PlanChosenRemoval(in ChosenRemovalInput) (ChosenRemovalStep, error) {
 		return step, nil
 	}
 	// A pool whose zones hold no worker any more is not resized to 0 here (AllowZeroReplicaPools): the scale-down ends, and
-	// the normal flow sizes the pool to the MachinePool (resizeWithoutVictims), behind its own gates.
-	step.Resize = in.PoolSizePerZone > step.SettleSize && step.SettleSize > 0
+	// the normal flow sizes the pool to the MachinePool (resizeWithoutVictims), behind its own gates. So it does with
+	// ScaleDownSettleResize false.
+	step.Resize = ScaleDownSettleResize && in.PoolSizePerZone > step.SettleSize && step.SettleSize > 0
 	step.Done = !step.Resize
 	return step, nil
 }

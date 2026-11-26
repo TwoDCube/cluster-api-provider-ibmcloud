@@ -478,13 +478,14 @@ type DisruptionObservation struct {
 	LastCallRefused bool
 
 	// CallNotTaken is true when IBM's listing shows that IBM did not take the call of IBMRequestTime at all, read no
-	// earlier than DisruptionSettleDelay after it (IBM's listing lags a call by up to that much): for a scale-down by
-	// resize, IBM's pool still asks for more workers per zone than the resize did; for a removal of chosen workers, no
-	// victim shows a pending or running removal. That happens when IBM never received the call (a timeout or a server
-	// error whose request went nowhere). Like LastCallRefused, it lets a replace or scale-down whose trigger went away
-	// abort at once. A flow that cannot tell from IBM's listing whether IBM took its call (a replace, which IBM may
-	// carry out only hours later during a large disruption) leaves it false and waits: IBM retries an accepted worker
-	// operation until it is done (confirmed by the IKS API team, 2026-11-23), so CAPIBM never gives up on such a call
+	// earlier than DisruptionSettleDelay after it (IBM's listing lags a call by up to that much): no victim shows a
+	// pending or running removal (lifecycle.pendingOperation, deleting, deleted) or is gone. IBM marked every worker it
+	// accepted a removeWorker or replaceWorker for with pendingOperation "delete" at once, ahead of the work it may
+	// queue for hours during a large disruption (observed on IBM Cloud 2026-11-26, IKS 1.36 in eu-de), so a victim
+	// without it was not taken. That happens when IBM never received the call (a timeout or a server error whose
+	// request went nowhere). Like LastCallRefused, it lets a replace or scale-down whose trigger went away abort at
+	// once. False keeps the wait, so a flow that cannot tell fails closed: IBM retries an accepted worker operation until
+	// it is done (confirmed by the IKS API team, 2026-11-23), so CAPIBM never gives up on a call IBM may have taken
 	// because of the time alone.
 	CallNotTaken bool
 
@@ -661,10 +662,10 @@ func (d DisruptionDecision) CallsIBM() bool {
 // DeletePool, restarting at Draining; victims IBM removes before CAPIBM's call are waited out, then the removal aborts
 // (RemovalProgress); a trigger that went away aborts before the IBM call or after a call IBM refused (LastCallRefused),
 // and after any other call attempt only once IBM's listing shows that IBM never took it (CallNotTaken; the call is
-// never repeated for a removal nobody wants, and time alone never aborts it); and every phase needs the token. In
-// WaitingForRemoval a mispredicted scale-down corrects its victims (StepCorrectVictims). Before the IBM call the drain
-// and the volume detach are re-checked in every phase, so a pod that arrived after the drain sends the removal back to
-// Draining: the IBM call is never decided while evictable pods remain, unless the drain timed out or is excluded.
+// never repeated for a removal nobody wants, and time alone never aborts it); and every phase needs the token. Before
+// the IBM call the drain and the volume detach are re-checked in every phase, so a pod that arrived after the drain
+// sends the removal back to Draining: the IBM call is never decided while evictable pods remain, unless the drain timed
+// out or is excluded.
 //
 // Parameters:
 //   - o: the observation; see DisruptionObservation.
@@ -1083,8 +1084,8 @@ type DisruptionCallResult struct {
 //
 // Parameters:
 //   - call: the IBM call the caller made for the removal: kubernetesservice.OpReplaceWorker (Replace),
-//     OpRemoveWorkerPool (DeletePool), OpResizeWorkerPool (ScaleDown by resize) or OpRemoveWorker (ScaleDown of chosen
-//     workers, ScaleDownRemoveChosenWorkers).
+//     OpRemoveWorkerPool (DeletePool), OpRemoveWorker (ScaleDown: the removal of the chosen workers by name) or
+//     OpResizeWorkerPool (ScaleDown: the resize to the size the zones hold, which removes no worker).
 //   - err: the error the call returned; nil for success.
 //   - autoscaleEnabled: the pool's autoscaleEnabled in IBM's latest pool listing (kubernetesservice.WorkerPool).
 //

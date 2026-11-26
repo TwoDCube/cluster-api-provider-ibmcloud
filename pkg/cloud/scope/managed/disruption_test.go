@@ -1115,12 +1115,18 @@ func TestDisruptionCallOutcome(t *testing.T) {
 			err:  apiError(kubernetesservice.OpResizeWorkerPool, http.StatusForbidden, "", autoscaledRefusal),
 			want: StepHold, wantPhase: waitIBM, wantReason: ReasonResizing, wantClass: kubernetesservice.ClassPermissionDenied, wantHandled: false},
 
-		// RemoveWorker, the call of a scale-down that removes chosen workers: the answers of a resize, since both shrink
-		// the pool.
+		// RemoveWorker, the call of a scale-down: the answers of a resize, since both shrink the pool. The 404s IBM gave on
+		// IBM Cloud (2026-11-26) for a worker it already deleted and for an unknown worker ID mean that nothing is left to do.
 		{name: "removal of a chosen worker accepted", call: kubernetesservice.OpRemoveWorker, err: nil,
 			want: StepWaitForRemoval, wantPhase: removal, wantReason: ReasonResizing, wantClass: kubernetesservice.ClassNone, wantHandled: true},
 		{name: "404 on removeWorker: the worker is already gone", call: kubernetesservice.OpRemoveWorker,
 			err:  apiError(kubernetesservice.OpRemoveWorker, http.StatusNotFound, "", ""),
+			want: StepWaitForRemoval, wantPhase: removal, wantReason: ReasonResizing, wantClass: kubernetesservice.ClassNotFound, wantHandled: true},
+		{name: "live 404 E0117 on removeWorker: the worker was already deleted", call: kubernetesservice.OpRemoveWorker,
+			err:  liveAPIError(t, "error-E0117-worker-already-deleted.json", kubernetesservice.OpRemoveWorker, http.StatusNotFound),
+			want: StepWaitForRemoval, wantPhase: removal, wantReason: ReasonResizing, wantClass: kubernetesservice.ClassNotFound, wantHandled: true},
+		{name: "live 404 E0011 on removeWorker: IBM does not know the worker", call: kubernetesservice.OpRemoveWorker,
+			err:  liveAPIError(t, "error-E0011-worker-not-found.json", kubernetesservice.OpRemoveWorker, http.StatusNotFound),
 			want: StepWaitForRemoval, wantPhase: removal, wantReason: ReasonResizing, wantClass: kubernetesservice.ClassNotFound, wantHandled: true},
 		{name: "E1437 on removeWorker holds the Nodes cordoned", call: kubernetesservice.OpRemoveWorker,
 			err:  liveAPIError(t, "error-E1437-iks-resize.json", kubernetesservice.OpRemoveWorker, http.StatusBadRequest),

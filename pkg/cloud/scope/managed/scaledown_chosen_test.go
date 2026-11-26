@@ -225,7 +225,6 @@ func TestPlanChosenRemoval(t *testing.T) {
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(step).To(Equal(tc.want))
 			g.Expect(step.Resize && step.Done).To(BeFalse(), "a step resizes or is done, never both")
-			g.Expect(step.Progress.UnexpectedVictims).To(BeFalse(), "a chosen victim is never spared")
 		})
 	}
 	for _, tc := range []struct {
@@ -292,4 +291,46 @@ func TestPlanChosenRemovalNeverRemovesByResize(t *testing.T) {
 		}
 		g.Expect(step.SettleSize).To(BeNumerically("<", size), "a resize that does not shrink IBM's pool is not sent")
 	}
+}
+
+// TestPlanChosenRemovalLiveListings replays the listings IBM Cloud gave for a removal by name (2026-11-26, IKS 1.36,
+// eu-de; kubernetesservice/testdata): right after removeWorker's 204 the worker already counts as being removed, so no
+// second removeWorker is sent; while it is deleting the scale-down waits; once IBM lists it deleted and it left
+// spec.providerIDList the removal is complete. IBM kept the pool's size per zone (2) throughout.
+func TestPlanChosenRemovalLiveListings(t *testing.T) {
+	const poolID = "iksclusterid00000001-e981877"
+	worker := func(suffix string) string { return "kube-iksclusterid00000001-exampletest-default-" + suffix }
+	called := time.Date(2026, 11, 26, 0, 16, 55, 0, time.UTC)
+	plan := func(g Gomega, fixture string, victims, published []string) ChosenRemovalStep {
+		step, err := PlanChosenRemoval(ChosenRemovalInput{Workers: loadWorkers(t, fixture), PoolID: poolID,
+			Zones: []string{"eu-de-1", "eu-de-2"}, Victims: victims, StillPublished: published, PoolSizePerZone: 2,
+			IBMRequestTime: called})
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(step.ReAdded).To(BeEmpty(), "IBM created no replacement")
+		g.Expect(step.Unexpected).To(BeEmpty(), "IBM removed no other worker")
+		return step
+	}
+	t.Run("the worker removed in eu-de-1 alone", func(t *testing.T) {
+		g := NewWithT(t)
+		victims := []string{worker("0000022b")}
+		for _, fixture := range []string{"iks-getWorkers-removeWorker-requested.json", "iks-getWorkers-removeWorker-deleting.json"} {
+			step := plan(g, fixture, victims, victims)
+			g.Expect(step.Remove).To(BeEmpty(), "%s: IBM removes the victim; no second removeWorker", fixture)
+			g.Expect(step.Progress).To(Equal(RemovalProgress{Removing: true}), fixture)
+			g.Expect(step.Resize || step.Done).To(BeFalse(), fixture)
+		}
+		// Deleted: eu-de-2 still holds two workers, so the pool keeps its size of 2 and no resize is needed.
+		step := plan(g, "iks-getWorkers-removeWorker-deleted.json", victims, nil)
+		g.Expect(step).To(Equal(ChosenRemovalStep{Progress: RemovalProgress{Removing: true, Removed: true}, SettleSize: 2, Done: true}))
+	})
+	t.Run("one worker per zone, the newest of eu-de-2, which IBM's resize order would have kept", func(t *testing.T) {
+		g := NewWithT(t)
+		// F1b run 1 removed ...00000493 next; it is listed deleted here as IBM listed it 48 seconds after its removeWorker.
+		workers := withState(loadWorkers(t, "iks-getWorkers-removeWorker-deleted.json"), WorkerStateDeleted, worker("00000493"))
+		step, err := PlanChosenRemoval(ChosenRemovalInput{Workers: workers, PoolID: poolID, Zones: []string{"eu-de-1", "eu-de-2"},
+			Victims: []string{worker("0000022b"), worker("00000493")}, PoolSizePerZone: 2, IBMRequestTime: called})
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(step).To(Equal(ChosenRemovalStep{Progress: RemovalProgress{Removing: true, Removed: true}, SettleSize: 1, Resize: true}),
+			"the zones hold ...00000133 and ...000003d1, so the resize to 1 removes no worker")
+	})
 }
