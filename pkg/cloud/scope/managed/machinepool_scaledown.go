@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -36,14 +37,22 @@ import (
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
 )
 
-// This file is the scale-down of an IBMCloudManagedMachinePool. IBM's resizeWorkerPool cannot name the workers it
-// removes, and removeWorker would switch IBM's auto-rebalance off for the pool (ts-worker-autorebalance.md:37-50), so
-// CAPIBM predicts IBM's victims (PredictScaleDownVictims), drains them with the shared drain step behind the disruption
-// guards and the Cluster's disruption token, asks IBM for the smaller size, and then verifies what IBM really removes:
-// a spared victim is uncordoned and named in the Warning UnexpectedScaleDownVictim. The removal is the ScaleDown
-// operation of the state machine that DecideDisruptionStep drives one step per reconcile; PlanScaleDown and
-// VerifyScaleDownVictims compute its inputs, purely. CAPIBM never calls removeWorker and never sends
-// allowSingleOpenShiftWorker (kubernetesservice.ResizeWorkerPool leaves it unset).
+// This file is the scale-down of an IBMCloudManagedMachinePool, in one of the modes of ScaleDownMode (assumptions.go).
+// The removal is the ScaleDown operation of the state machine that DecideDisruptionStep drives one step per reconcile,
+// behind the disruption guards and the Cluster's disruption token, with the shared drain step; PlanScaleDown and the
+// verification of each mode compute its inputs, purely. CAPIBM never sends allowSingleOpenShiftWorker
+// (kubernetesservice.ResizeWorkerPool leaves it unset).
+//
+//   - ScaleDownRemoveChosenWorkers (the default): CAPIBM chooses the victims (SelectScaleDownVictims), drains them,
+//     removes each of them by name with removeWorker, and once IBM lists them deleted resizes the pool to the size its
+//     zones then hold, which removes no worker and turns IBM's auto-rebalance back on (PlanChosenRemoval,
+//     scaledown_chosen.go).
+//   - ScaleDownPredictThenResize (the fallback): IBM's resizeWorkerPool cannot name the workers it removes, so CAPIBM
+//     predicts IBM's victims (PredictScaleDownVictims), drains them, asks IBM for the smaller size, and then verifies
+//     what IBM really removes (VerifyScaleDownVictims): a spared victim is uncordoned and named in the Warning
+//     UnexpectedScaleDownVictim.
+//   - ScaleDownResizeOnly: the resize without a drain, the fallback when IBM's resize does not follow its documented
+//     order.
 
 const (
 	// EventUnexpectedScaleDownVictim is the Warning event emitted when IBM's resize removes other workers than the
@@ -85,6 +94,12 @@ type ScaleDownPlanInput struct {
 	// (after a clusterctl move or a status patch that never landed), the pool's workers whose Nodes carry this pool's
 	// drain-owner marker. Empty plans a new scale-down.
 	Victims []string
+
+	// ChooseVictims selects how a new plan finds its victims. True: CAPIBM chooses them in its own order
+	// (SelectScaleDownVictims), because the scale-down removes them by name (ScaleDownRemoveChosenWorkers); RemovedReady
+	// is then exact, the ready workers among the victims. False: CAPIBM predicts IBM's picks (PredictScaleDownVictims),
+	// because IBM's resize picks them; RemovedReady is then the worst case.
+	ChooseVictims bool
 }
 
 // ScaleDownPlan is PlanScaleDown's answer.
@@ -106,12 +121,13 @@ type ScaleDownPlan struct {
 	// one rebuilt from Node markers that another operation left; that removal is aborted and planned anew.
 	TriggerActive bool
 
-	// RemovedReady is DisruptionCheck.RemovedReady: the ready capacity a resize to Target takes away in the worst case,
-	// because IBM picks the workers it removes, but only from this pool: summed over the zones, the workers the resize
-	// removes there, at most the ready workers there. For a balanced pool that is min((sizePerZone - desired) × zones,
-	// ready workers of the pool); counted per zone, a zone that is already short adds only what IBM really removes. Zero
-	// skips rules 1 and 2 of CheckDisruption: a pool without ready workers can always be scaled back down, which is how a
-	// user stops paying for a stalled scale-up.
+	// RemovedReady is DisruptionCheck.RemovedReady: the ready capacity the scale-down takes away. With chosen victims
+	// (ScaleDownPlanInput.ChooseVictims) it is exact: the ready workers among the victims. With a resize it is the worst
+	// case, because IBM picks the workers it removes, but only from this pool: summed over the zones, the workers the
+	// resize removes there, at most the ready workers there. For a balanced pool that is min((sizePerZone - desired) ×
+	// zones, ready workers of the pool); counted per zone, a zone that is already short adds only what IBM really
+	// removes. Zero skips rules 1 and 2 of CheckDisruption: a pool without ready workers can always be scaled back down,
+	// which is how a user stops paying for a stalled scale-up.
 	RemovedReady int
 }
 
@@ -119,8 +135,9 @@ type ScaleDownPlan struct {
 //
 // IBM's resize sets every zone of the pool to the target size, so it removes max(0, workers - target) workers of each
 // zone, counting the workers IBM does not list as deleted: a zone that is already short (for example after an
-// out-of-band `ibmcloud ks worker rm`) loses fewer workers than sizePerZone - desired, or none. A new plan (no Victims)
-// targets Desired and takes that many victims per zone from PredictScaleDownVictims; it plans nothing (no victims,
+// out-of-band `ibmcloud ks worker rm`) loses fewer workers than sizePerZone - desired, or none; a removal by name takes
+// the same number per zone. A new plan (no Victims) targets Desired and takes that many victims per zone from
+// PredictScaleDownVictims, or from SelectScaleDownVictims with ChooseVictims; it plans nothing (no victims,
 // TriggerActive false) when Desired is not below SizePerZone, and finds no victims when no zone holds more than Desired
 // workers. A plan in flight keeps its victims and derives the target from them, so that a restart, a clusterctl move or
 // a later replicas change never makes CAPIBM ask IBM for more removals in a zone than it drained there
@@ -143,12 +160,28 @@ func PlanScaleDown(in ScaleDownPlanInput) (ScaleDownPlan, error) {
 		target = max(target, int64(counts.workers-counts.victims))
 		anyVictim = anyVictim || counts.victims > 0
 	}
-	return ScaleDownPlan{
+	plan := ScaleDownPlan{
 		Victims:       slices.Sorted(slices.Values(in.Victims)),
 		Target:        target,
 		TriggerActive: anyVictim && in.Desired < in.SizePerZone && in.Desired <= target && victimsComplete(perZone, target),
 		RemovedReady:  removedReady(perZone, target),
-	}, nil
+	}
+	if in.ChooseVictims {
+		plan.RemovedReady = readyVictims(in)
+	}
+	return plan, nil
+}
+
+// readyVictims counts the victims of in that are ready workers of the pool (IsWorkerReady): the ready capacity a
+// removal of exactly these workers takes away. in is the validated input.
+func readyVictims(in ScaleDownPlanInput) int {
+	ready := 0
+	for _, w := range in.Workers {
+		if w.PoolID == in.PoolID && slices.Contains(in.Victims, w.ID) && IsWorkerReady(w) {
+			ready++
+		}
+	}
+	return ready
 }
 
 // validate returns an error naming the first invalid field of in.
@@ -179,22 +212,31 @@ func planNewScaleDown(in ScaleDownPlanInput, perZone map[string]scaleDownZone) (
 	if in.Desired >= in.SizePerZone {
 		return ScaleDownPlan{Target: in.SizePerZone}, nil
 	}
+	pick := PredictScaleDownVictims
+	if in.ChooseVictims {
+		pick = SelectScaleDownVictims
+	}
 	victims := []string{}
 	for _, zone := range in.Zones {
-		// IBM's order applies within a zone, so a prediction per zone gives each zone its own number of victims.
-		zoneVictims, err := PredictScaleDownVictims(in.Workers, in.PoolID, []string{zone}, perZone[zone].removals(in.Desired))
+		// Both orders apply within a zone, so a choice per zone gives each zone its own number of victims.
+		zoneVictims, err := pick(in.Workers, in.PoolID, []string{zone}, perZone[zone].removals(in.Desired))
 		if err != nil {
 			return ScaleDownPlan{}, err
 		}
 		victims = append(victims, zoneVictims...)
 	}
 	slices.Sort(victims)
-	return ScaleDownPlan{
+	plan := ScaleDownPlan{
 		Victims:       victims,
 		Target:        in.Desired,
 		TriggerActive: len(victims) > 0,
 		RemovedReady:  removedReady(perZone, in.Desired),
-	}, nil
+	}
+	if in.ChooseVictims {
+		in.Victims = victims
+		plan.RemovedReady = readyVictims(in)
+	}
+	return plan, nil
 }
 
 // scaleDownZone counts one zone of the pool: the workers IBM does not list as deleted, the ready ones among them, and
@@ -298,11 +340,18 @@ type ScaleDownVictimsInput struct {
 	// poolTransitionPoll apart, which is exactly when its removal counts as complete.
 	StillPublished []string
 
-	// Now is the caller's clock reading. Required.
-	Now time.Time
-
 	// IBMRequestTime is status.disruption.ibmRequestTime; zero before the resize was sent.
 	IBMRequestTime time.Time
+
+	// Target is the size per zone the MachinePool asks for: the size the resize asked for, unless spec.replicas changed
+	// after the call. A zone is decided from IBM's state only while IBM's pool asks for exactly Target, so a size changed
+	// after the call never decides one (it fails closed: the zone waits for IBM's picks). ScaleDownPlan.Target is no
+	// substitute: it is derived from the workers IBM still lists, which shrink as IBM removes them.
+	Target int64
+
+	// PoolSizePerZone is IBM's workerCount of the pool in this reconcile's pool listing: the size per zone IBM was last
+	// asked for. Equal to Target once IBM took the resize.
+	PoolSizePerZone int64
 
 	// TransitionalSince maps a worker ID to the time the pool controller first saw the worker transitional
 	// (MachinePoolScopeInput.TransitionalSince; IBM reports no time for a transition). A worker of the pool that is not a
@@ -325,7 +374,7 @@ type ScaleDownVictimsResult struct {
 
 	// IBMVictims are the workers IBM removes, sorted: the victims without the spared ones, plus the unexpected ones.
 	// StepCorrectVictims records them as status.disruption.workerIDs, and the scale-down then waits for them. Empty while
-	// no zone is decided, and when IBM removed nothing at all for WorkerStuckAfter after the resize.
+	// no zone is decided, and when IBM finished the resize without removing a worker it was seen removing.
 	IBMVictims []string
 }
 
@@ -335,16 +384,19 @@ type ScaleDownVictimsResult struct {
 // when no victim is published any more (StillPublished is empty). IBM's resize removes a set number of workers of every
 // zone and may list its picks one by one, so the victims are verified zone by zone: a zone is decided once IBM removes
 // at least as many of the pool's workers there as the zone has victims (victims being removed, plus workers of the pool
-// in state deleting that are not victims), or once WorkerStuckAfter has passed since the resize (a zone where IBM
-// removes fewer workers than predicted). Only then are the victims of that zone that IBM keeps spared, and its other
-// deleting workers taken as IBM's; Progress.UnexpectedVictims is set when a decided zone has either. A pick in one zone
-// never spares a victim of another zone. A victim no longer listed counts as removed, in no zone.
+// in state deleting that are not victims), or once IBM's listing shows the resize finished there: IBM's pool asks for
+// Target (it took the resize) and the zone holds no more than Target workers of the pool that IBM is neither removing
+// nor lists as deleted (a zone where IBM removed fewer workers than predicted, or removed one between two listings, so
+// that it never showed deleting). Only then are the victims of that zone that IBM keeps spared, and its other deleting
+// workers taken as IBM's; Progress.UnexpectedVictims is set when a decided zone has either. A pick in one zone never
+// spares a victim of another zone. A victim no longer listed counts as removed, in no zone. Time alone never decides a
+// zone: IBM carries a resize it took out however long that takes (E10, confirmed by the IKS API team), and sparing a
+// victim early would uncordon a worker IBM may still remove.
 //
 // Two kinds of workers of the pool are no pick of the resize and are ignored: one in state deleted that is not a victim
 // (the listing keeps deleted workers of earlier removals), and one that was already transitional before the resize
-// (TransitionalSince), such as a worker IBM has been deleting for longer than WorkerStuckAfter, which the disruption
-// guards let pass. The first-seen times are kept in memory only: after a controller restart they start again, and such
-// a worker counts as IBM's pick, which fails closed and is bounded to the zone of that worker.
+// (TransitionalSince). The first-seen times are kept in memory only: after a controller restart they start again, and
+// such a worker counts as IBM's pick, which fails closed and is bounded to the zone of that worker.
 //
 // Parameters:
 //   - in: the observation; see ScaleDownVictimsInput.
@@ -354,12 +406,13 @@ func VerifyScaleDownVictims(in ScaleDownVictimsInput) (ScaleDownVictimsResult, e
 	if err := in.validate(); err != nil {
 		return ScaleDownVictimsResult{}, err
 	}
-	stuck := !in.IBMRequestTime.IsZero() && in.Now.Sub(in.IBMRequestTime) > WorkerStuckAfter
+	resized := !in.IBMRequestTime.IsZero() && in.PoolSizePerZone == in.Target
+	remaining := in.remainingPerZone()
 	result := ScaleDownVictimsResult{Progress: RemovalProgress{Removing: true, Removed: len(in.StillPublished) == 0}}
 	decided := false
-	for _, zone := range in.victimZones() {
+	for name, zone := range in.victimZones() {
 		result.Progress.Removing = result.Progress.Removing && len(zone.kept) == 0
-		if stuck || zone.picked >= zone.victims {
+		if zone.picked >= zone.victims || (resized && remaining[name] <= in.Target) {
 			decided = true
 			result.Spared = append(result.Spared, zone.kept...)
 			result.Unexpected = append(result.Unexpected, zone.unexpected...)
@@ -387,10 +440,23 @@ func (in ScaleDownVictimsInput) validate() error {
 		return errors.New("ScaleDownVictimsInput.PoolID is empty; pass the IBMCloudManagedMachinePool's status.poolID")
 	case len(in.Victims) == 0:
 		return errors.New("ScaleDownVictimsInput.Victims is empty; pass status.disruption.workerIDs")
-	case in.Now.IsZero():
-		return errors.New("ScaleDownVictimsInput.Now is not set; pass the controller clock's current time")
+	case in.Target < 0 || in.PoolSizePerZone < 0:
+		return fmt.Errorf("ScaleDownVictimsInput has Target %d and PoolSizePerZone %d; want the resize's size per zone and "+
+			"IBM's workerCount, neither negative", in.Target, in.PoolSizePerZone)
 	}
 	return nil
+}
+
+// remainingPerZone counts, per zone, the workers of the pool that IBM neither removes (WorkerBeingRemoved) nor lists as
+// deleted: what a zone holds once IBM is done with it.
+func (in ScaleDownVictimsInput) remainingPerZone() map[string]int64 {
+	remaining := map[string]int64{}
+	for _, w := range in.Workers {
+		if w.PoolID == in.PoolID && !WorkerBeingRemoved(w) {
+			remaining[w.Zone]++
+		}
+	}
+	return remaining
 }
 
 // victimZone is one zone of the pool as VerifyScaleDownVictims sees it.
@@ -513,6 +579,11 @@ type scaleDown struct {
 	// resizeOnly is ScaleDownMode == ScaleDownResizeOnly: no prediction-based drain, the fallback for an IBM resize that
 	// does not remove the predicted victims.
 	resizeOnly bool
+	// removesChosen is ScaleDownMode == ScaleDownRemoveChosenWorkers: CAPIBM chooses the victims, removes each of them by
+	// name and then resizes the pool to the size its zones hold (PlanChosenRemoval); no prediction, no correction.
+	removesChosen bool
+	// chosen is PlanChosenRemoval's answer for this reconcile while removesChosen and the plan has victims.
+	chosen ChosenRemovalStep
 	// account is the IBM account of the cluster, for provider IDs.
 	account string
 	// workload is the workload cluster's Nodes; no client while not connected.
@@ -681,13 +752,13 @@ func (s *MachinePoolScope) removalHeldNote(guards PoolGuardResult) string {
 // progress and the token. in are the observations of reconcileSize.
 func (s *MachinePoolScope) newScaleDown(in scaleDownInput) (*scaleDown, error) {
 	sd := &scaleDown{s: s, clients: in.clients, pool: in.pool, workers: in.workers, desired: in.desired, workload: in.workload,
-		resizeOnly: s.scaleDownMode == ScaleDownResizeOnly}
+		resizeOnly: s.scaleDownMode == ScaleDownResizeOnly, removesChosen: s.scaleDownMode == ScaleDownRemoveChosenWorkers}
 	victims, resumed := s.Pool.Status.Disruption.WorkerIDs, false
 	if s.Pool.Status.Disruption.Operation == "" {
 		victims, resumed = in.marked, len(in.marked) > 0
 	}
 	plan, err := PlanScaleDown(ScaleDownPlanInput{Workers: in.workers, PoolID: in.pool.ID, Zones: scaleDownZones(in.pool, s.Pool),
-		SizePerZone: in.pool.SizePerZone, Desired: in.desired, Victims: victims})
+		SizePerZone: in.pool.SizePerZone, Desired: in.desired, Victims: victims, ChooseVictims: sd.removesChosen})
 	if err != nil {
 		return nil, fmt.Errorf("planning the scale-down of pool %s: %w", s.Pool.Spec.PoolName, err)
 	}
@@ -706,7 +777,11 @@ func (s *MachinePoolScope) newScaleDown(in scaleDownInput) (*scaleDown, error) {
 	if len(plan.Victims) == 0 {
 		return sd, nil
 	}
-	if err := sd.verify(); err != nil {
+	verify := sd.verify
+	if sd.removesChosen {
+		verify = sd.verifyChosen
+	}
+	if err := verify(); err != nil {
 		return nil, err
 	}
 	if sd.token, err = s.disruptionToken(); err != nil {
@@ -724,7 +799,7 @@ func (sd *scaleDown) newRunner() (*removalRunner, error) {
 	return newRemovalRunner(removalRunnerInput{
 		scope: sd.s, clients: sd.clients, pool: sd.pool,
 		operation: infrav1.WorkerDisruptionOperationScaleDown, victims: sd.plan.Victims, clusterState: sd.s.ControlPlane.Status.State,
-		call: sd.resizeCall(sd.plan.Target),
+		call: sd.removalCall(),
 		refusal: refusalRecord{condition: infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCondition, status: metav1.ConditionFalse,
 			message: refusalMessage},
 		report: sd.reportReady, drainsNothing: sd.resizeOnly, workload: sd.workload.client,
@@ -732,9 +807,9 @@ func (sd *scaleDown) newRunner() (*removalRunner, error) {
 	})
 }
 
-// resizeCall is the scale-down's one IBM call: ResizeWorkerPool to target workers per zone. CAPIBM never calls
-// removeWorker, which would switch IBM's auto-rebalance off for the pool, and never sends allowSingleOpenShiftWorker
-// (kubernetesservice.ResizeWorkerPool leaves it unset).
+// resizeCall is a resize of the pool to target workers per zone: the IBM call of a ScaleDownPredictThenResize or
+// ScaleDownResizeOnly scale-down, and the final resize of a ScaleDownRemoveChosenWorkers one, which removes no worker.
+// It never sends allowSingleOpenShiftWorker (kubernetesservice.ResizeWorkerPool leaves it unset).
 //
 // Parameters:
 //   - target is the size per zone the resize asks IBM for.
@@ -749,22 +824,185 @@ func (sd *scaleDown) resizeCall(target int64) removalCall {
 	}
 }
 
-// verify compares IBM's listing with the victims (VerifyScaleDownVictims).
-func (sd *scaleDown) verify() error {
+// removalCall is the scale-down's IBM call of StepCallIBM: the removal of the chosen victims by name
+// (removeChosenCall) in ScaleDownRemoveChosenWorkers mode, else the resize to the plan's target (resizeCall).
+func (sd *scaleDown) removalCall() removalCall {
+	if sd.removesChosen {
+		return sd.removeChosenCall()
+	}
+	return sd.resizeCall(sd.plan.Target)
+}
+
+// removeChosenCall is the IBM call of a scale-down that removes chosen workers: one RemoveWorker per victim that IBM is
+// not removing yet in this reconcile's listing (ChosenRemovalStep.Remove), in ID order, so that a call repeated after a
+// partial failure sends only what is missing. A victim IBM answers 404 for is already gone, which is what the call
+// wants, so the next victim is still sent; any other answer stops the call there and is returned, and
+// DisruptionCallOutcome maps it (a refusal holds with the Nodes cordoned, as for a resize). IBM applies no cluster
+// minimum to removeWorker, so the call relies on the pre-call gate (CheckDisruption's capacity rule, evaluated in the
+// same reconcile with this listing and the exact ready capacity of the victims). The workers are drained before, as
+// for every removal: IBM's own drain on removeWorker is never relied on. Every removeWorker is preceded by
+// the persisted ibmRequestTime of the runner's sendCall, so a restart never sends one twice within
+// DisruptionSettleDelay.
+func (sd *scaleDown) removeChosenCall() removalCall {
+	clusterID, kubernetes := sd.s.ControlPlane.Status.ClusterID, sd.clients.kubernetes
+	return removalCall{
+		op: kubernetesservice.OpRemoveWorker,
+		action: fmt.Sprintf("removing the chosen %s of worker pool %s of IBM cluster %s", listWorkers(sd.plan.Victims),
+			sd.pool.Name, clusterID),
+		send: func(ctx context.Context) error {
+			for _, id := range sd.chosen.Remove {
+				err := kubernetes.RemoveWorker(ctx, clusterID, id)
+				if err != nil && kubernetesservice.Classify(kubernetesservice.OpRemoveWorker, err) != kubernetesservice.ClassNotFound {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+}
+
+// publishedVictims returns the victims whose provider ID is still in spec.providerIDList after this reconcile's
+// BuildProviderIDList, sorted as the plan's victims are.
+func (sd *scaleDown) publishedVictims() []string {
 	var published []string
 	for _, id := range sd.plan.Victims {
 		if slices.Contains(sd.s.Pool.Spec.ProviderIDList, ProviderID(sd.account, sd.s.ControlPlane.Status.ClusterID, id)) {
 			published = append(published, id)
 		}
 	}
+	return published
+}
+
+// verify compares IBM's listing with the victims (VerifyScaleDownVictims).
+func (sd *scaleDown) verify() error {
 	verified, err := VerifyScaleDownVictims(ScaleDownVictimsInput{Workers: sd.workers, PoolID: sd.pool.ID, Victims: sd.plan.Victims,
-		StillPublished: published, Now: sd.s.params.Clock.Now(), IBMRequestTime: sd.s.Pool.Status.Disruption.IBMRequestTime.Time,
-		TransitionalSince: sd.s.firstSeen})
+		StillPublished: sd.publishedVictims(), IBMRequestTime: sd.s.Pool.Status.Disruption.IBMRequestTime.Time,
+		TransitionalSince: sd.s.firstSeen, Target: sd.desired, PoolSizePerZone: sd.pool.SizePerZone})
 	if err != nil {
 		return fmt.Errorf("verifying the scale-down of pool %s: %w", sd.s.Pool.Spec.PoolName, err)
 	}
 	sd.verified = verified
 	return nil
+}
+
+// verifyChosen reads IBM's listing for a scale-down that removes chosen workers (PlanChosenRemoval): which victims still
+// need their removeWorker, whether they are removed, and whether the pool is then resized.
+func (sd *scaleDown) verifyChosen() error {
+	step, err := PlanChosenRemoval(ChosenRemovalInput{Workers: sd.workers, PoolID: sd.pool.ID, Zones: scaleDownZones(sd.pool, sd.s.Pool),
+		Victims: sd.plan.Victims, StillPublished: sd.publishedVictims(), PoolSizePerZone: sd.pool.SizePerZone,
+		IBMRequestTime: sd.s.Pool.Status.Disruption.IBMRequestTime.Time, TransitionalSince: sd.s.firstSeen})
+	if err != nil {
+		return fmt.Errorf("following the removal of the chosen workers of pool %s: %w", sd.s.Pool.Spec.PoolName, err)
+	}
+	sd.chosen = step
+	return nil
+}
+
+// progress is DisruptionObservation.IBM for the scale-down: what IBM's listing says about the victims, for the mode in
+// use.
+func (sd *scaleDown) progress() RemovalProgress {
+	if sd.removesChosen {
+		return sd.chosen.Progress
+	}
+	return sd.verified.Progress
+}
+
+// callNotTaken is DisruptionObservation.CallNotTaken for the scale-down: IBM's listing shows, DisruptionSettleDelay or
+// more after the call, that IBM never took it. For the resize, IBM's pool then still asks for more workers per zone
+// than the resize did (ScaleDownPlan.Target): the pool's workerCount is the size per zone IBM was last asked for
+// (observed on IBM Cloud), and DisruptionSettleDelay covers the lag of IBM's listing. Not yet verified against IBM
+// Cloud: that a resize IBM accepted shows within DisruptionSettleDelay; a later one only makes CAPIBM abort a
+// scale-down whose trigger went away after its call, and the resize IBM then carries out removes undrained workers that
+// the MachinePool no longer wants removed, which the resize to the raised size grows back.
+//
+// For a removal of chosen workers IBM's pool keeps its size, so the evidence is the victims themselves: none of them is
+// being removed (lifecycle.pendingOperation, deleting, deleted) or gone. Observed on IBM Cloud 2026-11-26 (IKS 1.36,
+// eu-de): IBM set the removed worker's pendingOperation to "delete" (and desiredState to "deleted") before the listing
+// right after removeWorker's 204, so a removal IBM accepted shows at once, ahead of the work IBM may queue for hours
+// during a large disruption (E10).
+func (sd *scaleDown) callNotTaken() bool {
+	sent := sd.s.Pool.Status.Disruption.IBMRequestTime.Time
+	if sent.IsZero() || sd.s.params.Clock.Now().Before(sent.Add(DisruptionSettleDelay)) {
+		return false
+	}
+	if sd.removesChosen {
+		return len(sd.chosen.Remove) == len(sd.plan.Victims)
+	}
+	return sd.pool.SizePerZone > sd.plan.Target
+}
+
+// completeChosen carries out StepComplete of a scale-down that removed chosen workers: every victim is removed, and
+// before the token is released the pool is resized to the size its zones hold (ChosenRemovalStep.SettleSize). The
+// resize removes no worker, because no zone holds more, keeps IBM's size equal to what the pool holds (IBM keeps the
+// size per zone on a removal by name), and turns the pool's auto-rebalance back on, which the removals turned off. The
+// resize is sent at most once per DisruptionSettleDelay (lastDisruptionTime, persisted before the call) until IBM's
+// pool shows it; then the scale-down finishes. Workers IBM created or removed on its own meanwhile are reported once
+// (reportChosenSurprises). ctx is the reconcile context; d is the decision.
+func (sd *scaleDown) completeChosen(ctx context.Context, d DisruptionDecision) Outcome {
+	step := sd.chosen
+	if step.Done {
+		return sd.finish(ctx, "")
+	}
+	reason := ReasonResizing
+	now, last := sd.s.params.Clock.Now(), sd.s.Pool.Status.LastDisruptionTime.Time
+	if state := sd.runner.clusterStateCheck(); !state.Allowed {
+		d.Reason, d.Message = state.Reason, state.Message+"; the chosen workers are removed and the pool is resized once it allows"
+		return sd.runner.wait(d, IntervalGuarded)
+	}
+	if !last.IsZero() && now.Before(last.Add(DisruptionSettleDelay)) {
+		d.Reason, d.Message = reason, fmt.Sprintf("the chosen workers are removed; IBM's pool is resized to %d workers per zone, "+
+			"which removes no worker, from %s", step.SettleSize, last.Add(DisruptionSettleDelay).UTC().Format(time.RFC3339))
+		return sd.runner.wait(d, IntervalPoolTransition)
+	}
+	sd.s.Pool.Status.LastDisruptionTime = metav1.NewTime(now)
+	d.Reason, d.Message = reason, fmt.Sprintf("the chosen workers are removed; asking IBM for %d workers per zone, which the "+
+		"zones hold, so the resize removes no worker and turns the pool's auto-rebalance back on", step.SettleSize)
+	sd.runner.report(d)
+	result, outcome, done := sd.runner.sendCall(ctx, sd.resizeCall(step.SettleSize))
+	switch {
+	case done:
+		return outcome
+	case result.Decision.Step == StepHold:
+		d.Reason, d.Message = result.Decision.Reason, refusalMessage(result.Decision.Reason)
+		return sd.runner.wait(d, IntervalGuarded)
+	}
+	return NotDone(IntervalPoolTransition, string(reason))
+}
+
+// reportChosenSurprises emits the Warning event UnexpectedScaleDownVictim once when IBM's listing shows workers of the
+// pool that IBM created or removed on its own after the removal of the chosen workers began
+// (ChosenRemovalStep.ReAdded, Unexpected). Nothing is done about them: a worker IBM created is counted by the final
+// resize, which therefore still removes no worker, and the next scale-down removes it; a worker IBM removed was not
+// CAPIBM's to drain. The WorkerPoolReady message names them for as long as they show (chosenSurprises), which is also
+// the record that keeps the event from repeating. ctx is the reconcile context.
+func (sd *scaleDown) reportChosenSurprises(ctx context.Context) {
+	note := sd.chosenSurprises()
+	if note == "" {
+		return
+	}
+	if ready := conditions.Get(sd.s.Pool, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCondition); ready != nil &&
+		strings.Contains(ready.Message, note) {
+		return
+	}
+	sd.s.params.Recorder.Event(sd.s.Pool, corev1.EventTypeWarning, EventUnexpectedScaleDownVictim,
+		fmt.Sprintf("scale-down of pool %s removing %s: %s", sd.s.Pool.Spec.PoolName, listWorkers(sd.plan.Victims), note))
+	ctrl.LoggerFrom(ctx).Info("IBM changed workers of the pool outside the scale-down of chosen workers", "victims",
+		sd.plan.Victims, "created", sd.chosen.ReAdded, "removed", sd.chosen.Unexpected)
+}
+
+// chosenSurprises returns the note on workers of the pool that IBM created or removed on its own during a removal of
+// chosen workers (ChosenRemovalStep.ReAdded, Unexpected), or "" when there are none. It is deterministic.
+func (sd *scaleDown) chosenSurprises() string {
+	var parts []string
+	if len(sd.chosen.ReAdded) > 0 {
+		parts = append(parts, fmt.Sprintf("IBM created %s after the removal began, although a removal by name turns the "+
+			"pool's auto-rebalance off; the final resize keeps it, and the next scale-down removes it", listWorkers(sd.chosen.ReAdded)))
+	}
+	if len(sd.chosen.Unexpected) > 0 {
+		parts = append(parts, fmt.Sprintf("IBM also removes %s, which CAPIBM did not choose and did not drain",
+			listWorkers(sd.chosen.Unexpected)))
+	}
+	return strings.Join(parts, "; ")
 }
 
 // run observes, decides and carries out one step of the scale-down. ctx is the reconcile context.
@@ -825,6 +1063,7 @@ func (sd *scaleDown) observation(ctx context.Context) (DisruptionObservation, er
 		Now:                   sd.s.params.Clock.Now(),
 		IBMRequestTime:        disruption.IBMRequestTime.Time,
 		LastCallRefused:       sd.lastCallRefused(),
+		CallNotTaken:          sd.callNotTaken(),
 		TriggerActive:         sd.plan.TriggerActive,
 		Token:                 tokenStatus.State,
 		// As for the pool deletion, a scale-down that needs nothing from the workload cluster (ResizeOnly, or both
@@ -837,7 +1076,7 @@ func (sd *scaleDown) observation(ctx context.Context) (DisruptionObservation, er
 			OtherDrainOwners:   owners,
 		},
 		PreCallGate: preCall,
-		IBM:         sd.verified.Progress,
+		IBM:         sd.progress(),
 	}
 	o.Drain, err = sd.runner.checkDrain(ctx, o)
 	return o, err
@@ -852,7 +1091,8 @@ func (sd *scaleDown) needsNoWorkloadCluster() bool {
 
 // check is CheckDisruption for the scale-down's RemovedReady. skipSettleDelay selects the pre-call gate. Both get the
 // controller's first-seen times (MachinePoolScopeInput.TransitionalSince), so that a worker IBM has left transitional
-// for longer than WorkerStuckAfter, in any pool, no longer holds the scale-down (rule 1 of CheckDisruption). The settle
+// for longer than WorkerStuckAfter, in any pool, is reported as WorkerOperationStuck while it still holds the
+// scale-down (rule 1 of CheckDisruption). The settle
 // delay reads this object's lastDisruptionTime as this reconcile set it: the first observation of a pool (after a
 // clusterctl move or a restore) sets it to now, and the listed copy of the pool does not show that yet.
 func (sd *scaleDown) check(skipSettleDelay bool) (DisruptionCheckResult, error) {
@@ -881,11 +1121,20 @@ func (sd *scaleDown) check(skipSettleDelay bool) (DisruptionCheckResult, error) 
 // call, and every later step that reports something else replaces it. The message must carry refusalMessage, which only
 // a refusal writes: the capacity rule of the pre-call gate reports WaitingForClusterMinimum too, with CheckDisruption's
 // message, after a call IBM may have accepted. Without the record (a later hold or drain reported over it, or the
-// status patch of the refusal was lost) this is false, and a removal whose trigger went away waits WorkerStuckAfter as
-// for a call IBM may still carry out, which fails closed.
+// status patch of the refusal was lost) this is false, and a removal whose trigger went away waits for IBM as for a call
+// IBM may still carry out (unless callNotTaken shows that IBM never took it), which fails closed.
+//
+// A removal of chosen workers sends one removeWorker per victim, and IBM may have taken the first ones before it refused
+// a later one; IBM's pool keeps its size either way. It counts as refused only while no victim is being removed or gone
+// (ChosenRemovalStep.Remove still holds every victim): a removal IBM has begun is followed to its end.
 func (sd *scaleDown) lastCallRefused() bool {
-	return !sd.s.Pool.Status.Disruption.IBMRequestTime.IsZero() && sd.pool.SizePerZone > sd.plan.Target &&
-		sd.runner.recordedRefusal() != ""
+	if sd.s.Pool.Status.Disruption.IBMRequestTime.IsZero() || sd.runner.recordedRefusal() == "" {
+		return false
+	}
+	if sd.removesChosen {
+		return len(sd.chosen.Remove) == len(sd.plan.Victims)
+	}
+	return sd.pool.SizePerZone > sd.plan.Target
 }
 
 // apply carries out the decision of this reconcile: one step of the removal state machine DecideDisruptionStep drives.
@@ -895,6 +1144,9 @@ func (sd *scaleDown) lastCallRefused() bool {
 //   - d is the decision.
 func (sd *scaleDown) apply(ctx context.Context, d DisruptionDecision) Outcome {
 	runner := sd.runner
+	if sd.removesChosen {
+		sd.reportChosenSurprises(ctx)
+	}
 	switch d.Step {
 	case StepNone, StepWait:
 		if d.ReleaseToken {
@@ -932,6 +1184,9 @@ func (sd *scaleDown) apply(ctx context.Context, d DisruptionDecision) Outcome {
 	case StepCorrectVictims:
 		return sd.correctVictims(ctx, d)
 	case StepComplete:
+		if sd.removesChosen {
+			return sd.completeChosen(ctx, d)
+		}
 		return sd.finish(ctx, "")
 	case StepAbort:
 		return sd.abort(ctx, d)
@@ -980,7 +1235,7 @@ func (sd *scaleDown) correctVictims(ctx context.Context, d DisruptionDecision) O
 	ctrl.LoggerFrom(ctx).Info("IBM removes other workers than the predicted victims", "predicted", predicted,
 		"removed", sd.verified.IBMVictims, "spared", spared)
 	if len(sd.verified.IBMVictims) == 0 {
-		return sd.finish(ctx, "IBM removed none of the pool's workers within the stuck time after the resize")
+		return sd.finish(ctx, "IBM finished the resize without removing a worker of the pool that it was seen removing")
 	}
 	sd.runner.victims = sd.verified.IBMVictims
 	sd.runner.record(d.Phase)
@@ -1049,7 +1304,12 @@ func (sd *scaleDown) message(d DisruptionDecision) string {
 			"picks the workers and CAPIBM does not drain them first, so their PodDisruptionBudgets may not be honoured; %s",
 			sd.s.Pool.Spec.PoolName, ScaleDownResizeOnly, listWorkers(sd.runner.victims), step)
 	}
-	return fmt.Sprintf("scale-down of pool %s removing %s: %s", sd.s.Pool.Spec.PoolName, listWorkers(sd.runner.victims), d.Message)
+	message := fmt.Sprintf("scale-down of pool %s removing %s: %s", sd.s.Pool.Spec.PoolName, listWorkers(sd.runner.victims), d.Message)
+	if note := sd.chosenSurprises(); sd.removesChosen && note != "" {
+		// Named for as long as IBM's listing shows them; the note is also reportChosenSurprises' record of its event.
+		message += "; " + note
+	}
+	return message
 }
 
 // resizeWithoutVictims shrinks a pool in which no zone holds more workers that IBM lists than the MachinePool asks for

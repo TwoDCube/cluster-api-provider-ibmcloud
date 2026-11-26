@@ -422,9 +422,10 @@ const (
 	StepWaitForReplacement DisruptionStep = "WaitForReplacement"
 	// StepComplete means that the removal is finished: release the token and clear status.disruption.
 	StepComplete DisruptionStep = "Complete"
-	// StepAbort means that the reason for the removal went away before the IBM call, or that IBM ignored the call for
-	// WorkerStuckAfter after it went away: uncordon what CAPIBM changed (drain.Helper.Uncordon reverts only CAPIBM's
-	// own changes), release the token, emit NodeUncordoned, then clear status.disruption.
+	// StepAbort means that the reason for the removal went away before the IBM call, or after a call that IBM's listing
+	// shows it never took (LastCallRefused, CallNotTaken): uncordon what CAPIBM changed (drain.Helper.Uncordon reverts
+	// only CAPIBM's own changes), release the token, emit NodeUncordoned, then clear status.disruption. Time alone never
+	// aborts a removal whose call IBM may have taken: IBM retries an accepted worker operation until it is done.
 	StepAbort DisruptionStep = "Abort"
 	// StepHandOver means that the pool is being deleted while a replace or scale-down is wanted or in flight: the pool
 	// deletion takes it over. Keep every cordon and the token. With Phase Draining (a removal in flight, in any phase),
@@ -471,17 +472,28 @@ type DisruptionObservation struct {
 
 	// IBMRequestTime is status.disruption.ibmRequestTime: when the IBM call was last attempted, or when the caller
 	// first saw IBM removing the victims without a call (see StepWaitForRemoval); zero when neither happened. The
-	// removal is aborted at once only while it is zero or LastCallRefused holds, and the stuck and replacement timers
-	// count from it.
+	// removal is aborted only while it is zero, LastCallRefused or CallNotTaken holds; the WorkerOperationStuck and
+	// ReplacementNotCreated reports count from it, and so does the settle delay before a call is repeated.
 	IBMRequestTime time.Time
 
 	// LastCallRefused is true when IBM refused the call of IBMRequestTime synchronously and shows no effect of it
 	// (E1437, which was observed on IBM Cloud to be synchronous and side-effect free, or the 403 of an autoscaled
 	// pool): IBM never acts on such a call, so the removal is as far as before the call. A replace or scale-down whose
-	// trigger went away is then aborted at once, uncordoning and releasing the token, instead of waiting
-	// WorkerStuckAfter for an IBM action that never comes, exactly as when the replicas go back up before the call.
-	// False keeps that wait, so a caller that cannot tell fails closed.
+	// trigger went away is then aborted at once, uncordoning and releasing the token, instead of waiting for an IBM
+	// action that never comes, exactly as when the replicas go back up before the call. False keeps that wait, so a
+	// caller that cannot tell fails closed.
 	LastCallRefused bool
+
+	// CallNotTaken is true when IBM's listing shows that IBM did not take the call of IBMRequestTime at all, read no
+	// earlier than DisruptionSettleDelay after it (IBM's listing lags a call by up to that much): for a scale-down by
+	// resize, IBM's pool still asks for more workers per zone than the resize did; for a removal of chosen workers, no
+	// victim shows a pending or running removal. That happens when IBM never received the call (a timeout or a server
+	// error whose request went nowhere). Like LastCallRefused, it lets a replace or scale-down whose trigger went away
+	// abort at once. A flow that cannot tell from IBM's listing whether IBM took its call (a replace, which IBM may
+	// carry out only hours later during a large disruption) leaves it false and waits: IBM retries an accepted worker
+	// operation until it is done (confirmed by the IKS API team, 2026-11-23), so CAPIBM never gives up on such a call
+	// because of the time alone.
+	CallNotTaken bool
 
 	// ClusterDeleting is true when the Cluster has a deletionTimestamp: no drain and no IBM pool call.
 	ClusterDeleting bool
@@ -662,11 +674,11 @@ func (d DisruptionDecision) CallsIBM() bool {
 // Before the phase rules: a Cluster deletion stops everything; a pool deletion hands a replace or scale-down over to
 // DeletePool, restarting at Draining; victims IBM removes before CAPIBM's call are waited out, then the removal aborts
 // (RemovalProgress); a trigger that went away aborts before the IBM call or after a call IBM refused (LastCallRefused),
-// and after any other call attempt only once IBM ignored it for WorkerStuckAfter (the call is never repeated for a
-// removal nobody wants); and every phase needs the token. In WaitingForRemoval a mispredicted scale-down corrects its
-// victims (StepCorrectVictims). Before the IBM call the drain and the volume detach are re-checked in every phase, so a
-// pod that arrived after the drain sends the removal back to Draining: the IBM call is never decided while evictable
-// pods remain, unless the drain timed out or is excluded.
+// and after any other call attempt only once IBM's listing shows that IBM never took it (CallNotTaken; the call is
+// never repeated for a removal nobody wants, and time alone never aborts it); and every phase needs the token. In
+// WaitingForRemoval a mispredicted scale-down corrects its victims (StepCorrectVictims). Before the IBM call the drain
+// and the volume detach are re-checked in every phase, so a pod that arrived after the drain sends the removal back to
+// Draining: the IBM call is never decided while evictable pods remain, unless the drain timed out or is excluded.
 //
 // Parameters:
 //   - o: the observation; see DisruptionObservation.
@@ -874,11 +886,14 @@ func (o DisruptionObservation) decideRemovedOutOfBand(phase infrav1.WorkerDisrup
 }
 
 // decideTriggerGone handles a replace or scale-down whose reason went away: before the IBM call it aborts, and so it
-// does after a call IBM refused synchronously (LastCallRefused), which IBM never acts on. After a call attempt that IBM
-// shows no sign of, it neither repeats the call (nobody wants the removal any more) nor uncordons at once (IBM may
-// still act on it, and the Nodes must then be drained): it waits until WorkerStuckAfter after the attempt and aborts
-// only then. Once IBM removes the victims, the removal is followed to its end. It returns decided false when the
-// trigger is active or the phase rules apply.
+// does after a call IBM refused synchronously (LastCallRefused) or that IBM's listing shows it never took
+// (CallNotTaken), since IBM never acts on either. After a call attempt that IBM may have taken, it neither repeats the
+// call (nobody wants the removal any more) nor uncordons (IBM may still act on it, and the Nodes must then be
+// drained): it waits for IBM, however long. IBM retries an accepted worker operation until it is done, which during a
+// large IBM disruption can take several hours (confirmed by the IKS API team, 2026-11-23), so time alone never
+// aborts the removal; once the attempt is older than WorkerStuckAfter, the wait is reported as WorkerOperationStuck.
+// Once IBM removes the victims, the removal is followed to its end. It returns decided false when the trigger is
+// active or the phase rules apply.
 //
 // Parameters:
 //   - phase: the effective phase.
@@ -895,16 +910,23 @@ func (o DisruptionObservation) decideTriggerGone(phase infrav1.WorkerDisruptionP
 			Message: fmt.Sprintf("the reason for the removal went away after IBM refused the call of %s; uncordoning "+
 				"what CAPIBM cordoned", o.IBMRequestTime.UTC().Format(time.RFC3339))}, true
 	}
-	if abortAt := o.IBMRequestTime.Add(WorkerStuckAfter); o.Now.Before(abortAt) {
-		return DisruptionDecision{Step: StepWaitForIBM, Phase: infrav1.WorkerDisruptionPhaseWaitingForIBM,
-			Reason: removalReason(o.Operation), Message: fmt.Sprintf("the reason for the removal went away after the IBM "+
-				"call of %s; no second call is made, and the Nodes stay cordoned until IBM acts or %s passes",
-				o.IBMRequestTime.UTC().Format(time.RFC3339), abortAt.UTC().Format(time.RFC3339))}, true
+	if o.CallNotTaken {
+		return DisruptionDecision{Step: StepAbort, Phase: phase, ReleaseToken: true,
+			Message: fmt.Sprintf("the reason for the removal went away, and IBM's listing shows that IBM never took the "+
+				"call of %s; uncordoning what CAPIBM cordoned", o.IBMRequestTime.UTC().Format(time.RFC3339))}, true
 	}
-	return DisruptionDecision{Step: StepAbort, Phase: phase, ReleaseToken: true,
-		Message: fmt.Sprintf("IBM did not act on the call of %s within %d minutes and the reason for the removal went "+
-			"away; uncordoning what CAPIBM cordoned", o.IBMRequestTime.UTC().Format(time.RFC3339),
-			int(WorkerStuckAfter.Minutes()))}, true
+	sent := o.IBMRequestTime.UTC().Format(time.RFC3339)
+	d := DisruptionDecision{Step: StepWaitForIBM, Phase: infrav1.WorkerDisruptionPhaseWaitingForIBM,
+		Reason: removalReason(o.Operation), Message: fmt.Sprintf("the reason for the removal went away after the IBM "+
+			"call of %s; no second call is made, and the Nodes stay cordoned until IBM has removed the workers, because IBM "+
+			"may still carry the call out", sent)}
+	if o.Now.Sub(o.IBMRequestTime) > WorkerStuckAfter {
+		d.Reason = ReasonWorkerOperationStuck
+		d.Message = fmt.Sprintf("the reason for the removal went away after the IBM call of %s, and IBM has shown no "+
+			"effect of it for more than %d minutes; no second call is made, and the Nodes stay cordoned until IBM has "+
+			"removed the workers: IBM retries an accepted call until it is done", sent, int(WorkerStuckAfter.Minutes()))
+	}
+	return d, true
 }
 
 // isPreCallPhase reports whether phase comes before IBM's removal is under way (Draining, WaitingForVolumeDetach,
@@ -1081,7 +1103,8 @@ type DisruptionCallResult struct {
 //
 // Parameters:
 //   - call: the IBM call the caller made for the removal: kubernetesservice.OpReplaceWorker (Replace),
-//     OpRemoveWorkerPool (DeletePool) or OpResizeWorkerPool (ScaleDown).
+//     OpRemoveWorkerPool (DeletePool), OpResizeWorkerPool (ScaleDown by resize) or OpRemoveWorker (ScaleDown of chosen
+//     workers, ScaleDownRemoveChosenWorkers).
 //   - err: the error the call returned; nil for success.
 //   - autoscaleEnabled: the pool's autoscaleEnabled in IBM's latest pool listing (kubernetesservice.WorkerPool).
 //
@@ -1125,11 +1148,13 @@ func removalCallReason(call kubernetesservice.Operation) (DisruptionReason, erro
 		return ReasonReplacingWorker, nil
 	case kubernetesservice.OpRemoveWorkerPool:
 		return ReasonRemovingWorkerPool, nil
-	case kubernetesservice.OpResizeWorkerPool:
+	case kubernetesservice.OpResizeWorkerPool, kubernetesservice.OpRemoveWorker:
+		// Removing chosen workers is the scale-down too: the pool is being resized, CAPIBM only names the workers.
 		return ReasonResizing, nil
 	default:
-		return "", fmt.Errorf("DisruptionCallOutcome call is %q; want the IBM call of StepCallIBM: %q, %q or %q", call,
-			kubernetesservice.OpReplaceWorker, kubernetesservice.OpRemoveWorkerPool, kubernetesservice.OpResizeWorkerPool)
+		return "", fmt.Errorf("DisruptionCallOutcome call is %q; want the IBM call of StepCallIBM: %q, %q, %q or %q", call,
+			kubernetesservice.OpReplaceWorker, kubernetesservice.OpRemoveWorkerPool, kubernetesservice.OpResizeWorkerPool,
+			kubernetesservice.OpRemoveWorker)
 	}
 }
 

@@ -839,8 +839,9 @@ func TestPoolMutationAllowed(t *testing.T) {
 // TestScaleDownDecisionPoint pins the scale-down strategy, ScaleDownMode.
 func TestScaleDownDecisionPoint(t *testing.T) {
 	g := NewWithT(t)
-	g.Expect(ScaleDownMode).To(Equal(ScaleDownPredictThenResize))
-	g.Expect(ScaleDownResizeOnly).NotTo(Equal(ScaleDownPredictThenResize))
+	g.Expect(ScaleDownMode).To(Equal(ScaleDownRemoveChosenWorkers))
+	g.Expect([]ScaleDownStrategy{ScaleDownRemoveChosenWorkers, ScaleDownPredictThenResize, ScaleDownResizeOnly}).
+		To(ConsistOf(ScaleDownStrategy("RemoveChosenWorkers"), ScaleDownStrategy("PredictThenResize"), ScaleDownStrategy("ResizeOnly")))
 }
 
 func TestUpdateRequestVersion(t *testing.T) {

@@ -621,10 +621,34 @@ func TestDecideDisruptionStep(t *testing.T) {
 				o.LastCallRefused = true
 				o.IBM.Removing = true
 			}, want: StepWaitForRemoval, wantPhase: removal, wantReason: ReasonResizing},
-		{name: "trigger gone and IBM ignored the call for WorkerStuckAfter: abort", op: scaleDown, phase: waitIBM, modify: func(o *DisruptionObservation) {
+		// E10: time alone never gives up on a call IBM may have taken; only IBM's listing can show that it never took it.
+		{name: "trigger gone and IBM shows nothing for WorkerStuckAfter: keep waiting, report it", op: scaleDown, phase: waitIBM, modify: func(o *DisruptionObservation) {
+			o.TriggerActive = false
+			o.IBMRequestTime = now.Add(-WorkerStuckAfter - time.Minute)
+		}, want: StepWaitForIBM, wantPhase: waitIBM, wantReason: ReasonWorkerOperationStuck, wantMessage: "IBM has shown no effect of it for more than 60 minutes"},
+		{name: "trigger gone and IBM shows nothing for hours on a replace: keep waiting", op: replace, phase: waitIBM, modify: func(o *DisruptionObservation) {
+			o.TriggerActive = false
+			o.IBMRequestTime = now.Add(-8 * time.Hour)
+		}, want: StepWaitForIBM, wantPhase: waitIBM, wantReason: ReasonWorkerOperationStuck, wantMessage: "the Nodes stay cordoned until IBM has removed the workers"},
+		{name: "trigger gone exactly WorkerStuckAfter after the call: not yet reported", op: scaleDown, phase: waitIBM, modify: func(o *DisruptionObservation) {
 			o.TriggerActive = false
 			o.IBMRequestTime = now.Add(-WorkerStuckAfter)
-		}, want: StepAbort, wantPhase: waitIBM, wantRelease: true},
+		}, want: StepWaitForIBM, wantPhase: waitIBM, wantReason: ReasonResizing, wantMessage: "because IBM may still carry the call out"},
+		{name: "trigger gone after a call IBM never took: abort at once", op: scaleDown, phase: waitIBM, modify: func(o *DisruptionObservation) {
+			o.TriggerActive = false
+			o.IBMRequestTime = now.Add(-DisruptionSettleDelay)
+			o.CallNotTaken = true
+		}, want: StepAbort, wantPhase: waitIBM, wantRelease: true, wantMessage: "IBM's listing shows that IBM never took the call of 2026-11-16T11:57:00Z"},
+		{name: "a call IBM never took while the trigger holds is sent again, not aborted", op: scaleDown, phase: waitIBM, modify: func(o *DisruptionObservation) {
+			o.IBMRequestTime = now.Add(-DisruptionSettleDelay)
+			o.CallNotTaken = true
+		}, want: StepCallIBM, wantPhase: waitIBM, wantReason: ReasonResizing},
+		{name: "trigger gone after a call IBM never took but removes the victims anyway: follow IBM", op: scaleDown, phase: waitIBM, modify: func(o *DisruptionObservation) {
+			o.TriggerActive = false
+			o.IBMRequestTime = now.Add(-DisruptionSettleDelay)
+			o.CallNotTaken = true
+			o.IBM.Removing = true
+		}, want: StepWaitForRemoval, wantPhase: removal, wantReason: ReasonResizing},
 		{name: "trigger gone after the call but IBM removes the victim: follow IBM", op: replace, phase: waitIBM, modify: func(o *DisruptionObservation) {
 			o.TriggerActive = false
 			o.IBM.Removing = true
@@ -1099,6 +1123,26 @@ func TestDisruptionCallOutcome(t *testing.T) {
 		{name: "autoscaled refusal of a resize of a pool that is not autoscaled is PermissionDenied", call: kubernetesservice.OpResizeWorkerPool,
 			err:  apiError(kubernetesservice.OpResizeWorkerPool, http.StatusForbidden, "", autoscaledRefusal),
 			want: StepHold, wantPhase: waitIBM, wantReason: ReasonResizing, wantClass: kubernetesservice.ClassPermissionDenied, wantHandled: false},
+
+		// RemoveWorker, the call of a scale-down that removes chosen workers: the answers of a resize, since both shrink
+		// the pool.
+		{name: "removal of a chosen worker accepted", call: kubernetesservice.OpRemoveWorker, err: nil,
+			want: StepWaitForRemoval, wantPhase: removal, wantReason: ReasonResizing, wantClass: kubernetesservice.ClassNone, wantHandled: true},
+		{name: "404 on removeWorker: the worker is already gone", call: kubernetesservice.OpRemoveWorker,
+			err:  apiError(kubernetesservice.OpRemoveWorker, http.StatusNotFound, "", ""),
+			want: StepWaitForRemoval, wantPhase: removal, wantReason: ReasonResizing, wantClass: kubernetesservice.ClassNotFound, wantHandled: true},
+		{name: "E1437 on removeWorker holds the Nodes cordoned", call: kubernetesservice.OpRemoveWorker,
+			err:  liveAPIError(t, "error-E1437-iks-resize.json", kubernetesservice.OpRemoveWorker, http.StatusBadRequest),
+			want: StepHold, wantPhase: waitIBM, wantReason: ReasonWaitingForClusterMinimum, wantClass: kubernetesservice.ClassClusterMinimum, wantHandled: true},
+		{name: "409 on removeWorker waits for IBM", call: kubernetesservice.OpRemoveWorker,
+			err:  apiError(kubernetesservice.OpRemoveWorker, http.StatusConflict, "", ""),
+			want: StepWaitForIBM, wantPhase: waitIBM, wantReason: ReasonResizing, wantClass: kubernetesservice.ClassOperationInProgress, wantHandled: true},
+		{name: "autoscaled refusal of a removal from an autoscaled pool holds", call: kubernetesservice.OpRemoveWorker, autoscaleEnabled: true,
+			err:  apiError(kubernetesservice.OpRemoveWorker, http.StatusForbidden, "", autoscaledRefusal),
+			want: StepHold, wantPhase: waitIBM, wantReason: ReasonExternallyAutoscaled, wantClass: kubernetesservice.ClassAutoscaled, wantHandled: true},
+		{name: "5xx on removeWorker is left to the caller", call: kubernetesservice.OpRemoveWorker,
+			err:  apiError(kubernetesservice.OpRemoveWorker, http.StatusInternalServerError, "", ""),
+			want: StepHold, wantPhase: waitIBM, wantReason: ReasonResizing, wantClass: kubernetesservice.ClassTransient, wantHandled: false},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {

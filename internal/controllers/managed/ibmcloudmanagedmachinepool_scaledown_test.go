@@ -178,9 +178,9 @@ func (f *machinePoolFixture) drainEvents() []string {
 }
 
 func TestIBMCloudManagedMachinePoolReconcileScaleDown(t *testing.T) {
-	t.Run("every phase is persisted and ResizeWorkerPool comes only after the drain", testScaleDownPersistsEveryPhase)
-	t.Run("a racing E1437 sends no second resize within DisruptionSettleDelay", testScaleDownRacingE1437)
-	t.Run("a mispredicted victim is reported and uncordoned", testScaleDownMispredicted)
+	t.Run("every phase is persisted, the removals come only after the drain, the resize only after them", testScaleDownPersistsEveryPhase)
+	t.Run("a racing E1437 sends no second removal within DisruptionSettleDelay", testScaleDownRacingE1437)
+	t.Run("a worker IBM removes although CAPIBM did not choose it is reported", testScaleDownUnchosenRemoval)
 	// Worker operations are safe in every cluster state except unsupported and scaled_down (confirmed by the IKS API team).
 	t.Run("a shrink is allowed on an unavailable cluster", func(t *testing.T) {
 		g := NewWithT(t)
@@ -208,18 +208,20 @@ func TestIBMCloudManagedMachinePoolReconcileScaleDown(t *testing.T) {
 	})
 }
 
-// testScaleDownPersistsEveryPhase follows one scale-down through Reconcile. gomock.InOrder proves that
-// ResizeWorkerPool is sent only in the third reconcile, after the drain and the detach wait; its DoAndReturn proves that
-// the victims' pods are gone and that phase WaitingForIBM is already persisted then. The stored phases run Draining →
-// WaitingForVolumeDetach → WaitingForIBM → WaitingForRemoval, then status.disruption is cleared and the token released.
+// testScaleDownPersistsEveryPhase follows one scale-down (ScaleDownMode: removal of chosen workers) through Reconcile.
+// gomock.InOrder proves that RemoveWorker is sent for w0 and w1 only in the third reconcile, after the drain and the
+// detach wait, and that the resize comes only once IBM lists both deleted, to the 1 worker per zone the zones then hold;
+// the DoAndReturn of the removals proves that the victims' pods are gone and that phase WaitingForIBM is already
+// persisted then. The stored phases run Draining → WaitingForVolumeDetach → WaitingForIBM → WaitingForRemoval, then
+// status.disruption is cleared and the token released.
 func testScaleDownPersistsEveryPhase(t *testing.T) {
 	g := NewWithT(t)
 	f := newMachinePoolFixture(t)
 	workload := f.shrinkingMachinePool(t)
 	r := f.reconciler()
 	steady := sdTestWorkers(nil)
-	resize := f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), mpTestClusterID, mpTestPoolID, int64(1)).DoAndReturn(
-		func(context.Context, string, string, int64) error {
+	remove := func(id string) any {
+		return f.ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, id).DoAndReturn(func(context.Context, string, string) error {
 			persisted := f.stored().Status.Disruption
 			g.Expect(persisted.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM), "persisted before the call")
 			g.Expect(persisted.IBMRequestTime.IsZero()).To(BeFalse())
@@ -227,13 +229,17 @@ func testScaleDownPersistsEveryPhase(t *testing.T) {
 			g.Expect(workload.podsOn(t, "10.0.0.2")).To(BeEmpty())
 			return nil
 		})
-	calls := make([]any, 0, 11)
+	}
+	deleted := sdTestWorkers(map[string]string{"w0": "deleted", "w1": "deleted"})
+	calls := make([]any, 0, 18)
 	calls = append(calls, f.listings(2, steady)...)
 	calls = append(calls, f.listings(2, steady)...)
 	calls = append(calls, f.listings(2, steady)...)
-	calls = append(calls, resize)
-	calls = append(calls, f.listings(1, sdTestWorkers(map[string]string{"w0": "deleting", "w1": "deleting"}))...)
-	calls = append(calls, f.listings(1, sdTestWorkers(map[string]string{"w0": "deleted", "w1": "deleted"}))...)
+	calls = append(calls, remove("w0"), remove("w1"))
+	calls = append(calls, f.listings(2, sdTestWorkers(map[string]string{"w0": "deleting", "w1": "deleting"}))...)
+	calls = append(calls, f.listings(2, deleted)...)
+	calls = append(calls, f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), mpTestClusterID, mpTestPoolID, int64(1)).Return(nil))
+	calls = append(calls, f.listings(1, deleted)...)
 	gomock.InOrder(calls...)
 
 	phases := make([]infrav1.WorkerDisruptionPhase, 0, 4)
@@ -250,6 +256,13 @@ func testScaleDownPersistsEveryPhase(t *testing.T) {
 		"both victims are cordoned before the first eviction; w2 and w3 are untouched")
 	g.Expect(f.stored().Status.LastDisruptionTime.Time).To(BeTemporally("==", mpTestNow.Add(40*time.Second)))
 
+	// IBM lists the victims deleted: the pool is resized to the 1 worker per zone its zones hold, which removes no
+	// worker, DisruptionSettleDelay after the removals; the token is held until IBM's pool shows the size.
+	f.clock.Step(managedscope.DisruptionSettleDelay)
+	_, err := f.reconcile(r)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(f.stored().Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForRemoval))
+
 	f.clock.Step(30 * time.Second)
 	result, err := f.reconcile(r)
 	g.Expect(err).NotTo(HaveOccurred())
@@ -265,21 +278,21 @@ func testScaleDownPersistsEveryPhase(t *testing.T) {
 		"Normal DrainCompleted the 2 Nodes of pool workers are drained"}))
 }
 
-// testScaleDownRacingE1437 lets IBM refuse the resize with E1437, the synchronous, side-effect-free refusal IBM returns
-// when a change would take the cluster below its minimum workers: the pool holds as WaitingForClusterMinimum with its
-// victims cordoned, and neither the reconcile its own status patch triggers at once nor one within
-// DisruptionSettleDelay sends the resize again; the next one after the delay does.
+// testScaleDownRacingE1437 lets IBM refuse the first removal with E1437, the synchronous, side-effect-free refusal IBM
+// returns when a change would take the cluster below its minimum workers: the pool holds as WaitingForClusterMinimum
+// with its victims cordoned, and neither the reconcile its own status patch triggers at once nor one within
+// DisruptionSettleDelay sends a removal again; the next one after the delay does.
 func testScaleDownRacingE1437(t *testing.T) {
 	g := NewWithT(t)
 	f := newMachinePoolFixture(t)
 	workload := f.shrinkingMachinePool(t)
 	r := f.reconciler()
-	e1437 := &kubernetesservice.APIError{Operation: kubernetesservice.OpResizeWorkerPool, StatusCode: http.StatusBadRequest, Code: "E1437"}
+	e1437 := &kubernetesservice.APIError{Operation: kubernetesservice.OpRemoveWorker, StatusCode: http.StatusBadRequest, Code: "E1437"}
 	steady := sdTestWorkers(nil)
 	for range 3 {
 		f.listings(2, steady)
 	}
-	f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), mpTestClusterID, mpTestPoolID, int64(1)).Return(e1437)
+	f.ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, "w0").Return(e1437)
 	for _, step := range []time.Duration{0, 20 * time.Second, 20 * time.Second} {
 		f.clock.Step(step)
 		_, err := f.reconcile(r)
@@ -303,16 +316,16 @@ func testScaleDownRacingE1437(t *testing.T) {
 
 	f.clock.Step(2 * time.Minute)
 	f.listings(2, steady)
-	f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), mpTestClusterID, mpTestPoolID, int64(1)).Return(e1437)
+	f.ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, "w0").Return(e1437)
 	_, err := f.reconcile(r)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(f.stored().Status.Disruption.IBMRequestTime.Time).To(BeTemporally(">", refusedAt.Time.Add(managedscope.DisruptionSettleDelay)))
 }
 
-// testScaleDownMispredicted lets IBM's resize remove w2 instead of the predicted w0: the Warning
-// UnexpectedScaleDownVictim names both sets, w0's Node is uncordoned and the removal waits for w1 and w2. That IBM's
-// resize removes the predicted victims is not yet verified against IBM Cloud, so a misprediction must be handled.
-func testScaleDownMispredicted(t *testing.T) {
+// testScaleDownUnchosenRemoval lets IBM remove w2 next to the chosen w0 and w1: the Warning UnexpectedScaleDownVictim
+// names it once, and the scale-down keeps its own victims and Nodes as they are (nothing is acted on: w2 was not
+// CAPIBM's to drain, and the final resize counts what the zones hold).
+func testScaleDownUnchosenRemoval(t *testing.T) {
 	g := NewWithT(t)
 	f := newMachinePoolFixture(t)
 	workload := f.shrinkingMachinePool(t)
@@ -321,7 +334,8 @@ func testScaleDownMispredicted(t *testing.T) {
 	for range 3 {
 		f.listings(2, steady)
 	}
-	f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), mpTestClusterID, mpTestPoolID, int64(1)).Return(nil)
+	f.ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, "w0").Return(nil)
+	f.ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, "w1").Return(nil)
 	for _, step := range []time.Duration{0, 20 * time.Second, 20 * time.Second} {
 		f.clock.Step(step)
 		_, err := f.reconcile(r)
@@ -330,24 +344,23 @@ func testScaleDownMispredicted(t *testing.T) {
 	f.drainEvents()
 
 	f.clock.Step(30 * time.Second)
-	f.listings(1, sdTestWorkers(map[string]string{"w1": "deleting", "w2": "deleting"}))
+	f.listings(2, sdTestWorkers(map[string]string{"w0": "deleting", "w1": "deleting", "w2": "deleting"}))
 	_, err := f.reconcile(r)
 	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(f.drainEvents()).To(ConsistOf("Warning UnexpectedScaleDownVictim IBM's resize of pool workers removes workers w1, w2, " +
-		"not the predicted workers w0, w1; CAPIBM waits for the workers IBM removes and uncordoned the Nodes of the spared worker w0"))
-	g.Expect(workload.unschedulable(t)).To(Equal([]string{"10.0.0.2"}))
+	g.Expect(f.drainEvents()).To(ConsistOf("Warning UnexpectedScaleDownVictim scale-down of pool workers removing workers w0, w1: " +
+		"IBM also removes worker w2, which CAPIBM did not choose and did not drain"))
+	g.Expect(workload.unschedulable(t)).To(Equal([]string{"10.0.0.1", "10.0.0.2"}))
 	stored := f.stored()
-	g.Expect(stored.Status.Disruption.WorkerIDs).To(Equal([]string{"w1", "w2"}))
+	g.Expect(stored.Status.Disruption.WorkerIDs).To(Equal([]string{"w0", "w1"}))
 	g.Expect(stored.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForRemoval))
 }
 
 // TestIBMCloudManagedMachinePoolScaleDownStuckWorker checks that a worker IBM has left transitional for longer than
-// WorkerStuckAfter no longer holds a scale-down. IBM reports no time for a transition, so the reconciler's first-seen
-// map, fed by its own listings, decides whether another pool's provision_pending worker still holds the scale-down's
-// gates.
+// WorkerStuckAfter still holds a scale-down and is reported (E10: IBM retries a worker that is not in a definitive
+// failed state until it recovers). IBM reports no time for a transition, so the reconciler's first-seen map, fed by its
+// own listings, decides when the wait for another pool's provision_pending worker is reported as WorkerOperationStuck.
 func TestIBMCloudManagedMachinePoolScaleDownStuckWorker(t *testing.T) {
 	settled := infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyWaitingForSettledClusterReason
-	draining := infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyDrainingNodeReason
 	stuck := sdTestWorkers(nil)
 	stuck = append(stuck, kubernetesservice.Worker{ID: "o2", PoolID: "other-pool", Zone: "us-south-1", ActualState: "provision_pending",
 		KubeVersionActual: "1.36.5_1540", KubeVersionTarget: "1.36.5_1540"})
@@ -359,21 +372,22 @@ func TestIBMCloudManagedMachinePoolScaleDownStuckWorker(t *testing.T) {
 		NewWithT(t).Expect(err).NotTo(HaveOccurred())
 		return f.workerPoolReady().Reason
 	}
-	t.Run("a worker of another pool transitional for more than 60m no longer blocks the scale-down", func(t *testing.T) {
+	t.Run("a worker of another pool transitional for more than 60m still blocks the scale-down and is reported", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newMachinePoolFixture(t)
 		workload := f.shrinkingMachinePool(t)
 		r := f.reconciler()
-		// The listings every 10 minutes keep the map current; the scale-down holds while o2 is changing for up to 60m.
+		// The listings every 10 minutes keep the map current; the scale-down holds while o2 is changing.
 		for at := time.Duration(0); at < managedscope.WorkerStuckAfter; at += 10 * time.Minute {
 			g.Expect(reconcileAt(t, f, r, mpTestNow.Add(at))).To(Equal(settled), "held at +%s", at)
+			g.Expect(f.workerPoolReady().Message).NotTo(ContainSubstring("WorkerOperationStuck"))
 		}
-		g.Expect(workload.calls.all()).To(BeEmpty(), "nothing is cordoned while the gate holds")
-		g.Expect(reconcileAt(t, f, r, mpTestNow.Add(managedscope.WorkerStuckAfter+time.Minute))).To(Equal(draining))
+		g.Expect(reconcileAt(t, f, r, mpTestNow.Add(managedscope.WorkerStuckAfter+time.Minute))).To(Equal(settled))
 		g.Expect(f.workerPoolReady().Message).To(ContainSubstring("WorkerOperationStuck: IBM has been changing worker o2 for more than 60 minutes"))
-		g.Expect(workload.unschedulable(t)).To(Equal([]string{"10.0.0.1", "10.0.0.2"}))
+		g.Expect(reconcileAt(t, f, r, mpTestNow.Add(6*time.Hour))).To(Equal(settled), "however long IBM takes")
+		g.Expect(workload.calls.all()).To(BeEmpty(), "nothing is cordoned while the gate holds")
 	})
-	t.Run("after a restart it blocks again until WorkerStuckAfter has passed", func(t *testing.T) {
+	t.Run("after a restart the report starts again", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newMachinePoolFixture(t)
 		f.shrinkingMachinePool(t)
@@ -382,8 +396,8 @@ func TestIBMCloudManagedMachinePoolScaleDownStuckWorker(t *testing.T) {
 			reconcileAt(t, f, r, mpTestNow.Add(at))
 		}
 		r = restarted(r)
-		g.Expect(reconcileAt(t, f, r, mpTestNow.Add(managedscope.WorkerStuckAfter+time.Minute))).To(Equal(settled),
-			"the empty map fails closed")
+		g.Expect(reconcileAt(t, f, r, mpTestNow.Add(managedscope.WorkerStuckAfter+time.Minute))).To(Equal(settled))
+		g.Expect(f.workerPoolReady().Message).NotTo(ContainSubstring("WorkerOperationStuck"), "the empty map starts the report again")
 	})
 }
 
@@ -495,10 +509,17 @@ func TestIBMCloudManagedMachinePoolScaleDownEnvtest(t *testing.T) {
 		g.Expect(reader.List(ctx, pods, client.InNamespace(namespace), client.MatchingFields{"spec.nodeName": node})).To(Succeed())
 		return pods.Items
 	}
+	for _, id := range []string{"sd-w0", "sd-w1"} {
+		ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, id).DoAndReturn(func(context.Context, string, string) error {
+			g.Expect(stored().Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM), "persisted before the call")
+			g.Expect(podsOn("10.0.9.1")).To(BeEmpty(), "the victims' pods are gone before the IBM call")
+			g.Expect(podsOn("10.0.9.2")).To(BeEmpty())
+			return nil
+		}).Times(1)
+	}
+	// The final resize to the size the zones hold, once IBM lists the victims deleted.
 	ibm.EXPECT().ResizeWorkerPool(gomock.Any(), mpTestClusterID, mpTestPoolID, int64(1)).DoAndReturn(func(context.Context, string, string, int64) error {
-		g.Expect(stored().Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM), "persisted before the call")
-		g.Expect(podsOn("10.0.9.1")).To(BeEmpty(), "the victims' pods are gone before the IBM call")
-		g.Expect(podsOn("10.0.9.2")).To(BeEmpty())
+		g.Expect(stored().Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForRemoval), "the token is still held")
 		sizePerZone = 1
 		return nil
 	}).Times(1)
@@ -555,8 +576,12 @@ func TestIBMCloudManagedMachinePoolScaleDownEnvtest(t *testing.T) {
 	reconcile()
 	g.Expect(stored().Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForRemoval))
 
-	// IBM lists the victims deleted: the token goes and status.disruption is cleared.
+	// IBM lists the victims deleted: DisruptionSettleDelay after the removals the pool is resized to the 1 worker per zone
+	// its zones hold; once IBM's pool shows it, the token goes and status.disruption is cleared.
 	workers[0].ActualState, workers[1].ActualState = "deleted", "deleted"
+	clock.Step(managedscope.DisruptionSettleDelay)
+	reconcile()
+	g.Expect(sizePerZone).To(Equal(int64(1)), "the final resize was sent")
 	clock.Step(30 * time.Second)
 	reconcile()
 	g.Expect(stored().Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))

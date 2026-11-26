@@ -830,19 +830,33 @@ func PoolMutationAllowed(state string, op PoolOperation) bool {
 type ScaleDownStrategy string
 
 const (
-	// ScaleDownPredictThenResize predicts the workers IBM removes, drains them, resizes, and verifies the prediction.
-	// Observed on IBM Cloud for healthy IKS workers; other cases are not yet verified (see ScaleDownMode).
+	// ScaleDownPredictThenResize predicts the workers IBM removes, drains them, resizes, and verifies the prediction:
+	// the fallback if IBM's removal by name changes (see ScaleDownMode). Observed on IBM Cloud for healthy IKS workers;
+	// other cases are not yet verified.
 	ScaleDownPredictThenResize ScaleDownStrategy = "PredictThenResize"
 	// ScaleDownResizeOnly resizes without draining first; the book warns that PodDisruptionBudgets are then not
 	// honoured. Not yet verified against IBM Cloud (see ScaleDownMode).
 	ScaleDownResizeOnly ScaleDownStrategy = "ResizeOnly"
+	// ScaleDownRemoveChosenWorkers chooses the victims in CAPIBM's order (SelectScaleDownVictims), drains them, removes
+	// each of them by name with removeWorker, and once IBM lists them deleted resizes the pool to the size its zones then
+	// hold, which removes no worker (PlanChosenRemoval). Nothing is predicted, so nothing needs correcting.
+	// Observed on IBM Cloud 2026-11-26 (IKS 1.36 in eu-de, two zones): removeWorker removed exactly the named worker
+	// (pendingOperation "delete" at once, deleted and its Node gone about 50 seconds later), kept the pool's size per
+	// zone, turned autobalanceEnabled off for that worker's zone only and created no replacement in the next 8.5
+	// minutes; the resize to the size the zones then held removed no worker, made the pool balanced, turned
+	// autobalanceEnabled back on in every zone and changed nothing in the next 6.5 minutes. IBM applies no cluster
+	// minimum to removeWorker (it removed a cluster's last worker), so CheckDisruption's capacity rule, checked again
+	// right before the call, is the only guard. Not yet verified on ROKS.
+	ScaleDownRemoveChosenWorkers ScaleDownStrategy = "RemoveChosenWorkers"
 )
 
-// ScaleDownMode is the strategy the pool controller uses: default ScaleDownPredictThenResize; fallback:
-// ScaleDownResizeOnly. Observed on IBM Cloud (IKS, healthy workers on one version, the predicted victims cordoned):
-// resizeWorkerPool removed exactly the predicted victims, so a cordon did not change IBM's ranking there. Not yet
-// verified for workers in other states or on several versions, nor on ROKS.
-const ScaleDownMode = ScaleDownPredictThenResize
+// ScaleDownMode is the strategy the pool controller uses: default ScaleDownRemoveChosenWorkers, which removes chosen
+// workers by name instead of relying on the order of IBM's resize, as the IKS API team recommended (2026-11-23);
+// fallback: ScaleDownPredictThenResize, then ScaleDownResizeOnly. Observed on IBM Cloud 2026-11-26 (IKS 1.36 in
+// eu-de): see ScaleDownRemoveChosenWorkers; the resize-based scale-down would have removed the oldest worker of the
+// zone instead of the newest one that was chosen. Not yet verified on ROKS (same API calls; IBM's minimum of 2 workers
+// is CAPIBM's own guard, CheckDisruption).
+const ScaleDownMode = ScaleDownRemoveChosenWorkers
 
 // Control plane minor update.
 
