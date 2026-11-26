@@ -27,23 +27,30 @@ import (
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/util/ibmversion"
 )
 
-// This file predicts which workers IBM removes when CAPIBM shrinks a pool. resizeWorkerPool cannot name a victim, and
-// removeWorker would disable IBM's auto-rebalance for the pool (ts-worker-autorebalance.md:37-50), so CAPIBM predicts
-// IBM's victims from IBM's documented order, drains them before the resize, and verifies the prediction afterwards
-// (UnexpectedScaleDownVictim). Observed on IBM Cloud (IKS, workers all deployed, normal and on one version):
+// This file predicts which workers IBM removes when CAPIBM shrinks a pool by resize (ScaleDownPredictThenResize).
+// resizeWorkerPool cannot name a victim, so CAPIBM predicts IBM's victims from IBM's documented order, drains them before
+// the resize, and verifies the prediction afterwards (UnexpectedScaleDownVictim). ScaleDownRemoveChosenWorkers names its
+// victims instead (scaledown_chosen.go): removeWorker turns IBM's auto-rebalance off for the worker's zone
+// (ts-worker-autorebalance.md:37-50), and that scale-down resizes the pool afterwards, which turns it back on. Observed on IBM Cloud (IKS, workers all deployed, normal and on one version):
 // resizeWorkerPool removed exactly the predicted victims. Not yet verified for workers in other states or on several
 // versions, nor on ROKS; the fallback, resizing without the prediction, is ScaleDownMode in assumptions.go. The order
 // below is IBM's documentation, which is why it lives here.
 
-// workerStateDeploying is the lifecycle.actualState of a worker IBM is deploying (observed on IBM Cloud: provisioning,
-// then deploying, then deployed).
-const workerStateDeploying = "deploying"
+// The lifecycle.actualState values of a worker IBM is creating, in IBM's order (observed on IBM Cloud: provisioning,
+// then deploying, then deployed; provision_pending and provisioned come from IBM's documentation,
+// https://cloud.ibm.com/docs/containers?topic=containers-worker-node-state-reference).
+const (
+	workerStateProvisionPending = "provision_pending"
+	workerStateProvisioning     = "provisioning"
+	workerStateProvisioned      = "provisioned"
+	workerStateDeploying        = "deploying"
+)
 
 // scaleDownStateOrder returns the worker states that IBM removes before a deployed worker, in IBM's order (priority 1
 // of worker-pool-scaledown.md:37-41, IKS and ROKS, lastupdated 2026-11-05). deployed comes after all of them.
 func scaleDownStateOrder() []string {
-	return []string{"provision_failed", "deploy_failed", WorkerStateDeleting, "provision_pending", "provisioning",
-		workerStateDeploying, "provisioned", "reloading_failed", "reloading"}
+	return []string{"provision_failed", "deploy_failed", WorkerStateDeleting, workerStateProvisionPending, workerStateProvisioning,
+		workerStateDeploying, workerStateProvisioned, "reloading_failed", "reloading"}
 }
 
 // scaleDownHealthOrder returns the worker health states that IBM removes before a normal worker, in IBM's order
