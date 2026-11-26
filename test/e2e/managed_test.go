@@ -748,8 +748,15 @@ func (l *managedLane) expectContract(specCtx SpecContext) {
 		g.Expect(cp.Status.Initialization.ControlPlaneInitialized).To(HaveValue(BeTrue()), "status.initialization.controlPlaneInitialized")
 		g.Expect(cp.Status.ExternalManagedControlPlane).To(HaveValue(BeTrue()), "status.externalManagedControlPlane")
 		g.Expect(cp.Spec.ControlPlaneEndpoint.Host).NotTo(BeEmpty(), "spec.controlPlaneEndpoint.host")
-		g.Expect(cluster.Spec.ControlPlaneEndpoint.Host).To(Equal(cp.Spec.ControlPlaneEndpoint.Host))
-		g.Expect(cluster.Spec.ControlPlaneEndpoint.Port).To(Equal(cp.Spec.ControlPlaneEndpoint.Port))
+		g.Expect(cluster.Spec.ControlPlaneEndpoint.IsValid()).To(BeTrue(), "the endpoint reached the Cluster")
+		// Cluster API copies the endpoint into the Cluster only once. IBM can move a master afterwards (for example to
+		// port 443 when an OpenShift master goes from 4.21 to 4.22 in some regions); the control plane's endpoint follows
+		// it and KubeconfigReady says EndpointChanged, so the two are compared only while that note is absent.
+		if kubeconfigReady := conditions.Get(cp, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition); kubeconfigReady == nil ||
+			!strings.Contains(kubeconfigReady.Message, string(managed.NoteEndpointChanged)+":") {
+			g.Expect(cluster.Spec.ControlPlaneEndpoint.Host).To(Equal(cp.Spec.ControlPlaneEndpoint.Host))
+			g.Expect(cluster.Spec.ControlPlaneEndpoint.Port).To(Equal(cp.Spec.ControlPlaneEndpoint.Port))
+		}
 		g.Expect(c.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: cluster.Name + "-kubeconfig"}, &corev1.Secret{})).To(Succeed())
 		serverVersion, err := workloadProxy.GetClientSet().Discovery().ServerVersion()
 		g.Expect(err).NotTo(HaveOccurred())
