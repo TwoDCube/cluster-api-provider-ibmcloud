@@ -718,14 +718,21 @@ func ProviderID(accountID, clusterID, workerID string) string {
 	return "ibm://" + accountID + "///" + clusterID + "/" + workerID
 }
 
-// AllowZeroReplicaPools allows MachinePool replicas 0, a pool without workers. Not yet verified against IBM Cloud:
-// whether IBM accepts resizing a pool that is not the last one to 0; default false (ZeroReplicasNotSupported);
-// fallback: true behind the cluster minimum guard.
+// AllowZeroReplicaPools allows MachinePool replicas 0, a pool without workers. Observed on IBM Cloud 2026-11-26 (IKS
+// 1.36 in eu-de): IBM resized a pool to 0 while another pool kept a worker (it removed the workers one after the other
+// and kept listing the pool with size 0), and refused the same for the last pool with workers with E1437 (the cluster
+// minimum is counted over the whole cluster). Not yet verified against IBM Cloud: whether IBM creates a pool with 0
+// workers per zone, which replicas 0 on a new pool would ask for; default false (ZeroReplicasNotSupported); fallback:
+// true behind the cluster minimum guard once the create is verified.
 const AllowZeroReplicaPools = false
 
-// PoolNameReleasedStates returns the pool lifecycle.actualState values of a pool IBM is still removing: its name is not
-// free yet (409 E0d39, reason PoolNameBeingReleased). Not yet verified against IBM Cloud: how long IBM lists a deleted
-// pool and when it releases the name; default {deleting, deleted}; fallback: a longer wait.
+// PoolNameReleasedStates returns the pool lifecycle.actualState values of a pool IBM is removing or has removed: a pool
+// listed in such a state is no live pool, and its name is not free while IBM lists it (409 E0d39, reason
+// PoolNameBeingReleased). Observed on IBM Cloud 2026-11-26, IKS 1.36 in eu-de: after removeWorkerPool IBM listed the
+// pool with desiredState deleted and actualState deleting and refused its name with 409 E0d39 for about 35 seconds
+// (its only worker was still provisioning; with deployed workers expect at least their deletion, about 50 seconds);
+// once the pool reached deleted, getWorkerPools no longer listed it and a create of the same name succeeded at once
+// (getWorkerPool by ID still answers the deleted record).
 func PoolNameReleasedStates() []string {
 	return []string{"deleting", "deleted"}
 }

@@ -103,9 +103,9 @@ type IBMCloudManagedMachinePoolReconciler struct {
 
 	// transitional is the first-seen map behind MachinePoolScopeInput.TransitionalSince: IBM reports no time for a
 	// worker's transition, so CheckDisruption measures how long a worker has been transitional from the first time a
-	// reconcile listed it so. In memory, shared by the reconciles of every pool, empty after a restart (a stuck worker
-	// then blocks again for up to WorkerStuckAfter: the rule fails closed). Its zero value is ready, so cmd/main.go and
-	// the tests need not set it.
+	// reconcile listed it so, for its WorkerOperationStuck report. In memory, shared by the reconciles of every pool,
+	// empty after a restart (the report then starts again). Its zero value is ready, so cmd/main.go and the tests need
+	// not set it.
 	transitional transitionalWorkers
 }
 
