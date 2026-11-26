@@ -302,12 +302,16 @@ per zone ([Topology](./topology.md#smaller-topologies-are-not-ha)). CAPIBM ignor
   first).
 * **`WaitingForClusterMinimum`**: the change would go below IBM's minimum (1 worker on IKS, 2 on ROKS); add workers or
   another pool first.
-* **`AutoRebalanceDisabled`**: IBM's auto-rebalance is off in the worker's zone, so IBM would create no replacement. Run
+* **`AutoRebalanceDisabled`**: IBM's auto-rebalance is off in a zone of the pool. On `WorkersUpToDate`, a replace in
+  the worker's zone would create no replacement, so it waits. On `WorkerPoolReady`, the zone holds fewer workers than
+  the pool's size and IBM adds none (the message names the zones). A worker removed by hand (`ibmcloud ks worker rm`)
+  turns it off for its zone; CAPIBM's own scale-down turns it back on with its final resize. Run
   `ibmcloud ks worker-pool rebalance --cluster <cluster> --worker-pool <pool>`.
 * **`ReplacementNotCreated`**: IBM created no new worker 30 minutes after deleting the old one; check auto-rebalance and
   the zone's capacity and quota. CAPIBM keeps waiting for the replacement.
-* **`WorkerOperationStuck`**: IBM has not finished a worker removal 60 minutes after the call. CAPIBM keeps waiting,
-  with the Nodes cordoned and the disruption token held, because IBM retries an accepted call until it is done.
+* **`WorkerOperationStuck`** (`WorkerPoolReady` for a scale-down, `WorkersUpToDate` for a replace): IBM has not
+  finished a worker removal 60 minutes after the call. CAPIBM keeps waiting, with the Nodes cordoned and the disruption
+  token held, because IBM retries an accepted call until it is done.
 * **`PoolNameConflict`**: two or more pool objects of the Cluster use the same `poolName`, so none of them creates,
   sizes or publishes that IBM pool. `poolName` is immutable, so editing it is rejected. Delete the `MachinePool` of
   every claimant but one (Cluster API deletes its `IBMCloudManagedMachinePool` with it); keep the one whose
@@ -321,8 +325,13 @@ per zone ([Topology](./topology.md#smaller-topologies-are-not-ha)). CAPIBM ignor
 * **`PoolConflict`**: an IBM pool with that name has another flavor; it is not CAPIBM's and is never touched.
   `poolName` is immutable: delete the pool object, which leaves that IBM pool alone (Warning event
   `WorkerPoolNotRemoved`), and create it again with another `poolName`.
-* **`PoolNameBeingReleased`**: IBM still lists a deleted pool with that name; it clears by itself.
+* **`PoolNameBeingReleased`**: IBM still lists a deleted pool with that name; it clears by itself once IBM has removed
+  the old pool and its workers (about a minute on IKS 1.36; IBM refuses the name with `E0d39` until then).
 * **`ExternallyAutoscaled`**: IBM's autoscaler add-on manages the pool; CAPIBM does not resize it.
+* **Warning event `UnexpectedScaleDownVictim`**: while a scale-down removed its chosen workers by name, IBM created or
+  removed another worker of the pool on its own (the event names it). Nothing is needed: CAPIBM never acts on it, its
+  final resize keeps a worker IBM created, and the next scale-down removes it. If it repeats, check the pool in IBM
+  Cloud for an autoscaler or someone resizing the pool by hand.
 
 ### A pool removal or scale-down waits in WaitingForWorkloadCluster
 
