@@ -126,8 +126,9 @@ spec:
 * The marker is read **only until the IBM cluster exists**. Adding, moving or removing it later changes nothing (a
   second marked pool after the create is not an error), and it never decides which IBM pool an object manages: every
   pool, the initial one included, is found by `spec.poolName` only. The field is mutable.
-* The initial pool must satisfy the create rules: replicas a multiple of its zone count, at least 1 worker per zone on
-  IKS and **2 per zone on ROKS**, and its zones must be zones of the `IBMCloudManagedCluster`. For ROKS, give it every
+* The initial pool must satisfy the create rules: replicas a multiple of its zone count, at least 1 worker per zone,
+  **2 workers in total on ROKS** (an OpenShift minimum, not 2 per zone), and its zones must be zones of the
+  `IBMCloudManagedCluster`. For ROKS, give it every
   zone the cluster will ever use ([Topology](./topology.md#zones-are-chosen-at-create-time)).
 * After the create it is an ordinary pool. It can be deleted once other pools hold the cluster minimum.
 

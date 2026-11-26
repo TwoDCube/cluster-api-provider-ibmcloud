@@ -88,7 +88,8 @@ None of these makes an IBM call. Once the IBM cluster exists the marker is ignor
 ### InvalidConfiguration for other reasons
 
 The message names the field and the fix: an invalid cluster name, pod or service ranges outside IBM's rules, an initial
-pool whose replicas are not a multiple of its zones or below the per-zone minimum (1 on IKS, 2 on ROKS), a zone that is
+pool whose replicas are not a multiple of its zones or below the create minimum (at least 1 worker per zone, and 2
+workers in total on ROKS), a zone that is
 not in the `IBMCloudManagedCluster`, `entitlement` on IKS, or an IBM 400 or 422 answer such as `P4102` (subnet not found)
 or `E7278` (ROKS without a Cloud Object Storage instance). CAPIBM checks again every 15 minutes, and at once when you
 change the `IBMCloudManagedControlPlane`, an `IBMCloudManagedMachinePool` of the Cluster or the spec of one of its
@@ -149,7 +150,8 @@ creates nothing) was observed live; this CLI form of the check, and the `A0656` 
 
 ### The create hold after a refusal
 
-After a definitive create refusal (`A0656`, 400, 403, 422, or `E0007` "name exists" when no such cluster can be found)
+After a definitive create refusal (`A0656`, 400, 403, 422, or `E0007` "name exists" when no such cluster can be found,
+see [below](#ibm-refuses-the-name-but-lists-no-cluster))
 the control plane carries the controller-owned annotation
 `ibmcloudmanaged.controlplane.cluster.x-k8s.io/create-hold-until` with an RFC 3339 time. Before that time CAPIBM sends no
 new create request for that control plane, and `IBMClusterProvisioned` keeps IBM's refusal. It makes no IBM call
@@ -184,13 +186,32 @@ CAPIBM created nothing and never touches that cluster.
   [Recovering ownership](./clusterctl-move.md#recovering-ownership) on the `clusterctl move` page, as the condition
   message says.
 
+### IBM refuses the name but lists no cluster
+
+IBM refuses a second create of a cluster name while the first create of that name is still in flight. So when a create
+request of CAPIBM's had an unknown outcome (a timeout, a 5xx, a 429 or a controller crash), and IBM answers the next
+one with `E0007` ("name exists") although it lists no cluster of that name in the resource group, the name is most
+likely held by CAPIBM's own earlier request, which IBM accepted but does not list yet. IBM documents no maximum delay
+for this, and during an IBM incident a create can stay queued. `IBMClusterProvisioned` is then `False` with reason
+`Creating` (not `ClusterNameConflict`): "IBM Cloud refused a new create request for cluster \<name\> because a cluster
+with that name exists (E0007), but lists no cluster of that name in resource group \<id\>. ... CAPIBM keeps that request
+on record, binds the cluster as soon as IBM lists it, and asks IBM again about every 15 minutes ...".
+
+* Usually IBM lists the cluster within minutes and CAPIBM binds it; nothing to do.
+* If no cluster appears, check the IBM Cloud status page and open an IBM support case with the cluster name and the
+  time the message names.
+* If a cluster of **another** resource group of the account holds the name, delete this Cluster and create it again
+  with a different `spec.ibmCloudClusterName`.
+* Without an earlier request of unknown outcome, nothing of CAPIBM's can hold the name, and the answer is
+  `ClusterNameConflict` as below.
+
 ### The binding is refused
 
 | Reason | Meaning | Fix |
 |---|---|---|
 | `BindingMismatch` | `status.clusterID` names an IBM cluster whose name, resource group, distribution or provider differ from this control plane | nothing is changed; check whether the spec or the IBM cluster was edited |
 | `OwnershipNotProven` | the Secret's `cluster-id` names a cluster, but its credential does not pass the cluster-admin check there | [Recovering from OwnershipNotProven](./clusterctl-move.md#recovering-from-ownershipnotproven) |
-| `IBMClusterNotFound` | a known cluster ID or the endpoint exists, but IBM returns 404 | CAPIBM never re-creates a cluster that existed; if the cluster was deleted, delete the Cluster |
+| `IBMClusterNotFound` | a known cluster ID or the endpoint exists, but IBM returns 404 | CAPIBM never re-creates a cluster that existed; if the cluster was deleted, delete the Cluster. If the message says that IBM accepted the create request, IBM has not listed the new cluster yet (no documented maximum delay; an IBM incident can queue a create): CAPIBM checks every 15 minutes and goes on once IBM lists it; open an IBM support case if it does not appear |
 | `DeletedOutOfBand` | IBM shows the cluster as deleting or deleted while the Cluster is not being deleted | delete the Cluster |
 | `CreateFailed` | IBM reports `create_failed` or `deploy_failed` | delete this Cluster and create it again; CAPIBM never deletes the failed cluster on its own |
 
@@ -211,7 +232,7 @@ CAPIBM created nothing and never touches that cluster.
 | `KubeconfigReady=Unknown` `CARotationInProgress` | IBM rotates the cluster CA; CAPIBM fetches the new credential when it is done |
 | `Available=False` `WaitingForIBMCluster` | "The IBM cluster of this control plane is not provisioned or CAPIBM cannot read it; IBMClusterProvisioned says why": `IBMClusterProvisioned` is False, and its reason says why. That may be a wait (there is no IBM cluster yet, or IBM is still creating it). It also appears when CAPIBM cannot read the IBM cluster, or cannot use the master URL that IBM reports for it, while the control plane is not initialized on this management cluster (for example `PermissionDenied` after IBM rejected the API key, or `IBMAPIError`). That includes a control plane right after `clusterctl move`, whose status starts empty, until it is bound and initialized again on the target, although its IBM cluster keeps running ([The binding on the target](./clusterctl-move.md#the-binding-on-the-target)). And it appears when IBM reports the cluster failed, deleted or not found, also on a control plane that was available (for example `CreateFailed`, `DeletedOutOfBand` or `IBMClusterNotFound`). In these cases waiting does not help; fix what that reason names ([The IBM cluster is not created](#the-ibm-cluster-is-not-created)). "The master of IBM cluster \<id\> is ready; the control plane becomes available once CAPIBM has verified its kubeconfig and initialized it": the master is ready, but no kubeconfig has passed the check against it yet; the `KubeconfigReady` reason above says why, for example `EndpointUnreachable` when the management cluster cannot reach a private-only master |
 | `Available=Unknown` `IBMAPIError` | "CAPIBM cannot tell whether the control plane of IBM cluster \<id\> is available: ...": CAPIBM initialized this control plane on this management cluster but now cannot read its IBM cluster, or cannot use the master URL that IBM reports for it, so the Cluster's `ControlPlaneAvailable` is Unknown as well; the workload cluster may be running normally. The rest of the message is that of `IBMClusterProvisioned` and says what to fix: after "IBM Cloud rejected the credentials ... with HTTP 401", or "The IAM token service of IBM Cloud rejected the credentials ... with HTTP \<status\>" (IAM's answer, 400 for a deleted or unknown API key), check or replace the API key the manager was installed with (`IBMCLOUD_API_KEY`); after "IBM Cloud refused \<action\> with HTTP 403", grant the role it names ([IAM permissions](./prerequisites.md#iam-permissions)); after "IBM Cloud refused \<action\> with HTTP 400", the controller log has IBM's description; after "CAPIBM cannot use the master URL that IBM reports", the message names the URL and what CAPIBM does not accept in it (for example a scheme other than https). CAPIBM checks the cluster again after about 5 minutes (a 401 or an IAM refusal) or 15 minutes (a 403, a 400 or an unusable master URL), and `Available` is True or False again once that succeeds |
-| `Available=False` `MasterNotReady` | IBM does not report the master ready, or reports its health as `error` or `unavailable` |
+| `Available=False` `MasterNotReady` | IBM does not report the master ready (state `deployed`, status Ready, a master URL); IBM's master health never sets it, and a health of `error` or `unavailable` is only named in the message of `Available=True` |
 | `Available=False` `WorkloadAPIUnreachable` | the stored kubeconfig's probe fails (network, TLS, or a 401 while the credential is refreshed) |
 
 While the master provisions, Cluster API's MachinePool controller logs ClusterCache connection errors. That is
@@ -224,23 +245,29 @@ per zone ([Topology](./topology.md#smaller-topologies-are-not-ha)). CAPIBM ignor
 
 * **`PermissionDenied`** after the upgrade request: IBM refused `UpdateMaster` with 403; the message names the missing
   Kubernetes Service role and when CAPIBM asks again. **Accepted limitation**: a role granted meanwhile takes effect
-  only at that retry time, which backs off 1, 2, 4, ... hours up to 24 hours after repeated refusals; there is no manual
-  trigger ([Upgrades](./upgrades.md#when-ibm-does-not-take-the-update)).
+  only at that time, one hour after the refused request; there is no manual trigger ([Upgrades](./upgrades.md#when-ibm-does-not-take-the-update)).
 * **`PermissionDenied`** or **`IBMAPIError`** naming a listing ("refused listing the versions IBM Cloud offers in region
   ..." or "refused listing the workers of IBM cluster ..."): IBM refused a call CAPIBM makes before the upgrade request,
   so no request was sent. For a 403, grant the roles the message names; for a 400 or 404, check IBM's code and the
   description in the controller log. CAPIBM tries the listing again at every poll, so a fix takes effect within minutes
   ([Upgrades](./upgrades.md#when-ibm-does-not-take-the-update)).
-* **`UpgradeFailed`**: the requested minor has not taken effect and IBM shows no update in progress; CAPIBM asks again
-  at the time in the message. Check the cluster in IBM Cloud. It also follows a refused `UpdateMaster` whose
-  `PermissionDenied` a failed listing replaced, once the listing works again; the retry time stays the same.
+* **`UpgradeFailed`**: the master update failed at IBM (IBM reports `update_failed` or `deploy_failed` while the master
+  is below `spec.version`, or the master fell back to the old minor after IBM took the update). Only IBM can repair
+  it: open an IBM support case with the cluster ID the message names. CAPIBM never requests that update again by
+  itself; once IBM has repaired the master, set `spec.version` back to the master's minor and then raise it again
+  ([Upgrades](./upgrades.md#when-ibm-does-not-take-the-update)). A failure IBM reports while the master runs
+  `spec.version` keeps `MasterVersionUpToDate=True` and is named in its message, with the same advice.
+* **`UpgradeCanceled`**: IBM canceled the update because the cluster was not healthy enough: fix admission webhooks
+  that fail or time out, and on ROKS the ClusterOperators with `Upgradeable=False` (`oc get clusteroperators`). CAPIBM
+  sends the update again at the time in the message (one hour after the canceled request), even while IBM still shows
+  the canceled version as pending.
 * **`UnparsableMasterVersion`** (`MasterVersionUpToDate=Unknown`): IBM reports a master version CAPIBM cannot parse,
   and the message quotes it; no master update is requested until IBM reports a version CAPIBM can parse. If it stays,
   see [Upgrades](./upgrades.md#when-ibm-does-not-take-the-update).
 * **`BlockedByWorkerSkew`**: some workers are too many minors behind; let the workers catch up (they follow the master
   minor automatically; see `WaitingForCapacity` below).
 * **`BlockedByCARotation`**, **`BlockedByClusterState`**: wait for the CA rotation or for IBM's cluster state; the
-  message names the state.
+  message names the state. IBM's master health never blocks the update.
 * **`VersionSkipNotAllowed`**, **`DowngradeNotAllowed`**: raise `spec.version` by exactly one minor.
 
 ## Workers do not roll or scale
@@ -264,7 +291,7 @@ per zone ([Topology](./topology.md#smaller-topologies-are-not-ha)). CAPIBM ignor
   is not deployed, healthy and `Ready` for `minReadySeconds`; the message names it. A Node that only soaks for
   `minReadySeconds` passes by itself; a worker IBM failed to provision needs
   `ibmcloud ks worker replace --cluster <cluster> --worker <worker>`.
-* **`WaitingForClusterState`**: IBM's cluster state blocks pool changes (for example `unsupported`: upgrade the master
+* **`WaitingForClusterState`**: IBM's cluster state blocks worker operations (`scaled_down`, or `unsupported`: upgrade the master
   first).
 * **`WaitingForClusterMinimum`**: the change would go below IBM's minimum (1 worker on IKS, 2 on ROKS); add workers or
   another pool first.

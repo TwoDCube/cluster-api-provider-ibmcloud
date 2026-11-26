@@ -61,8 +61,10 @@ Rules checked before any IBM call (each a `WorkerPoolReady=False` reason, see th
   alone only while another claimant that is not being deleted itself remains, so deleting all of them removes it.
 * `MachinePool.spec.template.spec.version` is ignored (workers follow the master minor), and so is
   `MachinePool.spec.failureDomains` (`spec.zones` is used); the condition message says so.
-* IBM's cluster state can block pool changes: `unavailable` and `scaled_down` block every change, `unsupported` blocks
-  create, grow and replace ("upgrade the master first"); the reason is `WaitingForClusterState`.
+* IBM's cluster state can block worker operations: `scaled_down` and `unsupported` block every one of them (create,
+  grow, shrink, replace and pool removal; on `unsupported`: "upgrade the master first"), every other state allows them,
+  `unavailable` and IBM's update states included, as the IKS API team confirmed; the reason is
+  `WaitingForClusterState`. Deleting the whole Cluster is not affected.
 
 The flavor and the zones cannot change. To change them, add a new pool and then remove the old one (in GitOps, in two
 commits; see [GitOps](./gitops.md#changing-a-pool-flavor)).

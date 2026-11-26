@@ -14,10 +14,10 @@ CAPIBM makes no IBM call and writes nothing to the workload cluster.
 | Condition | Status | Reason | Meaning |
 |---|---|---|---|
 | `Ready` | summary | | of `IBMClusterProvisioned`, `KubeconfigReady` and `Available` |
-| `Available` (contract; Cluster API mirrors it to the Cluster's `ControlPlaneAvailable`) | True | `Available` | initialized, the last probe of the stored kubeconfig passed, the IBM cluster exists and its master health is not `error` or `unavailable`; IBM's ingress status is never consulted |
+| `Available` (contract; Cluster API mirrors it to the Cluster's `ControlPlaneAvailable`) | True | `Available` | initialized, the last probe of the stored kubeconfig passed and the IBM cluster exists; IBM's master health is never consulted, because a health other than `normal` does not mean that the master is unusable (IBM's health monitoring may only fail to reach it): a health of `error` or `unavailable` is named in the message ("IBM reports the master health of cluster \<id\> as error; the last probe of its API server passed, ... so the control plane stays available") and in `status.master.health`; IBM's ingress status is never consulted |
 | | False | `WaitingForIBMCluster` | `IBMClusterProvisioned` is False, and its reason says why ("The IBM cluster of this control plane is not provisioned or CAPIBM cannot read it; IBMClusterProvisioned says why"): no IBM cluster yet, or it is still provisioning; but also CAPIBM cannot read the IBM cluster, or cannot use the master URL that IBM reports for it, while the control plane is not initialized on this management cluster (for example `PermissionDenied` or `IBMAPIError`; that includes a control plane right after `clusterctl move`, whose status starts empty, until it is bound and initialized again, although its IBM cluster keeps running); or IBM reports the cluster failed, deleted or not found, also on a control plane that was available (for example `CreateFailed`, `DeletedOutOfBand` or `IBMClusterNotFound`). An error CAPIBM retries (a 5xx, a timeout or a 429) changes neither condition once `IBMClusterProvisioned` is True. Or the master is ready but CAPIBM has not yet verified a kubeconfig against it and initialized the control plane ("The master of IBM cluster \<id\> is ready; the control plane becomes available once CAPIBM has verified its kubeconfig and initialized it"): `KubeconfigReady` says why, for example `EndpointUnreachable` |
 | | Unknown | `IBMAPIError` | CAPIBM cannot read the IBM cluster of a control plane it has initialized on this management cluster, or cannot use the master URL that IBM reports for it, so whether that control plane is up is not known, and Cluster API shows the Cluster's `ControlPlaneAvailable` as Unknown, not False: "CAPIBM cannot tell whether the control plane of IBM cluster \<id\> is available: \<the message of `IBMClusterProvisioned`\>". That message names what failed and what to fix: IBM's 401 ("IBM Cloud rejected the credentials ... with HTTP 401") or the IAM token service's refusal with IAM's status ("The IAM token service of IBM Cloud rejected the credentials ... with HTTP 400", for a deleted or unknown API key): check or replace the API key; "with HTTP 403" (the missing role); "with HTTP 400" and IBM's code from IBM Cloud Kubernetes Service (the controller log has IBM's description); credentials that cannot be resolved; or a master URL CAPIBM cannot use (the message names the URL and what is wrong with it). An error CAPIBM retries changes neither condition while `IBMClusterProvisioned` is True. `Available` is True or False again once CAPIBM can check the cluster again |
-| | False | `MasterNotReady` | IBM does not report the master ready (state `deployed`, status "Ready", a master URL), or its health is `error` or `unavailable` |
+| | False | `MasterNotReady` | IBM does not report the master ready (state `deployed`, status "Ready", a master URL) |
 | | False | `WorkloadAPIUnreachable` | the probe with the stored kubeconfig fails (network, TLS, or a 401 while the credential is refreshed) |
 | | False | `Deleting` | the control plane is being deleted |
 | `IBMClusterProvisioned` | True | `Provisioned` | the IBM cluster exists and is bound to this object; lists non-critical create error codes, if any ("IBM created the cluster with non-critical errors E49df (see the IBMCreateWarnings events)") |
@@ -28,7 +28,7 @@ CAPIBM makes no IBM call and writes nothing to the workload cluster.
 | | False | `ClusterNameConflict` | an IBM cluster with the name exists and CAPIBM cannot prove it created it for this Cluster; nothing is created, changed or deleted |
 | | False | `BindingMismatch` | `status.clusterID` names an IBM cluster whose name, resource group, distribution or provider differ; nothing is changed |
 | | False | `OwnershipNotProven` | the kubeconfig Secret's `cluster-id` names a cluster, but its credential does not pass the cluster-admin access review there (the message names the failing check), or the Secret holds no inline client certificate |
-| | False | `Creating` | IBM reports `requested` or `deploying`, or CAPIBM waits for IBM to list a cluster it just created |
+| | False | `Creating` | IBM reports `requested` or `deploying`, or CAPIBM waits for IBM to list a cluster it just created; also when IBM refuses a new create with `E0007` ("name exists") but lists no such cluster while a create request of CAPIBM's with an unknown outcome is on record: IBM refuses a second create of a name while the first is in flight, so that earlier request most likely holds the name; CAPIBM binds the cluster once IBM lists it and asks again about every 15 minutes ([details](./troubleshooting.md#ibm-refuses-the-name-but-lists-no-cluster)) |
 | | False | `CreateFailed` | IBM reports `create_failed` or `deploy_failed`: delete this Cluster and create it again (never deleted automatically) |
 | | False | `IBMClusterNotFound` | a known cluster ID or the endpoint exists, but IBM returns 404; never re-created |
 | | False | `DeletedOutOfBand` | IBM reports `deleting`, `deleted`, `aborted` or `delete_failed` while the Cluster is not being deleted |
@@ -44,16 +44,17 @@ CAPIBM makes no IBM call and writes nothing to the workload cluster.
 | | False | `EndpointUnreachable` | "The management cluster cannot reach \<url\> (...); private-only clusters need private connectivity" |
 | | Unknown | `CARotationInProgress` | IBM rotates the cluster CA; checked every minute |
 | | False | `UserProvidedSecretInvalid` | a user-provided Secret lacks the `cluster.x-k8s.io/cluster-name` label or a non-empty `value` key |
-| `MasterVersionUpToDate` | True | `UpToDate` | the master runs the minor of `spec.version`, whatever patch; an end of support within 45 days is mentioned; while IBM offers newer minors (`status.availableDistributionVersions`) the message ends with "update available: IBM offers \<minors\>; raise spec.version to update", which never makes the condition `False` |
+| `MasterVersionUpToDate` | True | `UpToDate` | the master runs the minor of `spec.version`, whatever patch; an end of support within 45 days is mentioned; a failure IBM reports while the master runs `spec.version` (`update_failed`, `deploy_failed`, of a patch IBM applied for example) is named with the advice to open an IBM support case if it persists for more than a day; while IBM offers newer minors (`status.availableDistributionVersions`) the message ends with "update available: IBM offers \<minors\>; raise spec.version to update", which never makes the condition `False` |
 | | False | `UpgradePending` | a requested minor update is in flight at IBM |
-| | False | `UpgradeFailed` | the requested update has not taken effect and IBM shows no update in progress; the message names the retry time. Also after a refused `UpdateMaster` whose `PermissionDenied` a failed listing (below) replaced, with the same retry time |
+| | False | `UpgradeFailed` | the master update failed at IBM, while the master is below `spec.version`: IBM reports `update_failed` (cluster state or master state) or master state `deploy_failed`, or IBM took the requested update and the master is back on the old minor with no update in progress; only IBM can repair it, so the message asks for an IBM support case and CAPIBM never requests that update again (to request it after IBM repaired the master, set `spec.version` back to the master's minor, then raise it) |
+| | False | `UpgradeCanceled` | IBM canceled the update (`update_canceled`) because the cluster was not healthy enough: the message names what to fix (admission webhooks that fail or time out; on ROKS also ClusterOperators with `Upgradeable=False`) and the time CAPIBM requests the update again, one hour after the canceled request |
 | | False | `VersionSkipNotAllowed` | `spec.version` is more than one minor above the master |
 | | False | `DowngradeNotAllowed` | `spec.version` is below the master minor |
 | | False | `VersionNotAvailable` | IBM does not offer the requested minor |
 | | False | `BlockedByCARotation` | a CA rotation is in progress |
 | | False | `BlockedByWorkerSkew` | workers lag the target minor by more than IBM allows (2 minors on IKS, 1 on ROKS) |
-| | False | `BlockedByClusterState` | IBM's cluster state or master health blocks the update |
-| | False | `PermissionDenied` | IBM refused `UpdateMaster` with 403; the message names the Kubernetes Service role and the retry time (up to 24 hours after repeated refusals; no manual trigger) |
+| | False | `BlockedByClusterState` | IBM's cluster state blocks the update (`requested`, `deploying`, `updating`, `unavailable`, `critical`, the deletion states and the failed create states); IBM's master health never does |
+| | False | `PermissionDenied` | IBM refused `UpdateMaster` with 403; the message names the Kubernetes Service role and the time of the next request, one hour after the refused one (no manual trigger) |
 | | False | `PermissionDenied` | after a raise of `spec.version`, IBM refused with 403 a call the update needs first, the listing of the versions IBM offers or of the cluster's workers: "IBM Cloud Kubernetes Service refused listing the workers of IBM cluster \<id\> with HTTP 403 (IBM code \<c\>), so the master update to \<minor\> waits: the credentials of the CAPIBM controller identity need the Administrator platform role and the Manager service role of Kubernetes Service on the cluster's resource group; CAPIBM tries again at the next poll of the control plane" (for the version listing: "listing the versions IBM Cloud offers in region \<region\>"); no `UpdateMaster` is sent |
 | | False | `IBMAPIError` | after a raise of `spec.version`, IBM answered one of those listings with 400 or 404: "IBM Cloud Kubernetes Service refused listing the versions IBM Cloud offers in region \<region\> with HTTP 400 (IBM code \<c\>), so the master update to \<minor\> waits; CAPIBM tries again at the next poll of the control plane, and the controller log has IBM's description"; a listing CAPIBM could not send at all reads "CAPIBM could not complete \<call\>, so the master update to \<minor\> waits; CAPIBM tries again at the next poll of the control plane, and the controller log names the cause"; no `UpdateMaster` is sent |
 | | Unknown | `UnparsableMasterVersion` | IBM reports a master version CAPIBM cannot parse: "IBM reports master version "\<value\>" for IBM cluster \<id\>, which CAPIBM cannot parse, so it cannot tell whether the master runs spec.version \<minor\>; CAPIBM requests no master update until IBM reports a version it can parse"; `RollingOut` is left as it is |
@@ -79,7 +80,7 @@ IBM did with it: with `spec.deletion.persistentStorage: Delete` it adds that VPC
 checked, with either value that whoever deleted the cluster decided if that `DELETE` failed, and when CAPIBM sent no
 `DELETE` only that whoever deleted the cluster decided; CAPIBM never asks IBM to delete the ROKS registry bucket; see
 [Deleting a cluster](./deleting.md#what-stays-behind)), `IBMClusterNotDeleted` (Warning, a same-named IBM cluster the
-deletion leaves alone), `AdminCertificateExpiring` (Warning, 30 days before the admin certificate expires),
+deletion leaves alone, or a create request of unknown outcome, or one IBM accepted but never listed, whose cluster IBM may still list after the deletion), `AdminCertificateExpiring` (Warning, 30 days before the admin certificate expires),
 `ManagedKubernetesDisabled` (Warning, the feature gate is off).
 
 ## IBMCloudManagedCluster
@@ -114,7 +115,7 @@ The `IBMCloudManagedCluster` has no finalizer and no events; a stand-alone delet
 | | False | `InvalidForDistribution` | a setting the distribution does not support, such as `entitlement` on IKS |
 | | False | `PoolNameConflict` | another pool object of the Cluster uses the same `poolName`; set on every claimant, none creates, sizes or publishes the IBM pool; a claimant's deletion leaves it alone only while another claimant that is not being deleted itself remains |
 | | False | `PoolConflict` | the IBM pool with that name has another flavor; not CAPIBM's: nothing published, changed or removed |
-| | False | `WaitingForClusterState` | IBM's cluster state does not allow the change (`unavailable`, `scaled_down`; `unsupported` for create, grow and replace) |
+| | False | `WaitingForClusterState` | IBM's cluster state does not allow worker operations: `scaled_down` or `unsupported` (every other state does, `unavailable` included) |
 | | False | `PoolNameBeingReleased` | IBM still lists a deleting or deleted pool with that name |
 | | False | `Creating` | the IBM pool is being created |
 | | False | `Provisioning` | workers of the pool provision |
@@ -181,7 +182,7 @@ Events: `WorkerPoolAdopted`, `DrainStarted`, `DrainCompleted`, `NodeUncordoned`,
 | `initialization.controlPlaneInitialized`, `externalManagedControlPlane` | contract fields |
 | `createIntent` | create attempts whose outcome is not known yet; lets a lost create answer be told apart from a foreign cluster |
 | `nonCriticalCreateErrorCodes` | IBM's non-critical error codes of the create answer |
-| `masterUpdate` | the last master minor update CAPIBM requested: `version`, `lastRequestTime`, `attempts` (the retry backoff doubles with each) |
+| `masterUpdate` | the last master minor update CAPIBM requested: `version`, `lastRequestTime`, `attempts`, and `acceptedTime`, when CAPIBM first saw IBM take it (a master back on the old minor after that is a failed update, never requested again) |
 | `deletionRequestTime` | when CAPIBM last sent `DELETE` |
 
 `IBMCloudManagedMachinePool.status`:
@@ -210,10 +211,11 @@ existing cluster, with the state named in messages.
 |---|---|---|
 | `requested`, `deploying` | Provisioning | `Creating`, checked every minute |
 | `deployed`, `pending`, `normal` | Exists | normal operation; the master is usable from `deployed` |
-| `warning`, `critical`, `error`, `unavailable`, `scaled_down` | Exists | reported; `Available` is `False` only when the master health is `error` or `unavailable` or the probe fails; `unavailable` and `scaled_down` block pool changes |
-| `updating`, `update_failed` | Exists | `RollingOut` while updating; both block a master update |
-| `update_canceled` | Exists | a master update is allowed when the master health allows it |
-| `unsupported` | Exists | `MasterVersionUpToDate` stays `True` while the master runs the requested minor, and its message adds "IBM no longer supports \<minor\>: upgrade one minor at a time, starting with spec.version \<next-minor\>"; a master update is allowed; pool create, grow and replace are blocked |
+| `warning`, `critical`, `error`, `unavailable`, `scaled_down` | Exists | reported; `Available` is `False` only when the probe fails (IBM's master health is only reported); `scaled_down` blocks worker operations, `unavailable` and `critical` block a master update |
+| `updating` | Exists | `RollingOut` while updating (IBM was observed to report it as the master state while the cluster state stays `normal`); blocks a new master update request |
+| `update_failed` | Exists | `MasterVersionUpToDate=False` `UpgradeFailed` while the master is below `spec.version` (named in the `True` message on `spec.version`): only IBM can repair it; no master update is requested while IBM reports it |
+| `update_canceled` | Exists | `MasterVersionUpToDate=False` `UpgradeCanceled` while the master is below `spec.version`; the update is requested again an hour after the canceled request, also while IBM still shows it pending |
+| `unsupported` | Exists | `MasterVersionUpToDate` stays `True` while the master runs the requested minor, and its message adds "IBM no longer supports \<minor\>: upgrade one minor at a time, starting with spec.version \<next-minor\>"; a master update is allowed; every worker operation is blocked (create, grow, shrink, replace, pool removal) |
 | `create_failed`, `deploy_failed` | Failed | `CreateFailed` |
 | `deleting`, `deleted`, `aborted`, `delete_failed` | GoneOutOfBand (outside a deletion) | `DeletedOutOfBand` |
 

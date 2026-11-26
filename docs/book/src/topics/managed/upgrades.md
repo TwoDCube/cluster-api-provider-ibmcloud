@@ -24,12 +24,14 @@ can move after admission. A minor can never go down: IBM cannot roll a master ba
 CAPIBM then:
 
 1. checks that the cluster is in a state that allows the update: no CA rotation in progress (`BlockedByCARotation`), a
-   cluster state and master health that allow it (`BlockedByClusterState`; IBM's `unsupported` and `update_canceled`
-   states do allow it), IBM offers the minor (`VersionNotAvailable`), and no worker is too far behind
+   cluster state that allows it (`BlockedByClusterState`; IBM's `unsupported` and `scaled_down` states do allow it, and
+   IBM's master health never blocks it, because a health other than `normal` does not mean that the master is
+   unusable), IBM offers the minor (`VersionNotAvailable`), and no worker is too far behind
    (`BlockedByWorkerSkew`: workers may lag the target by at most 2 minors on IKS and 1 on ROKS; CAPIBM never forces);
 2. records the request in `status.masterUpdate` and sets `MasterVersionUpToDate=False` (`UpgradePending`) and
-   `RollingOut=True` (`MasterUpdateInProgress`) **before** it calls IBM, so a failed or lost request is retried with a
-   backoff instead of on every poll;
+   `RollingOut=True` (`MasterUpdateInProgress`) **before** it calls IBM, so a request whose answer is lost is sent again
+   only after a 5-minute grace, never on every poll; once IBM takes the request (it answers, or shows the update
+   pending), `status.masterUpdate.acceptedTime` records that;
 3. sends one `UpdateMaster` request and waits while IBM updates the master (30 to 60 minutes);
 4. sets `MasterVersionUpToDate=True` (`UpToDate`) once the master runs the new minor. The workers then follow
    ([below](#workers-follow-the-master-minor)).
@@ -39,7 +41,8 @@ end of support for the minor is less than 45 days away, the message mentions it;
 `unsupported` the message says "IBM no longer supports \<minor\>: upgrade one minor at a time, starting with
 spec.version \<next-minor\>". Minors reach their end
 of service on IBM's schedule (in November 2026 IBM listed 2027-01-20 for IKS 1.34), so plan regular upgrades; on an
-`unsupported` cluster IBM adds and replaces no workers until the master is upgraded.
+`unsupported` cluster CAPIBM sends no worker operation at all until the master is upgraded (worker operations are not safe
+on an unsupported version, and IBM adds and replaces no workers on it).
 
 ### Seeing that a newer minor is available
 
@@ -65,12 +68,42 @@ asked for, and CAPIBM updates nothing until you raise `spec.version`, one minor 
 
 ### When IBM does not take the update
 
-* If the master is still on the old minor some time after the request and IBM shows no update in progress, the reason
-  is `UpgradeFailed`: "the master update to \<new\> that CAPIBM requested at \<time\> has not taken effect: the master
-  still runs \<old\> and IBM shows no update in progress; CAPIBM requests it again at \<retry time\>". CAPIBM requests
-  the update again with a backoff of 1 hour, then 2, 4, ... hours, at most 24 hours between attempts.
+* **A failed update is never requested again.** Only IBM can repair a master whose update failed, so while the master
+  is below `spec.version` CAPIBM reports `UpgradeFailed` (terminal) and sends no further `UpdateMaster` for that
+  version:
+  * when IBM reports the failure (cluster state or master state `update_failed`, or master state `deploy_failed`): "IBM
+    reports that the master update to \<new\> of IBM cluster \<id\> failed (cluster state update_failed); the master
+    runs \<old\>. Only IBM can repair it: IBM is notified, and if it persists for more than a day, open an IBM support
+    case for cluster \<id\>. ...". Without a request of CAPIBM's on record the message names "a master update" (or "a
+    deployment of the master" for `deploy_failed`) instead;
+  * when IBM took the update and the master is back on the old minor with no update in progress, which is how IBM
+    documents a failed update: "IBM took the master update to \<new\> of IBM cluster \<id\> at \<time\>, but the
+    master still runs \<old\> and IBM shows no update in progress: the update failed at IBM, ... open an IBM support
+    case for cluster \<id\>. CAPIBM does not request this update again; to request it once IBM has repaired the
+    master, set spec.version to \<old\> and, once MasterVersionUpToDate is True, back to \<new\>". IBM took the update
+    when it answered the request, or showed it pending with a target on the requested minor; an update IBM runs for
+    another reason (a patch of the old minor) is never taken for it.
+
+  Open the support case with the cluster ID; once IBM has repaired the master, either the master is on the new minor
+  (the condition turns `True` by itself) or you request the update again by setting `spec.version` back to the
+  master's minor and then raising it. When IBM reports such a failure while the master already runs `spec.version`
+  (a failed patch IBM applied, for example), `MasterVersionUpToDate` stays `True`, because the master runs the minor you
+  asked for, and its message adds "IBM reports a failed master update or deployment (\<field\> \<state\>), which only
+  IBM can repair: ...", with the same advice.
+* **A canceled update needs your fix first.** IBM cancels a master update when the cluster is not healthy enough for it
+  (state `update_canceled`): badly behaving admission webhooks, and on ROKS also ClusterOperators with
+  `Upgradeable=False`. The reason is `UpgradeCanceled`: "IBM canceled the master update to \<new\> of IBM cluster
+  \<id\> (cluster state update_canceled), because the cluster was not healthy enough for it; ... Fix what blocks the
+  update first: admission webhooks of the cluster that fail or time out, or ClusterOperators with Upgradeable=False (oc
+  get clusteroperators). CAPIBM requests the update again at \<time\>". CAPIBM sends the update again one hour after
+  the canceled request, and every hour after that while IBM cancels it, never in a tight loop, also while IBM still
+  shows the canceled version as pending; fix the webhooks or the ClusterOperators and the next attempt goes through
+  without a spec change.
+* A request IBM never took (the call failed in transit, or its answer was lost and IBM shows no update) is sent again
+  after a 5-minute grace: IBM shows an update it took at once.
 * If IBM refuses the request with HTTP 403, the reason is `PermissionDenied`. The message names the missing Kubernetes
-  Service role, the credentials ("the CAPIBM controller identity") and the time of the next attempt.
+  Service role, the credentials ("the CAPIBM controller identity") and the time of the next attempt, one hour after the
+  refused request.
 * Before the request, CAPIBM lists the versions IBM offers in the region and the workers of the cluster. If IBM refuses
   one of these listings, CAPIBM sends no request, and `MasterVersionUpToDate=False` names the listing:
   * HTTP 403, reason `PermissionDenied`: "IBM Cloud Kubernetes Service refused listing the workers of IBM cluster \<id\>
@@ -83,9 +116,8 @@ asked for, and CAPIBM updates nothing until you raise `spec.version`, one minor 
   Unlike a refused `UpdateMaster`, a refused listing is tried again at every poll of the control plane (about every
   5 minutes), so a granted role takes effect within minutes. After a 401, a 429 or a 5xx answer CAPIBM rebuilds the
   credentials, waits for IBM's `Retry-After`, or retries with a backoff. Once the listings succeed, the
-  update continues; a request already on record keeps its retry time. A refused `UpdateMaster` that the condition
-  showed before the listing failed is not shown again: the reason then reads `UpgradeFailed` ("... CAPIBM requests it
-  again at \<retry time\>"), with the same retry time, so no request is lost or added.
+  update continues. A refused `UpdateMaster` that the condition showed before the listing failed is not shown again,
+  and the update may be requested once before its resend time; IBM refuses it again while the role is still missing.
 * If IBM reports a master version that CAPIBM cannot parse, `MasterVersionUpToDate` is `Unknown` with the reason
   `UnparsableMasterVersion`, and the message quotes the value: "IBM reports master version "\<value\>" for IBM cluster
   \<id\>, which CAPIBM cannot parse, ...". CAPIBM cannot tell which minor the master runs, so it requests no master
@@ -96,12 +128,11 @@ asked for, and CAPIBM updates nothing until you raise `spec.version`, one minor 
 
 <aside class="note warning">
 
-<h1>Accepted limitation: a granted role takes effect at the next retry time</h1>
+<h1>Accepted limitation: a granted role takes effect at the next attempt</h1>
 
 After an `UpdateMaster` 403 (`MasterVersionUpToDate=False`, reason `PermissionDenied`), CAPIBM sends no new request
-until the retry time named in the condition message. The retry backs off 1 hour, 2 hours, 4 hours and so on, up to
-24 hours, after repeated refusals. A role granted in the meantime therefore takes effect at that retry time, without a
-spec change. There is **no manual trigger** to retry earlier.
+until the time named in the condition message, one hour after the refused request. A role granted in the meantime
+therefore takes effect at that time, without a spec change. There is **no manual trigger** to retry earlier.
 
 </aside>
 

@@ -74,9 +74,9 @@ The single-zone flavors and every topology smaller than 3 zones × 2 workers are
 * An IKS cluster needs at least 2 workers for a rollout, a ROKS cluster at least 3 (ROKS keeps at least 2). A
   `managed-roks-single-zone` cluster therefore needs a temporary third worker for every rollout; the
   `WaitingForCapacity` message names the MachinePool size that allows it.
-* ROKS keeps **at least 2 workers per zone** in the initial pool at create time, so the smallest `managed-roks`
-  cluster has 6 workers (2 in each of 3 zones), and fewer ROKS workers mean fewer zones, that is
-  `managed-roks-single-zone`.
+* ROKS needs **at least 2 workers in total** in the initial pool at create time (an OpenShift minimum; at least 1 in
+  each zone of the pool), so the smallest `managed-roks` cluster has 3 workers (1 in each of 3 zones, not HA) and the
+  smallest `managed-roks-single-zone` cluster has 2.
 * With 3 zones, `WORKER_MACHINE_COUNT=3` gives one IKS worker per zone (not HA: ingress `warning`).
 
 ## Zones are chosen at create time
