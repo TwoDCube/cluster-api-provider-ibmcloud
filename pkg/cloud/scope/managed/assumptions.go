@@ -570,9 +570,11 @@ const masterStatusRefresh = "Refresh"
 
 // IsMasterUpdatingInService reports whether IBM is updating a master that keeps serving its API: masterURL set, the
 // master not ready by IsMasterReady (which already accepts the refresh of a CA rotation step), masterState "deployed"
-// or "updating", and IBM shows an update: IsMasterUpdatePending (its " (pending)" marker or a newer targetVersion), a
-// masterStatus starting with "Version update" (masterStatusVersionUpdate) or "Refresh" (masterStatusRefresh), or
-// masterState "updating". Not keyed on masterState alone, because the first phase
+// or "updating", no failed or canceled update in the cluster state or masterState (IsMasterUpdateFailed,
+// IsMasterUpdateCanceled: IBM may keep its pending markers after either, and DecideMasterAction reports them as
+// UpgradeFailed or UpgradeCanceled, so the master is not ready then), and IBM shows an update: IsMasterUpdatePending (its
+// " (pending)" marker or a newer targetVersion), a masterStatus starting with "Version update" (masterStatusVersionUpdate)
+// or "Refresh" (masterStatusRefresh), or masterState "updating". Not keyed on masterState alone, because the first phase
 // of an update or a refresh ("Version update requested.", "Refresh requested.") still shows deployed.
 //
 // For a control plane CAPIBM has initialized, reconcileAccess treats such a master as usable: it keeps probing the
@@ -597,6 +599,12 @@ const masterStatusRefresh = "Refresh"
 //   - c: the cluster as GetCluster returned it.
 func IsMasterUpdatingInService(c *kubernetesservice.Cluster) bool {
 	if c == nil || c.MasterURL == "" || IsMasterReady(c) {
+		return false
+	}
+	if _, failed := IsMasterUpdateFailed(c); failed {
+		return false
+	}
+	if _, canceled := IsMasterUpdateCanceled(c); canceled {
 		return false
 	}
 	if c.MasterState != masterStateDeployed && c.MasterState != masterStateRefreshing {
