@@ -726,11 +726,14 @@ func ProviderID(accountID, clusterID, workerID string) string {
 }
 
 // AllowZeroReplicaPools allows MachinePool replicas 0, a pool without workers. Observed on IBM Cloud 2026-11-26 (IKS
-// 1.36 in eu-de): IBM resized a pool to 0 while another pool kept a worker (it removed the workers one after the other
-// and kept listing the pool with size 0), and refused the same for the last pool with workers with E1437 (the cluster
-// minimum is counted over the whole cluster). Not yet verified against IBM Cloud: whether IBM creates a pool with 0
-// workers per zone, which replicas 0 on a new pool would ask for; default false (ZeroReplicasNotSupported); fallback:
-// true behind the cluster minimum guard once the create is verified.
+// 1.36, eu-de): IBM resized the default pool of a cluster to 0 while another pool kept a worker (it removed the
+// workers one after the other and kept listing the pool, with size 0 and autobalanceEnabled on), and refused the same
+// for the last pool with workers with E1437, as it refused removing that pool: the cluster minimum is counted over the
+// whole cluster. removeWorker applied no minimum and removed the cluster's last worker, which CheckDisruption's
+// capacity rule prevents. Not yet verified against IBM Cloud: whether createWorkerPool accepts 0 workers per zone,
+// which replicas 0 on a new pool would ask for; a MachinePool that could shrink to 0 but not be created with 0 would
+// behave differently for the same spec, so the setting waits for that check. Default false (ZeroReplicasNotSupported);
+// fallback: true behind the cluster minimum guard once the create is verified.
 const AllowZeroReplicaPools = false
 
 // PoolNameReleasedStates returns the pool lifecycle.actualState values of a pool IBM is removing or has removed: a pool

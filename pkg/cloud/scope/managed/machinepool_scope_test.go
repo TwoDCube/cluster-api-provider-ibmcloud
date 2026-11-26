@@ -1181,8 +1181,17 @@ func (f *poolFixture) loadedScope(t *testing.T) *MachinePoolScope {
 
 func TestMachinePoolScopeReadiness(t *testing.T) {
 	pools := []kubernetesservice.WorkerPool{ibmPool("workers", 2, "us-south-1", "us-south-2")}
+	// withoutRebalance is the test pool with IBM's auto-rebalance off in zone, as a removal by name leaves it.
+	withoutRebalance := func(zone string) []kubernetesservice.WorkerPool {
+		pool := ibmPool("workers", 2, "us-south-1", "us-south-2")
+		for i := range pool.Zones {
+			pool.Zones[i].AutobalanceEnabled = pool.Zones[i].ID != zone
+		}
+		return []kubernetesservice.WorkerPool{pool}
+	}
 	testCases := []struct {
 		name        string
+		pools       []kubernetesservice.WorkerPool
 		workers     []kubernetesservice.Worker
 		wantOutcome Outcome
 		wantStatus  metav1.ConditionStatus
@@ -1208,12 +1217,37 @@ func TestMachinePoolScopeReadiness(t *testing.T) {
 				poolWorker("gone", "us-south-1", WorkerStateDeleted, "")),
 			wantOutcome: Done(), wantStatus: metav1.ConditionTrue, wantMessage: "4 of 4 workers",
 		},
+		{
+			// IBM adds no worker to a zone whose auto-rebalance is off, so "IBM is still changing workers" would never end.
+			name: "a short zone with auto-rebalance off names the repair", pools: withoutRebalance("us-south-2"), workers: readyWorkers(3),
+			wantOutcome: NotDone(IntervalGuarded, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyAutoRebalanceDisabledReason),
+			wantStatus:  metav1.ConditionFalse,
+			wantMessage: "IBM's auto-rebalance is off in zone us-south-2 of IBM pool workers, which hold fewer than its 2 workers " +
+				"per zone, so IBM does not add the missing workers (a worker removed by name turns it off); run `ibmcloud ks " +
+				"worker-pool rebalance --cluster " + poolTestClusterID + " --worker-pool workers` to add them and turn it back on; " +
+				"3 of 3 workers",
+		},
+		{
+			name: "auto-rebalance off in a full zone changes nothing", pools: withoutRebalance("us-south-1"), workers: readyWorkers(3),
+			wantOutcome: NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyProvisioningReason),
+			wantStatus:  metav1.ConditionFalse, wantMessage: "IBM is still changing workers",
+		},
+		{
+			name: "a short zone with auto-rebalance off waits while IBM changes a worker", pools: withoutRebalance("us-south-2"),
+			workers:     append(readyWorkers(3), poolWorker("w9", "us-south-1", "provisioning", "")),
+			wantOutcome: NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyProvisioningReason),
+			wantStatus:  metav1.ConditionFalse, wantMessage: "IBM is still changing workers",
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
 			f := newPoolFixture(t)
-			f.expectObservation(pools, tc.workers)
+			observed := pools
+			if tc.pools != nil {
+				observed = tc.pools
+			}
+			f.expectObservation(observed, tc.workers)
 			g.Expect(f.scope().ReconcileNormal(context.Background())).To(Equal(tc.wantOutcome))
 			ready := condition(f.pool, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCondition)
 			g.Expect(ready.Status).To(Equal(tc.wantStatus))
