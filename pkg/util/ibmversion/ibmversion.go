@@ -28,13 +28,22 @@ const (
 	// only, so the match is case-sensitive.
 	openShiftSuffix = "openshift"
 
-	// pendingMarker is what IBM is assumed to append to masterKubeVersion while a control plane update is in progress
-	// (IsVersionUpdatePending). No live probe has seen it yet: every masterKubeVersion observed on IBM Cloud was a
-	// plain fix pack. The form is an assumption (Terraform's IBM provider only checks that the string contains
-	// "(pending)").
-	// The leading space is part of the marker, and Parse matches it exactly. Not yet verified against IBM Cloud: assumed
-	// form " (pending)"; fallback: parser tweak (accept the form IBM actually returns).
+	// pendingMarker is what IBM appends to masterKubeVersion while a control plane update is queued or in progress
+	// (IsVersionUpdatePending). Observed on IBM Cloud 2026-11-17 and 2026-11-18 (IKS e2e lane, control plane 1.35 ->
+	// 1.36):
+	// "1.35.9_1548 --> 1.36.5_1537 (pending)" from the updateMaster request until the update finished. Confirmed by the
+	// IKS API team (2026-11-23): updateMaster sets masterKubeVersion to "<actual> --> <desired> (pending)" before it
+	// returns. Not yet verified against IBM Cloud: the form while IBM applies a control plane patch of its own;
+	// default: the marker without an arrow, "<actual> (pending)" (Terraform's IBM provider only checks that the string
+	// contains "(pending)"), parsed as <actual> with Pending set; fallback: a parser tweak (accept the form IBM
+	// actually returns).
+	// The leading space is part of the marker, and Parse matches it exactly.
 	pendingMarker = " (pending)"
+
+	// pendingArrow separates the version the control plane runs from the version IBM updates it to in a pending
+	// masterKubeVersion, "<actual> --> <desired> (pending)" (see pendingMarker for the observation). The spaces are
+	// part of it.
+	pendingArrow = " --> "
 
 	// maxDigits bounds every number of a version. IBM's numbers have at most four digits today (build 1537); nine
 	// digits keep every value, and Next's +1, inside 32 bits, so no arithmetic in this package can overflow.
@@ -42,7 +51,8 @@ const (
 
 	// acceptedForms ends every Parse error, so that the reader sees what a valid IBM version looks like.
 	acceptedForms = "accepted forms are X.Y.Z_BUILD[_openshift][ (pending)], for example 1.36.5_1537 or " +
-		"4.21.35_1537_openshift, and X.Y[_openshift], for example 1.36 or 4.21_openshift"
+		"4.21.35_1537_openshift, X.Y.Z_BUILD[_openshift] --> X.Y.Z_BUILD[_openshift] (pending), for example " +
+		"1.35.9_1548 --> 1.36.5_1537 (pending), and X.Y[_openshift], for example 1.36 or 4.21_openshift"
 
 	// acceptedMinorForm ends every ParseMinor error.
 	acceptedMinorForm = "expected MAJOR.MINOR, for example 1.36 (Kubernetes) or 4.21 (OpenShift)"
@@ -100,13 +110,19 @@ func (m Minor) Compare(other Minor) int {
 // a control plane update. It never moves to a new major: a new major is a new product line that IBM announces on its
 // own terms, and the controllers must not guess its first minor.
 //
-// TODO: Next assumes that the version after a minor is the next minor of IBM's /versions list. That stops holding with
-// OpenShift 5.0: from OpenShift 4.22 a cluster can move to 4.23 or to 5.0, so the upgrades form a graph per cluster.
-// IBM is developing a per-cluster upgrade-path endpoint (GraphQL, currently
-// https://containers.cloud.ibm.com/unsafe/graphql) that lists the versions a given cluster can move to. Once it is
-// stable, the control plane version step, its skip rule and messages, and the admission webhook should ask it for the
-// allowed next versions instead of calling Next, and the version listing should move to it as well. The same endpoint
-// is also the way to see a control plane patch that IBM offers but has not applied, which /versions cannot show.
+// TODO: Next assumes that the version after a minor is the next minor of IBM's /versions list, which holds for every
+// version IBM offers today. It stops holding with OpenShift 5.0: from OpenShift 4.22 a cluster can move to 4.23 or to
+// 5.0, so the upgrades form a graph per cluster. IBM's per-cluster upgrade-path endpoint lists the versions a given
+// cluster can move to; today it is the GraphQL endpoint https://containers.cloud.ibm.com/unsafe/graphql, which CAPIBM
+// does not call, because nothing under /unsafe is a stable API. The IKS API team confirmed (2026-11-23) that the
+// endpoint becomes a stable API, the same without /unsafe, once OpenShift 4.23 and 5.0 are generally available (both
+// are pre-release now), and that everything should use it to determine the next version. When that happens, for both
+// distributions (IKS and ROKS): the control plane version step, its skip rule (VersionSkipNotAllowed) and messages, the
+// worker skew guard and the admission webhook ask the stable endpoint for the versions this cluster can move to instead
+// of calling Next; status.controlPlaneVersion.available lists those versions instead of the newer minors of /versions;
+// and the rule that only OpenShift 4.x is accepted goes, because the endpoint, not CAPIBM, then says which major comes
+// next. The same endpoint is also the way to see a control plane patch that IBM offers but has not applied, which
+// /versions cannot show. Until then Next, one minor up within the major, stays the only update CAPIBM requests.
 func (m Minor) Next() Minor {
 	return Minor{Major: m.Major, Minor: m.Minor + 1}
 }
@@ -138,11 +154,16 @@ type Version struct {
 	// OpenShift is true when the string carries the "_openshift" suffix (ROKS).
 	OpenShift bool
 
-	// Pending is true when the string ends in " (pending)", the assumed form of IBM's marker for a control plane update
-	// in progress (not yet verified against IBM Cloud, see pendingMarker). It is not part of the fix pack:
-	// CompareFixPack ignores it, and WithoutPending clears it before a control plane version is written to
-	// status.controlPlaneVersion.current.
+	// Pending is true when the string ends in " (pending)", IBM's marker for a control plane update that is queued or
+	// in progress (observed on IBM Cloud, see pendingMarker). It is not part of the fix pack: CompareFixPack ignores
+	// it, and WithoutPending clears it before a control plane version is written to status.controlPlaneVersion.current.
 	Pending bool
+
+	// pendingTarget is the version after " --> " in the form "<actual> --> <desired> (pending)", exactly as IBM wrote
+	// it, so that String gives the input back; "" for every other form. The fields above describe <actual>, the version
+	// the control plane still runs. It is unexported so that only Parse sets it, and a string keeps Version comparable
+	// with ==; PendingTarget parses it.
+	pendingTarget string
 }
 
 // Parse parses an IBM version string as IBM returns it (masterKubeVersion, targetVersion, a worker's
@@ -150,18 +171,71 @@ type Version struct {
 // update requests.
 //
 // s is the text to parse. Accepted forms are X.Y.Z_BUILD[_openshift][ (pending)], for example "1.36.5_1537",
-// "4.21.35_1537_openshift" or "1.36.5_1537 (pending)" (the marker's form is an assumption, not yet verified against
-// IBM Cloud), and X.Y[_openshift], for example "1.36" or "4.21_openshift".
+// "4.21.35_1537_openshift" or "1.36.5_1537 (pending)"; the pending control plane update form
+// "<actual> --> <desired> (pending)" with two full versions of one product, for example
+// "1.35.9_1548 --> 1.36.5_1537 (pending)", which gives <actual> with Pending set (PendingTarget returns <desired>);
+// and X.Y[_openshift], for example "1.36" or "4.21_openshift". The arrow form was observed on IBM Cloud; the marker
+// without an arrow is the assumed form of a control plane patch IBM applies on its own, not yet verified against IBM
+// Cloud (see pendingMarker).
 // Numbers are decimal without leading zeros and the major is at least 1. Everything else is rejected with an error
 // that names s, the reason and the accepted forms, including a patch without its build number ("1.36.5"), which no
 // IBM response has been seen to contain and which no CAPIBM request sends. Parse applies no distribution rules: it
 // does not check that an "_openshift" version has major 4.
 func Parse(s string) (Version, error) {
-	v, reason := parseVersion(s)
+	v, reason := parsePendingUpdate(s)
 	if reason != "" {
 		return Version{}, fmt.Errorf("invalid IBM version %q: %s; %s", s, reason, acceptedForms)
 	}
 	return v, nil
+}
+
+// parsePendingUpdate parses s in every form Parse accepts. For "<actual> --> <desired> (pending)" it parses both sides
+// with parseVersion: <actual> becomes the result with Pending set and <desired> is kept as written (pendingTarget);
+// both must be full versions of the same product, and neither may carry its own marker. Every other s goes to
+// parseVersion as it is. It returns the version, or a non-empty reason why s is not an IBM version.
+func parsePendingUpdate(s string) (Version, string) {
+	actualText, desiredText, arrow := strings.Cut(s, pendingArrow)
+	if !arrow {
+		return parseVersion(s)
+	}
+	desiredText, pending := strings.CutSuffix(desiredText, pendingMarker)
+	if !pending {
+		return Version{}, "the form <actual> --> <desired> ends with the (pending) marker, as in " +
+			"1.35.9_1548 --> 1.36.5_1537 (pending)"
+	}
+	actual, reason := parseVersion(actualText)
+	if reason != "" {
+		return Version{}, "the version before --> is invalid: " + reason
+	}
+	desired, reason := parseVersion(desiredText)
+	if reason != "" {
+		return Version{}, "the version after --> is invalid: " + reason
+	}
+	switch {
+	case !actual.HasFixPack || !desired.HasFixPack:
+		return Version{}, "both sides of --> must be full versions X.Y.Z_BUILD[_openshift]"
+	case actual.Pending || desired.Pending:
+		return Version{}, "the (pending) marker ends the whole form <actual> --> <desired> (pending), not one side of it"
+	case actual.OpenShift != desired.OpenShift:
+		return Version{}, "only one side of --> is an OpenShift version"
+	}
+	actual.Pending, actual.pendingTarget = true, desiredText
+	return actual, ""
+}
+
+// PendingTarget returns the version IBM updates the control plane to when v was parsed from
+// "<actual> --> <desired> (pending)": <desired>, without the marker. ok is false for every other form, including
+// "X.Y.Z_BUILD (pending)", which names no target (IBM's targetVersion does).
+func (v Version) PendingTarget() (Version, bool) {
+	if v.pendingTarget == "" {
+		return Version{}, false
+	}
+	target, reason := parseVersion(v.pendingTarget)
+	if reason != "" {
+		// Parse checked this text before it set pendingTarget, and nothing else sets it.
+		return Version{}, false
+	}
+	return target, true
 }
 
 // MinorVersion returns the minor of v, for example 1.36 for "1.36.5_1537" and 4.21 for "4.21_openshift". The control
@@ -198,18 +272,20 @@ func (v Version) CompareFixPack(other Version) (int, error) {
 	return cmp.Compare(v.Build, other.Build), nil
 }
 
-// WithoutPending returns a copy of v with Pending cleared: the same version without IBM's " (pending)" marker. Call it
+// WithoutPending returns a copy of v with Pending cleared: the same version without IBM's " (pending)" marker, and
+// for "<actual> --> <desired> (pending)" without " --> <desired>", so the version the control plane still runs. Call it
 // before a control plane version goes to status.controlPlaneVersion.current, which the API defines as masterKubeVersion
 // without the marker. String writes the marker back, and the field's MaxLength of 64 would accept "1.37.1_1517
 // (pending)" without complaint, so nothing else catches the leak. The receiver itself is not changed.
 func (v Version) WithoutPending() Version {
-	v.Pending = false
+	v.Pending, v.pendingTarget = false, ""
 	return v
 }
 
 // String returns v in IBM's form. For every string s that Parse accepts, the parsed version's String returns s
-// unchanged, including a " (pending)" marker; that is the form for messages and logs. For
-// status.controlPlaneVersion.current use v.WithoutPending().String(), because that field never carries the marker.
+// unchanged, including a " (pending)" marker and the " --> <desired>" of a pending control plane update; that is the
+// form for messages and logs. For status.controlPlaneVersion.current use v.WithoutPending().String(), because that
+// field never carries the marker.
 func (v Version) String() string {
 	var b strings.Builder
 	b.WriteString(v.MinorVersion().String())
@@ -218,6 +294,9 @@ func (v Version) String() string {
 	}
 	if v.OpenShift {
 		b.WriteString("_" + openShiftSuffix)
+	}
+	if v.Pending && v.pendingTarget != "" {
+		b.WriteString(pendingArrow + v.pendingTarget)
 	}
 	if v.Pending {
 		b.WriteString(pendingMarker)

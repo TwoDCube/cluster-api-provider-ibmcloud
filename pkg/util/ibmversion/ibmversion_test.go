@@ -24,9 +24,10 @@ import (
 )
 
 // The vectors below are the version forms IBM documents and the strings the live probes on IBM Cloud returned. A
-// patch without its build number is rejected: no IBM response has been seen to contain one. The " (pending)" vectors
-// are not live: they test the assumed form of the marker, which is not yet verified against IBM Cloud (see
-// pendingMarker), and change with pendingMarker once it is.
+// patch without its build number is rejected: no IBM response has been seen to contain one. The " (pending)" vector
+// marked live is a masterKubeVersion value of the IKS e2e lane on IBM Cloud, the arrow form of a requested update (see
+// pendingMarker); the ROKS ones apply the same form to an OpenShift version. The marker without an arrow is the assumed
+// form of a control plane patch IBM applies on its own, which is not yet verified against IBM Cloud.
 
 func TestParse(t *testing.T) {
 	testCases := []struct {
@@ -55,14 +56,26 @@ func TestParse(t *testing.T) {
 			want:  Version{Major: 4, Minor: 21, Patch: 40, Build: 1540, HasFixPack: true, OpenShift: true},
 		},
 		{
-			name:  "control plane update in progress carries the assumed pending marker",
+			name:  "assumed IBM patch form: the marker without an arrow",
 			input: "1.36.5_1537 (pending)",
 			want:  Version{Major: 1, Minor: 36, Patch: 5, Build: 1537, HasFixPack: true, Pending: true},
 		},
 		{
-			name:  "ROKS control plane update in progress (assumed form)",
+			name:  "ROKS control plane with the pending marker",
 			input: "4.22.20_1529_openshift (pending)",
 			want:  Version{Major: 4, Minor: 22, Patch: 20, Build: 1529, HasFixPack: true, OpenShift: true, Pending: true},
+		},
+		{
+			name:  "live IKS control plane update requested with updateMaster: the version the control plane still runs",
+			input: "1.35.9_1548 --> 1.36.5_1537 (pending)",
+			want: Version{Major: 1, Minor: 35, Patch: 9, Build: 1548, HasFixPack: true, Pending: true,
+				pendingTarget: "1.36.5_1537"},
+		},
+		{
+			name:  "ROKS control plane update requested with updateMaster",
+			input: "4.21.35_1537_openshift --> 4.22.16_1526_openshift (pending)",
+			want: Version{Major: 4, Minor: 21, Patch: 35, Build: 1537, HasFixPack: true, OpenShift: true, Pending: true,
+				pendingTarget: "4.22.16_1526_openshift"},
 		},
 		{
 			name:  "two-digit patch",
@@ -153,6 +166,17 @@ func TestParseRejects(t *testing.T) {
 		{name: "pending without space", input: "1.36.5_1537(pending)", reason: "unexpected character '('"},
 		{name: "pending in upper case", input: "1.36.5_1537 (Pending)", reason: "unexpected space"},
 		{name: "pending twice", input: "1.36.5_1537 (pending) (pending)", reason: "unexpected space"},
+		// The pending control plane update form "<actual> --> <desired> (pending)".
+		{name: "arrow without the pending marker", input: "1.35.9_1548 --> 1.36.5_1537", reason: "ends with the (pending) marker"},
+		{name: "arrow with an invalid actual", input: "1.35.9 --> 1.36.5_1537 (pending)", reason: "the version before --> is invalid: the patch 9 has no _BUILD number"},
+		{name: "arrow with an invalid desired", input: "1.35.9_1548 --> v1.36.5 (pending)", reason: "the version after --> is invalid: IBM versions have no v prefix"},
+		{name: "arrow with a minor-only actual", input: "1.35 --> 1.36.5_1537 (pending)", reason: "both sides of --> must be full versions"},
+		{name: "arrow with a minor-only desired", input: "1.35.9_1548 --> 1.36 (pending)", reason: "both sides of --> must be full versions"},
+		{name: "arrow with a marker on the actual", input: "1.35.9_1548 (pending) --> 1.36.5_1537 (pending)", reason: "not one side of it"},
+		{name: "arrow with the marker twice", input: "1.35.9_1548 --> 1.36.5_1537 (pending) (pending)", reason: "not one side of it"},
+		{name: "arrow across products", input: "4.21.35_1537_openshift --> 1.36.5_1537 (pending)", reason: "only one side of --> is an OpenShift version"},
+		{name: "arrow twice", input: "1.34.1_1500 --> 1.35.9_1548 --> 1.36.5_1537 (pending)", reason: "the version after --> is invalid: unexpected space"},
+		{name: "arrow without spaces", input: "1.35.9_1548-->1.36.5_1537 (pending)", reason: "unexpected character '-'"},
 		{name: "leading space", input: " 1.36.5_1537", reason: "unexpected space"},
 		{name: "trailing space", input: "1.36.5_1537 ", reason: "unexpected space"},
 		{name: "trailing newline", input: "1.36.5_1537\n", reason: `unexpected character '\n'`},
@@ -403,6 +427,8 @@ func TestVersionWithoutPending(t *testing.T) {
 	}{
 		{name: "pending IKS control plane loses the marker", input: "1.37.1_1517 (pending)", want: "1.37.1_1517"},
 		{name: "pending ROKS control plane loses the marker", input: "4.22.20_1529_openshift (pending)", want: "4.22.20_1529_openshift"},
+		{name: "requested IKS update keeps the version the control plane runs", input: "1.35.9_1548 --> 1.36.5_1537 (pending)", want: "1.35.9_1548"},
+		{name: "requested ROKS update keeps the version the control plane runs", input: "4.21.35_1537_openshift --> 4.22.16_1526_openshift (pending)", want: "4.21.35_1537_openshift"},
 		{name: "settled IKS control plane is unchanged", input: "1.36.5_1537", want: "1.36.5_1537"},
 		{name: "settled ROKS control plane is unchanged", input: "4.21.35_1537_openshift", want: "4.21.35_1537_openshift"},
 		{name: "minor-only version is unchanged", input: "4.21_openshift", want: "4.21_openshift"},
@@ -418,7 +444,7 @@ func TestVersionWithoutPending(t *testing.T) {
 			g.Expect(got.String()).To(Equal(tc.want))
 			// Only the marker goes: every other field stays the same, and the receiver keeps its marker.
 			wantVersion := v
-			wantVersion.Pending = false
+			wantVersion.Pending, wantVersion.pendingTarget = false, ""
 			g.Expect(got).To(Equal(wantVersion))
 			g.Expect(v.String()).To(Equal(tc.input))
 		})
@@ -448,7 +474,7 @@ func TestVersionString(t *testing.T) {
 // FuzzParse checks two properties for any input: Parse never panics, and every accepted string is already in canonical
 // form (String gives it back unchanged), which is what makes the grammar strict. The seeds run with every `go test`.
 func FuzzParse(f *testing.F) {
-	for _, seed := range []string{"1.36.5_1537", "4.21.40_1540_openshift", "1.36.5_1537 (pending)", "1.36",
+	for _, seed := range []string{"1.36.5_1537", "4.21.40_1540_openshift", "1.36.5_1537 (pending)", "1.35.9_1548 --> 1.36.5_1537 (pending)", "1.36",
 		"4.21_openshift", "1.36.5", "v1.36", "1.36.5+IKS", "4.21_openshift_x", "", "01.36", "01.36.5", "1.32.5*"} {
 		f.Add(seed)
 	}
@@ -477,4 +503,37 @@ func FuzzParseMinor(f *testing.F) {
 			t.Errorf("ParseMinor(%q).String() = %q, want the input unchanged", s, got)
 		}
 	})
+}
+
+func TestVersionPendingTarget(t *testing.T) {
+	testCases := []struct {
+		name   string
+		input  string
+		want   string
+		wantOK bool
+	}{
+		{name: "requested IKS update names the target", input: "1.35.9_1548 --> 1.36.5_1537 (pending)", want: "1.36.5_1537", wantOK: true},
+		{name: "requested ROKS update names the target", input: "4.21.35_1537_openshift --> 4.22.16_1526_openshift (pending)",
+			want: "4.22.16_1526_openshift", wantOK: true},
+		{name: "the assumed IBM patch form names no target", input: "1.36.5_1537 (pending)"},
+		{name: "a settled control plane names no target", input: "1.36.5_1537"},
+		{name: "a minor names no target", input: "4.21_openshift"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			v, err := Parse(tc.input)
+			g.Expect(err).NotTo(HaveOccurred())
+			target, ok := v.PendingTarget()
+			g.Expect(ok).To(Equal(tc.wantOK))
+			if !tc.wantOK {
+				g.Expect(target).To(Equal(Version{}))
+				return
+			}
+			g.Expect(target.String()).To(Equal(tc.want))
+			g.Expect(target.Pending).To(BeFalse(), "the target carries no marker")
+			_, ok = v.WithoutPending().PendingTarget()
+			g.Expect(ok).To(BeFalse(), "WithoutPending drops the target with the marker")
+		})
+	}
 }
