@@ -125,14 +125,37 @@ func TestCheckDisruption(t *testing.T) {
 			wantAllowed: true,
 		},
 		{
-			name: "worker transitional longer than WorkerStuckAfter does not block",
+			// E10: IBM retries a worker that is not in a definitive failed state until it recovers; the time is reported only.
+			name: "worker transitional longer than WorkerStuckAfter still blocks and is reported",
 			modify: func(in *DisruptionCheck) {
 				in.Workers = append(in.Workers, newDisruptionWorker("kube-c1-pool-b-00000005", "c1-bbbbbbb", "provisioning", ""))
 				in.TransitionalSince = map[string]time.Time{"kube-c1-pool-b-00000005": now.Add(-WorkerStuckAfter - time.Second)}
 			},
-			wantAllowed: true,
-			wantMessage: []string{"WorkerOperationStuck: IBM has been changing worker kube-c1-pool-b-00000005 for more than 60 minutes"},
+			wantReason: ReasonWaitingForSettledCluster,
+			wantMessage: []string{"worker kube-c1-pool-b-00000005 is provisioning; workers are removed only while no worker of the " +
+				"cluster is changing; WorkerOperationStuck: IBM has been changing worker kube-c1-pool-b-00000005 for more than " +
+				"60 minutes, which a large IBM disruption can cause: IBM retries until the worker recovers, and only a " +
+				"definitive failure (such as provision_failed) ends the wait"},
+			wantStuck: []string{"kube-c1-pool-b-00000005"},
+		},
+		{
+			name: "a worker stuck for hours blocks the pre-call gate too",
+			modify: func(in *DisruptionCheck) {
+				in.SkipSettleDelay = true
+				in.Workers = append(in.Workers, newDisruptionWorker("kube-c1-pool-b-00000005", "c1-bbbbbbb", "deleting", "normal"))
+				in.TransitionalSince = map[string]time.Time{"kube-c1-pool-b-00000005": now.Add(-6 * time.Hour)}
+			},
+			wantReason:  ReasonWaitingForSettledCluster,
+			wantMessage: []string{"worker kube-c1-pool-b-00000005 is deleting", "for more than 60 minutes"},
 			wantStuck:   []string{"kube-c1-pool-b-00000005"},
+		},
+		{
+			name: "a definitive failed state never blocks, however old",
+			modify: func(in *DisruptionCheck) {
+				in.Workers = append(in.Workers, newDisruptionWorker("kube-c1-pool-b-00000005", "c1-bbbbbbb", "deploy_failed", "critical"))
+				in.TransitionalSince = map[string]time.Time{"kube-c1-pool-b-00000005": now.Add(-6 * time.Hour)}
+			},
+			wantAllowed: true,
 		},
 		{
 			name: "removal of a pool with no ready workers while its workers provision is allowed",
@@ -283,7 +306,7 @@ func TestCheckDisruption(t *testing.T) {
 			wantReason: ReasonWaitingForClusterMinimum,
 		},
 		{
-			name: "stuck workers are listed when the capacity blocks",
+			name: "a stuck worker blocks before the capacity rule is read",
 			modify: func(in *DisruptionCheck) {
 				in.Workers = []kubernetesservice.Worker{
 					newDisruptionWorker("kube-c1-pool-a-00000001", "c1-aaaaaaa", "deployed", "normal"),
@@ -291,8 +314,9 @@ func TestCheckDisruption(t *testing.T) {
 				}
 				in.TransitionalSince = map[string]time.Time{"kube-c1-pool-a-00000002": now.Add(-2 * time.Hour)}
 			},
-			wantReason: ReasonWaitingForCapacity,
-			wantStuck:  []string{"kube-c1-pool-a-00000002"},
+			wantReason:  ReasonWaitingForSettledCluster,
+			wantMessage: []string{"worker kube-c1-pool-a-00000002 is provisioning"},
+			wantStuck:   []string{"kube-c1-pool-a-00000002"},
 		},
 		{
 			name: "more than three stuck workers are counted",
@@ -303,8 +327,8 @@ func TestCheckDisruption(t *testing.T) {
 					in.TransitionalSince[id] = now.Add(-2 * time.Hour)
 				}
 			},
-			wantAllowed: true,
-			wantMessage: []string{"workers w-1, w-2, w-3 and 2 more for more than 60 minutes"},
+			wantReason:  ReasonWaitingForSettledCluster,
+			wantMessage: []string{"worker w-1 is provisioning (and 4 more changing workers)", "workers w-1, w-2, w-3 and 2 more for more than 60 minutes"},
 			wantStuck:   []string{"w-1", "w-2", "w-3", "w-4", "w-5"},
 		},
 		{
@@ -316,9 +340,21 @@ func TestCheckDisruption(t *testing.T) {
 					in.TransitionalSince[id] = now.Add(-2 * time.Hour)
 				}
 			},
-			wantAllowed: true,
+			wantReason:  ReasonWaitingForSettledCluster,
 			wantMessage: []string{"workers w-1, w-2 for more than"},
 			wantStuck:   []string{"w-1", "w-2"},
+		},
+		{
+			name: "only the workers past WorkerStuckAfter are reported as stuck",
+			modify: func(in *DisruptionCheck) {
+				in.Workers = append(in.Workers,
+					newDisruptionWorker("w-1", "c1-bbbbbbb", "provisioning", ""),
+					newDisruptionWorker("w-2", "c1-bbbbbbb", "provisioning", ""))
+				in.TransitionalSince = map[string]time.Time{"w-1": now.Add(-time.Minute), "w-2": now.Add(-2 * time.Hour)}
+			},
+			wantReason:  ReasonWaitingForSettledCluster,
+			wantMessage: []string{"worker w-1 is provisioning (and 1 more changing workers)", "IBM has been changing worker w-2 for more than"},
+			wantStuck:   []string{"w-2"},
 		},
 	}
 	for _, tc := range testCases {
@@ -334,8 +370,8 @@ func TestCheckDisruption(t *testing.T) {
 				g.Expect(got.Message).To(ContainSubstring(part))
 			}
 			g.Expect(got.StuckWorkerIDs).To(Equal(tc.wantStuck))
-			if tc.wantAllowed && len(tc.wantStuck) == 0 {
-				g.Expect(got.Message).To(BeEmpty())
+			if tc.wantAllowed {
+				g.Expect(got.Message).To(BeEmpty(), "an allowed removal has nothing to report")
 			}
 
 			// No churn: the same observation in another order gives the same answer, byte for byte.
@@ -703,12 +739,11 @@ func TestDecideDisruptionStepValidation(t *testing.T) {
 }
 
 // TestDecideDisruptionStepFirstDrainMessage locks the message of the step that starts a drain (golden texts): it says
-// what happens to the victim Nodes, never "cordon" under exclude-node-draining, and it names the workers
-// CheckDisruption let pass as stuck.
+// what happens to the victim Nodes and never "cordon" under exclude-node-draining. A worker IBM has been changing for
+// longer than WorkerStuckAfter no longer lets a removal start (E10), so the gate it holds is the WaitingForSettledCluster
+// wait and never part of this message.
 func TestDecideDisruptionStepFirstDrainMessage(t *testing.T) {
 	const stuckWorker = "kube-c1-pool-b-00000005"
-	stuckNote := "WorkerOperationStuck: IBM has been changing worker " + stuckWorker + " for more than 60 minutes; " +
-		"treated like a failed worker, it no longer blocks worker removals"
 	// stuckGate is CheckDisruption's answer for a pool deletion while a worker of another pool has been provisioning for
 	// longer than WorkerStuckAfter, as the pool reconciler's first-seen map reports it.
 	in := replaceCheckInput()
@@ -718,7 +753,17 @@ func TestDecideDisruptionStepFirstDrainMessage(t *testing.T) {
 	in.TransitionalSince = map[string]time.Time{stuckWorker: disruptionNow().Add(-WorkerStuckAfter - time.Minute)}
 	stuckGate, err := CheckDisruption(in)
 	NewWithT(t).Expect(err).NotTo(HaveOccurred())
-	NewWithT(t).Expect(stuckGate.Allowed).To(BeTrue(), stuckGate.Message)
+	NewWithT(t).Expect(stuckGate.Allowed).To(BeFalse(), "a stuck worker still blocks")
+	t.Run("a stuck worker holds the removal before the first cordon", func(t *testing.T) {
+		g := NewWithT(t)
+		o := passingObservation(infrav1.WorkerDisruptionOperationDeletePool, "")
+		o.Gates.Disruption = stuckGate
+		got, err := DecideDisruptionStep(o)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(got.Step).To(Equal(StepWait))
+		g.Expect(got.Reason).To(Equal(ReasonWaitingForSettledCluster))
+		g.Expect(got.Message).To(ContainSubstring("WorkerOperationStuck: IBM has been changing worker " + stuckWorker))
+	})
 	testCases := []struct {
 		name        string
 		modify      func(o *DisruptionObservation)
@@ -730,14 +775,6 @@ func TestDecideDisruptionStepFirstDrainMessage(t *testing.T) {
 			o.Drain.Excluded = true
 		}, wantMessage: "the drain is excluded (machine.cluster.x-k8s.io/exclude-node-draining): CAPIBM leaves the victim " +
 			"Nodes schedulable and evicts no pod"},
-		{name: "a stuck worker that no longer blocks is named", modify: func(o *DisruptionObservation) {
-			o.Gates.Disruption = stuckGate
-		}, wantMessage: "cordoning every victim Node, then evicting their pods; " + stuckNote},
-		{name: "an excluded drain names the stuck worker too", modify: func(o *DisruptionObservation) {
-			o.Drain.Excluded = true
-			o.Gates.Disruption = stuckGate
-		}, wantMessage: "the drain is excluded (machine.cluster.x-k8s.io/exclude-node-draining): CAPIBM leaves the victim " +
-			"Nodes schedulable and evicts no pod; " + stuckNote},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
