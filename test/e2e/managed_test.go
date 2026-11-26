@@ -78,13 +78,14 @@ const (
 	// run for up to its hard timeout plus 145 m (IKS) or 190 m (ROKS). Ginkgo's --timeout (ci-e2e.sh) does not cut that
 	// short where it matters: Ginkgo v2 gives a cleanup node that starts after the suite timeout its full NodeTimeout,
 	// so the IBM backstop, the registry bucket cleanup and the inventory diff still run.
-	// The IKS lane's steps take about 175 to 190 m: set-up 1, create 23 (measured 20 to 23), scale-down 4, pool add 5,
+	// The IKS lane's steps take about 177 to 192 m: set-up 1, create 23 (measured 20 to 23), scale-down 6 (the drain, the
+	// removal by name in about 1 m, and the final resize no earlier than DisruptionSettleDelay after it), pool add 5,
 	// master upgrade 19 (measured 18.5 from 1.35 to 1.36) and 2 more until the pools see it, the blocked-drain check
 	// and hold 6, pool deletion 3, move 10 (not measured yet) and its hold of moveHold (7), and cluster deletion 18
 	// (measured on ROKS), plus 9 worker replacements (6 when the workers of both pools follow the upgrade, 3 for
 	// rollout.after) of 8 to 10 m each (the estimate in test/e2e/config/ibmcloud-e2e-managed.yaml), plus about 1 m in
 	// each of the 4 drain steps for pinning a probe pod to every worker of the lane's pools and deleting the pods left
-	// afterwards (start-up, and up to 20 s of SIGTERM handling; not measured yet). 4 h still leaves about 50 minutes for
+	// afterwards (start-up, and up to 20 s of SIGTERM handling; not measured yet). 4 h still leaves about 48 minutes for
 	// a slower IBM. It must not exceed managedtools.JanitorMinimumAge, which assumes that no lane's steps last longer.
 	iksLaneTimeout  = 4 * time.Hour
 	roksLaneTimeout = 4 * time.Hour
