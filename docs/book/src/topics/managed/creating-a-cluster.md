@@ -198,12 +198,20 @@ and management clusters that reach the private URL from outside the VPC, are **n
 
 * `spec.openShift.imageRegistry.cos.instanceCRN` is required and immutable (IBM rejects a ROKS cluster on VPC without
   it, `E7278`). The CAPIBM service ID needs the Cloud Object Storage Administrator role on the instance.
-* Worker flavors need at least 4 vCPU and 16 GB memory (for example `bx2.4x16`).
+* Worker flavors need at least 4 vCPU and 16 GB memory (for example `bx2.4x16`; some regions offer only newer flavor
+  families, Montreal for example `bxf.4x16`).
 * `entitlement: OCPEntitled` on a pool marks it as covered by an existing OpenShift entitlement (Cloud Pak); it is
   OpenShift only and immutable.
 * OperatorHub and public registries need public egress: a public gateway on the subnets and IBM's outbound traffic
   protection turned off ([Prerequisites](./prerequisites.md#vpc-and-other-ibm-resources)). Without a public gateway, IBM
   reports the ingress as `critical`, which CAPIBM ignores.
 * IBM's default worker operating system is used (RHCOS on ROKS 4.21, Ubuntu 24 on IKS 1.36).
-* OpenShift 4.22 adds port-443 host names for the master next to the NodePort. IBM's `masterURL` still names the
-  NodePort, and CAPIBM's kubeconfig uses it, so nothing changes for CAPIBM.
+* OpenShift 4.22 serves the master on port 443 through `<cluster>.api.<region-domain>` and related host names. A new
+  4.22 cluster in eu-de still had a NodePort `masterURL` (November 2026), but in the regions IBM names for the change
+  (Montreal, Chennai and Mumbai in November 2026) the master URL moves to 443 when a 4.21 master is updated. CAPIBM
+  follows the master URL ([Upgrades](./upgrades.md#when-the-update-moves-the-master-to-port-443-openshift-422)); the
+  management cluster must be allowed to reach port 443 of the new host names.
+* In Montreal (November 2026) the master URL of a new 4.21 cluster already named the cluster's own host
+  (`<cluster>.api.<region-domain>`, on a NodePort), and IBM made that name resolvable only about 6 minutes after it
+  reported the master ready, so a new cluster's `KubeconfigReady` can be `False` with `EndpointUnreachable` for its
+  first minutes; CAPIBM tries again every 5 minutes. Chennai and Mumbai were not tested.

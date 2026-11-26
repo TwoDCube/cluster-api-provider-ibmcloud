@@ -136,6 +136,72 @@ therefore takes effect at that time, without a spec change. There is **no manual
 
 </aside>
 
+### When the update moves the master to port 443 (OpenShift 4.22)
+
+IBM never gives a master URL to another cluster, but it can change a cluster's own. From OpenShift 4.22, in the regions
+IBM names for it (in November 2026: Montreal `ca-mon`, Chennai `in-che` and Mumbai `in-mum`), the master is served on
+port 443 through `<cluster>.api.<region-domain>` and related hostnames instead of a NodePort (30000 to 32767), so the
+master URL changes when a ROKS master goes from 4.21 to 4.22. See IBM's
+[OpenShift 4.22 version information](https://cloud.ibm.com/docs/openshift?topic=openshift-cs_versions_422) and its
+[notice on port-443 hostnames](https://cloud.ibm.com/docs/openshift?topic=openshift-notice-cp-port-443).
+
+What such an update looked like on IBM Cloud (Montreal, November 2026, OpenShift 4.21 to 4.22):
+
+* The master URL already used the cluster's own `<cluster>.api.<region-domain>` host on 4.21, on a NodePort. The update
+  kept the host and changed the port to `:443`. The private service endpoint URL changed host and port
+  (`<cluster>.private.<region-domain>` to `<cluster>.api.private.<region-domain>:443`). The admin certificate and the
+  server certificate (publicly trusted) did not change.
+* IBM reported the new URL in the same answer that ended the master update, about 40 minutes after the request; nothing
+  announced it earlier.
+* The new public address answered only about 3 minutes later, when IBM pointed the host name at a front end that serves
+  port 443 only. From that moment the old address stopped answering: there was no time in which both worked. The new
+  private address answered after about 7 minutes; the old private one kept answering.
+
+**Before you raise `spec.version` to `"4.22"`** in such a region, allow outbound TCP 443 from the management cluster to
+the cluster's new hostnames (firewalls, egress allowlists, proxies; IBM's page explains that the public endpoint's DNS
+names now resolve to Akamai addresses, which matters for IP-based allowlists: the host name moved to other addresses at
+the switch). A management cluster that cannot reach the new address loses the cluster within minutes of the update,
+because the old public address stops answering. The workers' own traffic to the master moves to 443 as well; CAPIBM
+creates nothing in your VPC, so check its security groups and network ACLs yourself.
+
+What CAPIBM does when IBM reports the new master URL:
+
+* `IBMCloudManagedControlPlane.spec.controlPlaneEndpoint` follows it in the same reconcile (a URL without a port means
+  443), and the Normal event `ControlPlaneEndpointChanged` names the old and the new address.
+* The `<cluster>-kubeconfig` Secret follows once a kubeconfig for the new address passes the check (verify before
+  write). Cluster API's ClusterCache reconnects through the new Secret once its connection on the old address fails.
+  Until then the Secret keeps the old address, and CAPIBM records when it first saw the move (the
+  `server-change-seen-at` annotation on the Secret).
+* For the first 15 minutes after it saw the move, CAPIBM tries the new address every 30 seconds, because IBM makes it
+  answer only some minutes after reporting it. While the old address still answers, `KubeconfigReady` stays `True`
+  with the note "EndpointMoving: IBM moved the API server of cluster \<id\> from \<old\> to \<new\>; Secret \<name\> keeps
+  the old address, which still passes the probe, ...". Once neither answers, it is `False` (`EndpointUnreachable`) and
+  says that CAPIBM tries again soon.
+* If the new address still fails after 15 minutes, `KubeconfigReady` is `False` and asks for the network change; when
+  the management cluster cannot reach the new address the reason is `EndpointUnreachable` and the message reads "IBM
+  moved the API server of cluster \<id\> from \<old\> to \<new\>, and a kubeconfig for the new address did not pass the
+  probe: ...; allow TCP port 443 from the management cluster to \<host\> ...". CAPIBM then tries again every 5 minutes.
+  `Available` follows the Secret in place, so it stays `True` only while IBM still answers on the old address.
+* A user-provided kubeconfig Secret is never modified; `KubeconfigReady` then says "ServerNotMasterURL: the server of
+  Secret \<name\> is \<old\>, none of the addresses IBM reports for the cluster (its master URL is \<new\>); ..." until
+  you update its server. Update it right after the master update: the old public address stops answering within
+  minutes.
+* The `Cluster`'s `spec.controlPlaneEndpoint` keeps the old address, because Cluster API copies the endpoint only once;
+  `KubeconfigReady` says so with the note `EndpointChanged` ([below](#the-clusters-endpoint-after-a-master-move)).
+
+#### The Cluster's endpoint after a master move
+
+Cluster API reaches the workload cluster only through the kubeconfig Secret (its ClusterCache, MachinePool and Node
+references, MachineHealthChecks, and CAPIBM's drain), so the old value in `Cluster.spec.controlPlaneEndpoint` affects
+only tools that read that field. CAPIBM never writes the `Cluster`. To have the `Cluster` show the current address,
+remove the field; Cluster API copies the control plane's current endpoint again in its next reconcile:
+
+```console
+kubectl -n <namespace> patch cluster <name> --type json -p '[{"op":"remove","path":"/spec/controlPlaneEndpoint"}]'
+```
+
+If a GitOps tool applies the `Cluster` with an endpoint, change it in Git instead.
+
 ## Workers follow the master minor
 
 When the master minor moves, every worker of every pool that is behind it is replaced automatically, one at a time per

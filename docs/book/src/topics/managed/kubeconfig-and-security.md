@@ -43,9 +43,37 @@ keeps `KubeconfigReady=True`, warns in the message and emits the Warning event `
 re-read every 12 hours and before it expires. Every steady reconcile also probes the stored Secret; a probe failure
 makes `Available` `False` (`WorkloadAPIUnreachable`).
 
-If IBM's master URL changes after the cluster was created (for example to the port-443 host names that ROKS 4.22
-added), the kubeconfig follows IBM and `KubeconfigReady` says `EndpointChanged`; `spec.controlPlaneEndpoint` and the
-Cluster's endpoint are never changed, and Cluster API uses the Secret, so the old value is informational only.
+### When IBM moves the master
+
+IBM never gives a master URL to another cluster, but it can change a cluster's own: in some regions a ROKS master moves
+from a NodePort to port 443 when it goes from 4.21 to 4.22
+([Upgrades](./upgrades.md#when-the-update-moves-the-master-to-port-443-openshift-422)). CAPIBM reads the master URL
+on every reconcile and then:
+
+* moves `IBMCloudManagedControlPlane.spec.controlPlaneEndpoint` to the new address at once and emits the Normal event
+  `ControlPlaneEndpointChanged` (the field always follows IBM's master URL, so a value written by anyone else is set
+  back too; the event says that IBM moved the master only when CAPIBM's own Secret still names the old address);
+* fetches IBM's admin kubeconfig again (and the cluster CA when the cluster-CA trust mode is tried), builds a kubeconfig
+  for the new address, and writes it only once it passed the check, with the flavor's trust mode or the other one (the
+  certificate of the new hostname decides; on IBM Cloud the certificate and the admin credential stayed the same, only
+  the server changed, and the publicly trusted server certificate lets ROKS's system-roots trust pass without a CA
+  fetch). Until then the Secret keeps the old address. IBM makes a moved address answer only some minutes after
+  reporting it, so for the first 15 minutes CAPIBM tries again every 30 seconds, and `KubeconfigReady` stays `True`
+  with the note `EndpointMoving` while the old address still answers (`False` with "CAPIBM tries again" once neither
+  does). After that, `KubeconfigReady` is `False` with a message that starts "IBM moved the API server of cluster
+  \<id\> from \<old\> to \<new\>" and, when the management cluster cannot reach the new address, says which TCP port to
+  allow to which host;
+* never modifies a user-provided Secret, and adds the note `ServerNotMasterURL` to `KubeconfigReady` while its server is
+  none of the addresses IBM reports for the cluster (its master URL, its service endpoint URLs and its virtual private
+  endpoint URL);
+* leaves the `Cluster` alone. Cluster API copied the endpoint into the `Cluster` once and never updates it, so a `True`
+  `KubeconfigReady` carries the note `EndpointChanged`: "IBM serves the API server at \<new\> and
+  spec.controlPlaneEndpoint follows it, but Cluster \<name\> keeps spec.controlPlaneEndpoint \<old\>, because Cluster API
+  copies the endpoint only once; ...". Cluster API reaches the workload cluster only through the Secret, so the old
+  value matters only to tools that read the `Cluster`'s field; removing the field from the `Cluster` makes Cluster API
+  copy the current one ([how](./upgrades.md#the-clusters-endpoint-after-a-master-move)).
+
+Two spellings of one address are the same address: `https://<host>` and `https://<host>:443` change nothing.
 
 ### Annotations on the Secret
 
@@ -62,6 +90,7 @@ them holds secret material:
 | `ca-mode`, `ca-fingerprint`, `ca-not-after`, `ca-fetched-at` | how the master's certificate is trusted (cluster CA on IKS, system roots on ROKS) and the stored CA |
 | `ca-rotation-marker` | IBM's CA rotation status the Secret was built for |
 | `kubeconfig-unauthorized-since` | start of a run of 401 answers (RFC 3339); removed on the next successful probe |
+| `server-change-seen-at` | when CAPIBM first saw IBM's master URL differ from `server` (RFC 3339); the 15 minutes in which a failure of the new address counts as IBM still moving the master run from it; removed once the Secret follows |
 
 Do not edit them. A forged value cannot hand out a credential: CAPIBM still checks every candidate cluster and proves
 possession before it trusts a `cluster-id` ([Trust model](./trust-model.md)).
