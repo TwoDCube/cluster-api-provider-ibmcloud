@@ -24,7 +24,9 @@ ROKS clusters use the same IBM admin client certificate as IKS clusters; there i
 
 * Subject `O=ibm-admins, CN=KubeCert#<caller-iam-id>`; the Kubernetes groups are `ibm-admins` and
   `system:authenticated`. It is **cluster-admin**.
-* It is valid for **two years** from its first fetch, and IBM returns the **same** certificate on every later fetch.
+* It is valid for **two years** from its first fetch, and IBM returns the **same** certificate on every later fetch
+  until 15% of its lifetime is left (about 110 days for a two-year certificate); from then on IBM issues a new one
+  (confirmed by the IKS API team), or a CA rotation (see [below](#ca-rotation)).
 * It keeps working after the IAM credentials that fetched it are removed or rotated.
 
 ### Refresh
@@ -32,16 +34,55 @@ ROKS clusters use the same IBM admin client certificate as IKS clusters; there i
 CAPIBM refreshes the credential only when there is a reason, never per reconcile:
 
 * when the Secret is missing or IBM's master URL changed;
-* when IBM rotates the cluster CA (`KubeconfigReady` is `Unknown`, reason `CARotationInProgress`, while the rotation
-  runs; CAPIBM checks every minute);
+* at every step of a CA rotation of the cluster ([below](#ca-rotation));
 * after the stored credential is answered with 401 (with a backoff from 1 to 10 minutes);
-* at half of its lifetime (about one year).
+* once 15% of the certificate's lifetime is left (about 110 days before a two-year certificate expires), the point
+  from which IBM issues a new one. An earlier fetch would only return the stored certificate.
 
 When IBM returns the certificate already stored, nothing is written except the `refresh-checked-at` annotation, and the
-next attempt is a day later. Thirty days before the certificate expires, while IBM still serves the same one, CAPIBM
-keeps `KubeconfigReady=True`, warns in the message and emits the Warning event `AdminCertificateExpiring`. The CA is
-re-read every 12 hours and before it expires. Every steady reconcile also probes the stored Secret; a probe failure
-makes `Available` `False` (`WorkloadAPIUnreachable`).
+next attempt is a day later. Once 10% of the lifetime is left (about 73 days before a two-year certificate expires)
+and IBM still serves the same certificate after about 36 daily attempts, CAPIBM keeps `KubeconfigReady=True`, warns in
+the message and emits the Warning event `AdminCertificateExpiring`: contact IBM support, or rotate the cluster CA, which
+re-issues the certificate. Both points are shares of the certificate's lifetime, so they also hold for a certificate
+with a shorter lifetime. The CA is re-read every 12 hours and before it expires. Every steady reconcile also probes the
+stored Secret; a probe failure makes `Available` `False` (`WorkloadAPIUnreachable`).
+
+### CA rotation
+
+A CA rotation is started by the cluster's owner, never by CAPIBM: `ibmcloud ks cluster ca create`, then, after every
+worker of the cluster was replaced, `ibmcloud ks cluster ca rotate` (`ibmcloud oc` on ROKS is the same command;
+[IBM docs](https://cloud.ibm.com/docs/containers?topic=containers-cert-rotate)). IBM refuses the rotate until all
+workers are replaced. CAPIBM follows IBM's `caCertRotationStatus` on both IKS and ROKS:
+
+| IBM status | What happens | KubeconfigReady | Master updates | Poll |
+|---|---|---|---|---|
+| empty | no CA rotation was ever started | from the probe | allowed | steady |
+| `create_in_progress` | IBM creates the new CA and refreshes the master (30 to 50 minutes) | from the probe, note `CARotationInProgress`; a failure is `Unknown`, `CARotationInProgress` | held (`BlockedByCARotation`) | every minute |
+| `ready_for_rotation` | the new CA is in use; IBM waits for you to replace every worker and run `ca rotate` | from the probe, note `CARotationWaiting`; a failure is `False` | held, the message says what to run | steady |
+| `rotating` | IBM removes the old CA (30 to 45 minutes); certificates it issued stop working | from the probe, note `CARotationInProgress`; a failure is `Unknown`, `CARotationInProgress` | held | every minute |
+| `rotation_complete` | done; IBM keeps this status until the next `ca create` | from the probe | allowed | steady |
+| any other value | a status CAPIBM does not know | from the probe, note `CARotationStatusUnknown` | held | steady |
+
+While IBM creates the new CA or rotates to it, IBM reports the master as `updating` ("Refresh in progress."), but the
+master stays usable: `Available` stays `True`, and CAPIBM keeps probing and refreshing the kubeconfig. CAPIBM fetches
+the CA and the credential again at every step change (the `ca-rotation-marker` annotation records the step and IBM's
+two dates). At `ready_for_rotation` that is an admin certificate of the new CA, which keeps working through your
+`ca rotate` and after it, before the rotate stops the old CA's certificates; after the rotation the Secret carries the
+new CA on its own. IBM holds master updates during a CA rotation (it refuses them with `E27fd`); CAPIBM holds them too
+and requests the update once IBM reports `rotation_complete`. If IBM answers an empty status after a step was recorded
+(an error IBM only logs), CAPIBM keeps the recorded step and refreshes nothing; a credential that stops working is
+still refreshed after a 401.
+
+These steps, timings and answers were observed on IBM Cloud on IKS 1.36 and ROKS 4.22 (2026-11-26). A kubeconfig
+copied out of the Secret before `ca create` (more precisely, before CAPIBM's refresh at `ready_for_rotation`) holds a
+certificate of the old CA and stops working during `rotating`: on IKS it fails TLS verification ("certificate signed by
+unknown authority"), on ROKS it is rejected with 401. A copy taken at or after `ready_for_rotation` keeps working. Fetch
+it again from the Secret.
+
+`KubeconfigReady` is `Unknown` during a step only for a failure, so that a failure IBM's refresh of the master may cause
+does not report the kubeconfig as broken. `Available` still reports the probe: when the stored kubeconfig fails the
+probe, `Available` is `False` (`WorkloadAPIUnreachable`) and the control plane's `Ready` is `False` too; when only a
+refresh fails and the stored kubeconfig still passes, `Available` stays `True` and `Ready` is `Unknown`.
 
 ### When IBM moves the master
 
@@ -88,7 +129,7 @@ them holds secret material:
 | `credential-type`, `credential-not-before`, `credential-not-after`, `credential-fingerprint` | the stored certificate |
 | `fetched-at`, `refresh-checked-at` | when the credential was fetched, and when a refresh last returned the same one |
 | `ca-mode`, `ca-fingerprint`, `ca-not-after`, `ca-fetched-at` | how the master's certificate is trusted (cluster CA on IKS, system roots on ROKS) and the stored CA |
-| `ca-rotation-marker` | IBM's CA rotation status the Secret was built for |
+| `ca-rotation-marker` | the step of IBM's CA rotation the Secret was built for: `<status>\|<actionTriggerDate>\|<actionCompletedDate>` of IBM's `caCertRotationStatus`; absent while no CA rotation was ever started |
 | `kubeconfig-unauthorized-since` | start of a run of 401 answers (RFC 3339); removed on the next successful probe |
 | `server-change-seen-at` | when CAPIBM first saw IBM's master URL differ from `server` (RFC 3339); the 15 minutes in which a failure of the new address counts as IBM still moving the master run from it; removed once the Secret follows |
 
@@ -129,10 +170,12 @@ The Cluster API control plane contract says (`control-plane.md`, Cluster API v1.
 > the certificate after 6 months."
 
 IBM's admin certificate is valid for two years from its first fetch, and IBM returns the same certificate on repeated
-fetches. CAPIBM can neither shorten IBM's lifetime nor make IBM issue a new certificate, so fetching more often would
-not shorten the exposure. It is the one static credential IBM issues for both IKS and ROKS, it works through the public
-master, and it needs only the role that creating clusters already requires. CAPIBM therefore refreshes at half the
-lifetime (Kubeadm's ratio), after a CA rotation and after a 401, verifies every new credential before writing it, and
+fetches until 15% of its lifetime is left. CAPIBM can neither shorten IBM's lifetime nor make IBM issue a new
+certificate earlier (only a CA rotation, which the cluster's owner starts, does), so fetching more often would not
+shorten the exposure. It is the one static credential IBM issues for both IKS and ROKS, it works through the public
+master, and it needs only the role that creating clusters already requires. CAPIBM therefore renews the certificate
+as soon as IBM issues a new one (85% of the lifetime, about 620 days of a two-year certificate, instead of Kubeadm's
+half lifetime), at every step of a CA rotation and after a 401, verifies every new credential before writing it, and
 documents the deviation with these mitigations.
 
 ### Mitigations
@@ -146,12 +189,15 @@ documents the deviation with these mitigations.
   anyone who can create pods or read Secrets in the namespace can read it, and that every fetch that returns a new
   certificate leaves one more valid credential in etcd history, snapshots and backups. Treat backups of the management
   cluster as cluster-admin credentials.
-* **CA rotation is the only revocation.** Rotating the cluster CA invalidates every admin certificate issued before,
-  whoever fetched it, also after the IAM credentials that fetched it were removed. Follow IBM's CA rotation procedure
-  (`ibmcloud ks cluster ca create`, then `ibmcloud ks cluster ca rotate`). IBM's procedure replaces the VPC workers;
-  with CAPIBM, set [`spec.rollout.after`](./upgrades.md#rolling-workers-on-request-specrolloutafter) on each pool to
-  replace them drained. CAPIBM detects the rotation, holds master upgrades while it runs (`BlockedByCARotation`) and
-  fetches the new credential afterwards.
+* **CA rotation is the only revocation.** Rotating the cluster CA invalidates every admin certificate the old CA
+  issued, that is every one issued before IBM published the new CA during `ca create`, whoever fetched it, also after
+  the IAM credentials that fetched it were removed. Follow IBM's CA rotation procedure
+  (`ibmcloud ks cluster ca create`, then `ibmcloud ks cluster ca rotate`; `ibmcloud oc` on ROKS). IBM's procedure
+  replaces every VPC worker between the two commands (IBM refuses the rotate before); with CAPIBM, set
+  [`spec.rollout.after`](./upgrades.md#rolling-workers-on-request-specrolloutafter) on each pool to replace them
+  drained, once `KubeconfigReady` notes `CARotationWaiting`. CAPIBM follows every step
+  ([CA rotation](#ca-rotation)), holds master upgrades until IBM reports `rotation_complete` (`BlockedByCARotation`)
+  and fetches the new credential at each step.
 * **Never copy the Secret to move a cluster.** Copying it hands over cluster-admin. Use
   [clusterctl move](./clusterctl-move.md).
 
