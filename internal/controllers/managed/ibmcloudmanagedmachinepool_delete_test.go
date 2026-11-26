@@ -408,13 +408,14 @@ func (f *machinePoolFixture) holdUntil(r *IBMCloudManagedMachinePoolReconciler, 
 	f.clock.SetTime(at)
 }
 
-// TestIBMCloudManagedMachinePoolReconcileDeleteStuckWorker checks CheckDisruption rule 1 in the controller: the
-// reconciler's first-seen map, fed by its own listings and read through the fake clock, decides whether another
-// pool's provision_pending worker still holds a pool deletion's gates. The map lives in memory only, so after a
-// restart such a worker blocks again until WorkerStuckAfter has passed (fail closed).
+// TestIBMCloudManagedMachinePoolReconcileDeleteStuckWorker checks CheckDisruption rule 1 in the controller: another
+// pool's provision_pending worker holds a pool deletion's gates however long IBM takes (E10: IBM retries a worker that
+// is not in a definitive failed state until it recovers), and the reconciler's first-seen map, fed by its own listings
+// and read through the fake clock, only decides when the wait is reported as WorkerOperationStuck. The map lives in
+// memory only, so after a restart the report starts again from the restart.
 func TestIBMCloudManagedMachinePoolReconcileDeleteStuckWorker(t *testing.T) {
 	settled := infrav1.IBMCloudManagedMachinePoolDeletingWaitingForSettledClusterReason
-	draining := infrav1.IBMCloudManagedMachinePoolDeletingDrainingNodesReason
+	const stuckReport = "WorkerOperationStuck: IBM has been changing worker o2 for more than 60 minutes"
 	// firstReconcile reconciles the deleting pool once at mpTestNow, while o2 is provision_pending: the gate holds.
 	firstReconcile := func(t *testing.T, f *machinePoolFixture, r *IBMCloudManagedMachinePoolReconciler) {
 		t.Helper()
@@ -434,7 +435,7 @@ func TestIBMCloudManagedMachinePoolReconcileDeleteStuckWorker(t *testing.T) {
 		NewWithT(t).Expect(err).NotTo(HaveOccurred())
 		return f.deletingReason()
 	}
-	t.Run("first_seen_more_than_60m_ago_it_no_longer_blocks_and_is_named", func(t *testing.T) {
+	t.Run("first_seen_more_than_60m_ago_it_still_blocks_and_is_reported", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newMachinePoolFixture(t)
 		calls := f.deletingMachinePool(t)
@@ -444,22 +445,23 @@ func TestIBMCloudManagedMachinePoolReconcileDeleteStuckWorker(t *testing.T) {
 		g.Expect(calls.all()).To(BeEmpty(), "nothing is cordoned while the gate holds")
 
 		reason, message := lastReconcile(t, f, r)
-		g.Expect(reason).To(Equal(draining), "the gates pass")
-		g.Expect(message).To(ContainSubstring("WorkerOperationStuck: IBM has been changing worker o2 for more than 60 minutes"))
-		g.Expect(calls.all()).To(ContainElement("cordon 10.0.0.1"))
+		g.Expect(reason).To(Equal(settled), "the gate still holds")
+		g.Expect(message).To(ContainSubstring(stuckReport))
+		g.Expect(calls.all()).To(BeEmpty())
 	})
-	t.Run("first_seen_less_than_60m_ago_it_still_blocks", func(t *testing.T) {
+	t.Run("first_seen_less_than_60m_ago_it_blocks_without_the_report", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newMachinePoolFixture(t)
 		calls := f.deletingMachinePool(t)
 		r := f.reconciler()
 		firstReconcile(t, f, r)
 		f.holdUntil(r, mpTestNow.Add(managedscope.WorkerStuckAfter-time.Minute))
-		reason, _ := lastReconcile(t, f, r)
+		reason, message := lastReconcile(t, f, r)
 		g.Expect(reason).To(Equal(settled))
+		g.Expect(message).NotTo(ContainSubstring("WorkerOperationStuck"))
 		g.Expect(calls.all()).To(BeEmpty())
 	})
-	t.Run("a_restart_blocks_again_until_WorkerStuckAfter_has_passed_since_the_restart", func(t *testing.T) {
+	t.Run("a_restart_reports_again_only_WorkerStuckAfter_after_the_restart", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newMachinePoolFixture(t)
 		calls := f.deletingMachinePool(t)
@@ -470,16 +472,19 @@ func TestIBMCloudManagedMachinePoolReconcileDeleteStuckWorker(t *testing.T) {
 		// The controller restarts after the worker has been provision_pending for more than WorkerStuckAfter.
 		r = restarted(r)
 		restart := f.clock.Now()
-		reason, _ := lastReconcile(t, f, r)
-		g.Expect(reason).To(Equal(settled), "the empty map fails closed")
+		reason, message := lastReconcile(t, f, r)
+		g.Expect(reason).To(Equal(settled))
+		g.Expect(message).NotTo(ContainSubstring("WorkerOperationStuck"), "the empty map starts the report again")
 		f.holdUntil(r, restart.Add(managedscope.WorkerStuckAfter-time.Minute))
-		reason, _ = lastReconcile(t, f, r)
-		g.Expect(reason).To(Equal(settled), "still within WorkerStuckAfter of the restart")
-		g.Expect(calls.all()).To(BeEmpty())
+		reason, message = lastReconcile(t, f, r)
+		g.Expect(reason).To(Equal(settled))
+		g.Expect(message).NotTo(ContainSubstring("WorkerOperationStuck"), "still within WorkerStuckAfter of the restart")
 
 		f.holdUntil(r, restart.Add(managedscope.WorkerStuckAfter+time.Minute))
-		reason, _ = lastReconcile(t, f, r)
-		g.Expect(reason).To(Equal(draining))
+		reason, message = lastReconcile(t, f, r)
+		g.Expect(reason).To(Equal(settled), "the gate holds however long IBM takes")
+		g.Expect(message).To(ContainSubstring(stuckReport))
+		g.Expect(calls.all()).To(BeEmpty())
 	})
 	t.Run("a_gap_in_the_listings_longer_than_WorkerStuckAfter_counts_like_a_restart", func(t *testing.T) {
 		g := NewWithT(t)
@@ -489,8 +494,9 @@ func TestIBMCloudManagedMachinePoolReconcileDeleteStuckWorker(t *testing.T) {
 		firstReconcile(t, f, r)
 		// No pool of the Cluster listed the workers in between (a paused Cluster, a stalled controller).
 		f.clock.Step(managedscope.WorkerStuckAfter + time.Minute)
-		reason, _ := lastReconcile(t, f, r)
-		g.Expect(reason).To(Equal(settled), "nothing shows that o2 stayed transitional in between")
+		reason, message := lastReconcile(t, f, r)
+		g.Expect(reason).To(Equal(settled))
+		g.Expect(message).NotTo(ContainSubstring("WorkerOperationStuck"), "nothing shows that o2 stayed transitional in between")
 	})
 	t.Run("the entry is dropped once the worker is deployed", func(t *testing.T) {
 		g := NewWithT(t)
@@ -510,7 +516,7 @@ func TestIBMCloudManagedMachinePoolReconcileDeleteStuckWorker(t *testing.T) {
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(r.transitional.snapshot("cluster-uid", f.clock.Now())).To(BeNil())
 		reason, _ := f.deletingReason()
-		g.Expect(reason).To(Equal(draining))
+		g.Expect(reason).To(Equal(infrav1.IBMCloudManagedMachinePoolDeletingDrainingNodesReason), "a settled cluster lets the deletion drain")
 	})
 }
 

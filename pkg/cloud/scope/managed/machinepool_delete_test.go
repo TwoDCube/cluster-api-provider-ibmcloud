@@ -299,15 +299,32 @@ func TestMachinePoolScopeDeleteRevertsItsDrainForAClaimant(t *testing.T) {
 		g.Expect(f.deleting().Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolDeletingWaitingForWorkerRemovalReason),
 			"Deleting's own reason, not the scale-down's Resizing")
 		g.Expect(f.deleting().Message).To(Equal("IBM worker pool workers stays, and the ScaleDown removal of this pool asked IBM " +
-			"at 2026-11-16T11:55:00Z to remove workers; their 2 Nodes stay cordoned until IBM has removed them or " +
-			"2026-11-16T12:55:00Z passes, then CAPIBM reverts the cordons and removes the finalizer"))
+			"at 2026-11-16T11:55:00Z to remove workers; their 2 Nodes stay cordoned until IBM has removed them, then CAPIBM " +
+			"removes the finalizer"))
 		g.Expect(f.events()).To(BeEmpty())
 
-		f.clock.SetTime(sent.Add(WorkerStuckAfter))
+		// E10: IBM retries an accepted call until it is done, so time alone never reverts the cordons; it is reported.
+		f.clock.SetTime(sent.Add(WorkerStuckAfter + time.Minute))
+		outcome, remove = f.scope().ReconcileDelete(context.Background())
+		g.Expect(outcome).To(Equal(NotDone(IntervalPoolTransition,
+			infrav1.IBMCloudManagedMachinePoolDeletingWaitingForWorkerRemovalReason)))
+		g.Expect(remove).To(BeFalse())
+		g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1", "10.0.0.2"}))
+		g.Expect(f.deleting().Message).To(HaveSuffix("; WorkerOperationStuck: IBM has shown no end of it for more than 60 " +
+			"minutes. IBM retries an accepted call until it is done; if IBM never took it, remove the annotation " +
+			infrav1.NodeAnnotationPrefix + "drain-owner from those Nodes to let CAPIBM revert its cordons and remove the finalizer"))
+
+		// The way out the message names: a human removes the markers, and the deletion goes on.
+		for _, name := range []string{"10.0.0.1", "10.0.0.2"} {
+			node := &corev1.Node{}
+			g.Expect(f.workload.Get(context.Background(), client.ObjectKey{Name: name}, node)).To(Succeed())
+			delete(node.Annotations, infrav1.NodeAnnotationPrefix+"drain-owner")
+			g.Expect(f.workload.Update(context.Background(), node)).To(Succeed())
+		}
 		outcome, remove = f.scope().ReconcileDelete(context.Background())
 		g.Expect(outcome).To(Equal(Done()))
 		g.Expect(remove).To(BeTrue())
-		reverted(g, f)
+		g.Expect(f.pool.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
 	})
 	t.Run("a_replace_IBM_may_still_carry_out_is_waited_out_with_the_same_reason", func(t *testing.T) {
 		g := NewWithT(t)
@@ -750,32 +767,34 @@ func otherPoolWorker(state string) kubernetesservice.Worker {
 }
 
 // TestMachinePoolScopeDeleteStuckWorker checks that both disruption gates of a pool deletion read the controller's
-// first-seen times (MachinePoolScopeInput.TransitionalSince): a worker IBM has left transitional for longer than
-// WorkerStuckAfter no longer holds the deletion, and the condition names it.
+// first-seen times (MachinePoolScopeInput.TransitionalSince) for the report only: a worker IBM has left transitional for
+// longer than WorkerStuckAfter still holds the deletion, because IBM retries a worker that is not in a definitive failed
+// state until it recovers (E10, confirmed by the IKS API team), and the condition names it as WorkerOperationStuck.
 func TestMachinePoolScopeDeleteStuckWorker(t *testing.T) {
 	stuckSince := map[string]time.Time{"o2": poolTestNow.Add(-WorkerStuckAfter - time.Minute)}
-	t.Run("a_provision_pending_worker_of_another_pool_first_seen_more_than_WorkerStuckAfter_ago_no_longer_blocks", func(t *testing.T) {
+	t.Run("a_provision_pending_worker_of_another_pool_first_seen_more_than_WorkerStuckAfter_ago_still_blocks", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newDeleteFixture(t, nil)
 		f.workers = append(f.workers, otherPoolWorker("provision_pending"))
 		f.transitionalSince = stuckSince
 		f.expectIBM(ourPool(""))
-		outcome, remove := f.scope().ReconcileDelete(context.Background())
+		_, remove := f.scope().ReconcileDelete(context.Background())
 		g.Expect(remove).To(BeFalse())
-		g.Expect(outcome).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNodes))))
-		g.Expect(f.deleting().Reason).To(Equal(string(ReasonDrainingNodes)))
-		g.Expect(f.deleting().Message).To(Equal("cordoning every victim Node, then evicting their pods; WorkerOperationStuck: " +
-			"IBM has been changing worker o2 for more than 60 minutes; treated like a failed worker, it no longer blocks worker removals"))
-		g.Expect(f.cordoned()).To(HaveLen(4))
+		g.Expect(f.deleting().Reason).To(Equal(string(ReasonWaitingForSettledCluster)))
+		g.Expect(f.deleting().Message).To(ContainSubstring("worker o2 is provision_pending; workers are removed only while no " +
+			"worker of the cluster is changing; WorkerOperationStuck: IBM has been changing worker o2 for more than 60 minutes"))
+		g.Expect(f.cordoned()).To(BeEmpty(), "nothing is cordoned while IBM still changes a worker")
+		g.Expect(f.pool.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
 	})
 	for _, tc := range []struct {
 		name      string
 		since     map[string]time.Time
 		wantCall  bool
 		wantPhase infrav1.WorkerDisruptionPhase
+		wantStuck bool
 	}{
-		{name: "the_pre_call_gate_lets_a_stuck_worker_pass", since: stuckSince, wantCall: true,
-			wantPhase: infrav1.WorkerDisruptionPhaseWaitingForRemoval},
+		{name: "the_pre_call_gate_holds_for_a_stuck_worker_too", since: stuckSince,
+			wantPhase: infrav1.WorkerDisruptionPhaseWaitingForIBM, wantStuck: true},
 		{name: "the_pre_call_gate_holds_for_a_worker_changing_for_less_than_WorkerStuckAfter",
 			since: map[string]time.Time{"o2": poolTestNow.Add(-time.Minute)}, wantPhase: infrav1.WorkerDisruptionPhaseWaitingForIBM},
 	} {
@@ -800,6 +819,11 @@ func TestMachinePoolScopeDeleteStuckWorker(t *testing.T) {
 			if !tc.wantCall {
 				g.Expect(f.deleting().Reason).To(Equal(string(ReasonWaitingForSettledCluster)))
 				g.Expect(f.deleting().Message).To(ContainSubstring("worker o2 is provisioning"))
+			}
+			if tc.wantStuck {
+				g.Expect(f.deleting().Message).To(ContainSubstring("WorkerOperationStuck: IBM has been changing worker o2 for more than 60 minutes"))
+			} else {
+				g.Expect(f.deleting().Message).NotTo(ContainSubstring("WorkerOperationStuck"))
 			}
 		})
 	}
