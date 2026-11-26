@@ -235,11 +235,20 @@ type controlPlaneAccess struct {
 // reconcileAccess runs the access steps for a bound IBM cluster that exists (class Exists): the endpoint, the
 // kubeconfig Secret, initialization, the reported Kubernetes version and Available.
 //
+// They run while IBM reports the master ready (IsMasterReady), and also while IBM updates the master of a control plane
+// CAPIBM has initialized (masterUpdatingInService): IBM keeps such a master serving (observed on IBM Cloud for every
+// master update of the IKS e2e lane and the ROKS 4.21 -> 4.22 update in ca-mon), so the probe of the stored kubeconfig
+// keeps deciding Available instead of a MasterNotReady for the 18 to 40 minutes of the update. During such an update no
+// kubeconfig refresh starts and the control plane's endpoint does not move while the stored kubeconfig passes the probe:
+// IBM changes neither the master URL nor the admin certificate during an update (it changed the URL in the answer that
+// ended the 4.21 -> 4.22 update, observed on IBM Cloud 2026-11-26), and both happen in the first reconcile after it.
+//
 // Parameters:
 //   - ctx is the reconcile context.
 //   - c is the cluster GetCluster returned.
 func (s *ControlPlaneScope) reconcileAccess(ctx context.Context, c *kubernetesservice.Cluster) Outcome {
-	if !IsMasterReady(c) {
+	updating := s.masterUpdatingInService(c)
+	if !IsMasterReady(c) && !updating {
 		s.waitForMasterKubeconfig(c)
 		return s.reportMaster(c)
 	}
@@ -256,10 +265,17 @@ func (s *ControlPlaneScope) reconcileAccess(ctx context.Context, c *kubernetesse
 	if s.endpointAsRead == (controlplanev1.APIEndpoint{}) {
 		return s.recordEndpoint(c, server)
 	}
-	s.followEndpoint(ctx, c, server)
-	access, outcome, ok := s.reconcileKubeconfig(ctx, c, server)
+	if !updating {
+		s.followEndpoint(ctx, c, server)
+	}
+	access, outcome, ok := s.reconcileKubeconfig(ctx, c, server, updating)
 	if !ok {
 		return outcome
+	}
+	if updating && !access.verified {
+		// The stored kubeconfig fails during the update: IBM may have moved the master after all, so the endpoint follows
+		// IBM's URL now rather than after the update.
+		s.followEndpoint(ctx, c, server)
 	}
 	s.initialize(access)
 	s.reportVersions(c, access)
@@ -270,6 +286,15 @@ func (s *ControlPlaneScope) reconcileAccess(ctx context.Context, c *kubernetesse
 		return access.retry
 	}
 	return available
+}
+
+// masterUpdatingInService reports whether the access steps treat the master as usable although IBM does not report it
+// ready, because IBM updates it in service (IsMasterUpdatingInService): only for a control plane CAPIBM has
+// initialized with a recorded endpoint, so that a cluster that never became available still waits for IBM's Ready
+// (reportMaster). c is the cluster GetCluster returned.
+func (s *ControlPlaneScope) masterUpdatingInService(c *kubernetesservice.Cluster) bool {
+	return ptr.Deref(s.ControlPlane.Status.Initialization.ControlPlaneInitialized, false) &&
+		s.endpointAsRead != (controlplanev1.APIEndpoint{}) && IsMasterUpdatingInService(c)
 }
 
 // recordEndpoint writes spec.controlPlaneEndpoint from the selected server URL in the reconcile that first sees the
@@ -431,9 +456,12 @@ func (s *ControlPlaneScope) waitForMasterKubeconfig(c *kubernetesservice.Cluster
 //
 // Parameters:
 //   - ctx is the reconcile context.
-//   - c is the bound cluster, master ready.
+//   - c is the bound cluster, master ready or updated in service.
 //   - server is ManagementServerURL's answer.
-func (s *ControlPlaneScope) reconcileKubeconfig(ctx context.Context, c *kubernetesservice.Cluster, server string) (controlPlaneAccess, Outcome, bool) {
+//   - updating is true while IBM updates the master in service (masterUpdatingInService): no refresh starts while the
+//     stored kubeconfig passes the probe.
+func (s *ControlPlaneScope) reconcileKubeconfig(ctx context.Context, c *kubernetesservice.Cluster, server string,
+	updating bool) (controlPlaneAccess, Outcome, bool) {
 	stored, err := s.loadKubeconfigSecret(ctx)
 	if err != nil {
 		return controlPlaneAccess{}, s.kubeconfigTransient(err), false
@@ -441,7 +469,7 @@ func (s *ControlPlaneScope) reconcileKubeconfig(ctx context.Context, c *kubernet
 	if stored != nil && !kubeconfigSecretOwned(stored, s.ControlPlane) {
 		return s.reconcileUserProvidedKubeconfig(ctx, c, stored, server), Outcome{}, true
 	}
-	return s.reconcileOwnedKubeconfig(ctx, c, server, stored)
+	return s.reconcileOwnedKubeconfig(ctx, c, server, stored, updating)
 }
 
 // kubeconfigTransient reports a failed read or write of the kubeconfig Secret, which a retry may fix; the condition
@@ -613,8 +641,10 @@ func (s *ControlPlaneScope) reportVersions(c *kubernetesservice.Cluster, access 
 // unusable, and the master may be usable for its users and for Cluster API while IBM's health monitoring cannot reach
 // it (Confirmed by the IKS API team, 2026-11-23); CAPIBM's own probe decides, and a health in UnhealthyMasterHealth is
 // only named in the message of the True condition (and reported in status.master.health). The cluster's ingress status
-// is never consulted: it stays warning or critical on a cluster without a public gateway, observed on IBM Cloud. It
-// returns Done: the controller's requeue also honours the kubeconfig deadline (KubeconfigRequeueAfter).
+// is never consulted: it stays warning or critical on a cluster without a public gateway, observed on IBM Cloud. While
+// IBM updates the master in service (IsMasterUpdatingInService) the probe decides as well, and both messages name IBM's
+// masterState and masterStatus (masterUpdateNote). It returns Done: the controller's requeue also honours the
+// kubeconfig deadline (KubeconfigRequeueAfter).
 //
 // Parameters:
 //   - c is the cluster.
@@ -628,16 +658,33 @@ func (s *ControlPlaneScope) reportAvailable(c *kubernetesservice.Cluster, access
 				"kubeconfig and initialized it", c.ID))
 	case !access.verified:
 		s.setAvailable(controlplanev1.IBMCloudManagedControlPlaneAvailableWorkloadAPIUnreachableReason,
-			fmt.Sprintf("The last probe of the API server of IBM cluster %s did not pass: %s", c.ID, accessFailureText(access)))
+			joinNotes(fmt.Sprintf("The last probe of the API server of IBM cluster %s did not pass: %s", c.ID, accessFailureText(access)),
+				masterUpdateNote(c)))
 	default:
 		conditions.Set(s.ControlPlane, metav1.Condition{
 			Type:    controlplanev1.IBMCloudManagedControlPlaneAvailableCondition,
 			Status:  metav1.ConditionTrue,
 			Reason:  controlplanev1.IBMCloudManagedControlPlaneAvailableReason,
-			Message: availableHealthNote(c),
+			Message: joinNotes(masterUpdateNote(c), availableHealthNote(c)),
 		})
 	}
 	return Done()
+}
+
+// masterUpdateNote says, for the Available message, that IBM updates the master in service (IsMasterUpdatingInService),
+// with IBM's masterState and masterStatus, and that the probe of the API server decides Available meanwhile; "" when
+// IBM is not updating the master that way. IBM's tokens change only with the phase of the update (requested, in
+// progress), so a poll during the update writes the same condition.
+//
+// Parameters:
+//   - c is the cluster GetCluster returned.
+func masterUpdateNote(c *kubernetesservice.Cluster) string {
+	if !IsMasterUpdatingInService(c) {
+		return ""
+	}
+	return fmt.Sprintf("IBM is updating the master of cluster %s (masterState %s, masterStatus %q); IBM keeps the master "+
+		"serving during an update, so the probe of its API server decides Available", c.ID, cpToken(c.MasterState),
+		strings.TrimSpace(c.MasterStatus))
 }
 
 // accessFailureText says why no probe passed: the probe failure, or that no verified kubeconfig exists. access is the
@@ -1008,11 +1055,13 @@ func KubeconfigSecretAnnotations(in KubeconfigAnnotationInput) (map[string]strin
 //
 // Parameters:
 //   - ctx is the reconcile context.
-//   - c is the bound cluster, master ready.
+//   - c is the bound cluster, master ready or updated in service.
 //   - server is ManagementServerURL's answer.
 //   - existing is the Secret; nil when it does not exist.
+//   - updating is true while IBM updates the master in service (masterUpdatingInService): a refresh Decide asks for is
+//     not started while the stored kubeconfig passes the probe, and the step looks again at the steady interval.
 func (s *ControlPlaneScope) reconcileOwnedKubeconfig(ctx context.Context, c *kubernetesservice.Cluster, server string,
-	existing *corev1.Secret) (controlPlaneAccess, Outcome, bool) {
+	existing *corev1.Secret, updating bool) (controlPlaneAccess, Outcome, bool) {
 	now := s.params.Clock.Now()
 	stored := readStoredKubeconfig(existing, c.ID)
 	probe := s.probeStoredKubeconfig(ctx, stored)
@@ -1020,6 +1069,12 @@ func (s *ControlPlaneScope) reconcileOwnedKubeconfig(ctx context.Context, c *kub
 	plan, err := s.decideKubeconfig(c, server, stored, probe, since, now)
 	if err != nil {
 		return controlPlaneAccess{}, Transient(fmt.Errorf("deciding the kubeconfig refresh of %s: %w", s.objectName(), err)), false
+	}
+	if updating && probe.passed() && (plan.Refresh || plan.RefreshCA) {
+		// IBM is mid-update and the stored kubeconfig works: a refresh now would fetch from a master IBM is replacing and
+		// gains nothing, so it waits for the first reconcile after the update (Decide asks again then). Its MinRequeue
+		// would poll every minute for the whole update, so the step's own interval brings the next look instead.
+		plan.Refresh, plan.RefreshCA, plan.RequeueAfter = false, false, 0
 	}
 	s.kubeconfigRequeue = plan.RequeueAfter
 	access := controlPlaneAccess{verified: probe.passed(), probe: probe.result, failure: probe.err, clusterIDRecorded: stored.info != nil}

@@ -253,6 +253,89 @@ func TestControlPlaneEndpointChange(t *testing.T) {
 		g.Expect(endpointChangedEvents(f.events())).To(HaveLen(1))
 	})
 
+	// The master update in service (IsMasterUpdatingInService): IBM kept the master serving during the 38-minute
+	// update of the captures (the old URL answered every probe until IBM reported the master Ready again).
+	initialized := func(objs *cpObjects) {
+		objs.cp.Spec.Version = "4.22"
+		objs.cp.Status.Initialization.ControlPlaneInitialized = ptr.To(true)
+	}
+	updateCaptures := []struct{ fixture, state, status string }{
+		{"roks-ca-mon-getCluster-update-requested.json", "deployed", "Version update requested."},
+		{"roks-ca-mon-getCluster-updating.json", "updating", "Version update in progress."},
+	}
+	updateNote := func(state, status string) string {
+		return "IBM is updating the master of cluster " + cpIKSClusterID + " (masterState " + state + ", masterStatus \"" +
+			status + "\"); IBM keeps the master serving during an update, so the probe of its API server decides Available"
+	}
+
+	t.Run("an_initialized_control_plane_stays_available_while_IBM_updates_the_master", func(t *testing.T) {
+		// The stored Secret is probed and decides Available, which names IBM's masterState and masterStatus; nothing is
+		// fetched and the endpoint stays while the probe passes.
+		g := NewWithT(t)
+		f, prober, _ := epFixture(t, initialized)
+		prober.setAnswer(alwaysPassing("v1.35.8"))
+		before := f.kubeconfigSecret()
+		for i, tc := range updateCaptures {
+			f.clock.SetTime(cpTestStart.Add(time.Duration(i) * 2 * time.Minute))
+			f.expectObserve(epCapture(t, tc.fixture)) // no GetAdminKubeconfig: gomock fails the test on one
+			_, err := f.reconcile()
+			g.Expect(err).NotTo(HaveOccurred())
+			cp := f.controlPlane()
+			available := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneAvailableCondition, metav1.ConditionTrue,
+				controlplanev1.IBMCloudManagedControlPlaneAvailableReason)
+			g.Expect(available.Message).To(Equal(updateNote(tc.state, tc.status)), tc.fixture)
+			expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition, metav1.ConditionTrue,
+				controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyReason)
+			g.Expect(cp.Spec.ControlPlaneEndpoint).To(Equal(epBeforeEndpoint), tc.fixture)
+			g.Expect(f.kubeconfigSecret().Data).To(Equal(before.Data), tc.fixture)
+			g.Expect(prober.calls()).To(HaveLen(i+1), "the stored Secret is probed during the update")
+		}
+		g.Expect(endpointChangedEvents(f.events())).To(BeEmpty())
+	})
+
+	t.Run("a_probe_that_fails_while_IBM_updates_the_master_makes_the_control_plane_unavailable", func(t *testing.T) {
+		// The probe is the ground truth: a master IBM updates that does not answer is unavailable, with the update named.
+		g := NewWithT(t)
+		f, prober, _ := epFixture(t, initialized)
+		prober.setAnswer(func(probedKubeconfig) (workloadprobe.Result, error) {
+			return workloadprobe.Result{}, probeFailure(workloadprobe.FailureUnreachable, "SelfSubjectReview")
+		})
+		f.expectObserve(epCapture(t, "roks-ca-mon-getCluster-updating.json"))
+		_, err := f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		available := expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneAvailableCondition,
+			metav1.ConditionFalse, controlplanev1.IBMCloudManagedControlPlaneAvailableWorkloadAPIUnreachableReason)
+		g.Expect(available.Message).To(HavePrefix("The last probe of the API server of IBM cluster " + cpIKSClusterID + " did not pass: "))
+		g.Expect(available.Message).To(HaveSuffix("; " + updateNote("updating", "Version update in progress.")))
+	})
+
+	t.Run("a_rejected_credential_while_IBM_updates_the_master_is_fetched_again", func(t *testing.T) {
+		// No refresh starts during the update while the stored Secret passes; one that fails (here with 401) is refreshed.
+		g := NewWithT(t)
+		f, prober, creds := epFixture(t, initialized)
+		prober.setAnswer(func(probedKubeconfig) (workloadprobe.Result, error) {
+			return workloadprobe.Result{}, probeFailure(workloadprobe.FailureUnauthorized, "SelfSubjectReview")
+		})
+		gomock.InOrder(f.expectObserve(epCapture(t, "roks-ca-mon-getCluster-updating.json")),
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, false), nil))
+		_, err := f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneAvailableCondition, metav1.ConditionFalse,
+			controlplanev1.IBMCloudManagedControlPlaneAvailableWorkloadAPIUnreachableReason)
+	})
+
+	t.Run("a_control_plane_that_never_became_available_waits_for_IBM_Ready_during_an_update", func(t *testing.T) {
+		// Unchanged for a cluster CAPIBM never initialized: MasterNotReady, and no probe (the prober has no answer and
+		// fails the test if it is asked).
+		g := NewWithT(t)
+		f, _, _ := epFixture(t, func(objs *cpObjects) { objs.cp.Spec.Version = "4.22" })
+		f.expectObserve(epCapture(t, "roks-ca-mon-getCluster-updating.json"))
+		_, err := f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneAvailableCondition, metav1.ConditionFalse,
+			controlplanev1.IBMCloudManagedControlPlaneAvailableMasterNotReadyReason)
+	})
+
 	t.Run("the_switch_as_observed_retries_every_30_seconds_until_the_new_URL_answers", func(t *testing.T) {
 		// Observed on IBM Cloud: right after IBM reported the new URL only the old one answered; when IBM moved the
 		// host's DNS, the old one stopped answering and the new one started to, with no overlap.

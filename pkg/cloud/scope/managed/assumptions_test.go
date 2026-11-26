@@ -679,6 +679,49 @@ func TestCARotationLiveSteps(t *testing.T) {
 	}
 }
 
+// TestIsMasterUpdatingInService pins which masters the access steps treat as updated in service, over the live
+// captures: the ROKS 4.21 -> 4.22 update in ca-mon (both phases, before and after), the IKS e2e lane's update form
+// (2026-11-17 and 2026-11-18) and the CA rotation steps (IsMasterReady already covers those).
+func TestIsMasterUpdatingInService(t *testing.T) {
+	normal := loadCluster(t, "iks-getCluster-normal.json")
+	iksUpdate := func(state, status string) *kubernetesservice.Cluster {
+		c := withMaster(normal, state, status, normal.MasterURL)
+		c.MasterKubeVersion, c.TargetVersion = "1.35.9_1548 --> 1.36.5_1537 (pending)", "1.36.5_1537"
+		return c
+	}
+	testCases := []struct {
+		name    string
+		cluster *kubernetesservice.Cluster
+		want    bool
+	}{
+		{name: "ROKS before the update: ready (live capture)", cluster: ptr.To(loadCluster(t, "roks-ca-mon-getCluster-4.21-normal.json")), want: false},
+		{name: "ROKS update requested, masterState still deployed (live capture)", cluster: ptr.To(loadCluster(t, "roks-ca-mon-getCluster-update-requested.json")), want: true},
+		{name: "ROKS update in progress (live capture)", cluster: ptr.To(loadCluster(t, "roks-ca-mon-getCluster-updating.json")), want: true},
+		{name: "ROKS after the update: ready on the new URL (live capture)", cluster: ptr.To(loadCluster(t, "roks-ca-mon-getCluster-4.22-switched.json")), want: false},
+		{name: "IKS update in progress (e2e lane form)", cluster: iksUpdate("updating", "Version update in progress."), want: true},
+		{name: "IKS update requested (e2e lane form)", cluster: iksUpdate("deployed", "Version update requested."), want: true},
+		{name: "a version update masterStatus without the marker", cluster: withMaster(normal, "deployed", "Version update requested.", normal.MasterURL), want: true},
+		{name: "IKS master refreshing for a CA step is ready, not updating (live capture)", cluster: ptr.To(loadCluster(t, "iks-getCluster-ca-rotating-master_updating.json")), want: false},
+		{name: "ROKS master refreshing for a CA step is ready, not updating (live capture)", cluster: ptr.To(loadCluster(t, "roks-getCluster-ca-rotating-master_updating.json")), want: false},
+		{name: "a refresh outside a CA rotation (not yet verified: counts)", cluster: withMaster(normal, "updating", "Refresh in progress.", normal.MasterURL), want: true},
+		{name: "masterState deployed alone is no update", cluster: withMaster(normal, "deployed", "Refresh requested.", normal.MasterURL), want: false},
+		{name: "a master IBM still deploys", cluster: withMaster(normal, "deploying", "Deploy in progress.", normal.MasterURL), want: false},
+		{name: "a failed update keeps its markers but is not in service", cluster: iksUpdate("update_failed", "Update failed."), want: false},
+		{name: "a canceled update", cluster: iksUpdate("update_canceled", "Update canceled."), want: false},
+		{name: "no master URL: a cluster that never became ready", cluster: func() *kubernetesservice.Cluster {
+			c := iksUpdate("updating", "Version update in progress.")
+			c.MasterURL = ""
+			return c
+		}(), want: false},
+		{name: "nil", cluster: nil, want: false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			NewWithT(t).Expect(IsMasterUpdatingInService(tc.cluster)).To(Equal(tc.want))
+		})
+	}
+}
+
 func TestIsMasterUpdatePending(t *testing.T) {
 	normal := loadCluster(t, "iks-getCluster-normal.json")
 	roks := loadCluster(t, "roks-getCluster-normal.json")
@@ -704,7 +747,7 @@ func TestIsMasterUpdatePending(t *testing.T) {
 			c.MasterState = "updating"
 			return c
 		}(), want: true},
-		// D-nca-124: IBM's refresh of the master for a CA step (masterState updating, live captures of 2026-11-26) is no
+		// IBM's refresh of the master for a CA step (masterState updating, live captures of 2026-11-26) is no
 		// master update; the same masterState outside a CA step still counts.
 		{name: "IKS master refreshing for a CA step (live capture)", cluster: ptr.To(loadCluster(t, "iks-getCluster-ca-rotating-master_updating.json")), want: false},
 		{name: "IKS master refreshing for the CA create (live capture)", cluster: ptr.To(loadCluster(t, "iks-getCluster-ca-create_in_progress-master_updating.json")), want: false},
