@@ -689,18 +689,14 @@ func TestDecideDisruptionStep(t *testing.T) {
 		{name: "scale-down victims deleted: complete", op: scaleDown, phase: removal, modify: func(o *DisruptionObservation) { o.IBM.Removed = true }, want: StepComplete, wantRelease: true},
 		{name: "pool gone: complete", op: deletion, phase: removal, modify: func(o *DisruptionObservation) { o.IBM.Removed = true }, want: StepComplete, wantRelease: true},
 		{name: "pool deletion while IBM removes a replaced worker restarts at Draining", op: replace, phase: removal, modify: func(o *DisruptionObservation) { o.PoolDeleting = true }, want: StepHandOver, wantPhase: draining},
-		{name: "scale-down: IBM removes other workers, correct the victims", op: scaleDown, phase: removal, modify: func(o *DisruptionObservation) {
-			o.IBMRequestTime = now.Add(-2 * time.Minute)
-			o.IBM.UnexpectedVictims = true
-		}, want: StepCorrectVictims, wantPhase: removal, wantReason: ReasonResizing, wantMessage: "the spared ones are uncordoned"},
-		{name: "scale-down with corrected victims completes once they are deleted", op: scaleDown, phase: removal, modify: func(o *DisruptionObservation) {
+		{name: "scale-down completes once its victims are deleted, minutes after the call", op: scaleDown, phase: removal, modify: func(o *DisruptionObservation) {
 			o.IBMRequestTime = now.Add(-5 * time.Minute)
 			o.IBM.Removed = true
 		}, want: StepComplete, wantRelease: true},
-		{name: "unexpected victims do not apply to a replace", op: replace, phase: removal, modify: func(o *DisruptionObservation) {
+		{name: "scale-down waits while IBM removes its victims", op: scaleDown, phase: removal, modify: func(o *DisruptionObservation) {
 			o.IBMRequestTime = now.Add(-2 * time.Minute)
-			o.IBM.UnexpectedVictims = true
-		}, want: StepWaitForRemoval, wantPhase: removal, wantReason: ReasonReplacingWorker},
+			o.IBM.Removing = true
+		}, want: StepWaitForRemoval, wantPhase: removal, wantReason: ReasonResizing},
 
 		// WaitingForReplacement.
 		{name: "replacement not there yet", op: replace, phase: replacement, modify: func(o *DisruptionObservation) { o.IBMRequestTime = now.Add(-5 * time.Minute) }, want: StepWaitForReplacement, wantPhase: replacement, wantReason: ReasonWaitingForReplacement},
@@ -919,8 +915,7 @@ func TestDecideDisruptionStepSafetyProperties(t *testing.T) {
 			Drain: DrainProgress{Excluded: rng.IntN(4) == 0, TimedOut: rng.IntN(4) == 0, Done: coin(), Blocked: coin(),
 				DetachExcluded: rng.IntN(4) == 0, DetachTimedOut: rng.IntN(4) == 0, VolumesDetached: coin()},
 			PreCallGate: check(),
-			IBM: RemovalProgress{Removing: coin(), Removed: coin(), UnexpectedVictims: rng.IntN(4) == 0,
-				ReplacementCreated: coin(), ReplacementReady: coin()},
+			IBM:         RemovalProgress{Removing: coin(), Removed: coin(), ReplacementCreated: coin(), ReplacementReady: coin()},
 		}
 		if age := requestAges[rng.IntN(len(requestAges))]; age >= 0 {
 			o.IBMRequestTime = now.Add(-age)
@@ -980,10 +975,6 @@ func TestDecideDisruptionStepSafetyProperties(t *testing.T) {
 			g.Expect(d.Phase).To(BeElementOf(infrav1.WorkerDisruptionPhase(""), infrav1.WorkerDisruptionPhaseDraining),
 				"hand-over to a later phase than Draining: %+v", o)
 		}
-		if d.Step == StepCorrectVictims {
-			g.Expect(o.Operation).To(Equal(infrav1.WorkerDisruptionOperationScaleDown), "%+v", o)
-			g.Expect(d.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForRemoval), "%+v", o)
-		}
 		if d.ReleaseToken {
 			g.Expect(d.Step).To(BeElementOf(StepNone, StepWait, StepAbort, StepComplete), "token released mid-removal: %+v", o)
 		}
@@ -1002,7 +993,7 @@ func TestDecideDisruptionStepSafetyProperties(t *testing.T) {
 	// The generator reaches every step, so no property above holds vacuously.
 	for _, step := range []DisruptionStep{StepNone, StepWait, StepAcquireToken, StepDrain, StepWaitForVolumeDetach,
 		StepHold, StepCallIBM, StepWaitForIBM, StepWaitForRemoval, StepWaitForReplacement, StepComplete, StepAbort,
-		StepHandOver, StepCorrectVictims, StepStop} {
+		StepHandOver, StepStop} {
 		g.Expect(steps).To(HaveKeyWithValue(step, BeNumerically(">", 0)), "no generated observation led to %s", step)
 	}
 }

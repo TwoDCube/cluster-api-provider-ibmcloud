@@ -438,13 +438,6 @@ const (
 	// replacement worker of a pool that is going away. With Phase "" (nothing cordoned yet), decide again with
 	// operation DeletePool.
 	StepHandOver DisruptionStep = "HandOver"
-	// StepCorrectVictims (scale-down only) means that IBM's resize removes other workers than the predicted victims
-	// (resizeWorkerPool cannot name its victims, and whether it follows IBM's documented order is not yet verified
-	// against IBM Cloud): emit the Warning UnexpectedScaleDownVictim naming both sets, uncordon the predicted victims
-	// IBM spares (drain.Helper.Uncordon reverts only CAPIBM's changes), and record the workers IBM removes as
-	// status.disruption.workerIDs, keeping phase WaitingForRemoval and the token; the removal then waits for those
-	// workers. Without this step a spared victim, never deleted, would hold the removal and the token for ever.
-	StepCorrectVictims DisruptionStep = "CorrectVictims"
 	// StepStop means that the Cluster is being deleted: make no IBM and no workload-cluster call and leave the Nodes as
 	// they are. Every worker is going away, so a drain would only push pods onto Nodes that are deleted as well; CAPI
 	// does not drain on Cluster deletion either.
@@ -605,15 +598,8 @@ type RemovalProgress struct {
 	Removing bool
 
 	// Removed is true when every victim is deleted, or absent from two listings poolTransitionPoll apart; for a pool
-	// deletion, when the pool is gone or deleted. For a scale-down the victims are IBM's actual ones once
-	// StepCorrectVictims replaced the predicted set.
+	// deletion, when the pool is gone or deleted.
 	Removed bool
-
-	// UnexpectedVictims is true for a scale-down when IBM's listing shows that the resize removes workers of the pool
-	// other than the victims, so that a victim is spared: the caller compares the pool's workers IBM removes
-	// (WorkerBeingRemoved) with status.disruption.workerIDs. It is read in phase WaitingForRemoval and leads to
-	// StepCorrectVictims. Ignored for a replace and a pool deletion, whose victims IBM does not pick.
-	UnexpectedVictims bool
 
 	// ReplacementCreated is true when the victim's zone holds sizePerZone workers again that are not deleted (replace).
 	ReplacementCreated bool
@@ -1006,14 +992,8 @@ func (o DisruptionObservation) decideBeforeCall(phase infrav1.WorkerDisruptionPh
 		Reason: removalReason(o.Operation), Message: "the Nodes are drained; asking IBM to remove the workers"}
 }
 
-// decideRemoval waits until IBM removed the victims. A scale-down whose victims IBM picked differently first corrects
-// its victim set (StepCorrectVictims): the spared predicted victims would never be deleted.
+// decideRemoval waits until IBM removed the victims.
 func (o DisruptionObservation) decideRemoval() DisruptionDecision {
-	if o.Operation == infrav1.WorkerDisruptionOperationScaleDown && o.IBM.UnexpectedVictims {
-		return DisruptionDecision{Step: StepCorrectVictims, Phase: infrav1.WorkerDisruptionPhaseWaitingForRemoval,
-			Reason: ReasonResizing, Message: "IBM's resize removes other workers than the predicted victims; the spared " +
-				"ones are uncordoned and the removal waits for the workers IBM removes"}
-	}
 	if o.IBM.Removed {
 		if o.Operation == infrav1.WorkerDisruptionOperationReplace {
 			return DisruptionDecision{Step: StepWaitForReplacement, Phase: infrav1.WorkerDisruptionPhaseWaitingForReplacement,
