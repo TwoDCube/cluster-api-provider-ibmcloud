@@ -134,6 +134,18 @@ type kubeconfigCredentials struct {
 	admin managedkubeconfig.ClientCredential
 }
 
+// cpTestAgingAge is the age of a two-year admin certificate that is past the point from which IBM issues a new one
+// (15% of the lifetime left, KubeconfigPolicy's RefreshFraction 0.85: 620.5 days) and before the expiry warning (10%
+// left, ExpiryWarningFraction 0.9: 657 days), so that a refresh is due and nothing is warned about.
+const cpTestAgingAge = 630 * 24 * time.Hour
+
+// withCARotation sets the cluster's caCertRotationStatus to status and its two dates (raw IBM values, the dates IBM
+// sets per step) and returns c.
+func withCARotation(c *kubernetesservice.Cluster, status, triggerDate, completedDate string) *kubernetesservice.Cluster {
+	c.CARotationStatus, c.CARotationTriggerDate, c.CARotationCompletedDate = status, triggerDate, completedDate
+	return c
+}
+
 // newKubeconfigCredentials returns a CA valid for ten years and a two-year admin certificate issued issuedAgo before
 // cpTestStart (IBM's admin certificate is valid two years from its first fetch). t is the test; issuedAgo is the
 // certificate's age.
@@ -521,13 +533,34 @@ func liveCluster(t *testing.T, name string) *kubernetesservice.Cluster {
 			ControlPlaneHealth string `json:"masterHealth"`
 			ControlPlaneStatus string `json:"masterStatus"`
 		}
+		CACertRotationStatus struct {
+			Status, ActionTriggerDate, ActionCompletedDate string
+		}
 	}
 	g.Expect(json.Unmarshal(data, &capture)).To(Succeed())
 	return &kubernetesservice.Cluster{ID: capture.ID, Name: capture.Name, CRN: capture.CRN, Type: capture.Type, Provider: capture.Provider,
 		ResourceGroupID: capture.ResourceGroup, CreatedDate: capture.CreatedDate, State: capture.State,
 		ControlPlaneKubeVersion: capture.ControlPlaneKubeVersion, TargetVersion: capture.TargetVersion, ControlPlaneURL: capture.ControlPlaneURL,
 		ControlPlaneState: capture.Lifecycle.ControlPlaneState, ControlPlaneHealth: capture.Lifecycle.ControlPlaneHealth,
-		ControlPlaneStatus: strings.TrimSpace(capture.Lifecycle.ControlPlaneStatus)}
+		ControlPlaneStatus: strings.TrimSpace(capture.Lifecycle.ControlPlaneStatus), CARotationStatus: capture.CACertRotationStatus.Status,
+		CARotationTriggerDate: capture.CACertRotationStatus.ActionTriggerDate, CARotationCompletedDate: capture.CACertRotationStatus.ActionCompletedDate}
+}
+
+// withLiveControlPlane sets c's cluster state, control plane lifecycle and CA rotation fields to those of a getCluster
+// capture of a CA rotation observed on IBM Cloud on 2026-11-26 (kubernetesservice testdata) and returns c; its ID,
+// control plane URL and versions stay the test's.
+//
+// Parameters:
+//   - t is the test.
+//   - c is the cluster the test answers GetCluster with.
+//   - name is the capture's file name.
+func withLiveControlPlane(t *testing.T, c *kubernetesservice.Cluster, name string) *kubernetesservice.Cluster {
+	t.Helper()
+	live := liveCluster(t, name)
+	c.State, c.ControlPlaneState, c.ControlPlaneStatus, c.ControlPlaneHealth = live.State, live.ControlPlaneState, live.ControlPlaneStatus, live.ControlPlaneHealth
+	c.CARotationStatus, c.CARotationTriggerDate, c.CARotationCompletedDate = live.CARotationStatus, live.CARotationTriggerDate,
+		live.CARotationCompletedDate
+	return c
 }
 
 func TestControlPlaneKubeconfigInitialization(t *testing.T) {
@@ -766,12 +799,12 @@ func expectSecretHasNoSecretMaterialInAnnotations(g Gomega, s *corev1.Secret) {
 func TestControlPlaneKubeconfigVerifyBeforeWrite(t *testing.T) {
 	t.Run("new_credential_fails_the_review_and_the_stored_secret_stays", func(t *testing.T) {
 		g := NewWithT(t)
-		// A two-year certificate 366 days old is past half its lifetime (KubeconfigPolicy's RefreshFraction).
-		stored := newKubeconfigCredentials(t, 366*24*time.Hour)
+		// A two-year certificate past the 15%-remaining point, from which IBM issues a new one (KubeconfigPolicy).
+		stored := newKubeconfigCredentials(t, cpTestAgingAge)
 		storedValue := buildTestKubeconfig(t, cpTestServer, managedkubeconfig.ClusterCA, stored)
 		fresh := kubeconfigCredentials{ca: stored.ca, admin: stored.ca.issueAdmin(t, cpTestAdminCN, cpTestStart, cpTestStart.AddDate(2, 0, 0))}
 		f, prober := newKubeconfigFixture(t, func(objs *cpObjects) {
-			objs.extra = append(objs.extra, ownedKubeconfigSecret(t, storedValue, cpTestStart.Add(-366*24*time.Hour), caFetchedRecently()))
+			objs.extra = append(objs.extra, ownedKubeconfigSecret(t, storedValue, cpTestStart.Add(-cpTestAgingAge), caFetchedRecently()))
 		})
 		storedFingerprint := mustInspect(t, storedValue).Certificate.Fingerprint
 		prober.setAnswer(func(p probedKubeconfig) (workloadprobe.Result, error) {
@@ -940,12 +973,12 @@ func TestControlPlaneKubeconfigRefresh(t *testing.T) {
 		g.Expect(f.controlPlane().Status.Initialization.ControlPlaneInitialized).To(Equal(ptr.To(true)))
 	})
 
-	t.Run("same_certificate_at_366_days_writes_only_refresh_checked_at", func(t *testing.T) {
+	t.Run("same_certificate_past_the_refresh_point_writes_only_refresh_checked_at", func(t *testing.T) {
 		g := NewWithT(t)
-		creds := newKubeconfigCredentials(t, 366*24*time.Hour)
+		creds := newKubeconfigCredentials(t, cpTestAgingAge)
 		value := buildTestKubeconfig(t, cpTestServer, managedkubeconfig.ClusterCA, creds)
 		f, prober := newKubeconfigFixture(t, func(objs *cpObjects) {
-			objs.extra = append(objs.extra, ownedKubeconfigSecret(t, value, cpTestStart.Add(-366*24*time.Hour), caFetchedRecently()))
+			objs.extra = append(objs.extra, ownedKubeconfigSecret(t, value, cpTestStart.Add(-cpTestAgingAge), caFetchedRecently()))
 		})
 		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
@@ -1000,18 +1033,18 @@ func TestControlPlaneKubeconfigRefresh(t *testing.T) {
 			"and spec.controlPlaneEndpoint follows it, but Cluster dev keeps spec.controlPlaneEndpoint c111.us-south.containers.cloud.ibm.com:30101"))
 	})
 
-	t.Run("CA_marker_change_refreshes_the_CA_and_the_credential_and_polls_every_minute", func(t *testing.T) {
+	t.Run("CA_rotation_complete_refreshes_the_CA_and_the_credential", func(t *testing.T) {
 		g := NewWithT(t)
 		creds := newKubeconfigCredentials(t, time.Hour)
 		value := buildTestKubeconfig(t, cpTestServer, managedkubeconfig.ClusterCA, creds)
 		f, prober := newKubeconfigFixture(t, func(objs *cpObjects) {
-			objs.extra = append(objs.extra, ownedKubeconfigSecret(t, value, cpTestStart.Add(-time.Hour), nil))
+			objs.extra = append(objs.extra, ownedKubeconfigSecret(t, value, cpTestStart.Add(-time.Hour), map[string]string{
+				managedscope.KubeconfigCARotationMarkerAnnotation: "rotating|2026-11-16T02:50:00+0000|"}))
 		})
 		rotatedCA := newTestClusterCA(t, cpTestStart.AddDate(10, 0, 0))
 		rotated := kubeconfigCredentials{ca: rotatedCA, admin: rotatedCA.issueAdmin(t, cpTestAdminCN, cpTestStart, cpTestStart.AddDate(2, 0, 0))}
 		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
-		c := cpCluster("normal")
-		c.CARotationStatus, c.CARotationCompletedDate = "CA certificate rotation complete", "2026-11-16T03:00:00+0000"
+		c := withCARotation(cpCluster("normal"), "rotation_complete", "2026-11-16T02:50:00+0000", "2026-11-16T03:00:00+0000")
 		gomock.InOrder(f.expectObserve(c),
 			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(rotated, true), nil),
 			f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: rotatedCA.pem}, nil))
@@ -1019,37 +1052,355 @@ func TestControlPlaneKubeconfigRefresh(t *testing.T) {
 		result, err := f.reconcile()
 
 		g.Expect(err).NotTo(HaveOccurred())
+		// MinRequeue after a refresh, to look at its outcome; not the CA rotation poll, which only steps IBM works on get.
 		expectRequeue(g, result, time.Minute)
 		written := f.kubeconfigSecret()
 		g.Expect(written.Annotations).To(HaveKeyWithValue(managedscope.KubeconfigCARotationMarkerAnnotation,
-			"CA certificate rotation complete|2026-11-16T03:00:00+0000"))
+			"rotation_complete|2026-11-16T02:50:00+0000|2026-11-16T03:00:00+0000"))
 		g.Expect(written.Annotations[managedscope.KubeconfigCAFingerprintAnnotation]).To(Equal(mustInspect(t, written.Data["value"]).CA.Fingerprint))
 		g.Expect(written.Data["value"]).NotTo(Equal(value))
+		expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition, metav1.ConditionTrue,
+			controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyReason)
+
+		// rotation_complete stays for good: the next polls are steady, refresh nothing and report no rotation.
+		f.clock.SetTime(cpTestStart.Add(5 * time.Minute))
+		f.expectObserve(c)
+		result, err = f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		expectRequeue(g, result, 5*time.Minute)
+		condition := expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition,
+			metav1.ConditionTrue, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyReason)
+		g.Expect(condition.Message).To(BeEmpty())
 	})
 
-	t.Run("CA_rotation_in_progress_is_unknown_and_polls_every_minute", func(t *testing.T) {
+	// The two steps IBM works on (create_in_progress, rotating) poll every minute and keep the control plane available
+	// while IBM refreshes the control plane, as observed on IBM Cloud on 2026-11-26: the control plane and CA fields
+	// are those of the live captures, first with masterState still deployed ("Refresh requested."), then refreshing
+	// ("updating"). The marker of the step is recorded at its first poll, so the next poll does not refresh again; the
+	// stored kubeconfig passes the probe, so KubeconfigReady is True with the CARotationInProgress note.
+	for _, tc := range []struct {
+		status, requested, refreshing, wantMarker, wantNote string
+	}{
+		{status: "create_in_progress", requested: "iks-getCluster-ca-create_in_progress.json",
+			refreshing: "iks-getCluster-ca-create_in_progress-control_plane_updating.json",
+			wantMarker: "create_in_progress|2026-11-26T00:18:14+0000|",
+			wantNote: "CARotationInProgress: IBM is creating a new CA for cluster iksclusterid00000001 (CA rotation status " +
+				"create_in_progress); CAPIBM polls every minute and refreshes the kubeconfig when the create ends"},
+		{status: "rotating", requested: "iks-getCluster-ca-rotating.json", refreshing: "iks-getCluster-ca-rotating-control_plane_updating.json",
+			wantMarker: "rotating|2026-11-26T01:07:02+0000|",
+			wantNote: "CARotationInProgress: IBM is rotating cluster iksclusterid00000001 to its new CA (CA rotation status " +
+				"rotating); CAPIBM polls every minute and refreshes the kubeconfig when the rotation completes"},
+	} {
+		t.Run("CA_rotation_step_"+tc.status+"_keeps_the_control_plane_available_and_polls_every_minute", func(t *testing.T) {
+			g := NewWithT(t)
+			creds := newKubeconfigCredentials(t, time.Hour)
+			value := buildTestKubeconfig(t, cpTestServer, managedkubeconfig.ClusterCA, creds)
+			f, prober := newKubeconfigFixture(t, func(objs *cpObjects) {
+				objs.extra = append(objs.extra, ownedKubeconfigSecret(t, value, cpTestStart.Add(-time.Hour), nil))
+			})
+			prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
+			gomock.InOrder(f.expectObserve(withLiveControlPlane(t, cpCluster("normal"), tc.requested)),
+				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, true), nil),
+				f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil))
+
+			result, err := f.reconcile()
+
+			g.Expect(err).NotTo(HaveOccurred())
+			expectRequeue(g, result, time.Minute)
+			condition := expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition,
+				metav1.ConditionTrue, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyReason)
+			g.Expect(condition.Message).To(Equal(tc.wantNote))
+			g.Expect(f.kubeconfigSecret().Annotations).To(HaveKeyWithValue(managedscope.KubeconfigCARotationMarkerAnnotation, tc.wantMarker),
+				"the marker is recorded, so the next poll does not refresh again")
+			g.Expect(f.kubeconfigSecret().Data["value"]).To(Equal(value), "IBM returned the stored certificate and CA")
+
+			// The next polls, while IBM refreshes the control plane (masterState updating) for 33 to 50 minutes: no
+			// refresh, the control plane stays available and ready, still every minute.
+			for _, after := range []time.Duration{time.Minute, 20 * time.Minute} {
+				f.clock.SetTime(cpTestStart.Add(after))
+				f.expectObserve(withLiveControlPlane(t, cpCluster("normal"), tc.refreshing))
+				result, err = f.reconcile()
+				g.Expect(err).NotTo(HaveOccurred())
+				expectRequeue(g, result, time.Minute)
+				cp := f.controlPlane()
+				condition = expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition, metav1.ConditionTrue,
+					controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyReason)
+				g.Expect(condition.Message).To(Equal(tc.wantNote))
+				expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneAvailableCondition, metav1.ConditionTrue,
+					controlplanev1.IBMCloudManagedControlPlaneAvailableReason)
+				g.Expect(conditions.IsTrue(cp, controlplanev1.IBMCloudManagedControlPlaneReadyCondition)).To(BeTrue(), "after %s", after)
+			}
+		})
+	}
+
+	// A probe that fails during a step IBM works on is Unknown CARotationInProgress, not False: IBM refreshes the
+	// control plane and swaps the CA and the admin certificates then (observed on IBM Cloud 2026-11-26: some API server
+	// replicas rejected IBM's new admin certificate for about a minute). After the step, the same failure is False
+	// again.
+	// Available stays the ground truth of the probe: it is False (WorkloadAPIUnreachable), and with it the control
+	// plane's Ready, during the step as well.
+	t.Run("a_probe_failure_during_a_CA_rotation_step_is_unknown_and_false_after_it", func(t *testing.T) {
 		g := NewWithT(t)
 		creds := newKubeconfigCredentials(t, time.Hour)
 		value := buildTestKubeconfig(t, cpTestServer, managedkubeconfig.ClusterCA, creds)
+		const marker = "rotating|2026-11-26T01:07:02+0000|"
 		f, prober := newKubeconfigFixture(t, func(objs *cpObjects) {
-			objs.extra = append(objs.extra, ownedKubeconfigSecret(t, value, cpTestStart.Add(-time.Hour), nil))
+			// Initialized earlier, so that Available reports the probe (WorkloadAPIUnreachable).
+			objs.cp.Status.Initialization.ControlPlaneInitialized = ptr.To(true)
+			objs.extra = append(objs.extra, ownedKubeconfigSecret(t, value, cpTestStart.Add(-time.Hour), map[string]string{
+				managedscope.KubeconfigCARotationMarkerAnnotation: marker}))
 		})
-		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
-		c := cpCluster("normal")
-		c.CARotationStatus = "CA certificate rotation in progress"
-		gomock.InOrder(f.expectObserve(c),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, true), nil),
-			f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil))
+		prober.setAnswer(func(probedKubeconfig) (workloadprobe.Result, error) {
+			return workloadprobe.Result{}, probeFailure(workloadprobe.FailureOther, "SelfSubjectReview")
+		})
+		f.expectObserve(withLiveControlPlane(t, cpCluster("normal"), "iks-getCluster-ca-rotating-control_plane_updating.json"))
 
 		result, err := f.reconcile()
 
 		g.Expect(err).NotTo(HaveOccurred())
 		expectRequeue(g, result, time.Minute)
-		expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition, metav1.ConditionUnknown,
+		condition := expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition,
+			metav1.ConditionUnknown, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCARotationInProgressReason)
+		g.Expect(condition.Message).To(HavePrefix("IBM is rotating cluster iksclusterid00000001 to its new CA (CA rotation status " +
+			"rotating); CAPIBM polls every minute and refreshes the kubeconfig when the rotation completes. The kubeconfig stored in Secret"))
+		g.Expect(f.kubeconfigSecret().Data["value"]).To(Equal(value), "nothing is refreshed for the same step")
+		cp := f.controlPlane()
+		expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneAvailableCondition, metav1.ConditionFalse,
+			controlplanev1.IBMCloudManagedControlPlaneAvailableWorkloadAPIUnreachableReason)
+		g.Expect(conditions.IsFalse(cp, controlplanev1.IBMCloudManagedControlPlaneReadyCondition)).To(BeTrue(),
+			"a failed probe turns Ready False through Available, whatever KubeconfigReady says")
+
+		// After the step the failure is reported as such.
+		f.clock.SetTime(cpTestStart.Add(time.Minute))
+		f.expectObserve(cpCluster("normal")) // no CA rotation: IBM's empty answer keeps the recorded marker
+		_, err = f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		condition = expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition,
+			metav1.ConditionFalse, conditions.Get(f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition).Reason)
+		g.Expect(condition.Reason).NotTo(Equal(controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCARotationInProgressReason))
+	})
+
+	// A refresh that fails during a step IBM works on is Unknown CARotationInProgress, not False, while the stored
+	// kubeconfig still passes the probe: Available stays True and the control plane's Ready is Unknown, not False. The
+	// same failure after the step is False. expectRotatingRefreshUnknown checks the Unknown report of such a failure (a
+	// 403 to GetAdminKubeconfig during the rotating step of the live capture) and that the Secret still holds value.
+	expectRotatingRefreshUnknown := func(g Gomega, f *cpFixture, value []byte, when string) {
+		cp := f.controlPlane()
+		condition := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition, metav1.ConditionUnknown,
 			controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCARotationInProgressReason)
-		g.Expect(f.kubeconfigSecret().Annotations).To(HaveKeyWithValue(managedscope.KubeconfigCARotationMarkerAnnotation,
-			"CA certificate rotation in progress|"), "the marker is recorded, so the next poll does not refresh again")
-		g.Expect(f.kubeconfigSecret().Data["value"]).To(Equal(value), "IBM returned the stored certificate and CA")
+		g.Expect(condition.Message).To(HavePrefix("IBM is rotating cluster iksclusterid00000001 to its new CA (CA rotation status "+
+			"rotating); CAPIBM polls every minute and refreshes the kubeconfig when the rotation completes. IBM Cloud refused "+
+			"fetching the admin kubeconfig of IBM cluster iksclusterid00000001 with HTTP 403"), when)
+		g.Expect(condition.Message).To(HaveSuffix("CAPIBM keeps Secret dev-kubeconfig as it is and tries the refresh again after a backoff"), when)
+		expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneAvailableCondition, metav1.ConditionTrue,
+			controlplanev1.IBMCloudManagedControlPlaneAvailableReason)
+		g.Expect(conditions.IsUnknown(cp, controlplanev1.IBMCloudManagedControlPlaneReadyCondition)).To(BeTrue(),
+			"%s: Ready is Unknown, not False, while the stored kubeconfig passes the probe", when)
+		g.Expect(f.kubeconfigSecret().Data["value"]).To(Equal(value), when)
+	}
+
+	// The refresh the rotating step's marker asks for, refused with 403. A marker change refreshes whatever was
+	// attempted (afterFailedRefresh), so every poll of the step asks again, each reported the same way.
+	t.Run("a_failed_refresh_for_the_CA_rotation_marker_during_the_step_is_unknown", func(t *testing.T) {
+		g := NewWithT(t)
+		creds := newKubeconfigCredentials(t, time.Hour)
+		value := buildTestKubeconfig(t, cpTestServer, managedkubeconfig.ClusterCA, creds)
+		f, prober := newKubeconfigFixture(t, func(objs *cpObjects) {
+			objs.extra = append(objs.extra, ownedKubeconfigSecret(t, value, cpTestStart.Add(-time.Hour), map[string]string{
+				managedscope.KubeconfigCARotationMarkerAnnotation: "ready_for_rotation|2026-11-26T00:18:14+0000|2026-11-26T00:51:41+0000"}))
+		})
+		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
+		forbidden := ibmError(kubernetesservice.OpGetAdminKubeconfig, http.StatusForbidden, "")
+		rotating := withLiveControlPlane(t, cpCluster("normal"), "iks-getCluster-ca-rotating-control_plane_updating.json")
+		attempt := func() {
+			gomock.InOrder(f.expectObserve(rotating), f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(nil, forbidden))
+		}
+
+		_, err := f.reconcileAt(0, attempt)
+		g.Expect(err).NotTo(HaveOccurred())
+		expectRotatingRefreshUnknown(g, f, value, "at the first attempt")
+		patches := len(f.patches())
+
+		_, err = f.reconcileAt(time.Minute, attempt)
+		g.Expect(err).NotTo(HaveOccurred())
+		expectRotatingRefreshUnknown(g, f, value, "at the next poll")
+		g.Expect(f.patches()).To(HaveLen(patches), "the same failure writes the same report")
+	})
+
+	// A refresh due by the certificate's age, refused with 403 during the step: the report is kept while the next attempt
+	// waits its backoff (reportsFailedRefresh recognizes the Unknown report), and the attempt after the step
+	// (rotation_complete, whose marker change asks for a refresh) that fails the same way is False.
+	t.Run("a_refresh_failure_during_a_CA_rotation_step_is_unknown_kept_through_the_backoff_and_false_after_it", func(t *testing.T) {
+		g := NewWithT(t)
+		creds := newKubeconfigCredentials(t, cpTestAgingAge)
+		value := buildTestKubeconfig(t, cpTestServer, managedkubeconfig.ClusterCA, creds)
+		annotations := caFetchedRecently()
+		annotations[managedscope.KubeconfigCARotationMarkerAnnotation] = "rotating|2026-11-26T01:07:02+0000|"
+		f, prober := newKubeconfigFixture(t, func(objs *cpObjects) {
+			objs.extra = append(objs.extra, ownedKubeconfigSecret(t, value, cpTestStart.Add(-cpTestAgingAge), annotations))
+		})
+		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
+		forbidden := ibmError(kubernetesservice.OpGetAdminKubeconfig, http.StatusForbidden, "")
+		rotating := withLiveControlPlane(t, cpCluster("normal"), "iks-getCluster-ca-rotating-control_plane_updating.json")
+		gomock.InOrder(f.expectObserve(rotating),
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(nil, forbidden))
+
+		_, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		keptNote := "CAPIBM keeps Secret dev-kubeconfig as it is and tries the refresh again after a backoff"
+		expectUnknown := func(when string) { expectRotatingRefreshUnknown(g, f, value, when) }
+		expectUnknown("at the failed attempt")
+
+		// The next poll of the step waits for the backoff and keeps the report of the failed attempt.
+		_, err = f.reconcileAt(time.Minute, func() { f.expectObserve(rotating) })
+		g.Expect(err).NotTo(HaveOccurred())
+		expectUnknown("within the backoff")
+
+		// After the step (rotation_complete), the next attempt fails the same way and is False.
+		_, err = f.reconcileAt(time.Hour, func() {
+			gomock.InOrder(f.expectObserve(withLiveControlPlane(t, cpCluster("normal"), "iks-getCluster-ca-rotation_complete.json")),
+				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(nil, forbidden))
+		})
+		g.Expect(err).NotTo(HaveOccurred())
+		condition := expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition,
+			metav1.ConditionFalse, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCredentialFetchFailedReason)
+		g.Expect(condition.Message).To(HavePrefix("IBM Cloud refused fetching the admin kubeconfig of IBM cluster iksclusterid00000001 with HTTP 403"))
+		g.Expect(condition.Message).To(HaveSuffix(keptNote))
+	})
+
+	t.Run("CA_rotation_waiting_for_the_owner_refreshes_once_reports_a_note_and_polls_at_the_steady_interval", func(t *testing.T) {
+		g := NewWithT(t)
+		creds := newKubeconfigCredentials(t, time.Hour)
+		value := buildTestKubeconfig(t, cpTestServer, managedkubeconfig.ClusterCA, creds)
+		f, prober := newKubeconfigFixture(t, func(objs *cpObjects) {
+			objs.extra = append(objs.extra, ownedKubeconfigSecret(t, value, cpTestStart.Add(-time.Hour), map[string]string{
+				managedscope.KubeconfigCARotationMarkerAnnotation: "create_in_progress|2026-11-16T02:50:00+0000|"}))
+		})
+		// By ready_for_rotation IBM serves an admin certificate of the new CA (issued about 20 minutes into
+		// create_in_progress, observed on IBM Cloud 2026-11-26), and getCACert returns the new CA cross-signed by the old
+		// one; CAPIBM fetches both at the marker change.
+		newCA := newTestClusterCA(t, cpTestStart.AddDate(10, 0, 0))
+		reissued := kubeconfigCredentials{ca: newCA, admin: newCA.issueAdmin(t, cpTestAdminCN, cpTestStart, cpTestStart.AddDate(2, 0, 0))}
+		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
+		c := withCARotation(cpCluster("normal"), "ready_for_rotation", "2026-11-16T02:50:00+0000", "2026-11-16T02:56:00+0000")
+		gomock.InOrder(f.expectObserve(c),
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(reissued, true), nil),
+			f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: newCA.pem}, nil))
+
+		_, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		written := f.kubeconfigSecret()
+		g.Expect(written.Annotations).To(HaveKeyWithValue(managedscope.KubeconfigCARotationMarkerAnnotation,
+			"ready_for_rotation|2026-11-16T02:50:00+0000|2026-11-16T02:56:00+0000"))
+		g.Expect(written.Data["value"]).NotTo(Equal(value), "the certificate of the new CA is written before the owner's ca rotate")
+		wantNote := "CARotationWaiting: IBM created a new CA for cluster iksclusterid00000001 and waits for its rotation (CA rotation " +
+			"status ready_for_rotation): replace every worker of the cluster (set spec.rollout.after on each of its " +
+			"IBMCloudManagedMachinePools; IBM refuses the rotate until all are replaced), then run " +
+			"`ibmcloud ks cluster ca rotate --cluster iksclusterid00000001`; control plane updates wait until the rotation completes"
+		condition := expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition,
+			metav1.ConditionTrue, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyReason)
+		g.Expect(condition.Message).To(Equal(wantNote))
+		g.Expect(f.events()).To(BeEmpty(), "the note describes a step the owner started; it comes without an event")
+
+		// IBM waits for the owner, for days if need be: the next polls refresh nothing and keep the steady interval.
+		for _, after := range []time.Duration{5 * time.Minute, 10 * time.Minute, 3 * time.Hour} {
+			f.clock.SetTime(cpTestStart.Add(after))
+			f.expectObserve(c)
+			result, err := f.reconcile()
+			g.Expect(err).NotTo(HaveOccurred())
+			expectRequeue(g, result, 5*time.Minute)
+			condition = expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition,
+				metav1.ConditionTrue, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyReason)
+			g.Expect(condition.Message).To(Equal(wantNote), "after %s", after)
+		}
+	})
+
+	t.Run("IBM_s_empty_error_path_answer_keeps_the_recorded_marker_and_refreshes_nothing", func(t *testing.T) {
+		g := NewWithT(t)
+		creds := newKubeconfigCredentials(t, time.Hour)
+		value := buildTestKubeconfig(t, cpTestServer, managedkubeconfig.ClusterCA, creds)
+		const recorded = "rotation_complete|2026-11-16T02:50:00+0000|2026-11-16T03:00:00+0000"
+		f, prober := newKubeconfigFixture(t, func(objs *cpObjects) {
+			objs.extra = append(objs.extra, ownedKubeconfigSecret(t, value, cpTestStart.Add(-time.Hour), map[string]string{
+				managedscope.KubeconfigCARotationMarkerAnnotation: recorded}))
+		})
+		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
+		// The status never returns to empty once a rotation started; an empty struct is IBM's error path.
+		f.expectObserve(withCARotation(cpCluster("normal"), "", "", "")) // no GetAdminKubeconfig, no GetCACertificate
+
+		result, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		expectRequeue(g, result, 5*time.Minute)
+		g.Expect(f.kubeconfigSecret().Annotations).To(HaveKeyWithValue(managedscope.KubeconfigCARotationMarkerAnnotation, recorded))
+		g.Expect(f.kubeconfigSecret().Data["value"]).To(Equal(value))
+	})
+
+	// A refresh for another reason (here the certificate's age) while IBM answers the empty struct of its error path keeps
+	// the recorded marker on the Secret (CARotationMarkerOf in storeKubeconfig), whether the Secret is rewritten or only
+	// its annotations: the next real answer is then no change, and refreshes nothing again.
+	for _, tc := range []struct {
+		name    string
+		renewed bool
+	}{
+		{name: "a_refresh_that_writes_a_new_certificate_keeps_the_recorded_marker_while_IBM_answers_empty", renewed: true},
+		{name: "a_refresh_that_gets_the_same_certificate_back_keeps_the_recorded_marker_while_IBM_answers_empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			creds := newKubeconfigCredentials(t, cpTestAgingAge)
+			value := buildTestKubeconfig(t, cpTestServer, managedkubeconfig.ClusterCA, creds)
+			const recorded = "rotation_complete|2026-11-26T01:07:02+0000|2026-11-26T01:40:54+0000"
+			annotations := caFetchedRecently()
+			annotations[managedscope.KubeconfigCARotationMarkerAnnotation] = recorded
+			f, prober := newKubeconfigFixture(t, func(objs *cpObjects) {
+				objs.extra = append(objs.extra, ownedKubeconfigSecret(t, value, cpTestStart.Add(-cpTestAgingAge), annotations))
+			})
+			prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
+			answer := creds
+			if tc.renewed {
+				answer = kubeconfigCredentials{ca: creds.ca, admin: creds.ca.issueAdmin(t, cpTestAdminCN, cpTestStart, cpTestStart.AddDate(2, 0, 0))}
+			}
+			gomock.InOrder(f.expectObserve(withCARotation(cpCluster("normal"), "", "", "")),
+				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(answer, true), nil))
+
+			_, err := f.reconcile()
+
+			g.Expect(err).NotTo(HaveOccurred())
+			written := f.kubeconfigSecret()
+			g.Expect(written.Annotations).To(HaveKeyWithValue(managedscope.KubeconfigCARotationMarkerAnnotation, recorded),
+				"IBM's empty answer says nothing about the CA, so the recorded marker stays")
+			if tc.renewed {
+				g.Expect(written.Data["value"]).NotTo(Equal(value), "the new certificate is written")
+			} else {
+				g.Expect(written.Data["value"]).To(Equal(value), "IBM returned the stored certificate: only the annotations change")
+				g.Expect(written.Annotations).To(HaveKeyWithValue(managedscope.KubeconfigRefreshCheckedAtAnnotation, "2026-11-16T03:05:30Z"))
+			}
+		})
+	}
+
+	t.Run("an_unknown_CA_rotation_status_is_ready_with_a_note_and_does_not_poll_every_minute", func(t *testing.T) {
+		g := NewWithT(t)
+		creds := newKubeconfigCredentials(t, time.Hour)
+		value := buildTestKubeconfig(t, cpTestServer, managedkubeconfig.ClusterCA, creds)
+		const recorded = "rotation_paused|2026-11-16T02:50:00+0000|"
+		f, prober := newKubeconfigFixture(t, func(objs *cpObjects) {
+			objs.extra = append(objs.extra, ownedKubeconfigSecret(t, value, cpTestStart.Add(-time.Hour), map[string]string{
+				managedscope.KubeconfigCARotationMarkerAnnotation: recorded}))
+		})
+		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
+		f.expectObserve(withCARotation(cpCluster("normal"), "rotation_paused", "2026-11-16T02:50:00+0000", ""))
+
+		result, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		expectRequeue(g, result, 5*time.Minute)
+		condition := expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition,
+			metav1.ConditionTrue, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyReason)
+		g.Expect(condition.Message).To(Equal(`CARotationStatusUnknown: IBM reports CA rotation status "rotation_paused" for cluster ` +
+			`iksclusterid00000001, which CAPIBM does not know; control plane updates wait until IBM reports a known status`))
 	})
 
 	t.Run("CA_near_expiry_is_fetched_again_without_a_credential", func(t *testing.T) {
@@ -1076,8 +1427,9 @@ func TestControlPlaneKubeconfigRefresh(t *testing.T) {
 
 	t.Run("expiry_warning_is_a_message_and_one_event", func(t *testing.T) {
 		g := NewWithT(t)
-		// Two years minus 20 days old: within ExpiryWarning (30 days) of notAfter; the last same-certificate attempt was an
-		// hour ago, so no refresh is due before SameCertificateRetry.
+		// Two years minus 20 days old: past the warning point (10% of the lifetime left, KubeconfigPolicy's
+		// ExpiryWarningFraction); the last same-certificate attempt was an hour ago, so no refresh is due before
+		// SameCertificateRetry.
 		creds := newKubeconfigCredentials(t, (2*365-20)*24*time.Hour)
 		value := buildTestKubeconfig(t, cpTestServer, managedkubeconfig.ClusterCA, creds)
 		f, prober := newKubeconfigFixture(t, func(objs *cpObjects) {
@@ -1093,9 +1445,14 @@ func TestControlPlaneKubeconfigRefresh(t *testing.T) {
 		condition := expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition, metav1.ConditionTrue,
 			controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyReason)
 		g.Expect(condition.Message).To(HavePrefix("AdminCertificateExpiring: IBM's admin certificate in Secret dev-kubeconfig expires at "))
+		// What renews the certificate (answer C1), and what the owner does when IBM still serves the old one.
+		const guidance = "and IBM still serves the same certificate, although IBM issues a new one once 15% of its lifetime " +
+			"is left and CAPIBM asks for it daily; contact IBM support, or rotate the cluster CA, which re-issues it"
+		g.Expect(condition.Message).To(HaveSuffix(guidance))
 		events := f.events()
 		g.Expect(events).To(HaveLen(1))
 		g.Expect(events[0]).To(HavePrefix("Warning AdminCertificateExpiring "))
+		g.Expect(events[0]).To(ContainSubstring(guidance), "the event carries the same guidance")
 
 		f.clock.SetTime(cpTestStart.Add(5 * time.Minute))
 		f.expectObserve(cpCluster("normal"))
@@ -1680,7 +2037,7 @@ func (f *cpFixture) reconcileAt(after time.Duration, expect func()) (ctrl.Result
 func TestControlPlaneKubeconfigRefreshBackoff(t *testing.T) {
 	t.Run("a_403_of_a_refresh_due_by_age_is_retried_at_terminalRecheck_and_then_only_after_SameCertificateRetry", func(t *testing.T) {
 		g := NewWithT(t)
-		f, prober, value := roksStoredFixture(t, 366*24*time.Hour, nil)
+		f, prober, value := roksStoredFixture(t, cpTestAgingAge, nil)
 		prober.setAnswer(alwaysPassing("v1.34.9"))
 		forbidden := ibmError(kubernetesservice.OpGetAdminKubeconfig, http.StatusForbidden, "")
 		attempt := func() {
@@ -1756,7 +2113,7 @@ func TestControlPlaneKubeconfigRefreshBackoff(t *testing.T) {
 
 	t.Run("a_429_of_a_refresh_due_by_age_keeps_the_verified_Secret_Ready_and_waits_for_Retry_After", func(t *testing.T) {
 		g := NewWithT(t)
-		f, prober, _ := roksStoredFixture(t, 366*24*time.Hour, nil)
+		f, prober, _ := roksStoredFixture(t, cpTestAgingAge, nil)
 		prober.setAnswer(alwaysPassing("v1.34.9"))
 		rateLimited := &kubernetesservice.APIError{Operation: kubernetesservice.OpGetAdminKubeconfig, StatusCode: http.StatusTooManyRequests,
 			RetryAfter: 10 * time.Minute}

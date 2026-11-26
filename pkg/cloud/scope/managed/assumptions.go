@@ -228,18 +228,21 @@ func MinWorkersAtCreate(d controlplanev1.Distribution) int64 {
 	return 2
 }
 
-// IsControlPlaneReady reports whether the IBM control plane can be used: masterState "deployed", masterStatus starting
-// with "Ready" and masterURL set. masterHealth is not part of it. Observed on IBM Cloud: the control plane was usable
-// from state deployed, 16-25 minutes after the create; masterHealth stayed "" for 3-4 minutes after "Ready" on both
-// flavors before it became normal. nil is not ready.
+// IsControlPlaneReady reports whether the IBM control plane can be used: masterURL set, and either masterState
+// "deployed" with masterStatus starting with "Ready", or a control plane IBM refreshes for a step of a CA rotation
+// (IsControlPlaneRefreshingForCA).
+// masterHealth is not part of it. Observed on IBM Cloud: the control plane was usable from state deployed, 16-25
+// minutes after the create; masterHealth stayed "" for 3-4 minutes after "Ready" on both flavors before it became
+// normal. nil is not ready.
 //
 // Parameters:
 //   - c: the cluster as GetCluster returned it.
 func IsControlPlaneReady(c *kubernetesservice.Cluster) bool {
-	return c != nil &&
-		c.ControlPlaneState == "deployed" &&
-		strings.HasPrefix(strings.TrimSpace(c.ControlPlaneStatus), "Ready") &&
-		c.ControlPlaneURL != ""
+	if c == nil || c.ControlPlaneURL == "" {
+		return false
+	}
+	return (c.ControlPlaneState == controlPlaneStateDeployed && strings.HasPrefix(strings.TrimSpace(c.ControlPlaneStatus), "Ready")) ||
+		IsControlPlaneRefreshingForCA(c)
 }
 
 // UnhealthyControlPlaneHealth returns the masterHealth values that the True Available condition names in its message.
@@ -324,18 +327,36 @@ func CATrustFor(d controlplanev1.Distribution) managedkubeconfig.CATrust {
 }
 
 // KubeconfigPolicy returns the refresh timings of the admin kubeconfig (managedkubeconfig.Decide).
-// Observed on IBM Cloud: IBM's admin certificate is valid two years from its first fetch and IBM re-serves the same
-// certificate (the same serial) on every fetch, so the credential is refreshed at half its lifetime (the kubeadm
-// control plane's ratio, about one year), a refresh that got the stored certificate back is retried only after a day,
-// and there is no fixed-age refresh. The other values bound requeues and backoffs: the expiry warning 30 days ahead
-// (when IBM mints a new certificate near expiry is not yet verified against IBM Cloud), a CA re-check every 12 hours,
-// a 1 minute poll while IBM rotates the CA, a 401 backoff from 1 to 10 minutes, and requeues between 1 minute and
-// 12 hours.
+// Observed on IBM Cloud (2026-11-16, IKS 1.36 and ROKS 4.21): IBM's admin certificate is valid two years from its
+// first fetch, and IBM serves the same certificate (the same serial) on later fetches. Confirmed by the IKS API team
+// (2026-11-23): IBM issues a new admin certificate only once 15% of the certificate's lifetime is left, about 110
+// days of a two-year certificate. So:
+//   - the credential is fetched again from that point on (RefreshFraction 0.85, about 110 days before the notAfter of a
+//     two-year certificate); an earlier fetch only gets the stored certificate back, and there is no fixed-age
+//     refresh;
+//   - a refresh that still got the stored certificate back is retried a day later (SameCertificateRetry): the first
+//     attempt can come a moment before IBM's clock reaches the point, and a daily retry costs one fetch a day against
+//     a runway of months;
+//   - the expiry warning comes once 10% of the lifetime is left (ExpiryWarningFraction 0.9, about 73 days of a two-year
+//     certificate): about 36 daily attempts have then got the stored certificate back, which a clock difference or a
+//     single IBM incident does not explain, and two months remain to get IBM support or to rotate the CA, which
+//     re-issues the certificate. Fractions instead of fixed days keep this order for a certificate with a shorter
+//     lifetime, which IBM's documentation says a CA rotation can issue
+//     (https://cloud.ibm.com/docs/containers?topic=containers-cert-rotate). Observed on IBM Cloud 2026-11-26 (IKS
+//     1.36 and ROKS 4.22 in eu-de): every admin certificate IBM issued for the two clusters (eight in all: the first of
+//     each cluster and six during three CA rotations) was valid exactly two years from its issue, and during a
+//     rotation IBM issued one only when the new CA was published (about 20 minutes into create_in_progress) and at the
+//     rotate request; every other fetch returned the stored one.
+//
+// The other values bound requeues and backoffs: a CA re-check every 12 hours, a 1 minute poll while IBM works on a
+// step of a CA rotation (IsCARotationInProgress; observed on IBM Cloud 2026-11-26: each such step took 33 to 50
+// minutes, so 35 to 50 polls a step, and IBM reported the next status about 3 minutes after the completed date it
+// shows), a 401 backoff from 1 to 10 minutes, and requeues between 1 minute and 12 hours.
 func KubeconfigPolicy() managedkubeconfig.Policy {
 	return managedkubeconfig.Policy{
-		RefreshFraction:       0.5,
+		RefreshFraction:       0.85,
 		SameCertificateRetry:  24 * time.Hour,
-		ExpiryWarning:         30 * 24 * time.Hour,
+		ExpiryWarningFraction: 0.9,
 		CARecheckInterval:     12 * time.Hour,
 		RotationPollInterval:  time.Minute,
 		AuthFailureBackoffMin: time.Minute,
@@ -449,22 +470,180 @@ func controlPlaneURLProblem(u *url.URL) string {
 	return ""
 }
 
-// caRotationCompletePrefix starts IBM's caCertRotationStatus.status once a CA rotation has finished, as IBM's
-// documentation words it. Not yet verified against IBM Cloud: no rotation has been observed.
-const caRotationCompletePrefix = "CA certificate rotation complete"
+// CA rotation: IBM's caCertRotationStatus, which holds control plane updates and moves the kubeconfig refresh.
+//
+// A CA rotation is two commands of the cluster's owner, `ibmcloud ks cluster ca create` and, after every worker of the
+// cluster was replaced, `ibmcloud ks cluster ca rotate` (`ibmcloud oc` on ROKS, the same commands;
+// https://cloud.ibm.com/docs/containers?topic=containers-cert-rotate and
+// https://cloud.ibm.com/docs/openshift?topic=openshift-cert-rotate). CAPIBM starts neither: it only reads getCluster's
+// caCertRotationStatus {status, actionTriggerDate, actionCompletedDate}. IBM's documentation describes the steps with
+// the CLI's sentences ("CA certificate rotation complete." and so on); the API's status is one of the four exact
+// values below. Observed on IBM Cloud 2026-11-26 (IKS 1.36 twice and ROKS 4.22 once, in eu-de; the getCluster
+// captures of every step are kubernetesservice's testdata/{iks,roks}-getCluster-ca-*.json): exactly these four
+// values in this order, never a sentence; before the first `ca create` the object holds three empty strings; the
+// dates are in IBM's createdDate layout ("2026-11-26T00:18:14+0000"), which CAPIBM only compares as strings. Neither
+// masterURL nor the cluster state changed during any step.
 
-// IsCARotationInProgress reports whether IBM reports a CA certificate rotation that has not completed.
-// Not yet verified against IBM Cloud: the rotation status strings were not observed (a rotation is destructive), so
-// the rule is fail-safe: every non-empty status that does not start with "CA certificate rotation complete" counts as
-// in progress, and an unknown string blocks control plane updates and polls the kubeconfig faster instead of being
-// ignored; fallback: poll faster.
+// CARotationStatusCreateInProgress is caCertRotationStatus.status while IBM runs `ca create`: it creates the new CA,
+// issues the control plane's certificates with it and refreshes the API server.
+// Confirmed by the IKS API team (2026-11-23): this exact value; actionTriggerDate is the create request,
+// actionCompletedDate is not set. Observed on IBM Cloud 2026-11-26: the value and the dates as confirmed; the step took
+// 33 minutes on IKS and 50 on ROKS, with masterState "updating" ("Refresh in progress.") for nearly all of it. About 20
+// minutes in, without any change of the status, getCACert and the admin kubeconfig switched to the new CA, cross-signed
+// by the old one, and IBM issued a new admin certificate of the new CA; the old certificate kept working.
+const CARotationStatusCreateInProgress = "create_in_progress"
+
+// CARotationStatusReadyForRotation is caCertRotationStatus.status once `ca create` has ended: the control plane serves
+// the new CA, and IBM waits for the owner to replace every worker and run `ca rotate`, which can take days.
+// Confirmed by the IKS API team (2026-11-23): this exact value; actionTriggerDate is the create request,
+// actionCompletedDate the end of the create. Observed on IBM Cloud 2026-11-26: the value and the dates as confirmed;
+// masterState back to "deployed" and "Ready"; getCACert and the admin kubeconfig carry one CA, the new one cross-signed
+// by the old one (never a bundle of both), and getKubeconfig returns the admin certificate of the new CA, which keeps
+// working through the rotation; `ca rotate` answers 400 Effc1 until every worker of the cluster has been replaced.
+const CARotationStatusReadyForRotation = "ready_for_rotation"
+
+// CARotationStatusRotating is caCertRotationStatus.status while IBM runs `ca rotate`: it removes the old CA, which
+// invalidates the certificates the old CA issued (IBM's documentation).
+// Confirmed by the IKS API team (2026-11-23): this exact value; actionTriggerDate is the rotate request,
+// actionCompletedDate is not set. Observed on IBM Cloud 2026-11-26: the value and the dates as confirmed; the step took
+// 33 minutes on IKS and 42 on ROKS, with masterState "updating" for nearly all of it; IBM issued another admin
+// certificate of the new CA at the rotate request; the API server rejected the old CA's admin certificates about 22
+// minutes (IKS) and 4.5 minutes (ROKS) into the step, while those of the new CA kept working. A kubeconfig that still
+// trusts only the old CA failed TLS verification on IKS before it got that far.
+const CARotationStatusRotating = "rotating"
+
+// CARotationStatusComplete is caCertRotationStatus.status once `ca rotate` has ended.
+// Confirmed by the IKS API team (2026-11-23): this exact value, and it stays after the rotation (it never returns to
+// empty) until the next `ca create` sets create_in_progress; actionTriggerDate is the rotate request,
+// actionCompletedDate the end of the rotate. Observed on IBM Cloud 2026-11-26: the value and the dates as confirmed; it
+// stayed unchanged until a second `ca create`, which set create_in_progress with a new trigger date and an empty
+// completed date; getCACert serves the new CA self-signed.
+const CARotationStatusComplete = "rotation_complete"
+
+// controlPlaneStateDeployed is the masterState of a control plane IBM has deployed and is not changing.
+// Observed on IBM Cloud: the control plane was usable from masterState deployed on, and IBM returned to it after every
+// step of a CA rotation (2026-11-26).
+const controlPlaneStateDeployed = "deployed"
+
+// controlPlaneStateRefreshing is the masterState IBM reports while it refreshes the control plane for a step of a CA
+// rotation.
+// Observed on IBM Cloud 2026-11-26 (IKS 1.36 and ROKS 4.22 in eu-de): masterState "updating" with masterStatus
+// "Refresh in progress." for nearly all of create_in_progress and rotating (after a few seconds of "deployed" with
+// "Refresh requested."), while the cluster state, masterHealth ("normal") and masterURL did not change.
+const controlPlaneStateRefreshing = "updating"
+
+// IsControlPlaneRefreshingForCA reports whether IBM refreshes a usable control plane for a step of a CA rotation:
+// masterURL set, the CA rotation status one IBM works on (IsCARotationInProgress), and masterState "deployed" or
+// "updating".
+// IsControlPlaneReady accepts such a control plane, so the control plane stays available and the kubeconfig step runs
+// during the step. Observed on IBM Cloud 2026-11-26 (IKS 1.36 and ROKS 4.22 in eu-de): in every 30-second round of
+// those steps in which IBM reported masterState "updating" (263 on IKS, 177 on ROKS), the admin certificate
+// getKubeconfig had returned at the start of the step authenticated, masterHealth was "normal" and masterURL unchanged;
+// without this rule IsControlPlaneReady would report the control plane not ready for 33 to 50 minutes per step. Any
+// other masterState, for example a failed refresh, is not accepted. A refresh that is not part of a CA rotation is not
+// yet verified against IBM Cloud and keeps the control plane not ready (default); fallback: accept it too. nil is not
+// refreshing.
 //
 // Parameters:
-//   - status: caCertRotationStatus.status of the cluster (kubernetesservice.Cluster.CARotationStatus); "" when no
-//     rotation ever ran.
+//   - c: the cluster as GetCluster returned it.
+func IsControlPlaneRefreshingForCA(c *kubernetesservice.Cluster) bool {
+	return c != nil && c.ControlPlaneURL != "" && IsCARotationInProgress(c.CARotationStatus) &&
+		(c.ControlPlaneState == controlPlaneStateDeployed || c.ControlPlaneState == controlPlaneStateRefreshing)
+}
+
+// IsCARotationInProgress reports whether IBM works on a step of a CA rotation: create_in_progress or rotating. IBM
+// changes the CA and the certificates under CAPIBM then, so the kubeconfig step polls every minute
+// (RotationPollInterval), refreshes the kubeconfig as soon as the step ends, notes the step in KubeconfigReady, and
+// reports KubeconfigReady Unknown instead of False when a probe or a refresh fails during the step.
+// Confirmed by the IKS API team (2026-11-23) for the values. Observed on IBM Cloud 2026-11-26: each of these steps took
+// 33 to 50 minutes, IBM refreshed the control plane meanwhile (IsControlPlaneRefreshingForCA), and for about a minute
+// of the create's refresh some API server replicas rejected the new admin certificate. It is false for:
+//   - ready_for_rotation: IBM has finished and waits for the owner, for days if need be; a one-minute poll would last
+//     as long, so the steady poll notices the rotate (CARotationBlocksVersionUpdate still holds control plane updates);
+//   - rotation_complete and "": nothing runs; a cluster that rotated once stays at rotation_complete for good;
+//   - an unknown value: CAPIBM cannot tell whether IBM works on it, and a one-minute poll could last for good; it
+//     holds control plane updates (CARotationBlocksVersionUpdate), and the 401 and TLS rules of the kubeconfig step
+//     recover a credential that stops working, as they do without a rotation.
+//
+// Surrounding white space is ignored, as kubernetesservice does for lifecycle.masterStatus, so that padding can never
+// turn a known value into an unknown one that holds control plane updates; the comparison is otherwise exact.
+//
+// Parameters:
+//   - status: caCertRotationStatus.status of the cluster (kubernetesservice.Cluster.CARotationStatus).
 func IsCARotationInProgress(status string) bool {
-	status = strings.TrimSpace(status)
-	return status != "" && !strings.HasPrefix(status, caRotationCompletePrefix)
+	switch strings.TrimSpace(status) {
+	case CARotationStatusCreateInProgress, CARotationStatusRotating:
+		return true
+	default:
+		return false
+	}
+}
+
+// CARotationBlocksVersionUpdate reports whether a CA rotation holds control plane updates: in every step before
+// rotation_complete, as IBM documents ("Updates to the cluster master are blocked if a CA certificate rotation is in
+// progress"; the status table marks "Cluster upgrade blocked" for the creation, awaiting-rotation and rotation steps,
+// https://cloud.ibm.com/docs/containers?topic=containers-cert-rotate, last updated 2026-08-03), with the exact values
+// Confirmed by the IKS API team (2026-11-23). So create_in_progress, ready_for_rotation and rotating hold; so does a
+// non-empty value that is none of the four (fail-safe: an update held back is visible in VersionUpToDate and
+// resumes once IBM reports a known value, while an update sent into a CA step IBM does not document cannot be taken
+// back). rotation_complete does not hold. "" does not hold (fail-open): it is what every cluster that never started a
+// CA rotation reports, and IBM's error path (a date that does not parse, or dates that fit no step) answers the same
+// empty struct, so holding on "" would hold every cluster, and nothing tells the two apart.
+// Observed on IBM Cloud 2026-11-26 (IKS 1.36 and ROKS 4.22 in eu-de): updateMaster answered 409 E27fd ("The cluster
+// master cannot be updated while a CA rotation is in progress.") in all three steps (400 Ef9cc while the control plane
+// refreshed), and its answer before the first rotation again after rotation_complete.
+//
+// Parameters:
+//   - status: caCertRotationStatus.status of the cluster (kubernetesservice.Cluster.CARotationStatus).
+func CARotationBlocksVersionUpdate(status string) bool {
+	switch strings.TrimSpace(status) {
+	case "", CARotationStatusComplete:
+		return false
+	default:
+		return true
+	}
+}
+
+// IsKnownCARotationStatus reports whether status is "" or one of the four values IBM's caCertRotationStatus.status
+// takes. Confirmed by the IKS API team (2026-11-23): once a CA rotation has started, the status is one of
+// create_in_progress, ready_for_rotation, rotating and rotation_complete; "" means none ever started (or IBM's error
+// path). Observed on IBM Cloud 2026-11-26: "" before the first `ca create`, then only the four values. Any other value
+// is reported to the user, because CAPIBM then holds control plane updates on a value it does not know.
+//
+// Parameters:
+//   - status: caCertRotationStatus.status of the cluster (kubernetesservice.Cluster.CARotationStatus).
+func IsKnownCARotationStatus(status string) bool {
+	switch strings.TrimSpace(status) {
+	case "", CARotationStatusCreateInProgress, CARotationStatusReadyForRotation, CARotationStatusRotating, CARotationStatusComplete:
+		return true
+	default:
+		return false
+	}
+}
+
+// CARotationMarkerOf returns the CA rotation marker the kubeconfig step compares with the ca-rotation-marker annotation
+// and records in it: managedkubeconfig.CARotationMarker of the cluster's status, actionTriggerDate and
+// actionCompletedDate, which changes at every step of a CA rotation, or recorded when IBM answers the empty struct.
+// Confirmed by the IKS API team (2026-11-23): once a CA rotation has started, the status never returns to empty, and
+// IBM answers the empty struct when a date of the rotation does not parse or the dates fit no step, an error it only
+// logs. An empty answer after a recorded marker is therefore that error path and says nothing about the CA: neither a
+// refresh nor a rewrite of the annotation follows from it, so an error path that comes and goes does not refresh the
+// kubeconfig at every turn. A credential that stops working meanwhile is still refreshed by the 401 rule.
+// Observed on IBM Cloud 2026-11-26: the triple was distinct at every step of three rotations, two of them on one
+// cluster, and a refresh at each change gets what the step needs: the stored certificate at create_in_progress, the new
+// CA's certificate at ready_for_rotation (it survives the rotation), and certificates of the new CA after that.
+//
+// Parameters:
+//   - c: the cluster as GetCluster returned it; nil gives recorded.
+//   - recorded: the ca-rotation-marker annotation of a Secret that describes this cluster; "" when there is none.
+func CARotationMarkerOf(c *kubernetesservice.Cluster, recorded string) string {
+	if c == nil {
+		return recorded
+	}
+	if marker := managedkubeconfig.CARotationMarker(c.CARotationStatus, c.CARotationTriggerDate, c.CARotationCompletedDate); marker != "" {
+		return marker
+	}
+	return recorded
 }
 
 // clusterStateUpdating is the state while IBM updates the control plane, as IBM documents it. Observed on IBM Cloud

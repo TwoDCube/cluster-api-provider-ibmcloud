@@ -41,6 +41,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	"sigs.k8s.io/cluster-api/util/conditions"
 
 	controlplanev1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/controlplane/v1alpha1"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
@@ -270,7 +271,8 @@ func TestRefreshHeld(t *testing.T) {
 		return &managedkubeconfig.Info{Server: desired.Server, Trust: managedkubeconfig.SystemRoots,
 			Certificate: managedkubeconfig.CertificateInfo{Fingerprint: "sha256:00", NotBefore: notBefore, NotAfter: notBefore.AddDate(2, 0, 0)}}
 	}
-	aging := kubeconfigOfAge(366 * 24 * time.Hour)
+	// 630 days into its two years, the certificate is past the 15%-remaining point from which IBM issues a new one.
+	aging := kubeconfigOfAge(630 * 24 * time.Hour)
 	testCases := []struct {
 		name    string
 		current managedkubeconfig.Current
@@ -333,7 +335,7 @@ func TestKubeconfigSecretAnnotations(t *testing.T) {
 		roks.Info.Trust, roks.Info.CA, roks.CAFetchedAt = managedkubeconfig.SystemRoots, nil, time.Time{}
 		roks.AccountID = ""
 		roks.RefreshCheckedAt = fetched
-		roks.CARotationMarker = "CA certificate rotation complete|2026-11-01"
+		roks.CARotationMarker = "rotation_complete|2026-11-01T10:00:00+0000|2026-11-01T10:09:00+0000"
 		got, err := KubeconfigSecretAnnotations(roks)
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(got).NotTo(HaveKey(KubeconfigCAFingerprintAnnotation))
@@ -341,7 +343,7 @@ func TestKubeconfigSecretAnnotations(t *testing.T) {
 		g.Expect(got).NotTo(HaveKey(KubeconfigAccountIDAnnotation), "an account the CRN does not name is left out")
 		g.Expect(got).To(HaveKeyWithValue(KubeconfigCAModeAnnotation, "SystemRoots"))
 		g.Expect(got).To(HaveKeyWithValue(KubeconfigRefreshCheckedAtAnnotation, "2026-11-16T03:41:00Z"))
-		g.Expect(got).To(HaveKeyWithValue(KubeconfigCARotationMarkerAnnotation, "CA certificate rotation complete|2026-11-01"))
+		g.Expect(got).To(HaveKeyWithValue(KubeconfigCARotationMarkerAnnotation, "rotation_complete|2026-11-01T10:00:00+0000|2026-11-01T10:09:00+0000"))
 		g.Expect(got).NotTo(HaveKey(KubeconfigUnauthorizedSinceAnnotation), "a new kubeconfig passed a probe, which ends a 401 run")
 	})
 
@@ -403,7 +405,7 @@ func TestReadStoredKubeconfig(t *testing.T) {
 			KubeconfigRefreshCheckedAtAnnotation:         "2026-11-17T00:00:00Z",
 			KubeconfigCAFetchedAtAnnotation:              "not-a-time",
 			KubeconfigUnauthorizedSinceAnnotation:        "2026-11-16T05:00:00Z",
-			KubeconfigCARotationMarkerAnnotation:         "m|d",
+			KubeconfigCARotationMarkerAnnotation:         "ready_for_rotation|2026-11-16T04:00:00+0000|2026-11-16T04:06:00+0000",
 		}}, Data: map[string][]byte{"value": data}}
 	}
 
@@ -415,10 +417,13 @@ func TestReadStoredKubeconfig(t *testing.T) {
 		g.Expect(stored.refreshCheckedAt).To(Equal(time.Date(2026, 11, 17, 0, 0, 0, 0, time.UTC)))
 		g.Expect(stored.caFetchedAt.IsZero()).To(BeTrue(), "an unparseable time counts as absent")
 		g.Expect(stored.unauthorizedSince).To(Equal("2026-11-16T05:00:00Z"))
-		g.Expect(stored.marker).To(Equal("m|d"))
+		g.Expect(stored.marker).To(Equal("ready_for_rotation|2026-11-16T04:00:00+0000|2026-11-16T04:06:00+0000"))
 	})
 	t.Run("a Secret recorded for another cluster is treated as missing", func(t *testing.T) {
-		NewWithT(t).Expect(readStoredKubeconfig(secretOf("iksclusterid00000002", value), "iksclusterid00000001").info).To(BeNil())
+		g := NewWithT(t)
+		stored := readStoredKubeconfig(secretOf("iksclusterid00000002", value), "iksclusterid00000001")
+		g.Expect(stored.info).To(BeNil())
+		g.Expect(stored.marker).To(BeEmpty(), "another cluster's CA rotation says nothing about the bound one")
 	})
 	t.Run("a value Inspect rejects is treated as missing", func(t *testing.T) {
 		NewWithT(t).Expect(readStoredKubeconfig(secretOf("iksclusterid00000001", []byte("not a kubeconfig")), "iksclusterid00000001").info).To(BeNil())
@@ -492,4 +497,108 @@ func TestAvailableHealthNote(t *testing.T) {
 			NewWithT(t).Expect(availableHealthNote(&kubernetesservice.Cluster{ID: "c1", ControlPlaneHealth: tc.health})).To(Equal(tc.want))
 		})
 	}
+}
+
+// TestCARotationKubeconfigMessages pins what KubeconfigReady says at every step of a CA rotation: while IBM works on a
+// step (IsCARotationInProgress), the step's message, which starts an Unknown condition and is the CARotationInProgress
+// note of a True one; the note of a True condition while IBM waits for the cluster's owner or reports a status CAPIBM
+// does not know. Both flavors run the same commands (`ibmcloud ks` and
+// `ibmcloud oc` are one plugin), so one cluster ID stands for both.
+func TestCARotationKubeconfigMessages(t *testing.T) {
+	const id = "iksclusterid00000001"
+	cluster := func(status string) *kubernetesservice.Cluster {
+		return &kubernetesservice.Cluster{ID: id, CARotationStatus: status}
+	}
+	testCases := []struct {
+		status       string
+		wantProgress string
+		wantNote     string
+	}{
+		{status: ""},
+		{status: CARotationStatusCreateInProgress,
+			wantProgress: "IBM is creating a new CA for cluster " + id + " (CA rotation status create_in_progress); CAPIBM polls " +
+				"every minute and refreshes the kubeconfig when the create ends"},
+		{status: CARotationStatusReadyForRotation,
+			wantNote: "CARotationWaiting: IBM created a new CA for cluster " + id + " and waits for its rotation (CA rotation " +
+				"status ready_for_rotation): replace every worker of the cluster (set spec.rollout.after on each of its " +
+				"IBMCloudManagedMachinePools; IBM refuses the rotate until all are replaced), then run " +
+				"`ibmcloud ks cluster ca rotate --cluster " + id + "`; control plane updates wait until the rotation completes"},
+		{status: CARotationStatusRotating,
+			wantProgress: "IBM is rotating cluster " + id + " to its new CA (CA rotation status rotating); CAPIBM polls every " +
+				"minute and refreshes the kubeconfig when the rotation completes"},
+		{status: CARotationStatusComplete},
+		{status: "rotation_paused",
+			wantNote: `CARotationStatusUnknown: IBM reports CA rotation status "rotation_paused" for cluster ` + id + `, which ` +
+				`CAPIBM does not know; control plane updates wait until IBM reports a known status`},
+	}
+	for _, tc := range testCases {
+		t.Run("status "+tc.status, func(t *testing.T) {
+			g := NewWithT(t)
+			c := cluster(tc.status)
+			g.Expect(IsCARotationInProgress(tc.status)).To(Equal(tc.wantProgress != ""))
+			if tc.wantProgress != "" {
+				g.Expect(caRotationInProgressMessage(c)).To(Equal(tc.wantProgress))
+				g.Expect(caRotationNote(c)).To(Equal("CARotationInProgress: " + tc.wantProgress))
+				return
+			}
+			g.Expect(caRotationNote(c)).To(Equal(tc.wantNote))
+		})
+	}
+}
+
+// TestSetKubeconfigNotReady checks how a failed kubeconfig is reported at every step of a CA rotation: False with the
+// failure's reason, except while IBM works on a step (create_in_progress, rotating), when it is Unknown
+// CARotationInProgress with the step's message followed by the failure's, so that KubeconfigReady does not report as
+// broken what IBM's refresh may cause (observed on IBM Cloud 2026-11-26: some API server replicas rejected IBM's new
+// admin certificate for about a minute). Available still reports a failed probe, so Ready stays out of False only for a
+// failed refresh (the controller tests check both). The failure's message keeps its end, so that reportsFailedRefresh
+// still recognizes a kept Secret while the next attempt waits.
+func TestSetKubeconfigNotReady(t *testing.T) {
+	const id = "iksclusterid00000001"
+	newScope := func() *ControlPlaneScope {
+		return &ControlPlaneScope{
+			Cluster:      &clusterv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: "ns"}},
+			ControlPlane: &controlplanev1.IBMCloudManagedControlPlane{},
+		}
+	}
+	failureMessage := "CAPIBM could not fetch IBM's admin kubeconfig; " + newScope().keptSecretNote()
+	testCases := []struct {
+		status      string
+		wantStatus  metav1.ConditionStatus
+		wantReason  string
+		wantMessage string
+	}{
+		{status: "", wantStatus: metav1.ConditionFalse, wantReason: "IBMAPIError", wantMessage: failureMessage},
+		{status: CARotationStatusCreateInProgress, wantStatus: metav1.ConditionUnknown, wantReason: "CARotationInProgress",
+			wantMessage: "IBM is creating a new CA for cluster " + id + " (CA rotation status create_in_progress); CAPIBM polls " +
+				"every minute and refreshes the kubeconfig when the create ends. " + failureMessage},
+		{status: CARotationStatusReadyForRotation, wantStatus: metav1.ConditionFalse, wantReason: "IBMAPIError", wantMessage: failureMessage},
+		{status: CARotationStatusRotating, wantStatus: metav1.ConditionUnknown, wantReason: "CARotationInProgress",
+			wantMessage: "IBM is rotating cluster " + id + " to its new CA (CA rotation status rotating); CAPIBM polls every " +
+				"minute and refreshes the kubeconfig when the rotation completes. " + failureMessage},
+		{status: CARotationStatusComplete, wantStatus: metav1.ConditionFalse, wantReason: "IBMAPIError", wantMessage: failureMessage},
+		{status: "rotation_paused", wantStatus: metav1.ConditionFalse, wantReason: "IBMAPIError", wantMessage: failureMessage},
+	}
+	for _, tc := range testCases {
+		t.Run("status "+tc.status, func(t *testing.T) {
+			g := NewWithT(t)
+			s := newScope()
+
+			s.setKubeconfigNotReady(&kubernetesservice.Cluster{ID: id, CARotationStatus: tc.status}, "IBMAPIError", failureMessage)
+
+			condition := conditions.Get(s.ControlPlane, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition)
+			g.Expect(condition).NotTo(BeNil())
+			g.Expect(condition.Status).To(Equal(tc.wantStatus))
+			g.Expect(condition.Reason).To(Equal(tc.wantReason))
+			g.Expect(condition.Message).To(Equal(tc.wantMessage))
+			g.Expect(s.reportsFailedRefresh()).To(BeTrue(), "the next reconcile keeps the report while the attempt waits")
+		})
+	}
+
+	t.Run("a True condition is never a failed refresh", func(t *testing.T) {
+		g := NewWithT(t)
+		s := newScope()
+		s.setKubeconfigReady(metav1.ConditionTrue, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyReason, failureMessage)
+		g.Expect(s.reportsFailedRefresh()).To(BeFalse())
+	})
 }
