@@ -267,8 +267,8 @@ type controlPlaneVersions struct {
 //     (heldRefusal: a CA rotation in progress, 409 E27fd, or a control plane that is not deployed, 400 Ef9cc), while
 //     this GetCluster does not show that state: keep it, no call, until controlPlaneHeldRetry after the request; then
 //     request again as the same attempt, because IBM took nothing. The record of a Held answer lives only as long as
-//     its condition: every other decision drops it (ControlPlaneAction.ClearVersionUpdate), so the grace and backoff
-//     rows never hold a request IBM never took.
+//     its condition: every other decision drops it (ControlPlaneAction.ClearVersionUpdate), so the grace and failure
+//     rows (10 and 11) never hold a request IBM never took.
 //   - Refusal. status.versionUpdateRequest is for this version and CurrentUpToDate holds IBM's terminal answer to it,
 //     written for this generation: keep it, no call; a PermissionDenied until VersionUpdateResendAfter after the
 //     refused request, a version-skip refusal until the spec changes.
@@ -788,8 +788,8 @@ func (in ControlPlaneVersionInput) decideUpdate(v controlPlaneVersions, action C
 		}
 		attempts = max(in.VersionUpdateRequest.Attempts, 0) + 1
 		if _, held := in.heldRefusal(); held {
-			// IBM took nothing of the request it held, so the next one is the same attempt and the backoff does not
-			// advance.
+			// IBM took nothing of the request it held, so the next one is the same attempt: the attempt count says
+			// how often IBM was really asked.
 			attempts = max(in.VersionUpdateRequest.Attempts, 1)
 		}
 	}
@@ -1112,7 +1112,7 @@ type VersionUpdateCallResult struct {
 	// VersionUpToDate=False with Reason and Message, which start with versionUpdateHeldPrefix and so record the
 	// answer, and RollingOut=False. DecideControlPlaneAction then sends no request for controlPlaneHeldRetry after it,
 	// whatever starts the reconcile, drops the record once IBM's state shows the hold (rows 4 and 5) or another row
-	// decides, so that the grace and backoff rows never hold a request IBM never took, and otherwise requests again as
+	// decides, so that the grace and failure rows never hold a request IBM never took, and otherwise requests again as
 	// the same attempt.
 	Held bool
 
