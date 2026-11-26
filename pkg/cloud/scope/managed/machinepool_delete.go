@@ -475,7 +475,7 @@ func (r *poolRemoval) observation(ctx context.Context) (DisruptionObservation, e
 		return DisruptionObservation{}, err
 	}
 	// The pre-call gate checks the cluster state of this reconcile again before CheckDisruption: RemoveWorkerPool is
-	// never sent to a cluster that turned unavailable or scaled_down during a long drain.
+	// never sent to a cluster that turned scaled_down or unsupported during a long drain.
 	preCall, err := r.runner.preCallGate(r.check)
 	if err != nil {
 		return DisruptionObservation{}, err

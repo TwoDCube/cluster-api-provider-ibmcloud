@@ -191,8 +191,8 @@ func TestRemovalPoolOperation(t *testing.T) {
 	g.Expect(removalNoun(infrav1.WorkerDisruptionOperationReplace)).To(Equal("replace"))
 }
 
-// TestRemovalRunnerClusterStateCheck checks the cluster-state gate of every removal: unavailable and scaled_down
-// block every removal; unsupported still allows a shrink and a pool removal, never a replace.
+// TestRemovalRunnerClusterStateCheck checks the cluster-state gate of every removal: scaled_down and unsupported block
+// every removal, and every other state, unavailable included, allows it (confirmed by the IKS API team).
 func TestRemovalRunnerClusterStateCheck(t *testing.T) {
 	deletePool, scaleDown, replace := infrav1.WorkerDisruptionOperationDeletePool, infrav1.WorkerDisruptionOperationScaleDown,
 		infrav1.WorkerDisruptionOperationReplace
@@ -204,11 +204,13 @@ func TestRemovalRunnerClusterStateCheck(t *testing.T) {
 	}{
 		{name: "normal allows a pool removal", state: "normal", op: deletePool, wantAllowed: true},
 		{name: "a state IBM documents no limit for allows a pool removal", state: "deploying", op: deletePool, wantAllowed: true},
-		{name: "unavailable_blocks_a_pool_removal", state: "unavailable", op: deletePool},
+		{name: "unavailable_allows_a_pool_removal", state: "unavailable", op: deletePool, wantAllowed: true},
+		{name: "unavailable_allows_a_shrink", state: "unavailable", op: scaleDown, wantAllowed: true},
+		{name: "unavailable_allows_a_replace", state: "unavailable", op: replace, wantAllowed: true},
 		{name: "scaled_down_blocks_a_pool_removal", state: "scaled_down", op: deletePool},
-		{name: "unsupported_allows_a_pool_removal", state: "unsupported", op: deletePool, wantAllowed: true},
-		{name: "unavailable_blocks_a_shrink", state: "unavailable", op: scaleDown},
-		{name: "unsupported_allows_a_shrink", state: "unsupported", op: scaleDown, wantAllowed: true},
+		{name: "scaled_down_blocks_a_shrink", state: "scaled_down", op: scaleDown},
+		{name: "unsupported_blocks_a_pool_removal", state: "unsupported", op: deletePool},
+		{name: "unsupported_blocks_a_shrink", state: "unsupported", op: scaleDown},
 		{name: "unsupported_blocks_a_replace", state: "unsupported", op: replace},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -225,12 +227,13 @@ func TestRemovalRunnerClusterStateCheck(t *testing.T) {
 				Message: clusterStateMessage(poolTestClusterID, tc.state)}))
 		})
 	}
-	t.Run("the_unsupported_message_of_a_replace_asks_for_a_master_upgrade", func(t *testing.T) {
+	t.Run("the_unsupported_message_asks_for_a_master_upgrade", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newRunnerFixture(t)
 		r := f.runner(func(in *removalRunnerInput) { in.operation, in.clusterState = replace, "unsupported" })
 		g.Expect(r.clusterStateCheck().Message).To(Equal("IBM cluster " + poolTestClusterID + " runs an unsupported version: " +
-			"IBM does not add or reload workers on an unsupported version; upgrade the master first"))
+			"worker operations are not safe on an unsupported version, and IBM adds or reloads no workers on it; upgrade the " +
+			"master first"))
 	})
 }
 
