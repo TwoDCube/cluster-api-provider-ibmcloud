@@ -62,8 +62,8 @@ func (e *ConfigurationError) Error() string {
 // (observed on IBM Cloud; ROKSWorkerOperatingSystem).
 //
 // Guards: the pool has a name; the replicas must divide by the zones; each zone gets at least MinWorkersPerZoneAtCreate
-// workers (whether IBM's ROKS minimum at create counts per zone or in total is not yet verified against IBM Cloud, so
-// the guard asks for it in every zone); the pool's zones must be InfraCluster zones; an entitlement only for OpenShift;
+// workers, and the pool at least MinWorkersAtCreate in total (2 on OpenShift, in total and not per zone, as the IKS API
+// team confirmed); the pool's zones must be InfraCluster zones; an entitlement only for OpenShift;
 // the COS CRN exactly for OpenShift. Which pool is the initial one is the caller's choice (withClusterPools: the pool
 // marked spec.creation WithCluster); as a programming-error guard, a pool without spec.creation WithCluster is refused
 // (createRequestInputs), so that no caller can send a pool the user did not mark as the cluster's initial pool.
@@ -306,15 +306,16 @@ func createRequestEntitlement(d controlplanev1.Distribution, pool *infrav1.IBMCl
 // createRequestWorkersPerZone returns IBM's workerCount of the initial pool: the MachinePool's replicas divided by the
 // pool's zones (IBM's workerCount is per zone, observed on IBM Cloud), or the problems that prevent it. Totals are
 // never floored to a multiple of the zones: a total that does not divide is reported for the user to fix, so that the
-// cluster never quietly gets fewer workers than MachinePool.spec.replicas asks for.
+// cluster never quietly gets fewer workers than MachinePool.spec.replicas asks for. The smallest total it accepts is
+// the smallest multiple of the zones that gives every zone MinWorkersPerZoneAtCreate workers and the pool
+// MinWorkersAtCreate in total: 2 for a single-zone ROKS pool, 2 for two zones and 3 for three.
 //
 // Parameters:
-//   - d: the distribution; it selects MinWorkersPerZoneAtCreate.
+//   - d: the distribution; it selects MinWorkersPerZoneAtCreate and MinWorkersAtCreate.
 //   - pool: the initial pool.
 //   - mp: its MachinePool.
 func createRequestWorkersPerZone(d controlplanev1.Distribution, pool *infrav1.IBMCloudManagedMachinePool, mp *clusterv1.MachinePool) (int64, []string) {
 	zones := int64(len(pool.Spec.Zones))
-	minimum := MinWorkersPerZoneAtCreate(d)
 	if mp.Spec.Replicas == nil {
 		return 0, []string{fmt.Sprintf("MachinePool %s has no spec.replicas; set the total number of workers, a "+
 			"multiple of the %d zone(s) of IBMCloudManagedMachinePool %s", mp.Name, zones, pool.Name)}
@@ -323,16 +324,19 @@ func createRequestWorkersPerZone(d controlplanev1.Distribution, pool *infrav1.IB
 	if zones == 0 {
 		return 0, nil // createRequestZones reports the missing zones
 	}
+	// The smallest total that divides by the zones and holds both minimums.
+	perZoneMinimum := max(MinWorkersPerZoneAtCreate(d), (MinWorkersAtCreate(d)+zones-1)/zones)
+	minimumTotal := perZoneMinimum * zones
 	if replicas%zones != 0 || replicas <= 0 {
-		lower := max(replicas/zones, minimum) * zones
+		lower := max(replicas/zones, perZoneMinimum) * zones
 		return 0, []string{fmt.Sprintf("MachinePool %s spec.replicas=%d is not a positive multiple of the %d zone(s) "+
 			"of IBMCloudManagedMachinePool %s; use %d or %d", mp.Name, replicas, zones, pool.Name, lower, lower+zones)}
 	}
 	perZone := replicas / zones
-	if perZone < minimum {
-		return 0, []string{fmt.Sprintf("MachinePool %s spec.replicas=%d gives %d worker(s) per zone in %d zone(s); IBM "+
-			"needs at least %d per zone for a new %s cluster, so set spec.replicas to at least %d", mp.Name, replicas,
-			perZone, zones, minimum, d, minimum*zones)}
+	if replicas < minimumTotal {
+		return 0, []string{fmt.Sprintf("MachinePool %s spec.replicas=%d gives %d worker(s) per zone in %d zone(s); a new "+
+			"%s cluster needs at least %d worker(s) per zone and %d in total, so set spec.replicas to at least %d",
+			mp.Name, replicas, perZone, zones, d, MinWorkersPerZoneAtCreate(d), MinWorkersAtCreate(d), minimumTotal)}
 	}
 	return perZone, nil
 }

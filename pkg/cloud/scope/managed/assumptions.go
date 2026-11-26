@@ -191,13 +191,29 @@ func CreateVersion(d controlplanev1.Distribution, minor ibmversion.Minor) string
 }
 
 // MinWorkersPerZoneAtCreate returns the smallest number of workers per zone CAPIBM accepts for the initial worker pool
-// of createCluster: 1 for Kubernetes and 2 for OpenShift. An unknown distribution gets the stricter 2.
-// Not yet verified against IBM Cloud: IBM refused to take a ROKS cluster below 2 workers (E1437), but whether
-// createCluster wants 2 per zone or 2 in total is open; default 2 per zone; fallback: a total of 2 across the zones.
+// of createCluster: 1 for either distribution, because IBM's workerCount is per zone (observed on IBM Cloud) and every
+// zone of the pool gets at least one worker. Confirmed by the IKS API team (2026-11-23): the OpenShift minimum of 2
+// workers counts in total, not per zone (MinWorkersAtCreate), so a ROKS pool with 1 worker in each of 2 or 3 zones is
+// enough; IKS needs 1 worker per zone. The distribution is a parameter so that a per-distribution value stays a
+// one-line change.
 //
 // Parameters:
 //   - d: the control plane's spec.distribution.
 func MinWorkersPerZoneAtCreate(d controlplanev1.Distribution) int64 {
+	_ = d // every distribution has the same per-zone minimum today
+	return 1
+}
+
+// MinWorkersAtCreate returns the smallest total number of workers CAPIBM accepts for the initial worker pool of
+// createCluster, across all its zones: 1 for Kubernetes and 2 for OpenShift. An unknown distribution gets the stricter
+// 2. Confirmed by the IKS API team (2026-11-23): "2 total", which is an OpenShift requirement (OpenShift needs at least
+// 2 workers), not a ROKS-specific one. Observed on IBM Cloud 2026-11-16 (probe-1, FINDINGS F11): resizeWorkerPool and
+// removeWorkerPool below 2 workers on ROKS and below 1 on IKS were refused with E1437, the same totals; a createCluster
+// below the minimum was not tried.
+//
+// Parameters:
+//   - d: the control plane's spec.distribution.
+func MinWorkersAtCreate(d controlplanev1.Distribution) int64 {
 	if d == controlplanev1.DistributionKubernetes {
 		return 1
 	}
@@ -218,33 +234,45 @@ func IsMasterReady(c *kubernetesservice.Cluster) bool {
 		c.MasterURL != ""
 }
 
-// UnhealthyMasterHealth returns the masterHealth values that make the control plane unavailable (Available=False)
-// and block master updates. Not yet verified against IBM Cloud: IBM documents masterHealth as error, normal,
-// unavailable or unsupported; "" right after the master became Ready (observed on IBM Cloud) is not unhealthy, and
-// unsupported means end of support, which MasterVersionUpToDate reports; fallback: adjust the list once a master
-// update has been observed.
+// UnhealthyMasterHealth returns the masterHealth values that the True Available condition names in its message. They
+// neither make the control plane unavailable nor block master updates. Confirmed by the IKS API team (2026-11-23): a
+// masterHealth other than normal never means that the master is unusable; the master may be usable for its users and
+// for Cluster API while IBM's health monitoring cannot reach it. So CAPIBM's own probe of the API server decides
+// Available, and masterHealth is only reported (here and in status.master.health). IBM documents masterHealth as
+// error, normal, unavailable or unsupported; "" right after the master became Ready (observed on IBM Cloud) and
+// unsupported (end of support, which MasterVersionUpToDate reports) are not named.
 func UnhealthyMasterHealth() []string {
 	return []string{"error", "unavailable"}
 }
 
-// IsMasterUnhealthy reports whether a cluster's masterHealth is in UnhealthyMasterHealth; nil is not unhealthy: the
-// caller has no cluster to judge. Not yet verified against IBM Cloud (see UnhealthyMasterHealth).
+// IsMasterUnhealthy reports whether a cluster's masterHealth is in UnhealthyMasterHealth, for the message of the True
+// Available condition only; nil is not unhealthy: the caller has no cluster to judge. Confirmed by the IKS API team
+// (see UnhealthyMasterHealth).
 func IsMasterUnhealthy(c *kubernetesservice.Cluster) bool {
 	return c != nil && slices.Contains(UnhealthyMasterHealth(), c.MasterHealth)
 }
 
 // ClearIntentErrorCodes returns the IBM error codes that prove a createCluster attempt created nothing, whatever the
-// HTTP status: E0007 (the cluster name exists) and A0656 (IBM could not create the infrastructure API key). Such an
-// answer clears the attempt from status.createIntent. Observed on IBM Cloud: IBM checks A0656 before it validates the
-// request, and a refused create left nothing behind.
+// HTTP status: A0656 (IBM could not create the infrastructure API key). Such an answer clears the attempt from
+// status.createIntent. Observed on IBM Cloud: IBM checks A0656 before it validates the request, and a refused create
+// left nothing behind; Confirmed by the IKS API team (2026-11-23): during normal operations a create IBM refuses
+// leaves nothing behind.
+//
+// E0007 (a cluster with the name exists) is deliberately not in it. Confirmed by the IKS API team (2026-11-23): IBM
+// refuses a second create of a name while the first create of that name is still in flight, so CAPIBM's own earlier
+// create, whose answer was lost or which IBM has not listed yet, also makes IBM answer E0007. The E0007 attempt itself
+// created nothing, but it must not make CAPIBM forget the earlier attempts that may hold the name: createFailed keeps
+// it with them as an attempt of unknown outcome when the intent records any (cpNameExistsIntent), and the binding then
+// resolves the name like a lost create (look up by name, match createdDate against the attempt window, bind it or
+// report a name conflict).
 func ClearIntentErrorCodes() []string {
-	return []string{"E0007", "A0656"}
+	return []string{"A0656"}
 }
 
 // ClearIntentStatusCodes returns the HTTP statuses of a createCluster answer that prove nothing was created, so the
-// attempt leaves status.createIntent. Not yet verified against IBM Cloud: a 400 with P4102 (unknown subnet) and one
-// with E7278 (ROKS without a COS instance) left nothing behind, but whether every 4xx does is open; default
-// {400, 401, 403, 422}; fallback: keep the intent for a code that turns out to leave a cluster behind.
+// attempt leaves status.createIntent. Confirmed by the IKS API team (2026-11-23): during normal operations a create IBM
+// refuses leaves nothing behind; observed on IBM Cloud for a 400 with P4102 (unknown subnet) and one with E7278 (ROKS
+// without a COS instance). A 409 E0007 is decided by its code first (ClearIntentErrorCodes), whatever its status.
 func ClearIntentStatusCodes() []int {
 	return []int{400, 401, 403, 422}
 }
