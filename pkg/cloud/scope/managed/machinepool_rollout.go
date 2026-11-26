@@ -313,7 +313,10 @@ func workerByID(workers []kubernetesservice.Worker, id string) (kubernetesservic
 // report a master update as masterState updating while the cluster state stayed normal), and the control plane's
 // RollingOut condition, which is True from CAPIBM's own UpdateMaster request until IBM shows the update or
 // MasterUpdatePendingGrace has passed. An unknown master version holds the rollout too: the master minor the workers
-// follow is not known yet (fail safe).
+// follow is not known yet (fail safe). The status carries no CA rotation status and no masterURL, so the masterState
+// "updating" of IBM's master refresh during a CA rotation step (IsMasterRefreshingForCA) holds the rollout too, with the
+// same message; that is the safe side, because IBM wants the workers replaced only at ready_for_rotation, where it
+// reports the master deployed.
 //
 // Parameters:
 //   - cp is the Cluster's IBMCloudManagedControlPlane.
@@ -937,8 +940,8 @@ func (ro *workerRollout) observation(ctx context.Context) (DisruptionObservation
 		return DisruptionObservation{}, err
 	}
 	// The pre-call gate re-reads the cluster state of this reconcile before the settled and capacity rules: a long
-	// drain can outlive the Gated check, and ReplaceWorker is never sent to a cluster that turned unavailable,
-	// scaled_down or unsupported meanwhile.
+	// drain can outlive the Gated check, and ReplaceWorker is never sent to a cluster that turned scaled_down or
+	// unsupported meanwhile (PoolMutationAllowed; unavailable allows it).
 	if ro.preCall, err = ro.runner.preCallGate(ro.check); err != nil {
 		return DisruptionObservation{}, err
 	}

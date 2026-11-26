@@ -226,7 +226,9 @@ func TestMasterUpdateHoldsWorkers(t *testing.T) {
 			wantMessage: "IBM cluster c1 is updating its master (state updating); workers are replaced once the master update has " +
 				"finished, so that they come back on the master's version"},
 		// Observed on IBM Cloud (IKS e2e lane, 2026-11-17 and 2026-11-18): masterState updating while the cluster state
-		// stays normal; the hold must see it even with a target equal to the master's version.
+		// stays normal; the hold must see it even with a target equal to the master's version. The status cannot tell
+		// IBM's master refresh during a CA rotation step (observed on IBM Cloud 2026-11-26, the same values) from an update,
+		// so this row also pins that such a step holds the rollout.
 		{name: "masterState updating with the cluster state normal holds the rollout", cp: func() *controlplanev1.IBMCloudManagedControlPlane {
 			c := cp("normal", "1.36.5_1537", "1.36.5_1537", false)
 			c.Status.Master.State = "updating"
@@ -1079,7 +1081,7 @@ func TestMachinePoolScopeRolloutAborts(t *testing.T) {
 		g.Expect(f.lease()).To(BeNil())
 		g.Expect(f.pool.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
 	})
-	// E10: IBM retries an accepted worker operation until it is done, so the replace never gives up on a call IBM took
+	// IBM retries an accepted worker operation until it is done, so the replace never gives up on a call IBM took
 	// because of the time alone; past WorkerStuckAfter the wait is only reported.
 	t.Run("a call IBM's listing shows it took is waited out however long, and reported", func(t *testing.T) {
 		g := NewWithT(t)
