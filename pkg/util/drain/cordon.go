@@ -62,8 +62,8 @@ type CordonOptions struct {
 	// ExcludeFromLoadBalancers adds the label node.kubernetes.io/exclude-from-external-load-balancers=true, because a
 	// cordon alone does not take a Node out of cloud load-balancer pools (k8s cloud-provider service controller
 	// controller.go:994-1034; cloud-provider-ibm builds VPC LB pools from that node list). The caller passes
-	// assumptions.ExcludeFromLoadBalancersDuringDrain (whether the IBM VPC load balancer honours the label is not yet
-	// verified against IBM Cloud; false switches the label off).
+	// assumptions.ExcludeFromLoadBalancersDuringDrain (the IBM VPC load balancer was observed on IBM Cloud to drop a
+	// labelled Node within about 1.5 minutes, and a cordon alone not to; false switches the label off).
 	ExcludeFromLoadBalancers bool
 }
 
@@ -169,7 +169,9 @@ func (h *Helper) applyCordon(ctx context.Context, node *corev1.Node, opts Cordon
 // Uncordon reverts what Cordon changed, as recorded in the Node markers, and removes every CAPIBM drain marker: the
 // cordon only if MarkerCordoned is "true", the load-balancer exclusion label only if MarkerExcludedFromLB is "true".
 // A Node a human cordoned before the drain stays cordoned. It is idempotent and sends nothing when no marker is
-// present. Used when a drain is aborted before the IBM call and for spared scale-down victims.
+// present. Used when a removal is given up before IBM took its call (before the call, after a synchronous refusal, or
+// when IBM's listing shows that it never took the call), when a pool deletion that leaves the IBM pool alone reverts its
+// own drain, and when a drain-owner marker outlived its pool.
 //
 // Like Cordon, the patch carries the Node's resourceVersion, so a concurrent change fails with a conflict that the
 // caller retries.
