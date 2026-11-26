@@ -500,6 +500,15 @@ func TestIsMasterUpdatePending(t *testing.T) {
 		{name: "ROKS live capture: target equals master", cluster: &roks, want: false},
 		{name: "(pending) marker", cluster: with(normal, "normal", "1.37.1_1517 (pending)", "1.37.1_1517"), want: true},
 		{name: "state updating", cluster: with(normal, "updating", "1.36.5_1537", "1.36.5_1537"), want: true},
+		// The form of the IKS e2e lane on IBM Cloud (2026-11-17 and 2026-11-18) for a requested update, and the assumed form
+		// of a patch IBM applies on its own (not yet verified against IBM Cloud: the marker without an arrow).
+		{name: "live requested update", cluster: with(normal, "normal", "1.35.9_1548 --> 1.36.5_1537 (pending)", "1.36.5_1537"), want: true},
+		{name: "assumed IBM patch form", cluster: with(normal, "normal", "1.36.5_1537 (pending)", "1.36.5_1537"), want: true},
+		{name: "masterState updating while the cluster state is normal (live)", cluster: func() *kubernetesservice.Cluster {
+			c := with(normal, "normal", "1.36.5_1537", "1.36.5_1537")
+			c.MasterState = "updating"
+			return c
+		}(), want: true},
 		{name: "target on the next minor", cluster: with(normal, "normal", "1.36.5_1537", "1.37.1_1517"), want: true},
 		{name: "target a newer fix pack (IBM patch)", cluster: with(normal, "normal", "1.36.5_1537", "1.36.6_1540"), want: true},
 		{name: "target a newer build of the same patch", cluster: with(normal, "normal", "1.36.5_1537", "1.36.5_1540"), want: true},

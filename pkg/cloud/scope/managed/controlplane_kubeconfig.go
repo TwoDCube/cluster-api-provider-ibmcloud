@@ -416,10 +416,13 @@ func (s *ControlPlaneScope) reportVersions(c *kubernetesservice.Cluster, access 
 	status.Version = reported
 }
 
-// reportAvailable sets Available: True once the control plane is initialized, the last probe passed, the cluster exists
-// and its master health is not in UnhealthyMasterHealth. The cluster's ingress status is never consulted: it stays
-// warning or critical on a cluster without a public gateway, observed on IBM Cloud. It returns Done: the controller's
-// requeue also honours the kubeconfig deadline (KubeconfigRequeueAfter).
+// reportAvailable sets Available: True once the control plane is initialized, the last probe passed and the cluster
+// exists. IBM's master health never makes it False: a health other than normal does not mean that the master is
+// unusable, and the master may be usable for its users and for Cluster API while IBM's health monitoring cannot reach
+// it (Confirmed by the IKS API team, 2026-11-23); CAPIBM's own probe decides, and a health in UnhealthyMasterHealth is
+// only named in the message of the True condition (and reported in status.master.health). The cluster's ingress status
+// is never consulted: it stays warning or critical on a cluster without a public gateway, observed on IBM Cloud. It
+// returns Done: the controller's requeue also honours the kubeconfig deadline (KubeconfigRequeueAfter).
 //
 // Parameters:
 //   - c is the cluster.
@@ -427,8 +430,6 @@ func (s *ControlPlaneScope) reportVersions(c *kubernetesservice.Cluster, access 
 func (s *ControlPlaneScope) reportAvailable(c *kubernetesservice.Cluster, access controlPlaneAccess) Outcome {
 	initialized := ptr.Deref(s.ControlPlane.Status.Initialization.ControlPlaneInitialized, false)
 	switch {
-	case IsMasterUnhealthy(c):
-		return s.reportMaster(c)
 	case !initialized:
 		s.setAvailable(controlplanev1.IBMCloudManagedControlPlaneAvailableWaitingForIBMClusterReason,
 			fmt.Sprintf("The master of IBM cluster %s is ready; the control plane becomes available once CAPIBM has verified its "+
@@ -438,9 +439,10 @@ func (s *ControlPlaneScope) reportAvailable(c *kubernetesservice.Cluster, access
 			fmt.Sprintf("The last probe of the API server of IBM cluster %s did not pass: %s", c.ID, accessFailureText(access)))
 	default:
 		conditions.Set(s.ControlPlane, metav1.Condition{
-			Type:   controlplanev1.IBMCloudManagedControlPlaneAvailableCondition,
-			Status: metav1.ConditionTrue,
-			Reason: controlplanev1.IBMCloudManagedControlPlaneAvailableReason,
+			Type:    controlplanev1.IBMCloudManagedControlPlaneAvailableCondition,
+			Status:  metav1.ConditionTrue,
+			Reason:  controlplanev1.IBMCloudManagedControlPlaneAvailableReason,
+			Message: availableHealthNote(c),
 		})
 	}
 	return Done()
@@ -1578,4 +1580,21 @@ func (s *ControlPlaneScope) writeKubeconfigSecret(ctx context.Context, existing 
 		metav1.SetMetaDataAnnotation(&updated.ObjectMeta, key, v)
 	}
 	return s.patchKubeconfigSecret(ctx, existing, updated)
+}
+
+// availableHealthNote is the message of the True Available condition: "" while IBM reports the master health as normal
+// (or not yet), and otherwise a note that names the health IBM reports and says that it does not make the control
+// plane unavailable, because IBM's master health does not mean that the master is unusable (Confirmed by the IKS API
+// team, 2026-11-23; see UnhealthyMasterHealth). The message holds IBM's health token only, so it changes only when the
+// health does.
+//
+// Parameters:
+//   - c is the cluster GetCluster returned.
+func availableHealthNote(c *kubernetesservice.Cluster) string {
+	if !IsMasterUnhealthy(c) {
+		return ""
+	}
+	return fmt.Sprintf("IBM reports the master health of cluster %s as %s; the last probe of its API server passed, and "+
+		"IBM's master health does not mean that the master is unusable (IBM's health monitoring may only fail to reach "+
+		"it), so the control plane stays available", c.ID, c.MasterHealth)
 }

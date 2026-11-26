@@ -43,6 +43,7 @@ import (
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 
 	controlplanev1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/controlplane/v1alpha1"
+	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/util/managedkubeconfig"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/util/workloadprobe"
 
@@ -466,4 +467,29 @@ func TestKubeconfigOwnedAnnotationsShareThePrefix(t *testing.T) {
 		g.Expect(strings.HasPrefix(key, controlplanev1.KubeconfigAnnotationPrefix)).To(BeTrue(), key)
 	}
 	g.Expect(kubeconfigOwnedAnnotations()).To(HaveLen(15), "CAPIBM owns fifteen kubeconfig annotations")
+}
+
+// TestAvailableHealthNote pins the message of the True Available condition: IBM's master health never makes the
+// control plane unavailable (confirmed by the IKS API team: it does not mean that the master is unusable), it is only
+// named when it is error or unavailable.
+func TestAvailableHealthNote(t *testing.T) {
+	testCases := []struct {
+		health string
+		want   string
+	}{
+		{health: "", want: ""},
+		{health: "normal", want: ""},
+		{health: "unsupported", want: ""},
+		{health: "error", want: "IBM reports the master health of cluster c1 as error; the last probe of its API server " +
+			"passed, and IBM's master health does not mean that the master is unusable (IBM's health monitoring may only " +
+			"fail to reach it), so the control plane stays available"},
+		{health: "unavailable", want: "IBM reports the master health of cluster c1 as unavailable; the last probe of its " +
+			"API server passed, and IBM's master health does not mean that the master is unusable (IBM's health monitoring " +
+			"may only fail to reach it), so the control plane stays available"},
+	}
+	for _, tc := range testCases {
+		t.Run("health "+tc.health, func(t *testing.T) {
+			NewWithT(t).Expect(availableHealthNote(&kubernetesservice.Cluster{ID: "c1", MasterHealth: tc.health})).To(Equal(tc.want))
+		})
+	}
 }

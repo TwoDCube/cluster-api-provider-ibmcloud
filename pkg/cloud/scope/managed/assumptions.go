@@ -421,17 +421,23 @@ func IsCARotationInProgress(status string) bool {
 	return status != "" && !strings.HasPrefix(status, caRotationCompletePrefix)
 }
 
-// clusterStateUpdating is the cluster state while IBM updates the master, as IBM documents it.
-// Not yet verified against IBM Cloud: the probes ran no master update.
+// clusterStateUpdating is the state while IBM updates the master, as IBM documents it. Observed on IBM Cloud 2026-11-17
+// and 2026-11-18 (IKS e2e lane, master 1.35 -> 1.36): IBM reported it as lifecycle.masterState ("Version update in
+// progress.") while the cluster state stayed normal; IsMasterUpdatePending reads both fields.
 const clusterStateUpdating = "updating"
 
 // IsMasterUpdatePending reports whether IBM is updating the master or has an update queued: masterKubeVersion carries
-// " (pending)", the state is "updating", or targetVersion names a newer version than masterKubeVersion (an IBM-driven
-// patch included). Not yet verified against IBM Cloud: none of the three was observed yet (the probes ran no master
-// update); fallback: a parser tweak for the marker IBM actually returns, and a longer MasterUpdatePendingGrace. It is
-// fail-safe: a masterKubeVersion or targetVersion that does not parse counts as pending, because "pending" only delays
-// worker removals and master update requests and keeps the reported Kubernetes version at the minimum. nil is not
-// pending.
+// " (pending)" ("<actual> --> <desired> (pending)" for a requested update), the cluster state or masterState is
+// "updating", or targetVersion names a newer version than masterKubeVersion (an IBM-driven patch included). Confirmed
+// by the IKS API team (2026-11-23): updateMaster sets targetVersion and "<actual> --> <desired> (pending)" before it
+// returns, and the state becomes updating shortly after. Observed on IBM Cloud 2026-11-17 and 2026-11-18 (IKS e2e lane,
+// master 1.35 -> 1.36): masterKubeVersion "1.35.9_1548 --> 1.36.5_1537 (pending)" and targetVersion 1.36.5_1537 from
+// the request until the update finished, and masterState updating while the cluster state stayed normal. Not yet
+// verified against IBM Cloud: what IBM shows while it applies a master patch of its own; default: the marker without an
+// arrow, "<actual> (pending)", or a newer targetVersion, both of which count; fallback: a parser tweak of
+// ibmversion's pendingMarker. It is fail-safe: a masterKubeVersion or targetVersion that does not parse counts as
+// pending, because "pending" only delays worker removals and master update requests and keeps the reported Kubernetes
+// version at the minimum. nil is not pending.
 //
 // Parameters:
 //   - c: the cluster as GetCluster returned it.
@@ -439,7 +445,7 @@ func IsMasterUpdatePending(c *kubernetesservice.Cluster) bool {
 	if c == nil {
 		return false
 	}
-	if c.State == clusterStateUpdating {
+	if c.State == clusterStateUpdating || c.MasterState == clusterStateUpdating {
 		return true
 	}
 	master, err := ibmversion.Parse(c.MasterKubeVersion)
@@ -458,8 +464,9 @@ func IsMasterUpdatePending(c *kubernetesservice.Cluster) bool {
 
 // isNewerIBMVersion reports whether target is newer than current: a newer minor, or a newer fix pack of the same minor.
 // When the fix packs cannot be compared (one is minor-only, or only one is an OpenShift version) it returns true, the
-// fail-safe answer of IsMasterUpdatePending. Not yet verified against IBM Cloud: targetVersion was observed to equal
-// masterKubeVersion when nothing is pending; how it moves during an update is open.
+// fail-safe answer of IsMasterUpdatePending. Observed on IBM Cloud: targetVersion equals masterKubeVersion when nothing
+// is pending, and names the new version from the updateMaster request on (IKS e2e lane, 2026-11-17 and 2026-11-18),
+// which the IKS API team confirmed (2026-11-23).
 //
 // Parameters:
 //   - target: IBM's targetVersion.
@@ -475,8 +482,11 @@ func isNewerIBMVersion(target, current ibmversion.Version) bool {
 // ReportedKubernetesVersion returns the Kubernetes version CAPIBM publishes in status.versions and status.version: the
 // API server's gitVersion, except while the master is updated, when it is the lower of the published and the probed
 // version. IBM updates its API server replicas one at a time, so one /version call can reach an old or a new replica,
-// and the contract field is the minimum (control-plane.md:438-439). Not yet verified against IBM Cloud: whether
-// /version alternates during an update is open; fallback: widen the rolling window.
+// and the contract field is the minimum (control-plane.md:438-439). Observed on IBM Cloud 2026-11-17 and 2026-11-18
+// (IKS e2e lane, master 1.35 -> 1.36): /version alternated between v1.35.9+IKS and v1.36.5+IKS for about 2 to 3
+// minutes during the update (2026-11-17T18:05:54Z to 18:08:09Z, and 2026-11-18T07:14:18Z to 07:17:06Z), so publishing
+// the lowest version seen while the update is pending is required. The IKS API team did not know how /version behaves
+// during an update (answer of 2026-11-23); the observation settles it.
 //
 // Parameters:
 //   - current: the published version (status.versions[0].version); "" when none is published yet.
