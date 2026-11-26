@@ -63,15 +63,13 @@ type KubernetesService interface {
 	// ownership proof and the CA re-check may call it. A compat function (compat.go).
 	GetCACertificate(ctx context.Context, clusterID string) (*CACertificate, error)
 
-	// ListWorkerPools returns every pool of the cluster. The SDK method calls GET /v2/getWorkerPools, whose array shape
-	// on VPC clusters only the swagger documents (GetCombinedWorkerPoolResponse; same zone schema as the VPC one); it is
-	// not yet verified against IBM Cloud. GET /v2/vpc/getWorkerPools was observed to answer an array; fallback: a compat
-	// decoder for that path, because the SDK's VpcGetWorkerPools decodes a single object (ListWorkerPoolsViaSDK). SDK
-	// GetWorkerPools1WithContext.
+	// ListWorkerPools returns every pool of the cluster. The SDK method calls GET /v2/getWorkerPools
+	// (GetCombinedWorkerPoolResponse; the same zone schema as the VPC answer), which is stable (confirmed by the IKS API
+	// team) and served the pool controller of the e2e lanes (observed on IBM Cloud). SDK GetWorkerPools1WithContext.
 	ListWorkerPools(ctx context.Context, clusterID string) ([]WorkerPool, error)
 	// CreateWorkerPool creates a pool with its zones and subnets in one call and returns the new pool's ID. Never
-	// retried by the client. A compat function (POST /v2/vpc/createWorkerPool); its fallback behind CreatePoolWithZones
-	// is a zone-less SDK create plus one SDK zone add per zone.
+	// retried by the client. A compat function (POST /v2/vpc/createWorkerPool), observed on IBM Cloud to provision the
+	// workers in every zone of the pool.
 	CreateWorkerPool(ctx context.Context, req CreateWorkerPoolRequest) (string, error)
 	// ResizeWorkerPool sets the workers per zone of a pool; IBM picks the workers it removes when shrinking.
 	// allowSingleOpenShiftWorker is never sent. IBM refuses a size below the cluster minimum with E1437 (observed on IBM
