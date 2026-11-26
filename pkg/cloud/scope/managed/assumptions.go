@@ -552,8 +552,8 @@ const controlPlaneStateRefreshing = "updating"
 // getKubeconfig had returned at the start of the step authenticated, masterHealth was "normal" and masterURL unchanged;
 // without this rule IsControlPlaneReady would report the control plane not ready for 33 to 50 minutes per step. Any
 // other masterState, for example a failed refresh, is not accepted. A refresh that is not part of a CA rotation is not
-// yet verified against IBM Cloud and keeps the control plane not ready (default); fallback: accept it too. nil is not
-// refreshing.
+// accepted here (IsControlPlaneReady stays false); for a control plane CAPIBM has initialized,
+// IsControlPlaneUpdatingInService covers it (see its not-yet-verified default and fallback). nil is not refreshing.
 //
 // Parameters:
 //   - c: the cluster as GetCluster returned it.
@@ -571,12 +571,19 @@ func IsControlPlaneRefreshingForCA(c *kubernetesservice.Cluster) bool {
 // the IKS e2e lane reported masterState updating with it (2026-11-17 and 2026-11-18).
 const controlPlaneStatusVersionUpdate = "Version update"
 
+// controlPlaneStatusRefresh starts the masterStatus IBM reports for a refresh of the control plane: "Refresh
+// requested." while masterState is still deployed, then "Refresh in progress." with masterState updating.
+// Observed on IBM Cloud 2026-11-26 (IKS 1.36 and ROKS 4.22 in eu-de, the refreshes of the CA rotation steps): "Refresh
+// requested." with masterState deployed for 25 to 40 seconds, then "Refresh in progress." with masterState updating
+// until the step's refresh ended.
+const controlPlaneStatusRefresh = "Refresh"
+
 // IsControlPlaneUpdatingInService reports whether IBM is updating a control plane that keeps serving its API: masterURL
 // set, the control plane not ready by IsControlPlaneReady (which already accepts the refresh of a CA rotation step),
 // masterState "deployed" or "updating", and IBM shows an update: IsVersionUpdatePending (its " (pending)" marker or a
-// newer targetVersion), a masterStatus starting with "Version update" (controlPlaneStatusVersionUpdate), or masterState
-// "updating". Not keyed on masterState alone, because the first phase of an update ("Version update requested.") still
-// shows deployed.
+// newer targetVersion), a masterStatus starting with "Version update" (controlPlaneStatusVersionUpdate) or "Refresh"
+// (controlPlaneStatusRefresh), or masterState "updating". Not keyed on masterState alone, because the first phase
+// of an update or a refresh ("Version update requested.", "Refresh requested.") still shows deployed.
 //
 // For a control plane CAPIBM has initialized, reconcileAccess treats such a control plane as usable: it keeps probing
 // the stored kubeconfig, whose result decides Available, and starts no kubeconfig refresh and no endpoint change while
@@ -586,14 +593,16 @@ const controlPlaneStatusVersionUpdate = "Version update"
 //
 // Observed on IBM Cloud: during the IKS e2e lane's control plane update 1.35 -> 1.36 (2026-11-17 and 2026-11-18,
 // masterState updating for about 18 minutes) the workload API answered throughout, with /version alternating between
-// the old and the new Kubernetes version (wp22-6ro monitor.log 2026-11-17T18:05:54Z-18:08:09Z); during the ROKS 4.21 ->
-// 4.22 update in ca-mon (2026-11-26, 38 minutes) the old control plane URL answered 200 to every 30-second probe until
-// IBM reported the control plane Ready again, and the kubeconfig server and the admin certificate did not change during
-// the update. Confirmed by the IKS API team (2026-11-23): "Everything is highly available", and a masterHealth other
-// than normal never means that the control plane is unusable. Not yet verified against IBM Cloud: a refresh outside a
-// CA rotation and outside a version update (masterState updating with another masterStatus); default: it counts as an
-// update in service (the probe decides Available); fallback: require controlPlaneStatusVersionUpdate. nil is not
-// updating.
+// the old and the new Kubernetes version (2026-11-17, from 18:05Z to 18:08Z every probe passed while /version answered
+// v1.35.9 and v1.36.5 in turn); during the ROKS 4.21 -> 4.22 update in
+// ca-mon (2026-11-26, 38 minutes) the old control plane URL answered 200 to every 30-second probe until IBM reported
+// the control plane Ready again, and the kubeconfig server and the admin certificate did not change during the update.
+// Confirmed by the IKS API team (2026-11-23) only that a masterHealth other than normal never means that the control
+// plane is unusable; how the API server behaves during an update was not known to the team, so the in-service behaviour
+// rests on the observations above. Not yet verified against IBM Cloud: a refresh outside a CA rotation (masterStatus
+// "Refresh requested." with masterState deployed, or masterState updating with a masterStatus other than a version
+// update); default: it counts as an update in service for an initialized control plane (the probe decides Available)
+// and never as IsControlPlaneReady; fallback: require controlPlaneStatusVersionUpdate. nil is not updating.
 //
 // Parameters:
 //   - c: the cluster as GetCluster returned it.
@@ -604,8 +613,9 @@ func IsControlPlaneUpdatingInService(c *kubernetesservice.Cluster) bool {
 	if c.ControlPlaneState != controlPlaneStateDeployed && c.ControlPlaneState != controlPlaneStateRefreshing {
 		return false
 	}
-	return IsVersionUpdatePending(c) || strings.HasPrefix(strings.TrimSpace(c.ControlPlaneStatus), controlPlaneStatusVersionUpdate) ||
-		c.ControlPlaneState == controlPlaneStateRefreshing
+	status := strings.TrimSpace(c.ControlPlaneStatus)
+	return IsVersionUpdatePending(c) || strings.HasPrefix(status, controlPlaneStatusVersionUpdate) ||
+		strings.HasPrefix(status, controlPlaneStatusRefresh) || c.ControlPlaneState == controlPlaneStateRefreshing
 }
 
 // IsCARotationInProgress reports whether IBM works on a step of a CA rotation: create_in_progress or rotating. IBM
@@ -721,12 +731,14 @@ const clusterStateUpdating = "updating"
 // that ended the update, 38 minutes later. Observed on IBM Cloud 2026-11-26 (eu-de, IKS 1.36 and ROKS 4.22): IBM also
 // reports masterState updating ("Refresh in progress.") for the 33 to 50 minutes of each CA rotation step it works on,
 // with no version change; such a control plane (IsControlPlaneRefreshingForCA) is not pending, so that row 4 of
-// DecideControlPlaneAction, not row 1, holds a control plane update then and worker rollouts are not held for a CA
-// step. Not yet verified against IBM Cloud: what IBM shows while it applies a control plane patch of its own; default:
-// the marker without an arrow, "<actual> (pending)", or a newer targetVersion, both of which count; fallback: a parser
-// tweak of ibmversion's pendingMarker. It is fail-safe: a masterKubeVersion or targetVersion that does not parse counts
-// as pending, because "pending" only delays worker removals and control plane update requests and keeps the reported
-// Kubernetes version at the minimum. nil is not pending.
+// DecideControlPlaneAction, not row 1, holds a control plane update then. VersionUpdateHoldsWorkers, which reads only
+// the control plane's status (no CA rotation status, no masterURL), still holds worker rollouts during such a step;
+// that is the safe side, because IBM wants the workers replaced only at ready_for_rotation, where it reports the
+// control plane deployed. Not yet verified against IBM Cloud: what IBM shows while it applies a control plane patch of
+// its own; default: the marker without an arrow, "<actual> (pending)", or a newer targetVersion, both of which count;
+// fallback: a parser tweak of ibmversion's pendingMarker. It is fail-safe: a masterKubeVersion or targetVersion that
+// does not parse counts as pending, because "pending" only delays worker removals and control plane update requests and
+// keeps the reported Kubernetes version at the minimum. nil is not pending.
 //
 // Parameters:
 //   - c: the cluster as GetCluster returned it.

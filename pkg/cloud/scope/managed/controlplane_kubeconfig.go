@@ -652,8 +652,8 @@ func (s *ControlPlaneScope) reportVersions(c *kubernetesservice.Cluster, access 
 // UnhealthyControlPlaneHealth is only named in the message of the True condition (and reported in
 // status.controlPlaneHealth). The cluster's ingress status is never consulted: it stays warning or critical on a
 // cluster without a public gateway, observed on IBM Cloud. While IBM updates the control plane in service
-// (IsControlPlaneUpdatingInService) the probe decides as well, and both messages name IBM's masterState and
-// masterStatus (versionUpdateNote). It returns Done: the controller's requeue also honours the kubeconfig deadline
+// (IsControlPlaneUpdatingInService) the probe decides as well, and both messages name IBM's masterState and the phase
+// of the update (versionUpdateNote). It returns Done: the controller's requeue also honours the kubeconfig deadline
 // (KubeconfigRequeueAfter).
 //
 // Parameters:
@@ -682,9 +682,10 @@ func (s *ControlPlaneScope) reportAvailable(c *kubernetesservice.Cluster, access
 }
 
 // versionUpdateNote says, for the Available message, that IBM updates the control plane in service
-// (IsControlPlaneUpdatingInService), with IBM's masterState and masterStatus, and that the probe of the API server
-// decides Available meanwhile; "" when IBM is not updating the control plane that way. IBM's tokens change only with
-// the phase of the update (requested, in progress), so a poll during the update writes the same condition.
+// (IsControlPlaneUpdatingInService), with IBM's masterState and the phase in CAPIBM's words ("requested" while
+// masterState is deployed, "in progress" while it is updating), and that the probe of the API server decides Available
+// meanwhile; "" when IBM is not updating the control plane that way. IBM's masterStatus is free text and never goes
+// into a condition message, so a poll during the update writes the same condition as long as masterState stays.
 //
 // Parameters:
 //   - c is the cluster GetCluster returned.
@@ -692,9 +693,12 @@ func versionUpdateNote(c *kubernetesservice.Cluster) string {
 	if !IsControlPlaneUpdatingInService(c) {
 		return ""
 	}
-	return fmt.Sprintf("IBM is updating the control plane of cluster %s (masterState %s, masterStatus %q); IBM keeps the control plane "+
-		"serving during an update, so the probe of its API server decides Available", c.ID, cpToken(c.ControlPlaneState),
-		strings.TrimSpace(c.ControlPlaneStatus))
+	phase := "requested"
+	if c.ControlPlaneState == controlPlaneStateRefreshing {
+		phase = "in progress"
+	}
+	return fmt.Sprintf("IBM is updating the control plane of cluster %s (masterState %s, update %s); IBM keeps the control plane "+
+		"serving during an update, so the probe of its API server decides Available", c.ID, cpToken(c.ControlPlaneState), phase)
 }
 
 // accessFailureText says why no probe passed: the probe failure, or that no verified kubeconfig exists. access is the
