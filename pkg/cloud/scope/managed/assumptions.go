@@ -661,11 +661,15 @@ const clusterStateUpdating = "updating"
 // from the request until the update finished, and masterState updating while the cluster state stayed normal. Observed
 // on IBM Cloud 2026-11-26 (ca-mon, ROKS 4.21 -> 4.22): targetVersion and "4.21.35_1537_openshift -->
 // 4.22.16_1526_openshift (pending)" appeared one second after updateMaster answered 204 and stayed until the answer
-// that ended the update, 38 minutes later. Not yet verified against IBM Cloud: what IBM shows while it applies a
-// control plane patch of its own; default: the marker without an arrow, "<actual> (pending)", or a newer targetVersion,
-// both of which count; fallback: a parser tweak of ibmversion's pendingMarker. It is fail-safe: a masterKubeVersion or
-// targetVersion that does not parse counts as pending, because "pending" only delays worker removals and control plane
-// update requests and keeps the reported Kubernetes version at the minimum. nil is not pending.
+// that ended the update, 38 minutes later. Observed on IBM Cloud 2026-11-26 (eu-de, IKS 1.36 and ROKS 4.22): IBM also
+// reports masterState updating ("Refresh in progress.") for the 33 to 50 minutes of each CA rotation step it works on,
+// with no version change; such a control plane (IsControlPlaneRefreshingForCA) is not pending, so that row 4 of
+// DecideControlPlaneAction, not row 1, holds a control plane update then and worker rollouts are not held for a CA
+// step. Not yet verified against IBM Cloud: what IBM shows while it applies a control plane patch of its own; default:
+// the marker without an arrow, "<actual> (pending)", or a newer targetVersion, both of which count; fallback: a parser
+// tweak of ibmversion's pendingMarker. It is fail-safe: a masterKubeVersion or targetVersion that does not parse counts
+// as pending, because "pending" only delays worker removals and control plane update requests and keeps the reported
+// Kubernetes version at the minimum. nil is not pending.
 //
 // Parameters:
 //   - c: the cluster as GetCluster returned it.
@@ -673,7 +677,9 @@ func IsVersionUpdatePending(c *kubernetesservice.Cluster) bool {
 	if c == nil {
 		return false
 	}
-	if c.State == clusterStateUpdating || c.ControlPlaneState == clusterStateUpdating {
+	// A real version update still shows " (pending)" and targetVersion for its whole length (both observations above),
+	// so the CA exception loses no update.
+	if c.State == clusterStateUpdating || (c.ControlPlaneState == clusterStateUpdating && !IsControlPlaneRefreshingForCA(c)) {
 		return true
 	}
 	controlPlane, err := ibmversion.Parse(c.ControlPlaneKubeVersion)

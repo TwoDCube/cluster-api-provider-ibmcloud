@@ -706,6 +706,21 @@ func TestIsVersionUpdatePending(t *testing.T) {
 			c.ControlPlaneState = "updating"
 			return c
 		}(), want: true},
+		// D-nca-124: IBM's refresh of the control plane for a CA step (masterState updating, live captures of
+		// 2026-11-26) is no control plane update; the same masterState outside a CA step still counts.
+		{name: "IKS control plane refreshing for a CA step (live capture)", cluster: ptr.To(loadCluster(t, "iks-getCluster-ca-rotating-control_plane_updating.json")), want: false},
+		{name: "IKS control plane refreshing for the CA create (live capture)", cluster: ptr.To(loadCluster(t, "iks-getCluster-ca-create_in_progress-control_plane_updating.json")), want: false},
+		{name: "ROKS control plane refreshing for a CA step (live capture)", cluster: ptr.To(loadCluster(t, "roks-getCluster-ca-rotating-control_plane_updating.json")), want: false},
+		{name: "a refresh after a completed CA rotation counts", cluster: func() *kubernetesservice.Cluster {
+			c := ptr.To(loadCluster(t, "iks-getCluster-ca-rotating-control_plane_updating.json"))
+			c.CARotationStatus = CARotationStatusComplete
+			return c
+		}(), want: true},
+		{name: "a version update during a CA step still counts by its marker", cluster: func() *kubernetesservice.Cluster {
+			c := ptr.To(loadCluster(t, "iks-getCluster-ca-rotating-control_plane_updating.json"))
+			c.ControlPlaneKubeVersion, c.TargetVersion = "1.36.5_1537 --> 1.37.1_1517 (pending)", "1.37.1_1517"
+			return c
+		}(), want: true},
 		{name: "target on the next minor", cluster: with(normal, "normal", "1.36.5_1537", "1.37.1_1517"), want: true},
 		{name: "target a newer fix pack (IBM patch)", cluster: with(normal, "normal", "1.36.5_1537", "1.36.6_1540"), want: true},
 		{name: "target a newer build of the same patch", cluster: with(normal, "normal", "1.36.5_1537", "1.36.5_1540"), want: true},
