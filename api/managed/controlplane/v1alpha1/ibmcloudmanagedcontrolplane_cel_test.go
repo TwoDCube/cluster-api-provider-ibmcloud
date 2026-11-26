@@ -41,7 +41,7 @@ const (
 	clusterNamePresenceMessage = "ibmCloudClusterName cannot be added or removed after creation"
 	clusterNameRuleMessage     = "ibmCloudClusterName must start with a letter (a-z or A-Z) and contain only letters, digits, '-', '_' and '.'"
 	publicEndpointMessage      = "endpoints.publicServiceEndpoint is immutable"
-	endpointAddOnceMessage     = "controlPlaneEndpoint cannot be changed or removed once set"
+	endpointRemovalMessage     = "controlPlaneEndpoint cannot be removed once set"
 	endpointHostPortMessage    = "controlPlaneEndpoint needs both host and port"
 )
 
@@ -291,7 +291,7 @@ func TestIBMCloudManagedControlPlaneCreateValidation(t *testing.T) {
 			wantErr: "Unsupported value: \"Private\"",
 		},
 		{
-			// The add-once rule is a transition rule, so clusterctl move and restores can create with an endpoint.
+			// The endpoint rule is a transition rule, so clusterctl move and restores can create with an endpoint.
 			name: "control_plane_endpoint_at_create_allowed",
 			object: func() *controlplanev1.IBMCloudManagedControlPlane {
 				cp := newIKSControlPlane(namespace)
@@ -387,9 +387,10 @@ func TestIBMCloudManagedControlPlaneVersionGrammar(t *testing.T) {
 
 // TestIBMCloudManagedControlPlaneUpdateValidation covers the transition rules: immutability of distribution,
 // ibmCloudClusterName and imageRegistry; presence symmetry of ibmCloudClusterName; effective-value immutability of
-// endpoints.publicServiceEndpoint; controlPlaneEndpoint add-once; and that deletion.persistentStorage stays mutable
-// within its enum. The minor step rule (+1 only, never down) needs the old and new values together with the gate and is
-// the validating webhook's job, so here a raise and a lowering both pass CEL.
+// endpoints.publicServiceEndpoint; that controlPlaneEndpoint cannot be removed once set but can change (IBM can change a
+// control plane URL and the controller follows it); and that deletion.persistentStorage stays mutable within its enum.
+// The minor step rule (+1 only, never down) needs the old and new values together with the gate and is the validating
+// webhook's job, so here a raise and a lowering both pass CEL.
 func TestIBMCloudManagedControlPlaneUpdateValidation(t *testing.T) {
 	namespace := newTestNamespace(t, "ibmcmcp-update")
 	endpoint := controlplanev1.APIEndpoint{Host: "c111.us-south.containers.cloud.ibm.com", Port: 30101}
@@ -570,14 +571,18 @@ func TestIBMCloudManagedControlPlaneUpdateValidation(t *testing.T) {
 			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.ControlPlaneEndpoint = endpoint },
 		},
 		{
-			name: "control_plane_endpoint_changed_rejected",
+			// IBM can move a control plane, for example from a NodePort to port 443 on an OpenShift 4.21 to 4.22 update
+			// in some regions (confirmed by the IKS API team, 2026-11-23); the controller follows it. The host is
+			// illustrative.
+			name: "control_plane_endpoint_changed_allowed",
 			initial: func() *controlplanev1.IBMCloudManagedControlPlane {
 				cp := newIKSControlPlane(namespace)
 				cp.Spec.ControlPlaneEndpoint = endpoint
 				return cp
 			},
-			update:  func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.ControlPlaneEndpoint.Port = 443 },
-			wantErr: endpointAddOnceMessage,
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.ControlPlaneEndpoint = controlplanev1.APIEndpoint{Host: "iksclusterid00000001.api.us-south.containers.cloud.ibm.com", Port: 443}
+			},
 		},
 		{
 			name: "control_plane_endpoint_removed_rejected",
@@ -589,7 +594,7 @@ func TestIBMCloudManagedControlPlaneUpdateValidation(t *testing.T) {
 			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
 				cp.Spec.ControlPlaneEndpoint = controlplanev1.APIEndpoint{}
 			},
-			wantErr: endpointAddOnceMessage,
+			wantErr: endpointRemovalMessage,
 		},
 	}
 
