@@ -1036,13 +1036,13 @@ func TestControlPlaneVersionGuards(t *testing.T) {
 				"update to 1.37 waits until the rotation completes",
 			wantAvailable: []string{"1.37"}},
 		// A control plane IBM refreshes outside a CA rotation takes no update (IBM answered 400 Ef9cc to one,
-		// 2026-11-26): outside a CA step masterState updating counts as an update IBM runs (IsVersionUpdatePending,
-		// D-nca-124), so row 1 holds it.
+		// 2026-11-26): outside a CA step masterState updating counts as an update IBM runs (IsVersionUpdatePending), so
+		// row 1 holds it.
 		{name: "a control plane IBM refreshes outside a CA rotation holds the request as an update IBM runs", desired: "1.37",
 			cluster: func(c *kubernetesservice.Cluster) {
 				c.ControlPlaneState, c.ControlPlaneStatus = "updating", "Refresh in progress."
 			},
-			wantStatus: metav1.ConditionFalse, wantReason: "UpgradePending", wantRequeue: time.Minute,
+			wantStatus: metav1.ConditionFalse, wantReason: "UpgradePending", wantRequeue: 2 * time.Minute,
 			wantMessage: "IBM is updating the control plane from 1.36.5_1537 (masterState updating); the update to 1.37 waits until IBM " +
 				"finishes it",
 			wantAvailable: []string{"1.37"}},
@@ -1172,7 +1172,16 @@ func TestControlPlaneVersionUpdateProgress(t *testing.T) {
 		result, err := f.reconcile()
 
 		g.Expect(err).NotTo(HaveOccurred())
-		expectRequeue(g, result, time.Minute) // the control plane readiness poll is the shorter one
+		// IBM updates the control plane in service (IsControlPlaneUpdatingInService): the stored kubeconfig is probed
+		// and decides Available, so the control plane update poll brings the next look, not the readiness poll of a
+		// control plane that never became ready.
+		expectRequeue(g, result, 2*time.Minute)
+		available := conditions.Get(f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneAvailableCondition)
+		g.Expect(available).NotTo(BeNil())
+		g.Expect(available.Status).To(Equal(metav1.ConditionTrue))
+		g.Expect(available.Message).To(Equal(`IBM is updating the control plane of cluster iksclusterid00000001 (masterState updating, ` +
+			`masterStatus "Version update in progress."); IBM keeps the control plane serving during an update, so the probe of its API ` +
+			`server decides Available`))
 		upToDate, rolling := f.controlPlaneConditions()
 		g.Expect(upToDate.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason))
 		g.Expect(rolling.Status).To(Equal(metav1.ConditionTrue))
