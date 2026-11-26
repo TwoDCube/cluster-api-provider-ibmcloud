@@ -806,7 +806,12 @@ func (s *MachinePoolScope) growPool(ctx context.Context, clients *poolClients, p
 }
 
 // reportReadiness sets WorkerPoolReady from the observed pool: True when IBM's size per zone is the desired one, the
-// pool has the desired number of workers and every one of them is ready.
+// pool has the desired number of workers and every one of them is ready. A zone that holds fewer workers than IBM's size
+// per zone while IBM changes none of them and has its auto-rebalance off is reported as AutoRebalanceDisabled, with the
+// command that repairs it: IBM adds no worker there on its own (observed on IBM Cloud 2026-11-26, IKS 1.36 in eu-de,
+// after a removal by name), so "IBM is still changing workers" would be reported for ever. CAPIBM does not send the
+// rebalance itself: a removal by name that left the zone short was not CAPIBM's (its own scale-down ends with a resize
+// that turns auto-rebalance back on), and adding workers the MachinePool already counts is the operator's call.
 //
 // Parameters:
 //   - pool is the IBM pool.
@@ -838,6 +843,14 @@ func (s *MachinePoolScope) reportReadiness(pool *kubernetesservice.WorkerPool, w
 	case ready == total && int64(total) == desiredTotal:
 		s.setWorkerPoolReady(metav1.ConditionTrue, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyReason, counts)
 		return Done()
+	case changing == 0 && len(shortZonesWithoutRebalance(pool, workers)) > 0:
+		reason := infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyAutoRebalanceDisabledReason
+		s.report(reason, fmt.Sprintf("IBM's auto-rebalance is off in %s of IBM pool %s, which hold fewer than its %d workers per "+
+			"zone, so IBM does not add the missing workers (a worker removed by name turns it off); run `ibmcloud ks "+
+			"worker-pool rebalance --cluster %s --worker-pool %s` to add them and turn it back on; %s",
+			listZones(shortZonesWithoutRebalance(pool, workers)), pool.Name, pool.SizePerZone, s.ControlPlane.Status.ClusterID,
+			pool.Name, counts))
+		return NotDone(IntervalGuarded, reason)
 	case changing > 0 || int64(total) < desiredTotal:
 		reason := infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyProvisioningReason
 		s.report(reason, counts+"; IBM is still changing workers")
@@ -1022,4 +1035,39 @@ func zonesNote(pool *kubernetesservice.WorkerPool, object *infrav1.IBMCloudManag
 	}
 	return fmt.Sprintf("IBM pool %s has the zones %s while spec.zones lists %s; CAPIBM changes the zones of neither",
 		pool.Name, noneIfEmpty(ibmZones), noneIfEmpty(specZones))
+}
+
+// shortZonesWithoutRebalance returns the zones of IBM's pool, sorted, that have IBM's auto-rebalance off and hold fewer
+// workers of the pool that IBM does not list as deleted than the pool's size per zone: zones in which IBM does not add
+// the missing workers on its own (reportReadiness).
+//
+// Parameters:
+//   - pool is the IBM pool.
+//   - workers are every worker of the cluster from this reconcile's listing.
+func shortZonesWithoutRebalance(pool *kubernetesservice.WorkerPool, workers []kubernetesservice.Worker) []string {
+	held := map[string]int64{}
+	for _, w := range workers {
+		if w.PoolID == pool.ID && w.ActualState != WorkerStateDeleted {
+			held[w.Zone]++
+		}
+	}
+	var short []string
+	for _, zone := range pool.Zones {
+		if zone.ID != "" && !zone.AutobalanceEnabled && held[zone.ID] < pool.SizePerZone {
+			short = append(short, zone.ID)
+		}
+	}
+	slices.Sort(short)
+	return slices.Compact(short)
+}
+
+// listZones names sorted zones in a message: "zone a" or "zones a, b".
+//
+// Parameters:
+//   - zones are the zones; at least one.
+func listZones(zones []string) string {
+	if len(zones) == 1 {
+		return "zone " + zones[0]
+	}
+	return "zones " + strings.Join(zones, ", ")
 }

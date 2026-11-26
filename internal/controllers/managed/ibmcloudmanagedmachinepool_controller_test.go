@@ -489,8 +489,8 @@ func (f *machinePoolFixture) expectListing(extra ...kubernetesservice.Worker) {
 
 // TestIBMCloudManagedMachinePoolFirstSeenTimes checks that the reconciler keeps its first-seen map behind
 // MachinePoolScopeInput.TransitionalSince current from the listings of the normal flow, so that a worker of another
-// pool that stays transitional stops blocking removals once WorkerStuckAfter has passed since it was first seen; the
-// pool deletion's use of it is tested with the deletion.
+// pool that stays transitional for longer than WorkerStuckAfter since it was first seen is reported as
+// WorkerOperationStuck (it keeps blocking removals); the pool deletion's use of it is tested with the deletion.
 func TestIBMCloudManagedMachinePoolFirstSeenTimes(t *testing.T) {
 	const clusterUID = "cluster-uid"
 	t.Run("another pool's provision_pending worker keeps its first-seen time until it is deployed", func(t *testing.T) {
