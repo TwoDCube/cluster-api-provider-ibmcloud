@@ -434,6 +434,7 @@ func clusterFromSDK(result *kubernetesserviceapiv1.GetClusterResponse) *Cluster 
 	}
 	if rotation := result.CaCertRotationStatus; rotation != nil {
 		cluster.CARotationStatus = core.StringNilMapper(rotation.Status)
+		cluster.CARotationTriggerDate = core.StringNilMapper(rotation.ActionTriggerDate)
 		cluster.CARotationCompletedDate = core.StringNilMapper(rotation.ActionCompletedDate)
 	}
 	return cluster

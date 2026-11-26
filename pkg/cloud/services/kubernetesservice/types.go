@@ -72,10 +72,17 @@ type Cluster struct {
 	// c<N>.private.eu-de host), and a kubeconfig for the VPE gateway names it. The pinned SDK does not model it;
 	// GetCluster decodes it from the raw answer.
 	VirtualPrivateEndpointURL string
-	// CARotationStatus is caCertRotationStatus.status; "" when no rotation ever ran (its other values are not yet
-	// verified against IBM Cloud).
+	// CARotationStatus is caCertRotationStatus.status, the step of the cluster's CA rotation: create_in_progress,
+	// ready_for_rotation, rotating or rotation_complete (the values and their meaning are in
+	// pkg/cloud/scope/managed/assumptions.go); "" when no CA rotation was ever started, and on IBM's error path.
 	CARotationStatus string
-	// CARotationCompletedDate is caCertRotationStatus.actionCompletedDate; "" when no rotation ever completed.
+	// CARotationTriggerDate is caCertRotationStatus.actionTriggerDate, raw: when the current step was requested (the
+	// CA create for create_in_progress and ready_for_rotation, the rotate for rotating and rotation_complete); "" when
+	// no CA rotation was ever started.
+	CARotationTriggerDate string
+	// CARotationCompletedDate is caCertRotationStatus.actionCompletedDate, raw: when the CA create
+	// (ready_for_rotation) or the rotate (rotation_complete) ended; "" while IBM works on a step and when no CA
+	// rotation was ever started.
 	CARotationCompletedDate string
 	// PodSubnet is the pod CIDR, for example "172.17.0.0/18".
 	PodSubnet string
