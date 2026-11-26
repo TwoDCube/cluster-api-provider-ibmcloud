@@ -800,9 +800,13 @@ func TestPoolMutationAllowed(t *testing.T) {
 		state   string
 		allowed []PoolOperation
 	}{
-		{name: "unsupported_blocks_create_grow_and_replace_but_allows_shrink", state: "unsupported", allowed: []PoolOperation{PoolOperationShrink, PoolOperationRemove}},
-		{name: "unavailable_blocks_every_mutation", state: "unavailable", allowed: nil},
+		// Confirmed by the IKS API team: worker operations are safe in every state except unsupported and scaled_down.
+		{name: "unsupported_blocks_every_mutation", state: "unsupported", allowed: nil},
 		{name: "scaled_down_blocks_every_mutation", state: "scaled_down", allowed: nil},
+		{name: "unavailable allows everything", state: "unavailable", allowed: all},
+		{name: "updating allows everything", state: "updating", allowed: all},
+		{name: "update_failed allows everything", state: "update_failed", allowed: all},
+		{name: "critical allows everything", state: "critical", allowed: all},
 		{name: "normal allows everything", state: "normal", allowed: all},
 		{name: "deployed allows everything", state: "deployed", allowed: all},
 		{name: "pending allows everything", state: "pending", allowed: all},

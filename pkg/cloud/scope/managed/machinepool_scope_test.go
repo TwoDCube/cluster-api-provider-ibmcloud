@@ -815,7 +815,8 @@ func TestMachinePoolScopeMarkerMovedBetweenCreateAttempts(t *testing.T) {
 }
 
 func TestMachinePoolScopeClusterStateGate(t *testing.T) {
-	for _, state := range []string{"unsupported", "unavailable", "scaled_down"} {
+	// Worker operations are safe in every state except unsupported and scaled_down (confirmed by the IKS API team).
+	for _, state := range []string{"unsupported", "scaled_down"} {
 		t.Run("create_blocked_while_"+state, func(t *testing.T) {
 			g := NewWithT(t)
 			f := newPoolFixture(t)
@@ -853,13 +854,12 @@ func TestClusterStateMessage(t *testing.T) {
 		state string
 		want  string
 	}{
-		{name: "unavailable accepts no pool change", state: "unavailable",
-			want: "IBM cluster c1 is unavailable; IBM accepts no worker pool change in that state"},
-		{name: "scaled_down accepts no pool change", state: "scaled_down",
-			want: "IBM cluster c1 is scaled_down; IBM accepts no worker pool change in that state"},
+		{name: "scaled_down accepts no worker operation", state: "scaled_down",
+			want: "IBM cluster c1 is scaled_down; worker operations are not safe in that state, so CAPIBM waits until IBM " +
+				"reports another state"},
 		{name: "unsupported names the control plane upgrade", state: "unsupported",
-			want: "IBM cluster c1 runs an unsupported version: IBM does not add or reload workers on an unsupported version; " +
-				"upgrade the control plane first"},
+			want: "IBM cluster c1 runs an unsupported version: worker operations are not safe on an unsupported version, " +
+				"and IBM adds or reloads no workers on it; upgrade the control plane first"},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
