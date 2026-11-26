@@ -109,7 +109,11 @@ To see whose key a cluster uses, run `ibmcloud ks api-key info --cluster <cluste
   and Cluster API's ClusterCache and CAPIBM's drain use it too. The management cluster must reach the public control
   plane URL (default) or, for a private-only cluster, the private one (VPN, Direct Link, Transit Gateway, or running
   inside IBM Cloud).
-  Without it `KubeconfigReady` is `False` with reason `EndpointUnreachable`.
+  Without it `KubeconfigReady` is `False` with reason `EndpointUnreachable`. IBM can move a control plane to another
+  address during the cluster's life: ROKS control planes move from a NodePort (30000 to 32767) to port 443 on an
+  OpenShift 4.22 update in some regions, and the old public address stops answering within minutes of the move, so allow
+  both before such an update
+  ([Upgrades](./upgrades.md#when-the-update-moves-the-control-plane-to-port-443-openshift-422)).
 * **Context-based restrictions.** If CBR rules protect the cluster API (`api-type:cluster`, which controls access to
   the cluster API server, including every `kubectl` command) or the management API (`api-type:management`, which
   protects provisioning and managing clusters and worker pools), allow the management cluster's egress addresses there

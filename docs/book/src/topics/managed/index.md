@@ -59,8 +59,8 @@ Use the clusterctl flavor templates described in [Topology and flavors](./topolo
   (rollout, scale-down, pool removal). It never force-deletes a pod and never deletes a Node object.
 * It runs one worker disruption per Cluster at a time and never goes below IBM's minimum worker count.
 * It writes only two spec fields, both required by Cluster API: `IBMCloudManagedControlPlane.spec.controlPlaneEndpoint`
-  (once) and `IBMCloudManagedMachinePool.spec.providerIDList`. Everything else in spec is yours (see
-  [GitOps](./gitops.md)).
+  (kept on IBM's control plane URL) and `IBMCloudManagedMachinePool.spec.providerIDList`. Everything else in spec is
+  yours (see [GitOps](./gitops.md)).
 * It never creates or changes IAM objects (policies, service IDs, API keys, trusted profiles). The permissions it needs
   are listed in [Prerequisites](./prerequisites.md#iam-permissions).
 * The kubeconfig it publishes holds IBM's admin client certificate on both distributions. This is a documented

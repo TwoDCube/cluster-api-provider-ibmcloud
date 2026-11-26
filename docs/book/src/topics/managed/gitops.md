@@ -21,7 +21,9 @@ Keep the objects a flavor template renders in Git: the `Cluster`, the `IBMCloudM
 
 The controllers write exactly two spec fields, both required by the Cluster API contract:
 
-* `IBMCloudManagedControlPlane.spec.controlPlaneEndpoint`, once, when the control plane is ready;
+* `IBMCloudManagedControlPlane.spec.controlPlaneEndpoint`, when the control plane is ready, and again whenever IBM moves
+  the control plane to another address or the field holds another value than IBM's control plane URL (a value applied
+  from Git is set back, and the `ControlPlaneEndpointChanged` event says so);
 * `IBMCloudManagedMachinePool.spec.providerIDList`, continuously.
 
 Besides status and their finalizers, the only metadata they write on these objects is the transient
@@ -131,10 +133,11 @@ Do **not** use these for managed cluster objects:
 
 * **Argo CD `Replace=true`**, alone or with **`Force=true`**, and **Flux `spec.force: true`** (or `kubectl replace
   --force`). A replace sends the object as it is in Git, without the controller-written `spec.controlPlaneEndpoint`;
-  the API server rejects that ("controlPlaneEndpoint cannot be changed or removed once set"). With force enabled the
-  tool then falls back to **deleting and re-creating** the object. For the control plane and the
-  `IBMCloudManagedCluster` the webhook rejects the delete while the `Cluster` lives; for a pool nothing rejects it, so a
-  forced replace drains the pool and removes the IBM pool and its workers before a new pool is created.
+  the API server rejects that ("controlPlaneEndpoint cannot be removed once set: it marks the IBM cluster as
+  existing"). With force enabled the tool then falls back to **deleting and re-creating** the object. For the control
+  plane and the `IBMCloudManagedCluster` the webhook rejects the delete while the `Cluster` lives; for a pool nothing
+  rejects it, so a forced replace drains the pool and removes the IBM pool and its workers before a new pool is
+  created.
 * Pruning without per-object protection on pool objects (above).
 * Managing the `status` subresource, finalizers or the controller-written fields from Git.
 

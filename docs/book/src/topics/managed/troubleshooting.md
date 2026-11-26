@@ -185,6 +185,11 @@ CAPIBM created nothing and never touches that cluster.
   lost, or restored from a backup), follow
   [Recovering ownership](./clusterctl-move.md#recovering-ownership) on the `clusterctl move` page, as the condition
   message says.
+* If the message ends with "(spec.controlPlaneEndpoint \<old\> does not match its control plane URL \<url\>; IBM never
+  gives a control plane URL to another cluster, but it can move a cluster's control plane, ...)", the objects were
+  recorded before IBM moved the control plane (for example a backup taken before an OpenShift 4.22 update). A matching
+  control plane URL with a cluster-admin credential in the kubeconfig Secret would have bound the cluster; this one does
+  not match, so follow Recovering ownership as above.
 
 ### IBM refuses the name but lists no cluster
 
@@ -225,7 +230,7 @@ on record, binds the cluster as soon as IBM lists it, and asks IBM again about e
 | Condition and reason | Meaning |
 |---|---|
 | `KubeconfigReady=False` `WaitingForControlPlane` | normal for 16 to 25 minutes after the create |
-| `KubeconfigReady=False` `EndpointUnreachable` | "The management cluster cannot reach \<url\> (...); private-only clusters need private connectivity": check firewalls, CBR rules on the cluster API, and private connectivity for private-only clusters |
+| `KubeconfigReady=False` `EndpointUnreachable` | "The management cluster cannot reach \<url\> (...); private-only clusters need private connectivity": check firewalls, CBR rules on the cluster API, and private connectivity for private-only clusters. After a control plane update that moved the control plane ("IBM moved the API server of cluster \<id\> from \<old\> to \<new\> ..."): in the first 15 minutes this is expected, because IBM makes the new address answer only some minutes after reporting it, and CAPIBM tries every 30 seconds; after that, allow the TCP port the message names to the new host. The Secret keeps the old address until a kubeconfig for the new one passes, and `Available` stays `True` only while IBM still answers on the old one, which for the public address lasted only minutes on IBM Cloud ([Upgrades](./upgrades.md#when-the-update-moves-the-control-plane-to-port-443-openshift-422)) |
 | `KubeconfigReady=False` `CredentialFetchFailed` | IBM's admin kubeconfig or CA could not be fetched (often the Administrator role is missing; the message carries IBM's code only, and CAPIBM tries again after 5 minutes for a 401 or a refused API key and 15 minutes for a 403 or 400), or it held no client certificate. After "IBM Cloud rejected the credentials ... with HTTP 401", or "The IAM token service of IBM Cloud rejected the credentials ... with HTTP \<status\> ..., so the request was not sent" (IAM's answer, 400 for a deleted or unknown API key), no role is missing: check or replace the API key the manager was installed with (`IBMCLOUD_API_KEY`) |
 | `KubeconfigReady=False` `VerificationFailed` | a new credential failed the check against the control plane (the previous Secret is kept), the stored credential is rejected with 401 (CAPIBM fetches IBM's admin credential again with a backoff of 1 to 10 minutes), or the control plane's certificate no longer verifies with the stored trust (both trust modes are tried again at most once every 10 minutes) |
 | `KubeconfigReady=False` `UserProvidedSecretInvalid` | your Secret lacks the `cluster.x-k8s.io/cluster-name` label or a non-empty `value` key |

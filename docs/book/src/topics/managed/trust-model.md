@@ -25,8 +25,13 @@ acts on an existing IBM cluster because of something a namespace user can write:
 
 * **Trusted**: object status, written only by controllers, and IBM's own answers. Do not grant users `update` on the
   `status` subresource of these kinds.
-* **Not trusted**: Secret annotations and contents, and spec values at create time (including
-  `spec.controlPlaneEndpoint`, which a user can set on a new object).
+* **Not trusted**: Secret annotations and contents, spec values at create time, and
+  `spec.controlPlaneEndpoint` at any time: a user with `update` on the control plane can set it at create and change it
+  later (only its removal is rejected). Once the cluster is bound and its control plane is ready, CAPIBM overwrites any
+  other value with IBM's control plane URL; before that the field only marks the IBM cluster as existing (CAPIBM never
+  creates one then) and is a hint for binding a same-named cluster. Such a cluster whose control plane URL matches
+  `spec.controlPlaneEndpoint` is bound only with the proof of possession below: IBM never gives a control plane URL to
+  another cluster, but a match alone proves nothing.
 * CAPIBM binds a control plane to an IBM cluster only if it created that cluster itself (the ID from its own create
   answer, or a lost answer matched against its own recorded create attempts within a bounded time window), or if the
   namespace's kubeconfig Secret **proves possession** of a cluster-admin credential for that cluster: the Secret's
