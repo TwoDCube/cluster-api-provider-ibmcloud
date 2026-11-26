@@ -53,8 +53,8 @@ import (
 // (announceTimeout), run the drain step (drainVictims) and revert their cordons when they give up (uncordon). The pool
 // deletion never gives up, so it evicts while it observes and keeps its own drain step.
 
-// removalCall is the one IBM call of a removal (StepCallIBM): RemoveWorkerPool for a pool deletion, ResizeWorkerPool for
-// a scale-down, ReplaceWorker for a replace.
+// removalCall is the one IBM call of a removal (StepCallIBM): RemoveWorkerPool for a pool deletion, a RemoveWorker per
+// victim for a scale-down (which ends with a ResizeWorkerPool that removes no worker), ReplaceWorker for a replace.
 type removalCall struct {
 	// op is the call's operation. DisruptionCallOutcome maps IBM's answer per operation, and ibmProblem classifies the
 	// answers that DisruptionCallOutcome leaves to the common error handling. It must be an operation that
@@ -122,7 +122,7 @@ func (rec refusalRecord) read(pool *infrav1.IBMCloudManagedMachinePool) (Disrupt
 
 // removalRunner carries out, for one reconcile, the steps of a worker removal that every flow shares (see the top of
 // this file). Create it with newRemovalRunner. The flow keeps its observation, its decision loop and the steps only it
-// has (the hand-over of a pool deletion; the victim correction and the abort of a scale-down). For the shared steps it
+// has (the hand-over of a pool deletion; the final resize and the abort of a scale-down). For the shared steps it
 // calls record, runDrain, disconnectedProgress, callIBM, sendCall, refusalHold and wait, and it builds the gates of its
 // DisruptionObservation with clusterStateCheck, preCallGate and drainingPools.
 type removalRunner struct {
@@ -135,8 +135,7 @@ type removalRunner struct {
 
 	// operation is status.disruption.operation of the removal.
 	operation infrav1.WorkerDisruptionOperation
-	// victims are the workers the removal drains and waits for, sorted: status.disruption.workerIDs. A scale-down
-	// replaces them when IBM's resize removes other workers (StepCorrectVictims).
+	// victims are the workers the removal drains and waits for, sorted: status.disruption.workerIDs.
 	victims []string
 	// clusterState is the IBM cluster state of this reconcile, for the cluster-state checks.
 	clusterState string
@@ -149,16 +148,13 @@ type removalRunner struct {
 	// reportCallError reports IBM's answer to a call that DisruptionCallOutcome leaves to the common error handling on
 	// the flow's condition (removalRunnerInput.reportCallError).
 	reportCallError func(reason, message string)
-	// drainsNothing is true for a removal that drains no Node at all (a scale-down in ScaleDownResizeOnly mode): it
-	// builds no drain step, announces no drain and keeps Draining False.
-	drainsNothing bool
 
 	// knobs are the pool's drain settings, read in this reconcile.
 	knobs DrainKnobs
 	// workload is the workload cluster's client from ClusterCache; nil while it is not connected. uncordon reverts the
 	// cordons through it.
 	workload client.Client
-	// drain is the drain step; nil while the workload cluster is not connected and for a removal that drains nothing.
+	// drain is the drain step; nil while the workload cluster is not connected.
 	drain *DrainStep
 	// victimNodes are the Nodes of the victims, sorted by name; none while the workload cluster is not connected.
 	victimNodes []corev1.Node
@@ -208,8 +204,6 @@ type removalRunnerInput struct {
 	// reports on WorkersUpToDate and must pass its own: WorkerPoolReady is reported afresh from IBM's pool on every
 	// reconcile, which would hide the answer at once.
 	reportCallError func(reason, message string)
-	// drainsNothing is true for a removal that drains no Node at all (ScaleDownResizeOnly).
-	drainsNothing bool
 	// workload is the workload cluster's client from ClusterCache; nil while it is not connected.
 	workload client.Client
 	// victimNodes are the Nodes of the victims (VictimNodes); none while the workload cluster is not connected.
@@ -261,12 +255,12 @@ func newRemovalRunner(in removalRunnerInput) (*removalRunner, error) {
 	}
 	r := &removalRunner{s: in.scope, clients: in.clients, pool: in.pool, operation: in.operation, victims: in.victims,
 		clusterState: in.clusterState, call: in.call, refusal: in.refusal, reportFlow: in.report, reportCallError: in.reportCallError,
-		drainsNothing: in.drainsNothing, knobs: DrainKnobsFor(in.scope.MachinePool, in.scope.Pool), workload: in.workload,
+		knobs: DrainKnobsFor(in.scope.MachinePool, in.scope.Pool), workload: in.workload,
 		victimNodes: in.victimNodes}
 	if r.reportCallError == nil {
 		r.reportCallError = in.scope.report
 	}
-	if in.workload == nil || in.drainsNothing {
+	if in.workload == nil {
 		return r, nil
 	}
 	drainStep, err := NewDrainStep(DrainStepInput{WorkloadClient: in.workload, Clock: r.s.params.Clock, Recorder: r.s.params.Recorder,
@@ -453,20 +447,19 @@ func (r *removalRunner) runDrain(ctx context.Context, evict bool) error {
 // call it checks the victims without evicting (DrainStep.Check), and the gates read only the exclusions. Evicting while
 // observing would only move pods for nothing when the decision then aborts the removal; the eviction runs once the
 // decision is StepDrain (drainVictims). Nothing is cordoned or evicted before this pool holds the disruption token.
-// A removal that drains nothing counts its drain and detach wait as excluded. The pool deletion, which never gives up,
+// The pool deletion, which never gives up,
 // evicts while it observes instead (poolRemoval.drainProgress).
 //
 // Parameters:
 //   - ctx is the reconcile context.
 //   - o is the observation so far.
 func (r *removalRunner) checkDrain(ctx context.Context, o DisruptionObservation) (DrainProgress, error) {
-	knobsOnly := DrainProgress{Excluded: r.knobs.ExcludeDraining || r.drainsNothing,
-		DetachExcluded: r.knobs.ExcludeVolumeDetachWait || r.drainsNothing}
+	knobsOnly := DrainProgress{Excluded: r.knobs.ExcludeDraining, DetachExcluded: r.knobs.ExcludeVolumeDetachWait}
 	phase := o.Phase
 	if phase == "" && o.ResumeFromNodeMarkers {
 		phase = infrav1.WorkerDisruptionPhaseDraining
 	}
-	if r.drainsNothing || o.Token != TokenHeld || !isPreCallPhase(phase) {
+	if o.Token != TokenHeld || !isPreCallPhase(phase) {
 		return knobsOnly, nil
 	}
 	if r.drain == nil {
@@ -494,15 +487,15 @@ func (r *removalRunner) announceTimeout(ctx context.Context) error {
 
 // drainVictims carries out StepDrain for a removal that observes with checkDrain: cordon every victim Node, then evict
 // (every victim is cordoned before the first eviction, so that evicted pods never land on another victim), record the
-// decision's phase and wait drainRetryInterval. A removal that drains nothing only moves on. The first eviction of a
-// removal runs after the decision, so its refusals are reported at once (DrainBlocked): the next reconcile then sees
-// DrainBlocked as the previous reason and does not announce it again.
+// decision's phase and wait drainRetryInterval. The first eviction of a removal runs after the decision, so its
+// refusals are reported at once (DrainBlocked): the next reconcile then sees DrainBlocked as the previous reason and
+// does not announce it again.
 //
 // Parameters:
 //   - ctx is the reconcile context.
 //   - d is the decision.
 func (r *removalRunner) drainVictims(ctx context.Context, d DisruptionDecision) Outcome {
-	if !r.evicted && !r.drainsNothing {
+	if !r.evicted {
 		if err := r.runDrain(ctx, true); err != nil {
 			return Transient(err)
 		}
@@ -518,8 +511,8 @@ func (r *removalRunner) drainVictims(ctx context.Context, d DisruptionDecision) 
 // reverts only CAPIBM's own changes, so a Node a human cordoned before stays cordoned. It returns how many of those
 // Nodes carried this pool's drain-owner marker, for the NodeUncordoned event. While the workload cluster is not
 // connected it returns a hold, and true: the Nodes cannot be uncordoned yet, so nothing is given up, unless the flow
-// can give up without it (withoutWorkload: nothing of the removal touched the workload cluster). A removal that
-// drains nothing, and an empty set of workers, uncordon nothing.
+// can give up without it (withoutWorkload: nothing of the removal touched the workload cluster). An empty set of
+// workers uncordons nothing.
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -529,7 +522,7 @@ func (r *removalRunner) drainVictims(ctx context.Context, d DisruptionDecision) 
 //   - withoutWorkload is true when the flow may give up without the workload cluster.
 func (r *removalRunner) uncordon(ctx context.Context, account string, workerIDs []string, phase infrav1.WorkerDisruptionPhase,
 	withoutWorkload bool) (int, Outcome, bool) {
-	if r.drainsNothing || len(workerIDs) == 0 {
+	if len(workerIDs) == 0 {
 		return 0, Outcome{}, false
 	}
 	if r.workload == nil {
@@ -603,15 +596,13 @@ func (r *removalRunner) record(phase infrav1.WorkerDisruptionPhase) {
 // drainEvents emits the drain events of a phase change. DrainStarted and DrainCompleted count the victim Nodes, so they
 // need the workload cluster. Without it nothing was cordoned or evicted in this reconcile: a removal that needs nothing
 // from it announces nothing, and a drain that moves on because its time limit ran out (disconnectedProgress) is
-// announced with the Warning DrainTimeoutExceeded, which says that the pods left are not known. A removal that drains
-// nothing announces nothing.
+// announced with the Warning DrainTimeoutExceeded, which says that the pods left are not known.
 //
 // Parameters:
 //   - from is the phase before the step, as record derived it.
 //   - to is the phase the step records.
 func (r *removalRunner) drainEvents(from, to infrav1.WorkerDisruptionPhase) {
 	switch {
-	case r.drainsNothing:
 	case r.drain != nil:
 		RecordDrainPhaseChange(r.s.params.Recorder, r.s.Pool, from, to, len(r.victimNodes), r.knobs.ExcludeDraining)
 	case from == infrav1.WorkerDisruptionPhaseDraining && to == infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach && !r.knobs.ExcludeDraining:
@@ -626,7 +617,7 @@ func (r *removalRunner) drainEvents(from, to infrav1.WorkerDisruptionPhase) {
 
 // report reports the decision: on the flow's condition in the flow's words (reportFlow), then on Draining from its
 // DrainingReason, with the drain message of this reconcile (deterministic, at most 3 pods per category, so that a
-// repeated reconcile writes nothing). A removal that drains nothing keeps Draining False. The hold of a recorded call
+// repeated reconcile writes nothing). The hold of a recorded call
 // error (keepsCallError) leaves the flow's condition as reportCallError wrote it: reporting it again in the flow's
 // words would wrap the message once more on every reconcile.
 //
@@ -641,7 +632,7 @@ func (r *removalRunner) report(d DisruptionDecision) {
 		Status: metav1.ConditionFalse,
 		Reason: infrav1.IBMCloudManagedMachinePoolNotDrainingReason,
 	}
-	if d.DrainingReason != "" && !r.drainsNothing {
+	if d.DrainingReason != "" {
 		draining.Status, draining.Reason, draining.Message = metav1.ConditionTrue, string(d.DrainingReason), d.Message
 		if r.drainResult != nil && r.drainResult.Message != "" {
 			draining.Message = r.drainResult.Message

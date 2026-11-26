@@ -1246,6 +1246,7 @@ func TestRemoveWorkerPool(t *testing.T) {
 		expected ErrorClass
 	}{
 		{name: "live IKS E1437 is ClusterMinimum", status: http.StatusBadRequest, body: fixture(t, "error-E1437-iks-resize.json"), expected: ClassClusterMinimum},
+		{name: "live IKS E1437 for the last pool with workers, another pool at 0, is ClusterMinimum", status: http.StatusBadRequest, body: fixture(t, "error-E1437-iks-resize-last-pool.json"), expected: ClassClusterMinimum},
 		{name: "live ROKS E1437 is ClusterMinimum", status: http.StatusBadRequest, body: fixture(t, "error-E1437-roks-resize.json"), expected: ClassClusterMinimum},
 		{name: "documented autoscaled 403 is Autoscaled", status: http.StatusForbidden, body: []byte(autoscaledForbiddenBody), expected: ClassAutoscaled},
 		{name: "other 403 is PermissionDenied", status: http.StatusForbidden, body: []byte(`{"description":"synthesized: missing Operator role"}`), expected: ClassPermissionDenied},

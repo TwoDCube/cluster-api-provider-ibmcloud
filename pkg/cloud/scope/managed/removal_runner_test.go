@@ -159,7 +159,6 @@ func TestNewRemovalRunner(t *testing.T) {
 	}{
 		{name: "a connected workload cluster gets a drain step", wantDrain: true},
 		{name: "no drain step while the workload cluster is not connected", modify: disconnected},
-		{name: "no drain step for a removal that drains nothing", modify: func(in *removalRunnerInput) { in.drainsNothing = true }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
@@ -454,17 +453,6 @@ func TestRemovalRunnerRecord(t *testing.T) {
 		r.record(draining)
 		g.Expect(f.events()).To(BeEmpty())
 	})
-	t.Run("a removal that drains nothing announces nothing", func(t *testing.T) {
-		g := NewWithT(t)
-		f := newRunnerFixture(t)
-		r := f.runner(func(in *removalRunnerInput) {
-			in.operation, in.drainsNothing = infrav1.WorkerDisruptionOperationScaleDown, true
-		})
-		r.record(draining)
-		r.record(detach)
-		g.Expect(f.pool.Status.Disruption.Operation).To(Equal(infrav1.WorkerDisruptionOperationScaleDown))
-		g.Expect(f.events()).To(BeEmpty())
-	})
 	t.Run("a drain that times out without the workload cluster is announced as a Warning", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newRunnerFixture(t)
@@ -611,13 +599,6 @@ func TestRemovalRunnerReport(t *testing.T) {
 		r.report(DisruptionDecision{Step: StepWaitForRemoval, Reason: ReasonRemovingWorkerPool})
 		g.Expect(drainingCondition(f).Status).To(Equal(metav1.ConditionFalse))
 		g.Expect(drainingCondition(f).Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolNotDrainingReason))
-	})
-	t.Run("a removal that drains nothing keeps Draining False", func(t *testing.T) {
-		g := NewWithT(t)
-		f := newRunnerFixture(t)
-		r := f.runner(func(in *removalRunnerInput) { in.drainsNothing = true })
-		r.report(decision)
-		g.Expect(drainingCondition(f).Status).To(Equal(metav1.ConditionFalse))
 	})
 	t.Run("the hold of a recorded call error leaves the flow's condition as written", func(t *testing.T) {
 		g := NewWithT(t)
@@ -938,8 +919,6 @@ func TestRemovalRunnerCheckDrain(t *testing.T) {
 		{name: "before the first cordon only the exclusions are read", o: DisruptionObservation{Token: TokenHeld}, want: &knobs},
 		{name: "after the IBM call only the exclusions are read",
 			o: DisruptionObservation{Phase: infrav1.WorkerDisruptionPhaseWaitingForRemoval, Token: TokenHeld}, want: &knobs},
-		{name: "a removal that drains nothing counts as excluded", o: DisruptionObservation{Phase: draining, Token: TokenHeld},
-			modify: func(in *removalRunnerInput) { in.drainsNothing = true }, want: &DrainProgress{Excluded: true, DetachExcluded: true}},
 		{name: "without the workload cluster the recorded start decides", o: DisruptionObservation{Phase: draining, Token: TokenHeld},
 			modify: disconnected, want: &DrainProgress{}},
 		{name: "a drain in flight is checked once, without evicting", o: DisruptionObservation{Phase: draining, Token: TokenHeld},
@@ -1050,15 +1029,6 @@ func TestRemovalRunnerDrainVictims(t *testing.T) {
 		r.drainVictims(context.Background(), drainDecision)
 		g.Expect(f.calls.all()).To(BeEmpty())
 	})
-	t.Run("a removal that drains nothing only moves on", func(t *testing.T) {
-		g := NewWithT(t)
-		f := newRunnerFixture(t)
-		r := f.runner(func(in *removalRunnerInput) { scaleDown(in); in.drainsNothing = true })
-		r.drainVictims(context.Background(), drainDecision)
-		g.Expect(f.calls.all()).To(BeEmpty())
-		g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseDraining))
-		g.Expect(condition(f.pool, infrav1.IBMCloudManagedMachinePoolDrainingCondition).Status).To(Equal(metav1.ConditionFalse))
-	})
 }
 
 // TestRemovalRunnerUncordon checks the revert of an abort: only CAPIBM's cordon is reverted, a human's stays, and
@@ -1111,14 +1081,11 @@ func TestRemovalRunnerUncordon(t *testing.T) {
 		g.Expect(held).To(BeFalse())
 		g.Expect(reverted).To(BeZero())
 	})
-	t.Run("no workers and a removal that drains nothing uncordon nothing", func(t *testing.T) {
+	t.Run("no workers uncordon nothing", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newRunnerFixture(t)
 		r := f.runner(nil)
 		_, _, held := r.uncordon(context.Background(), poolTestAccount, nil, draining, false)
-		g.Expect(held).To(BeFalse())
-		r = f.runner(func(in *removalRunnerInput) { disconnected(in); in.drainsNothing = true })
-		_, _, held = r.uncordon(context.Background(), poolTestAccount, []string{"w0"}, draining, false)
 		g.Expect(held).To(BeFalse())
 		g.Expect(f.calls.all()).To(BeEmpty())
 	})
