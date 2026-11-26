@@ -222,6 +222,10 @@ func TestDecideBinding(t *testing.T) {
 			}},
 		{name: "row3_window_edge_is_row4", action: BindingTerminal, row: "4",
 			reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedIBMClusterNotFoundReason,
+			// IBM accepted the create (it returned the ID), so the message names the lag IBM does not bound.
+			message: []string{"IBM Cloud reports no cluster iksclusterid00000001, named by status.clusterID, although IBM " +
+				"accepted its create request sent at 2026-11-16T03:05:00Z; IBM documents no maximum delay before it lists a new " +
+				"cluster", "open an IBM support case naming cluster iksclusterid00000001"},
 			in: func() BindingInput {
 				in := bindingIKSInput(nil)
 				in.StatusClusterID = iksID
@@ -252,6 +256,8 @@ func TestDecideBinding(t *testing.T) {
 			}},
 		{name: "row3_deleting_grace_edge_is_row4", action: BindingTerminal, row: "4",
 			reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedIBMClusterNotFoundReason,
+			// In delete mode the plain message: the delete flow reports the gone cluster itself.
+			message: []string{"If it was deleted on purpose, delete this Cluster"},
 			in: func() BindingInput {
 				in := bindingIKSInput(nil)
 				in.StatusClusterID, in.Deleting = iksID, true

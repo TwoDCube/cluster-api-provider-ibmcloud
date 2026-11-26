@@ -156,8 +156,8 @@ type ObservedCluster struct {
 //
 // It returns an error when c is nil. When IBM reports a version that does not parse, or a value longer than its
 // status field allows, that field is left empty and the error names the value; every other field is still valid, and
-// the caller applies the result and reports the error (the form of the " (pending)" marker is not yet verified
-// against IBM Cloud, so a parser tweak may be due).
+// the caller applies the result and reports the error (the pending form IBM was observed to return,
+// "<actual> --> <desired> (pending)", parses; a form IBM introduces later is reported here instead of being guessed).
 func ObserveCluster(c *kubernetesservice.Cluster) (ObservedCluster, error) {
 	if c == nil {
 		return ObservedCluster{}, errors.New("ObserveCluster needs the cluster GetCluster returned; got nil")
