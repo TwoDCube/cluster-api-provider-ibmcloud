@@ -250,7 +250,7 @@ func TestBindingWindows(t *testing.T) {
 	g.Expect(CreatedDateSlack).To(Equal(10 * time.Minute))
 	g.Expect(CreateGracePeriod).To(Equal(5 * time.Minute))
 	g.Expect(DeleteLookupGracePeriod).To(Equal(30 * time.Minute))
-	g.Expect(AdoptByEndpointMatch).To(BeFalse())
+	g.Expect(AdoptByEndpointMatch).To(BeTrue(), "a master URL is never reused by another cluster (confirmed by the IKS API team)")
 
 	// A caller that modifies the returned list does not change the next caller's.
 	layouts := CreatedDateLayouts()

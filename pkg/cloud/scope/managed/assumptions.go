@@ -143,10 +143,15 @@ const CreateGracePeriod = 5 * time.Minute
 const DeleteLookupGracePeriod = 30 * time.Minute
 
 // AdoptByEndpointMatch lets DecideBinding adopt a same-named cluster whose master URL matches
-// spec.controlPlaneEndpoint, still only after the ownership proof. Not yet verified against IBM Cloud: default false,
-// because it is open whether a master URL is unique per cluster and stable over master updates (the two clusters of
-// the live probes had distinct URLs); switch to true once both are confirmed.
-const AdoptByEndpointMatch = false
+// spec.controlPlaneEndpoint (row 5), still only after the ownership proof. Confirmed by the IKS API team (2026-11-23):
+// a master URL is never reused by another cluster, so a match names the cluster that recorded it; but a cluster's
+// master URL can change (for example from a NodePort to port 443 when an OpenShift master goes from 4.21 to 4.22 in
+// some regions). Observed on IBM Cloud 2026-11-26 (ca-mon, ROKS 4.21->4.22): one getCluster answer changed masterURL,
+// both service endpoint URLs and the VPE URL together (the public one only in its port, 30089 to 443), so an endpoint
+// recorded before the move matches none of them. A change can only make row 5 miss, never bind another cluster: an
+// endpoint recorded before a change (a restore from an older backup) falls to row 7, whose message says that the URL
+// may have changed.
+const AdoptByEndpointMatch = true
 
 // Create and observe (BuildCreateClusterRequest, IsMasterReady). The pool sent in createCluster is the one with
 // spec.creation WithCluster, under its own spec.poolName (IBM was observed to honour a custom workerPool.name), so no
