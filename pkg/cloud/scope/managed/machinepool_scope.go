@@ -87,12 +87,12 @@ type MachinePoolScopeInput struct {
 	Pool *infrav1.IBMCloudManagedMachinePool
 
 	// TransitionalSince maps the ID of a worker of the Cluster's IBM cluster to the time the pool controller first saw
-	// it transitional; the disruption gates pass it to CheckDisruption (DisruptionCheck.TransitionalSince), so that a
-	// worker IBM leaves transitional for longer than WorkerStuckAfter stops blocking worker removals. IBM reports no
-	// time for a worker's state, so the controller keeps the times in memory, from every listing of the Cluster's pools
-	// (ListedWorkers). After a controller restart they are gone, and a stuck worker blocks again for up to
-	// WorkerStuckAfter: the rule fails closed. The scope only reads the map; the controller passes a copy. Optional: nil
-	// treats no worker as stuck.
+	// it transitional; the disruption gates pass it to CheckDisruption (DisruptionCheck.TransitionalSince), which
+	// reports a worker IBM leaves transitional for longer than WorkerStuckAfter as WorkerOperationStuck (the worker
+	// still blocks worker removals), and the scale-down's verification reads it to tell a worker IBM was already
+	// changing before its call. IBM reports no time for a worker's state, so the controller keeps the times in memory,
+	// from every listing of the Cluster's pools (ListedWorkers). After a controller restart they are gone, and the report
+	// starts again. The scope only reads the map; the controller passes a copy. Optional: nil reports no worker as stuck.
 	TransitionalSince map[string]time.Time
 
 	// ProviderIDDropAfter is poolTransitionPoll: a worker that IBM's listing omits leaves spec.providerIDList only

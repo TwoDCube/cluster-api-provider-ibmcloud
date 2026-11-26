@@ -27,19 +27,22 @@ import (
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
 )
 
-// This file is the first-seen map behind DisruptionCheck.TransitionalSince, which the settled-cluster rule of
-// CheckDisruption reads. IBM's worker listing carries no time for a worker's state, so CheckDisruption alone cannot
-// tell a worker that has just started provisioning from one that IBM has left provisioning for hours; without that time
-// a single stuck worker would hold every worker removal of the cluster for ever. The pool reconciler therefore
-// remembers, per Cluster and worker, when it first saw a worker transitional, and refreshes that from every ListWorkers
-// of any pool of the Cluster. The map lives in memory only, which needs no API field and no write: after a controller
-// restart it is empty, and a stuck worker blocks again for up to WorkerStuckAfter. Every uncertainty (a restart, a long
-// pause, an out-of-order observation) makes an entry younger or removes it, never older, so the rule fails closed.
+// This file is the first-seen map behind DisruptionCheck.TransitionalSince and the scale-down's TransitionalSince
+// inputs. IBM's worker listing carries no time for a worker's state, so CAPIBM alone cannot tell a worker that has just
+// started provisioning from one that IBM has been provisioning for hours. The map serves two readers: the settled-cluster
+// rule of CheckDisruption reports a worker transitional for longer than WorkerStuckAfter as WorkerOperationStuck (a
+// report only: the worker keeps blocking worker removals, because IBM retries a worker that is not in a definitive
+// failed state until it recovers), and the scale-down's verification tells a worker IBM was already changing before its
+// call from one IBM changed because of it. The pool reconciler remembers, per Cluster and worker, when it first saw a
+// worker transitional, and refreshes that from every ListWorkers of any pool of the Cluster. The map lives in memory
+// only, which needs no API field and no write: after a controller restart it is empty, and the report starts again.
+// Every uncertainty (a restart, a long pause, an out-of-order observation) makes an entry younger or removes it, never
+// older, so a report never comes early and the verification fails closed.
 
 // transitionalObservationMaxGap is how old the latest recorded listing of a Cluster may be before its first-seen times
 // are discarded. Between two listings CAPIBM cannot know that a worker stayed transitional: it may have settled and
 // started changing again. A pool that observes its IBM pool lists the workers every few minutes (steadyStatePoll is
-// 5 m), so a gap as long as WorkerStuckAfter means that nothing watched the Cluster for a whole stuck window (a paused
+// 5 m), so a gap as long as WorkerStuckAfter means that nothing watched the Cluster for a whole report window (a paused
 // Cluster, a stalled controller, pools that all wait for something else). Discarding treats such a gap like a
 // restart (fails closed).
 const transitionalObservationMaxGap = managedscope.WorkerStuckAfter
