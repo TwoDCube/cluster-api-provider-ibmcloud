@@ -57,9 +57,9 @@ workers are replaced. CAPIBM follows IBM's `caCertRotationStatus` on both IKS an
 | IBM status | What happens | KubeconfigReady | Control plane updates | Poll |
 |---|---|---|---|---|
 | empty | no CA rotation was ever started | from the probe | allowed | steady |
-| `create_in_progress` | IBM creates the new CA and refreshes the control plane (30 to 50 minutes) | from the probe, note `CARotationInProgress`; a failure is `Unknown`, `CARotationInProgress` | held (`BlockedByCARotation`) | every minute |
+| `create_in_progress` | IBM creates the new CA and refreshes the control plane (30 to 50 minutes); worker replacements wait while it does (`WaitingForControlPlaneUpgrade`) | from the probe, note `CARotationInProgress`; a failure is `Unknown`, `CARotationInProgress` | held (`BlockedByCARotation`) | every minute |
 | `ready_for_rotation` | the new CA is in use; IBM waits for you to replace every worker and run `ca rotate` | from the probe, note `CARotationWaiting`; a failure is `False` | held, the message says what to run | steady |
-| `rotating` | IBM removes the old CA (30 to 45 minutes); certificates it issued stop working | from the probe, note `CARotationInProgress`; a failure is `Unknown`, `CARotationInProgress` | held | every minute |
+| `rotating` | IBM removes the old CA (30 to 45 minutes); certificates it issued stop working; worker replacements wait while IBM refreshes the control plane (`WaitingForControlPlaneUpgrade`) | from the probe, note `CARotationInProgress`; a failure is `Unknown`, `CARotationInProgress` | held | every minute |
 | `rotation_complete` | done; IBM keeps this status until the next `ca create` | from the probe | allowed | steady |
 | any other value | a status CAPIBM does not know | from the probe, note `CARotationStatusUnknown` | held | steady |
 

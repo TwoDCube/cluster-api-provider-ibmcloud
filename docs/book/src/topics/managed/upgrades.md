@@ -27,7 +27,8 @@ CAPIBM then:
 1. checks that the cluster is in a state that allows the update: no CA rotation before `rotation_complete`
    (`BlockedByCARotation`, [CA rotation](./kubeconfig-and-security.md#ca-rotation)), a cluster state and control plane
    state that allow it (`BlockedByClusterState`; IBM's `unsupported`, `scaled_down` and `update_canceled` states do
-   allow it, IBM takes no update while it deploys or refreshes the control plane, and IBM's control plane health never
+   allow it, IBM takes no update while it deploys the control plane; while it refreshes the control plane the request
+   waits as `UpgradePending`, or as `BlockedByCARotation` during a CA rotation; and IBM's control plane health never
    blocks it, because a health other than `normal` does not mean that the control plane is unusable), IBM offers the
    minor (`VersionNotAvailable`), and no worker is too far behind (`BlockedByWorkerSkew`: workers may lag the target by
    at most 2 minors on IKS and 1 on ROKS; CAPIBM never forces);
