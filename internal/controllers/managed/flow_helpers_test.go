@@ -882,7 +882,7 @@ func kindOf(obj client.Object) string {
 }
 
 // flowControllerSpecFields are the spec fields CAPIBM may write on each kind a GitOps tool declares:
-// spec.controlPlaneEndpoint of the control plane (the Cluster API contract field, written once) and
+// spec.controlPlaneEndpoint of the control plane (the Cluster API contract field, kept on IBM's master URL) and
 // spec.providerIDList of the pool (the InfraMachinePool contract field). Besides those, CAPIBM may write only status
 // and its finalizers. Cluster and MachinePool are declared too (flowDeclaredKinds), but CAPIBM writes no field of
 // them at all, so they are not listed.
