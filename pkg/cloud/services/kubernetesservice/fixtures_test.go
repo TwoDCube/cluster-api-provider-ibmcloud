@@ -26,6 +26,25 @@ package kubernetesservice
 // OpenShift OAuth server field of getCluster was removed because CAPIBM never uses the OpenShift OAuth server: IBM's
 // admin client certificate is its only credential. Everything else is as IBM sent it.
 //
+// The roks-ca-mon-* files come from a later live run on 2026-11-26 (one ROKS cluster on VPC Gen2 in region ca-mon, one
+// of the regions where IBM moves an OpenShift control plane from a NodePort to port 443 on the update from 4.21 to
+// 4.22), scrubbed the same way: the cluster ID roksclusterid0000002, the VPC r010-00000000-0000-4000-8000-000000000011,
+// the names example-test-cluster-*, and the ingress subdomain hash 0123456789abcdef0123456789abcdef are placeholders.
+// They record the control plane move:
+//   - roks-ca-mon-getCluster-4.21-normal.json: before the update; masterURL and the public service endpoint are
+//     https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com:30089, a NodePort on a per-cluster host.
+//   - roks-ca-mon-getCluster-update-requested.json: one second after updateMaster answered 204: targetVersion and the
+//     " (pending)" marker are set, masterStatus is "Version update requested.", the state is still normal.
+//   - roks-ca-mon-getCluster-updating.json: during the update: masterState updating while the top-level state stays
+//     normal, and the control plane URLs unchanged.
+//   - roks-ca-mon-getCluster-4.22-switched.json: the first answer after the update, 38 minutes after the request: the
+//     marker is gone, masterState is deployed again, and in the same answer masterURL and both service endpoint URLs
+//     moved to port 443 (the public one kept its host; the private one moved to the <cluster>.api.private. host).
+//   - roks-ca-mon-getCluster-4.22-warning.json: two minutes later: state warning while OpenShift updated its operators.
+//   - roks-ca-mon-kubeconfig-shape-{4.21,4.22}.json: getKubeconfig's shape before and after the move, in the form of
+//     the shape files above plus getCACert's HTTP status: only the server (and the version the API server reports)
+//     changed; the admin certificate was the same.
+//
 //   - createCluster-201-non-critical-errors.json: a 201 from POST /v2/vpc/createCluster that carries
 //     non_critical_errors with code E49df (IBM answered so on both IKS and ROKS creates).
 //   - error-P4102-subnet-not-found.json: the 400 of createCluster with a nonexistent subnet.
