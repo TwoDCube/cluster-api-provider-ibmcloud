@@ -38,7 +38,11 @@ CAPIBM then:
    `BlockedByClusterState`), sends nothing for a minute, and then requests again as the same attempt, unless IBM's state
    shows the hold by then; once it does, CAPIBM drops its record and requests the update as a first attempt when the
    state has passed;
-3. sends one `UpdateMaster` request and waits while IBM updates the master (30 to 60 minutes);
+3. sends one `UpdateMaster` request and waits while IBM updates the master (30 to 60 minutes). IBM keeps the master
+   serving meanwhile (observed for every update CAPIBM ran: the API server answered throughout), so CAPIBM keeps probing
+   the kubeconfig Secret and `Available` follows the probe, with a message that names IBM's masterState and masterStatus;
+   CAPIBM fetches no new kubeconfig and does not move the endpoint during the update unless the stored kubeconfig fails,
+   and does both, if IBM changed anything, in the first reconcile after the update;
 4. sets `MasterVersionUpToDate=True` (`UpToDate`) once the master runs the new minor. The workers then follow
    ([below](#workers-follow-the-master-minor)).
 
