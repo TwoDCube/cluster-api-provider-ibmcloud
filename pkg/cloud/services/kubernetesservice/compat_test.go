@@ -206,6 +206,29 @@ func TestGetAdminKubeconfig(t *testing.T) {
 		g.Expect(admin.KeyPEM).To(Equal(credentials.keyPEM))
 	})
 
+	// ManagementServerURL relies on IBM's admin kubeconfig naming masterURL as its server. The ca-mon captures show it
+	// before and after IBM moved the master from a NodePort to port 443 on the update from 4.21 to 4.22: the server
+	// moved with masterURL, and nothing else in the kubeconfig's shape changed.
+	for _, tc := range []struct{ shape, cluster string }{
+		{shape: "roks-ca-mon-kubeconfig-shape-4.21.json", cluster: "roks-ca-mon-getCluster-4.21-normal.json"},
+		{shape: "roks-ca-mon-kubeconfig-shape-4.22.json", cluster: "roks-ca-mon-getCluster-4.22-switched.json"},
+	} {
+		t.Run("ROKS in ca-mon: the server is masterURL of "+tc.cluster, func(t *testing.T) {
+			g := NewWithT(t)
+			var captured struct {
+				MasterURL string `json:"masterURL"`
+			}
+			g.Expect(json.Unmarshal(fixture(t, tc.cluster), &captured)).To(Succeed())
+			fake := newFakeIKS(t, reply(http.StatusOK, synthesizeKubeconfig(t, tc.shape, credentials, kubeconfigOptions{})))
+			service, _ := newTestService(t, fake)
+			admin, err := service.GetAdminKubeconfig(context.Background(), testROKSClusterID)
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(admin.Server).To(Equal(captured.MasterURL))
+			g.Expect(admin.CertificateAuthorityPEM).To(BeNil(), "a publicly trusted certificate before and after the move")
+			g.Expect(loadShape(t, tc.shape).UserKeys).To(Equal(loadShape(t, "roks-kubeconfig-shape.json").UserKeys))
+		})
+	}
+
 	t.Run("a single context is used when current-context is empty", func(t *testing.T) {
 		g := NewWithT(t)
 		body := synthesizeKubeconfig(t, "iks-kubeconfig-shape.json", credentials, kubeconfigOptions{
