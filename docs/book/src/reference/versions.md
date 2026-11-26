@@ -213,7 +213,8 @@ The kinds `IBMCloudManagedControlPlane` (`controlplane.cluster.x-k8s.io`), `IBMC
 - Cluster API's `MachinePool` feature must be enabled (Beta, on by default).
 - The workload cluster versions are IBM's: the IKS Kubernetes minors and the OpenShift minors that IBM Cloud offers.
   Clusters with a private-only control plane endpoint are verified for IKS with the management cluster inside the
-  cluster's VPC; private-only OpenShift clusters, and private connectivity from outside the VPC, are not verified yet.
+  cluster's VPC. For private-only OpenShift clusters only the control plane's URL, certificate and admin access were
+  checked; managing one end to end, and private connectivity from outside the VPC, are not verified yet.
 - `v1alpha1` stays for one to two minor CAPIBM releases, during which the IKS and ROKS end-to-end presubmit and
   periodic jobs keep passing, IBM uses the feature internally, and external users give feedback. The promotion target
   is `v1beta1`, with conversion.
