@@ -52,6 +52,8 @@ const (
 	OpCreateWorkerPool Operation = "CreateWorkerPool"
 	// OpListWorkers is KubernetesService.ListWorkers.
 	OpListWorkers Operation = "ListWorkers"
+	// OpRemoveWorker is KubernetesService.RemoveWorker.
+	OpRemoveWorker Operation = "RemoveWorker"
 	// OpReplaceWorker is KubernetesService.ReplaceWorker.
 	OpReplaceWorker Operation = "ReplaceWorker"
 	// OpRemoveWorkerPool is KubernetesService.RemoveWorkerPool.
@@ -276,6 +278,9 @@ func classifyOperation(op Operation, apiErr *APIError) ErrorClass {
 	switch op {
 	case OpCreateCluster:
 		return classifyCreateCluster(apiErr)
+	case OpRemoveWorker:
+		// The removal of one worker takes capacity away like a pool removal or a resize.
+		return classifyPoolSizeChange(apiErr)
 	case OpCreateWorkerPool:
 		return classifyCreateWorkerPool(apiErr)
 	case OpRemoveWorkerPool, OpResizeWorkerPool:
@@ -319,6 +324,10 @@ func classifyUpdateControlPlaneVersion(apiErr *APIError, skipCodes []string) Err
 
 // classifyPoolSizeChange applies the rows for operations that take workers away from a pool (removal and resize) to
 // apiErr.
+//
+// The removal of one worker (OpRemoveWorker) shares them, so that such an answer is never taken for an invalid request,
+// although IBM was observed on IBM Cloud to apply no cluster minimum to removeWorker at all (it removed a cluster's last
+// worker); whether it refuses a removal from an autoscaled pool is not yet verified against IBM Cloud.
 func classifyPoolSizeChange(apiErr *APIError) ErrorClass {
 	switch {
 	case apiErr.Code == codeClusterMinimum:

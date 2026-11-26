@@ -1039,6 +1039,76 @@ func TestReplaceWorker(t *testing.T) {
 	}
 }
 
+// TestRemoveWorker covers the removal of one chosen worker (the per-worker scale-down). IBM answered 204 on IBM Cloud
+// and applied no cluster minimum; the error rows still map the answers of the other pool-size changes (whose live
+// fixtures, E1437 on a resize, they reuse) so that such an answer is never taken for an invalid request.
+func TestRemoveWorker(t *testing.T) {
+	workerID := "kube-" + testIKSClusterID + "-exampletest-example-0000015f"
+	noContent := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }
+
+	t.Run("posts {cluster, workerID} to /v2/removeWorker and accepts 204", func(t *testing.T) {
+		g := NewWithT(t)
+		fake := newFakeIKS(t, servePath("/global/v2/removeWorker", http.StatusNoContent, nil))
+		service, _ := newTestService(t, fake)
+		g.Expect(service.RemoveWorker(context.Background(), testIKSClusterID, workerID)).To(Succeed())
+		request := fake.last(t)
+		g.Expect(request.Method).To(Equal(http.MethodPost))
+		g.Expect(request.Header.Get("Authorization")).To(Equal("Bearer " + testToken))
+		g.Expect(request.Header.Get("X-Auth-Resource-Group")).To(BeEmpty(), "the cluster ID needs no resource group")
+		g.Expect(string(request.Body)).To(MatchJSON(fmt.Sprintf(`{"cluster": %q, "workerID": %q}`, testIKSClusterID, workerID)))
+	})
+
+	errorCases := []struct {
+		name     string
+		status   int
+		body     []byte
+		expected ErrorClass
+	}{
+		{name: "E1437 is ClusterMinimum", status: http.StatusBadRequest, body: fixture(t, "error-E1437-iks-resize.json"), expected: ClassClusterMinimum},
+		{name: "documented autoscaled 403 is Autoscaled", status: http.StatusForbidden, body: []byte(autoscaledForbiddenBody), expected: ClassAutoscaled},
+		{name: "other 403 is PermissionDenied", status: http.StatusForbidden, body: []byte(`{"description":"synthesized: missing Operator role"}`), expected: ClassPermissionDenied},
+		{name: "404 is NotFound", status: http.StatusNotFound, body: []byte(`{"code":"G0005","description":"synthesized: worker not found"}`), expected: ClassNotFound},
+		{name: "other 400 is BadRequest", status: http.StatusBadRequest, body: []byte(`{"code":"E9999","description":"synthesized"}`), expected: ClassBadRequest},
+		{name: "500 is Transient", status: http.StatusInternalServerError, body: nil, expected: ClassTransient},
+	}
+	for _, tc := range errorCases {
+		t.Run(tc.name+", sent exactly once", func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, reply(tc.status, tc.body))
+			service, _ := newTestService(t, fake)
+			err := service.RemoveWorker(context.Background(), testIKSClusterID, workerID)
+			g.Expect(Classify(OpRemoveWorker, err)).To(Equal(tc.expected))
+			g.Expect(fake.received()).To(HaveLen(1), "a POST is never retried by the client")
+			var apiErr *APIError
+			if errors.As(err, &apiErr) {
+				g.Expect(apiErr.Operation).To(Equal(OpRemoveWorker))
+			}
+		})
+	}
+
+	refused := []struct {
+		name      string
+		clusterID string
+		workerID  string
+		message   string
+	}{
+		{name: "empty cluster ID", clusterID: "", workerID: workerID, message: "RemoveWorker: the cluster ID is empty"},
+		{name: "empty worker ID", clusterID: testIKSClusterID, workerID: "", message: "RemoveWorker: the worker ID is empty"},
+	}
+	for _, tc := range refused {
+		t.Run("refused before sending: "+tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, noContent)
+			service, limiter := newTestService(t, fake)
+			err := service.RemoveWorker(context.Background(), tc.clusterID, tc.workerID)
+			g.Expect(err).To(MatchError(ErrInvalidRequest))
+			g.Expect(err.Error()).To(ContainSubstring(tc.message))
+			g.Expect(fake.received()).To(BeEmpty())
+			g.Expect(limiter.count()).To(BeZero())
+		})
+	}
+}
+
 const (
 	// testPoolID is the scrubbed IKS pool ID of the fixtures.
 	testPoolID = testIKSClusterID + "-00000a1"

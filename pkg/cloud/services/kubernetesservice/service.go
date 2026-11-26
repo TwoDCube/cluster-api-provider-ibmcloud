@@ -367,6 +367,26 @@ func (s *Service) ReplaceWorker(ctx context.Context, clusterID, workerID string,
 	return nil
 }
 
+// RemoveWorker implements KubernetesService. Like every POST of this package it is sent once and never retried by
+// the client: the caller lists the workers again before it decides on another attempt.
+func (s *Service) RemoveWorker(ctx context.Context, clusterID, workerID string) error {
+	switch {
+	case clusterID == "":
+		return invalidRequest(OpRemoveWorker, "the cluster ID is empty; pass status.clusterID of the IBMCloudManagedControlPlane")
+	case workerID == "":
+		return invalidRequest(OpRemoveWorker, "the worker ID is empty; pass the ID of a worker that ListWorkers returned")
+	}
+	ctx, tracker := trackCall(ctx)
+	response, err := s.sdk.V2RemoveWorkerWithContext(ctx, &kubernetesserviceapiv1.V2RemoveWorkerOptions{
+		Cluster:  core.StringPtr(clusterID),
+		WorkerID: core.StringPtr(workerID),
+	})
+	if err != nil {
+		return callError(OpRemoveWorker, tracker, response, err)
+	}
+	return nil
+}
+
 // emptyAnswer is the error of a 2xx answer without the body the operation needs.
 //
 // Parameters:
