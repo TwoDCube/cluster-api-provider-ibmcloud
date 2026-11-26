@@ -493,7 +493,7 @@ func TestDecideBinding(t *testing.T) {
 }
 
 // The ca-mon captures of 2026-11-26 are one ROKS cluster before and right after IBM moved its master from a NodePort to
-// port 443 on the update from 4.21 to 4.22 (A5: a master URL is never reused by another cluster, but can change).
+// port 443 on the update from 4.21 to 4.22 (a master URL is never reused by another cluster, but can change).
 // masterURL and both service endpoint URLs changed in the same getCluster answer: the public one only in its port
 // (30089 to 443), the private one in host and port (<cluster>.private. to <cluster>.api.private.).
 const (
@@ -822,7 +822,7 @@ func TestEndpointMatches(t *testing.T) {
 		{name: "deploying cluster has no URLs", cluster: bindingCluster(t, "iks-getCluster-deploying.json"),
 			endpoint: controlplanev1.APIEndpoint{Host: "c111.eu-de.containers.cloud.ibm.com", Port: 30101}, want: false},
 		{name: "nil cluster", cluster: nil, endpoint: controlplanev1.APIEndpoint{Host: "c111.eu-de.containers.cloud.ibm.com", Port: 30101}, want: false},
-		// IBM moved the ROKS master from NodePort 30089 to port 443 (A5), captured in ca-mon before and after the move.
+		// IBM moved the ROKS master from NodePort 30089 to port 443, captured in ca-mon before and after the move.
 		{name: "NodePort endpoint matches before the move", cluster: bindingCluster(t, bindingCaMonBefore),
 			endpoint: bindingCaMonNodePort, want: true},
 		{name: "NodePort endpoint recorded before the move no longer matches", cluster: bindingCluster(t, bindingCaMonAfter),
