@@ -280,9 +280,11 @@ func ClearIntentStatusCodes() []int {
 // Delete: the deletion of the IBM cluster.
 
 // DeleteReissueAfter is how long after status.deletionRequestTime CAPIBM sends DELETE again while IBM still reports
-// the cluster in a state other than deleting. Not yet verified against IBM Cloud: a DELETE was observed to get 204,
-// then state deleting, then 404 after about 5 minutes on both flavors, but IBM's answer to a repeated DELETE is open;
-// default 10 minutes; fallback: adjust once that answer is known.
+// the cluster in a state other than deleting. Confirmed by the IKS API team (2026-11-23): a repeated DELETE does no
+// harm, because the endpoint is quasi idempotent: it sets the cluster's desired state to deleted and IBM reconciles
+// the rest asynchronously. Observed on IBM Cloud: a DELETE got 204, then state deleting, then 404 after about 5
+// minutes on both flavors. The 10 minutes are CAPIBM's choice: long enough that a DELETE IBM took shows deleting
+// first, short enough that a lost one is sent again soon.
 const DeleteReissueAfter = 10 * time.Minute
 
 // Kubeconfig, endpoint and versions.

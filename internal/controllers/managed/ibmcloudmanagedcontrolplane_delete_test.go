@@ -644,6 +644,66 @@ func TestControlPlaneDeleteBinding(t *testing.T) {
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(f.controlPlane()).To(BeNil())
+		// IBM documents no maximum delay and an incident can queue a create (confirmed by the IKS API team), so the
+		// deletion says what may still appear.
+		g.Expect(f.events()).To(Equal([]string{"Warning IBMClusterNotDeleted IBM Cloud lists no cluster named dev in resource " +
+			"group 0123456789abcdef0123456789abcdef, so CAPIBM deleted none, but a create request CAPIBM sent at " +
+			cpTestStart.UTC().Format(time.RFC3339) + " has an unknown outcome and IBM documents no maximum delay before it lists a " +
+			"new cluster; if a cluster named dev appears in that resource group later, it was created for this Cluster: delete " +
+			"it in IBM Cloud"}))
+	})
+
+	// IBM accepted the create (201 with the ID in status.clusterID) but never listed the cluster: a create can stay queued
+	// during an IBM incident (confirmed by the IKS API team), so the deletion names the ID to look for, and claims no
+	// leftovers of a cluster that may never have existed.
+	t.Run("an accepted create IBM never lists keeps the finalizer for the delete lookup grace, then names the ID", func(t *testing.T) {
+		g := NewWithT(t)
+		objs := newDeletingCPObjects()
+		objs.cp.Status.CreateIntent = controlplanev1.CreateIntent{ClusterName: cpTestName, InFlightAttemptTime: metav1.NewTime(cpTestStart)}
+		f := newCPFixture(t, objs)
+
+		f.clock.SetTime(cpTestStart.Add(10 * time.Minute))
+		f.expectGetByID(nil)
+		_, err := f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		expectDeleting(g, f, controlplanev1.IBMCloudManagedControlPlaneDeletingWaitingForIBMDeletionReason)
+
+		f.clock.SetTime(cpTestStart.Add(31 * time.Minute))
+		gomock.InOrder(f.expectGetByID(nil), f.expectLookupByName(nil))
+		_, err = f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(f.controlPlane()).To(BeNil())
+		g.Expect(f.events()).To(Equal([]string{"Warning IBMClusterNotDeleted IBM accepted the create request CAPIBM sent at " +
+			cpTestStart.UTC().Format(time.RFC3339) + " for cluster dev (ID iksclusterid00000001) in resource group " +
+			"0123456789abcdef0123456789abcdef, but never listed the cluster, and IBM Cloud reports no cluster iksclusterid00000001 " +
+			"now, so CAPIBM deleted none; IBM documents no maximum delay before it lists a new cluster, and during an IBM " +
+			"incident a create can stay queued. If cluster iksclusterid00000001 appears in that resource group later, it was " +
+			"created for this Cluster: delete it in IBM Cloud"}))
+	})
+
+	// Once IBM lists the cluster by its ID, it is observed: a deletion by someone else then ends with the leftovers, not
+	// with a create that may still be queued.
+	t.Run("a cluster IBM listed and someone else deleted names the leftovers although the create was never observed before", func(t *testing.T) {
+		g := NewWithT(t)
+		objs := newDeletingCPObjects()
+		objs.cp.Status.CreateIntent = controlplanev1.CreateIntent{ClusterName: cpTestName, InFlightAttemptTime: metav1.NewTime(cpTestStart)}
+		f := newCPFixture(t, objs)
+
+		f.clock.SetTime(cpTestStart.Add(time.Minute))
+		f.expectGetByID(cpCluster("deleting"))
+		_, err := f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		cp := expectDeleting(g, f, controlplanev1.IBMCloudManagedControlPlaneDeletingWaitingForIBMDeletionReason)
+		g.Expect(cp.Status.CreateIntent).To(BeZero(), "row 1 observed the cluster")
+
+		f.clock.SetTime(cpTestStart.Add(6 * time.Minute))
+		gomock.InOrder(f.expectGetByID(nil), f.expectLookupByName(nil))
+		_, err = f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(f.controlPlane()).To(BeNil())
+		events := f.events()
+		g.Expect(events).To(HaveLen(1))
+		g.Expect(events[0]).To(HavePrefix("Warning LeftoverResources IBM cluster iksclusterid00000001 is deleted."))
 	})
 
 	for _, createdDate := range []string{"2026-11-16T03:45:00+0000", "not-a-date"} {

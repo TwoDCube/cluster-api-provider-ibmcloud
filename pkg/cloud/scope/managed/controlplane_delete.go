@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -145,6 +146,7 @@ func (s *ControlPlaneScope) actOnDeleteBinding(ctx context.Context, clients *con
 		s.setDeleting(controlplanev1.IBMCloudManagedControlPlaneDeletingWaitingForIBMDeletionReason, decision.Message)
 		return NotDone(IntervalDelete, controlplanev1.IBMCloudManagedControlPlaneDeletingWaitingForIBMDeletionReason), false
 	case BindingNothingToDelete:
+		s.recordPossiblyQueuedCreate(name)
 		return Done(), true
 	case BindingTerminal:
 		return s.deleteUnprovenCluster(ctx, clients, decision, name)
@@ -212,6 +214,9 @@ func (s *ControlPlaneScope) deleteUnprovenCluster(ctx context.Context, clients *
 // DeleteReissueAfter. Each DELETE carries spec.deletion.persistentStorage as it is when the DELETE is sent
 // (storageOnDelete): it asks IBM to keep the storage unless the user asked for Delete. On VPC, IBM's DELETE never
 // deletes VPC resources either way, which matters because CAPIBM only references the user's VPC.
+// When row 1 found the cluster by its ID, IBM lists it, so status.createIntent is cleared as observe does in the normal
+// flow: an intent left on record would make reportGoneCluster take a cluster that IBM listed, and someone else then
+// deleted, for a create IBM may still have queued (recordQueuedCreate).
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -221,6 +226,9 @@ func (s *ControlPlaneScope) deleteKnownCluster(ctx context.Context, clients *con
 	cp := s.ControlPlane
 	c := decision.Cluster
 	cp.Status.ClusterID = decision.ClusterID
+	if decision.Row == "1" {
+		cp.Status.CreateIntent = controlplanev1.CreateIntent{}
+	}
 	label := fmt.Sprintf("IBM cluster %s (ID %s)", c.Name, c.ID)
 	waiting := controlplanev1.IBMCloudManagedControlPlaneDeletingWaitingForIBMDeletionReason
 	requested := controlplanev1.IBMCloudManagedControlPlaneDeletingDeletionRequestedReason
@@ -343,7 +351,11 @@ func (s *ControlPlaneScope) deleteTransient(outcome Outcome, message string) Out
 // reportGoneCluster reports binding row 4 in delete mode, an IBM cluster ID that IBM answers with 404, before the
 // finalizer goes. What CAPIBM may say depends on where the ID came from:
 //   - status.clusterID is CAPIBM's own record, so that cluster existed and IKS leaves its resources in the VPC whoever
-//     deleted it (observed on IBM Cloud): the LeftoverResources Warning names them.
+//     deleted it (observed on IBM Cloud): the LeftoverResources Warning names them. The exception is a cluster IBM
+//     accepted the create of (it returned the ID) but that CAPIBM never saw listed: status.createIntent still records
+//     the attempt (row 1 clears it once IBM lists the cluster) and CAPIBM sent no DELETE. Such a create may still be
+//     queued at IBM, so recordQueuedCreate names the ID to look for instead, and no leftovers are claimed for a cluster
+//     that may never have existed.
 //   - The cluster-id annotation of the kubeconfig Secret is untrusted (anyone in the namespace can write it, and it
 //     survives a move without status): it proves no cluster, so no deletion is claimed and no resource is named.
 //
@@ -360,11 +372,36 @@ func (s *ControlPlaneScope) deleteTransient(outcome Outcome, message string) Out
 func (s *ControlPlaneScope) reportGoneCluster(ctx context.Context, clients *controlPlaneClients, name string) {
 	cp := s.ControlPlane
 	if cp.Status.ClusterID != "" {
-		s.recordLeftovers(cp.Status.ClusterID)
+		accepted, neverListed := (BindingInput{Intent: cp.Status.CreateIntent, Name: name}).latestAttempt()
+		if neverListed && cp.Status.DeletionRequestTime.IsZero() {
+			s.recordQueuedCreate(cp.Status.ClusterID, name, accepted)
+		} else {
+			s.recordLeftovers(cp.Status.ClusterID)
+		}
 	}
 	if cp.Status.ClusterID == "" || cp.Status.DeletionRequestTime.IsZero() {
 		s.recordSameNamedCluster(ctx, clients, name)
 	}
+}
+
+// recordQueuedCreate emits an IBMClusterNotDeleted Warning event when a deletion ends at binding row 4 for a cluster
+// whose create IBM accepted (it returned clusterID) but never listed, before DeleteLookupGracePeriod ran out. IBM
+// documents no maximum delay before it lists a new cluster, and during an IBM incident a create it accepted can stay
+// queued indefinitely (Confirmed by the IKS API team, 2026-11-23), so IBM may still create that cluster after the
+// finalizer is gone; the event names the ID, the name, the resource group and the time of the accepted create, so that
+// such a cluster can be found and deleted by hand, as recordPossiblyQueuedCreate does for a create without an ID.
+//
+// Parameters:
+//   - clusterID is status.clusterID, the ID IBM returned for the accepted create.
+//   - name is the effective IBM cluster name.
+//   - accepted is the time of the accepted create request (status.createIntent).
+func (s *ControlPlaneScope) recordQueuedCreate(clusterID, name string, accepted time.Time) {
+	s.params.Recorder.Eventf(s.ControlPlane, corev1.EventTypeWarning, EventReasonIBMClusterNotDeleted,
+		"IBM accepted the create request CAPIBM sent at %s for cluster %s (ID %s) in resource group %s, but never listed "+
+			"the cluster, and IBM Cloud reports no cluster %s now, so CAPIBM deleted none; IBM documents no maximum delay "+
+			"before it lists a new cluster, and during an IBM incident a create can stay queued. If cluster %s appears in "+
+			"that resource group later, it was created for this Cluster: delete it in IBM Cloud", bindingTime(accepted), name,
+		clusterID, s.InfraCluster.Spec.ResourceGroup.ID, clusterID, clusterID)
 }
 
 // recordLeftovers emits the LeftoverResources Warning once the IBM cluster is gone. clusterID is the deleted cluster's
@@ -579,6 +616,32 @@ func (s *ControlPlaneScope) recordSameNamedCluster(ctx context.Context, clients 
 		return
 	}
 	s.recordNotDeleted(c)
+}
+
+// recordPossiblyQueuedCreate emits an IBMClusterNotDeleted Warning event when a deletion ends without an IBM cluster
+// (DecideBinding row 10 in delete mode) while status.createIntent still records a create request of unknown outcome
+// for the name. IBM documents no maximum delay before it lists a new cluster, and during an IBM incident a create it
+// accepted can stay queued indefinitely (Confirmed by the IKS API team, 2026-11-23), so DeleteLookupGracePeriod cannot
+// prove that the request created nothing. The finalizer still goes, so that a deletion never hangs for as long as an
+// incident lasts, and the event names what to look for, so that a cluster IBM creates later can be found and deleted
+// by hand. Nothing is emitted without such a request.
+//
+// Parameters:
+//   - name is the effective IBM cluster name.
+func (s *ControlPlaneScope) recordPossiblyQueuedCreate(name string) {
+	first, last, ok := (BindingInput{Intent: s.ControlPlane.Status.CreateIntent, Name: name}).unknownOutcomeWindow()
+	if !ok {
+		return
+	}
+	sent := "at " + bindingTime(first)
+	if !last.Equal(first) {
+		sent = fmt.Sprintf("between %s and %s", bindingTime(first), bindingTime(last))
+	}
+	s.params.Recorder.Eventf(s.ControlPlane, corev1.EventTypeWarning, EventReasonIBMClusterNotDeleted,
+		"IBM Cloud lists no cluster named %s in resource group %s, so CAPIBM deleted none, but a create request CAPIBM sent "+
+			"%s has an unknown outcome and IBM documents no maximum delay before it lists a new cluster; if a cluster named "+
+			"%s appears in that resource group later, it was created for this Cluster: delete it in IBM Cloud", name,
+		s.InfraCluster.Spec.ResourceGroup.ID, sent, name)
 }
 
 // recordNotDeleted emits the IBMClusterNotDeleted Warning for a same-named IBM cluster the deletion leaves alone. c is
