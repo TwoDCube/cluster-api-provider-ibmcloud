@@ -1,0 +1,6 @@
+{
+  "incidentID": "00000000-0000-4000-8000-0000000000f2",
+  "code": "E0117",
+  "description": "The specified worker node was already deleted.",
+  "type": "Cluster"
+}
