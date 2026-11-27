@@ -627,9 +627,10 @@ func TestControlPlaneCARotationSecondRotation(t *testing.T) {
 // caRotateRetryForTest is caRotateRetry of the scope (five minutes), which this package cannot read.
 const caRotateRetryForTest = 5 * time.Minute
 
-// TestMergeSteps pins how the outcomes of the control plane version step and the CA rotation step of one reconcile are
-// merged before resultWithControlPlaneVersion merges them with the flow's.
-func TestMergeSteps(t *testing.T) {
+// TestMergeDayTwoStepsControlPlaneAndCA pins how mergeDayTwoSteps merges the outcomes of the control plane version step
+// and the CA rotation step of one reconcile before resultWithControlPlaneVersion merges them with the flow's
+// (TestMergeDayTwoSteps covers the rules with the outbound traffic protection step).
+func TestMergeDayTwoStepsControlPlaneAndCA(t *testing.T) {
 	steady := managedscope.NotDone(managedscope.IntervalSteadyState, "x")
 	caPoll := managedscope.NotDone(managedscope.IntervalCARotation, "y")
 	terminal := managedscope.Terminal("PermissionDenied", "refused")
@@ -661,7 +662,8 @@ func TestMergeSteps(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-			got, recheck, err := mergeSteps(ctx, tc.controlPlane, tc.controlPlaneAfter, tc.ca, tc.caAfter)
+			got, recheck, err := mergeDayTwoSteps(ctx, dayTwoStep{outcome: tc.controlPlane, recheck: tc.controlPlaneAfter},
+				dayTwoStep{outcome: tc.ca, recheck: tc.caAfter})
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(got.Kind).To(Equal(tc.want.Kind))
 			g.Expect(got.Interval).To(Equal(tc.want.Interval))
@@ -669,6 +671,6 @@ func TestMergeSteps(t *testing.T) {
 			g.Expect(recheck).To(Equal(tc.wantRecheck))
 		})
 	}
-	_, _, err := mergeSteps(ctx, steady, 0, managedscope.NotDone("Bogus", ""), 0)
+	_, _, err := mergeDayTwoSteps(ctx, dayTwoStep{outcome: steady}, dayTwoStep{outcome: managedscope.NotDone("Bogus", "")})
 	NewWithT(t).Expect(err).To(MatchError(ContainSubstring("unknown requeue interval")))
 }

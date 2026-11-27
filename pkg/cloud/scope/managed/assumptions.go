@@ -1415,6 +1415,91 @@ func ControlPlaneAcceptsUpdate(c *kubernetesservice.Cluster) bool {
 // *-getCluster-deploying.json).
 const controlPlaneStateDeploying = "deploying"
 
+// Outbound traffic protection, day 2: the change CAPIBM sends when spec.outboundTrafficProtection and IBM's value
+// differ (POST /network/v2/outbound-traffic-protection, kubernetesservice.SetOutboundTrafficProtection), and how it
+// confirms it. The live evidence is the egress step of the local live harness, which disabled the protection of its
+// own test clusters with this call: 13 disable-outbound-protection requests from 2026-11-17 to 2026-11-26 in eu-de (IKS
+// 1.35 and 1.36 e2e clusters, the IKS management clusters of the in-VPC lane, two smoke clusters), each sent with the
+// X-Auth-Resource-Group header of the cluster's resource group, as CAPIBM sends it, and each confirmed by polling
+// getCluster every 20 seconds. No enable-outbound-protection request has been observed yet.
+
+// OutboundTrafficProtectionConfirmPoll is how often CAPIBM reads the cluster while it waits for IBM to apply a change it
+// asked for. Observed on IBM Cloud (the harness requests above): IBM answered the first request with 202 every time and
+// reported "disabled" at the first read, 21 to 24 seconds after the request, so a one-minute poll confirms a change at
+// its first read.
+const OutboundTrafficProtectionConfirmPoll = time.Minute
+
+// OutboundTrafficProtectionConfirmWindow is how long after IBM accepted a change CAPIBM waits for IBM to report it
+// before it asks again. Observed on IBM Cloud: 21 to 24 seconds (see OutboundTrafficProtectionConfirmPoll). Not yet
+// verified against IBM Cloud: how long an enable takes, and how long IBM takes under load; default 15 minutes, the limit
+// the harness also allowed; fallback: a longer window.
+const OutboundTrafficProtectionConfirmWindow = 15 * time.Minute
+
+// OutboundTrafficProtectionRefusalHold is how long after a request IBM refused (HTTP 4xx other than 409 and 429, and
+// other than the busy codes of OutboundTrafficProtectionLostAnswerBackoff) CAPIBM waits before it asks again, so that a
+// role granted later, or a cluster IBM accepts the change for later, takes effect without a spec change, and a refusal
+// is never repeated in a tight loop. Not yet verified against IBM Cloud: which answers IBM refuses a change with (its
+// spec documents 400, 401 and 404; the harness saw none); default one hour, as for a control plane update IBM refused
+// with 403; fallback: a different hold.
+const OutboundTrafficProtectionRefusalHold = time.Hour
+
+// OutboundTrafficProtectionLostAnswerBackoff returns how long after a request whose answer was lost (no answer, 429 or
+// 5xx) CAPIBM waits, reading the cluster at every poll meanwhile, before it asks again: 1 minute after the first such
+// request, doubling with every further one, at most OutboundTrafficProtectionConfirmWindow. IBM may have taken a request
+// whose answer was lost (observed on IBM Cloud for another IBM API, live finding F27), and IBM showed an accepted change
+// within about 25 seconds (see OutboundTrafficProtectionConfirmPoll), so the first read after a minute usually settles
+// whether the request arrived, and a request is never sent twice in a row without a look at the cluster between. Not yet
+// verified against IBM Cloud: a lost answer of this operation; default as described; fallback: a longer first wait.
+// The same wait paces a request IBM answered as busy (HTTP 409, or the codes E27fd and Ef9cc, which IBM gave updateMaster
+// during a CA rotation step and while it refreshed the control plane, observed on IBM Cloud 2026-11-26): IBM took
+// nothing then.
+// Not yet verified against IBM Cloud: whether IBM answers this operation so while the cluster is busy (its spec
+// documents 202, 400, 401, 404 and 500); default: such an answer is WaitingForCluster and the request is sent again after
+// this wait; fallback: if IBM refuses the change with another code while busy, that refusal is held for
+// OutboundTrafficProtectionRefusalHold like any other.
+//
+// Parameters:
+//   - attempts: status.outboundTrafficProtectionChange.attempts of the request whose answer was lost (1 or more).
+func OutboundTrafficProtectionLostAnswerBackoff(attempts int32) time.Duration {
+	backoff := time.Minute
+	for i := int32(1); i < attempts && backoff < OutboundTrafficProtectionConfirmWindow; i++ {
+		backoff *= 2
+	}
+	return min(backoff, OutboundTrafficProtectionConfirmWindow)
+}
+
+// OutboundTrafficProtectionChangeBlocker returns why CAPIBM sends no outbound traffic protection change for the cluster
+// now, as the end of a sentence ("CAPIBM changes the protection once ..."), or "" when it may: IBM reports the control
+// plane deployed (lifecycle.masterState "deployed"), the cluster state normal or warning, no control plane update
+// pending or running (IsVersionUpdatePending) and no step of a CA rotation running (IsCARotationInProgress).
+// Observed on IBM Cloud (the harness requests above): IBM accepted the change with masterState deployed in the cluster
+// states deployed (7 requests) and normal (6 requests). Not yet verified against IBM Cloud: the state warning, which
+// IBM documents as worker availability (or a failed control plane operation), not the control plane (default: allowed,
+// so that a cluster with one failed worker can still change its protection; fallback: hold it like the other states);
+// and a change during a control plane update or a step of a CA rotation (default: held, because IBM refreshes the
+// control plane then and a held change only waits; fallback: allow it). The create states deployed and pending are held
+// too: the create request carries the value, so a change is needed only when the spec changed during the create, and it
+// waits for normal.
+//
+// Parameters:
+//   - c: the cluster as GetCluster returned it; nil gives a reason.
+func OutboundTrafficProtectionChangeBlocker(c *kubernetesservice.Cluster) string {
+	switch {
+	case c == nil:
+		return "CAPIBM has read the IBM cluster"
+	case c.ControlPlaneState != controlPlaneStateDeployed:
+		return fmt.Sprintf("IBM reports the control plane deployed (masterState is %s)", cpToken(c.ControlPlaneState))
+	case c.State != ibmStateNormal && c.State != ibmStateWarning:
+		return fmt.Sprintf("IBM reports the cluster normal or warning (state is %s)", cpToken(c.State))
+	case IsCARotationInProgress(c.CARotationStatus):
+		return fmt.Sprintf("IBM has finished the step of the CA rotation it works on (%s)", strings.TrimSpace(c.CARotationStatus))
+	case IsVersionUpdatePending(c):
+		return "IBM has finished the control plane update that is pending or running"
+	default:
+		return ""
+	}
+}
+
 // VersionUpdateBlockedStates returns the cluster states in which CAPIBM sends no updateMaster (BlockedByClusterState).
 // unsupported and update_canceled are not in it: in both IBM says the control plane must be updated (update_canceled is
 // reported first, see IsVersionUpdateCanceled), and the failure states of IsVersionUpdateFailed are decided before it.

@@ -108,6 +108,11 @@ type ControlPlaneScope struct {
 	// caStep is what the CA rotation step (reconcileCARotation) of this reconcile left for the controller's requeue
 	// (CARotationOutcome, CARotationRequeueAfter); the zero value when it did not run.
 	caStep caRotationStep
+
+	// outboundStep is what the outbound traffic protection step (reconcileOutboundTrafficProtection) of this reconcile
+	// left for the controller's requeue (OutboundTrafficProtectionOutcome, OutboundTrafficProtectionRequeueAfter); the
+	// zero value when it did not run.
+	outboundStep outboundStep
 }
 
 // PersistFunc writes the control plane's in-memory changes to the API server at once. The scope calls it before an IBM
@@ -291,8 +296,8 @@ func (s *ControlPlaneScope) actOnBinding(ctx context.Context, decision BindingDe
 // and omits a value it cannot record rather than writing "", which the API's MinLength=1 rejects.
 //
 // For a cluster that exists it then runs the access steps (reconcileAccess), the control plane version step
-// (reconcileControlPlaneVersion) and the CA rotation step (reconcileCARotation), the last two unless IBM rate limited
-// the access steps.
+// (reconcileControlPlaneVersion), the CA rotation step (reconcileCARotation) and the outbound traffic protection step
+// (reconcileOutboundTrafficProtection), the last three unless IBM rate limited the access steps.
 //
 // Parameters:
 //   - ctx carries the reconcile's logger.
@@ -355,6 +360,10 @@ func (s *ControlPlaneScope) observe(ctx context.Context, decision BindingDecisio
 		// and under the same rules (initialized, no 429 of the access steps). Its outcome goes to the controller
 		// separately (CARotationOutcome).
 		s.reconcileCARotation(ctx, c, access)
+		// The outbound traffic protection step, after the control plane version step, so that it sees a control plane
+		// update that step has just requested (OutboundTrafficProtectionInput.VersionUpdateRequested) and a 429 it got.
+		// Its outcome goes to the controller separately too (OutboundTrafficProtectionOutcome).
+		s.reconcileOutboundTrafficProtection(ctx, c, access)
 		return access
 	}
 }

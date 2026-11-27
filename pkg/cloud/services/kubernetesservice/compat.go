@@ -375,6 +375,82 @@ func createWorkerPoolBodyFrom(req CreateWorkerPoolRequest) createWorkerPoolBody 
 	}
 }
 
+// outboundTrafficProtectionPath is IBM's outbound traffic protection operation (OutboundTrafficProtectionOperation of
+// IBM's published spec), relative to the service URL: the spec's basePath is /global, the base of the SDK's
+// DefaultServiceURL https://containers.cloud.ibm.com/global, so the request goes to
+// https://containers.cloud.ibm.com/global/network/v2/outbound-traffic-protection (observed on IBM Cloud: 13
+// disable-outbound-protection requests to that URL, each with the X-Auth-Resource-Group header of the cluster's
+// resource group, answered 202, 2026-11-17 to 2026-11-26).
+const outboundTrafficProtectionPath = "/network/v2/outbound-traffic-protection"
+
+// IBM's operations of outboundTrafficProtectionRequest (the published spec: "Available options are
+// enable-outbound-protection and disable-outbound-protection").
+const (
+	operationEnableOutboundProtection  = "enable-outbound-protection"
+	operationDisableOutboundProtection = "disable-outbound-protection"
+)
+
+// outboundTrafficProtectionRequest is the body of POST /network/v2/outbound-traffic-protection (the published spec's
+// OutboundTrafficProtectionRequest).
+type outboundTrafficProtectionRequest struct {
+	// Cluster is the IBM cluster ID.
+	Cluster string `json:"cluster"`
+	// Operation is operationEnableOutboundProtection or operationDisableOutboundProtection.
+	Operation string `json:"operation"`
+}
+
+// SetOutboundTrafficProtection implements KubernetesService. It validates its arguments and sends nothing when one is
+// invalid.
+//
+// COMPAT(container-services-go-sdk@61af133): the SDK has no method for IBM's OutboundTrafficProtectionOperation (POST
+// /network/v2/outbound-traffic-protection {cluster, operation}, 202), although IBM's published spec defines it. Delete
+// when the SDK has that method; callers do not change.
+//
+// The request carries X-Auth-Resource-Group when resourceGroupID is set, as every request observed on IBM Cloud did
+// (see outboundTrafficProtectionPath) and as IBM's own Go client bluemix-go sends its target resource group, although
+// IBM's published spec lists no such header for this operation. The answer holds no credential, so the request goes
+// through BaseService.Request like every SDK call. IBM answers 202 with no body CAPIBM needs; any 2xx counts as
+// accepted.
+func (s *Service) SetOutboundTrafficProtection(ctx context.Context, clusterID, resourceGroupID, protection string) error {
+	var operation string
+	switch protection {
+	case OutboundTrafficProtectionEnabled:
+		operation = operationEnableOutboundProtection
+	case OutboundTrafficProtectionDisabled:
+		operation = operationDisableOutboundProtection
+	}
+	switch {
+	case clusterID == "":
+		return invalidRequest(OpSetOutboundTrafficProtection, "the cluster ID is empty; pass status.clusterID of the IBMCloudManagedControlPlane")
+	case operation == "":
+		return invalidRequest(OpSetOutboundTrafficProtection, fmt.Sprintf("the protection %q is neither %q nor %q; pass the "+
+			"value the cluster must have", protection, OutboundTrafficProtectionEnabled, OutboundTrafficProtectionDisabled))
+	}
+	ctx, tracker := trackCall(ctx)
+	builder := core.NewRequestBuilder(core.POST).WithContext(ctx)
+	builder.EnableGzipCompression = s.sdk.GetEnableGzipCompression()
+	if _, err := builder.ResolveRequestURL(s.sdk.Service.GetServiceURL(), outboundTrafficProtectionPath, nil); err != nil {
+		return fmt.Errorf("kubernetesservice: %s: building the request: %w", OpSetOutboundTrafficProtection, err)
+	}
+	builder.AddHeader("Accept", "application/json")
+	builder.AddHeader("Content-Type", "application/json")
+	if resourceGroupID != "" {
+		builder.AddHeader("X-Auth-Resource-Group", resourceGroupID)
+	}
+	if _, err := builder.SetBodyContentJSON(outboundTrafficProtectionRequest{Cluster: clusterID, Operation: operation}); err != nil {
+		return fmt.Errorf("kubernetesservice: %s: encoding the body: %w", OpSetOutboundTrafficProtection, err)
+	}
+	request, err := builder.Build()
+	if err != nil {
+		return fmt.Errorf("kubernetesservice: %s: building the request: %w", OpSetOutboundTrafficProtection, err)
+	}
+	response, err := s.sdk.Service.Request(request, nil)
+	if err != nil {
+		return callError(OpSetOutboundTrafficProtection, tracker, response, err)
+	}
+	return nil
+}
+
 // rawText returns a JSON value as text: a string without quotes, null or nothing as "", anything else as its JSON
 // text. raw is the undecoded value.
 func rawText(raw json.RawMessage) string {
