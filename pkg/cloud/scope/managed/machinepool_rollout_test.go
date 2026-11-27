@@ -64,6 +64,12 @@ func behind(w kubernetesservice.Worker) kubernetesservice.Worker {
 	return w
 }
 
+// onOperatingSystem returns w running operatingSystem (lifecycle.actualOperatingSystem).
+func onOperatingSystem(w kubernetesservice.Worker, operatingSystem string) kubernetesservice.Worker {
+	w.ActualOperatingSystem = operatingSystem
+	return w
+}
+
 // withFixPack returns w with IBM offering it fix pack 1.36.5_1545 of the control plane minor.
 func withFixPack(w kubernetesservice.Worker) kubernetesservice.Worker {
 	w.KubeVersionTarget = "1.36.5_1545"
@@ -77,6 +83,10 @@ func TestSummarizeRollout(t *testing.T) {
 		older[id], newer[id] = after.Add(-time.Hour), after.Add(time.Minute)
 	}
 	upToDate := readyWorkers(4)
+	// osWorkers: w0 and w1 run the operating system before the pool's, w2 the pool's, w3 reports none yet.
+	osWorkers := []kubernetesservice.Worker{onOperatingSystem(upToDate[0], "UBUNTU_20_64"), onOperatingSystem(upToDate[1], "UBUNTU_20_64"),
+		onOperatingSystem(upToDate[2], "UBUNTU_24_64"), upToDate[3]}
+	replaceOS := OperatingSystemRollout{Pool: "UBUNTU_24_64", Replace: true, Since: after}
 	testCases := []struct {
 		name    string
 		in      RolloutInput
@@ -138,6 +148,28 @@ func TestSummarizeRollout(t *testing.T) {
 			want: RolloutSummary{Workers: 4, Due: 3, CARotationWorkers: []string{"w1", "w2", "w3"}, HasNext: true,
 				Next: ReplacementPick{Worker: upToDate[2], Decision: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested,
 					Due: true, DueBecause: WorkerUpdateCARotationRequested}}}},
+		{name: "workers on another operating system than the pool's, which spec.operatingSystem names, are due when their " +
+			"Node joined before the change, whatever the policy",
+			in: RolloutInput{Workers: osWorkers, SizePerZone: 2, Zones: 2, PoolOperatingSystem: "UBUNTU_24_64",
+				DesiredOperatingSystem: "UBUNTU_24_64", OperatingSystemSince: after, NodeCreated: older},
+			want: RolloutSummary{Workers: 4, Due: 2, OtherOperatingSystem: 2, OperatingSystem: replaceOS, HasNext: true,
+				Next: ReplacementPick{Worker: osWorkers[0], Decision: WorkerUpdateDecision{
+					Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdateOperatingSystemChanged}}}},
+		{name: "with spec.operatingSystem omitted they are counted, never due",
+			in: RolloutInput{Workers: osWorkers, SizePerZone: 2, Zones: 2, PoolOperatingSystem: "UBUNTU_24_64",
+				OperatingSystemSince: after, NodeCreated: older},
+			want: RolloutSummary{Workers: 4, OtherOperatingSystem: 2, OperatingSystem: OperatingSystemRollout{Pool: "UBUNTU_24_64", Since: after}}},
+		{name: "a worker whose Node joined after the change and still runs another operating system makes none due",
+			in: RolloutInput{Workers: osWorkers, SizePerZone: 2, Zones: 2, PoolOperatingSystem: "UBUNTU_24_64",
+				DesiredOperatingSystem: "UBUNTU_24_64", OperatingSystemSince: after,
+				NodeCreated: map[string]time.Time{"w0": after.Add(-time.Hour), "w1": after.Add(time.Minute), "w2": after, "w3": after}},
+			want: RolloutSummary{Workers: 4, OtherOperatingSystem: 2, OperatingSystem: OperatingSystemRollout{Pool: "UBUNTU_24_64",
+				Since: after, NotApplied: []string{"w1"}}}},
+		{name: "a worker IBM removes is not counted as another operating system",
+			in: RolloutInput{Workers: withState([]kubernetesservice.Worker{onOperatingSystem(upToDate[0], "UBUNTU_20_64"),
+				upToDate[1], upToDate[2], upToDate[3]}, WorkerStateDeleting, "w0"), SizePerZone: 2, Zones: 2, PoolOperatingSystem: "UBUNTU_24_64",
+				DesiredOperatingSystem: "UBUNTU_24_64", OperatingSystemSince: after, NodeCreated: older},
+			want: RolloutSummary{Workers: 4, OperatingSystem: replaceOS}},
 		{name: "a negative size is rejected", in: RolloutInput{SizePerZone: -1}, wantErr: "neither negative"},
 		{name: "an unknown policy is rejected", in: RolloutInput{Policy: "Sometimes"}, wantErr: "spec.workerUpdates.policy is \"Sometimes\""},
 	}
@@ -1942,6 +1974,11 @@ func TestEarliestTrigger(t *testing.T) {
 	g.Expect(earliestTrigger(RolloutInput{RolloutAfter: now.Add(time.Hour), CARotationCutoff: late, Now: now})).To(Equal(late),
 		"a rollout.after ahead is no trigger yet")
 	g.Expect(earliestTrigger(RolloutInput{RolloutAfter: early, Now: now})).To(Equal(early))
+	// The time IBM's pool was first seen on its operating system is a trigger too (the operating system replacement).
+	g.Expect(earliestTrigger(RolloutInput{OperatingSystemSince: late, Now: now})).To(Equal(late))
+	g.Expect(earliestTrigger(RolloutInput{OperatingSystemSince: early, CARotationCutoff: late, Now: now})).To(Equal(early))
+	g.Expect(earliestTrigger(RolloutInput{RolloutAfter: early, OperatingSystemSince: late, Now: now})).To(Equal(early))
+	g.Expect(earliestTrigger(RolloutInput{Now: now})).To(BeZero(), "no trigger in force")
 }
 
 // TestRecordCARotation pins the pool's share of a CA rotation (status.caRotation): the cutoff and the workers whose Node

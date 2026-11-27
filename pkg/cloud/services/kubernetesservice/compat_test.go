@@ -977,3 +977,106 @@ func TestSetOutboundTrafficProtection(t *testing.T) {
 		})
 	}
 }
+
+func TestSetWorkerPoolOperatingSystem(t *testing.T) {
+	accepted := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusAccepted) }
+
+	t.Run("posts {cluster, workerPool, operatingSystem} once, through the SDK client's BaseService", func(t *testing.T) {
+		g := NewWithT(t)
+		fake := newFakeIKS(t, accepted)
+		service, limiter := newTestService(t, fake)
+		g.Expect(service.SetWorkerPoolOperatingSystem(context.Background(), testIKSClusterID, testIKSClusterID+"-00000a1", "UBUNTU_24_64")).To(Succeed())
+		g.Expect(fake.received()).To(HaveLen(1))
+		request := fake.last(t)
+		g.Expect(request.Method).To(Equal(http.MethodPost))
+		g.Expect(request.Path).To(Equal("/global/v2/setWorkerPoolOperatingSystem"))
+		g.Expect(request.RawQuery).To(BeEmpty())
+		g.Expect(request.Header.Get("Authorization")).To(Equal("Bearer " + testToken))
+		g.Expect(request.Header.Get("Content-Type")).To(Equal("application/json"))
+		g.Expect(request.Header.Values("User-Agent")).To(Equal([]string{testUserAgent}))
+		g.Expect(string(request.Body)).To(MatchJSON(`{"cluster": "` + testIKSClusterID + `", "workerPool": "` + testIKSClusterID +
+			`-00000a1", "operatingSystem": "UBUNTU_24_64"}`))
+		g.Expect(limiter.count()).To(Equal(1))
+	})
+
+	t.Run("a 202 with a body is success too", func(t *testing.T) {
+		g := NewWithT(t)
+		fake := newFakeIKS(t, reply(http.StatusAccepted, []byte(`{}`)))
+		service, _ := newTestService(t, fake)
+		g.Expect(service.SetWorkerPoolOperatingSystem(context.Background(), testROKSClusterID, "p", "RHCOS")).To(Succeed())
+	})
+
+	errorCases := []struct {
+		name     string
+		status   int
+		body     []byte
+		expected ErrorClass
+	}{
+		{name: "400 is BadRequest", status: http.StatusBadRequest,
+			body: []byte(`{"code":"E0001","description":"synthesized: the operating system is not supported"}`), expected: ClassBadRequest},
+		// IBM's body of Ef9cc as captured on updateMaster
+		// (testdata/error-Ef9cc-updateMaster-control-plane-not-deployed.json):
+		// a control plane that is not deployed refuses the request whatever it asks for.
+		{name: "400 Ef9cc (the control plane is not deployed) is ControlPlaneNotDeployed", status: http.StatusBadRequest,
+			body: []byte(`{"incidentID":"00000000-0000-4000-8000-0000000000f3","code":"Ef9cc","description":"The cluster could ` +
+				`not be updated. The master must be in the deployed state to perform and update.","type":"BadRequest"}`),
+			expected: ClassControlPlaneNotDeployed},
+		{name: "the documented 403 is OperatingSystemChangeRefused", status: http.StatusForbidden,
+			body: []byte(`{"description":"The worker pool's operating system is not suitable for an upgrade this way."}`), expected: ClassOperatingSystemChangeRefused},
+		{name: "any 403 is OperatingSystemChangeRefused", status: http.StatusForbidden, body: nil, expected: ClassOperatingSystemChangeRefused},
+		{name: "401 is Unauthorized", status: http.StatusUnauthorized, body: nil, expected: ClassUnauthorized},
+		{name: "404 is NotFound", status: http.StatusNotFound, body: []byte(`{"code":"G0004"}`), expected: ClassNotFound},
+		{name: "429 is RateLimited", status: http.StatusTooManyRequests, body: nil, expected: ClassRateLimited},
+		{name: "500 is Transient", status: http.StatusInternalServerError, body: nil, expected: ClassTransient},
+	}
+	for _, tc := range errorCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, reply(tc.status, tc.body))
+			service, _ := newTestService(t, fake)
+			err := service.SetWorkerPoolOperatingSystem(context.Background(), testIKSClusterID, "p", "UBUNTU_24_64")
+			g.Expect(Classify(OpSetWorkerPoolOperatingSystem, err)).To(Equal(tc.expected))
+			g.Expect(fake.received()).To(HaveLen(1), "sent exactly once, never retried by the client")
+		})
+	}
+
+	t.Run("a refusal keeps IBM's code, description and incident", func(t *testing.T) {
+		g := NewWithT(t)
+		fake := newFakeIKS(t, reply(http.StatusBadRequest, []byte(`{"code":"E0001","description":"synthesized","incidentID":"i-1"}`)))
+		service, _ := newTestService(t, fake)
+		err := service.SetWorkerPoolOperatingSystem(context.Background(), testIKSClusterID, "p", "UBUNTU_24_64")
+		var apiErr *APIError
+		g.Expect(errors.As(err, &apiErr)).To(BeTrue())
+		g.Expect(*apiErr).To(Equal(APIError{Operation: OpSetWorkerPoolOperatingSystem, StatusCode: http.StatusBadRequest,
+			Code: "E0001", Description: "synthesized", IncidentID: "i-1"}))
+	})
+
+	refused := []struct {
+		name            string
+		clusterID       string
+		poolID          string
+		operatingSystem string
+		message         string
+	}{
+		{name: "empty cluster ID", poolID: "p", operatingSystem: "RHCOS", message: "the cluster ID is empty"},
+		{name: "empty pool ID", clusterID: "c", operatingSystem: "RHCOS", message: "the pool ID is empty"},
+		{name: "empty operating system", clusterID: "c", poolID: "p", message: "the operating system is empty"},
+		{name: "lower-case operating system", clusterID: "c", poolID: "p", operatingSystem: "rhcos",
+			message: `the operating system "rhcos" is not an IBM operating system name`},
+		{name: "operating system with a space", clusterID: "c", poolID: "p", operatingSystem: "RH COS",
+			message: `the operating system "RH COS" is not an IBM operating system name`},
+	}
+	for _, tc := range refused {
+		t.Run("refused before sending: "+tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, accepted)
+			service, limiter := newTestService(t, fake)
+			err := service.SetWorkerPoolOperatingSystem(context.Background(), tc.clusterID, tc.poolID, tc.operatingSystem)
+			g.Expect(err).To(MatchError(ErrInvalidRequest))
+			g.Expect(err.Error()).To(ContainSubstring(tc.message))
+			g.Expect(Classify(OpSetWorkerPoolOperatingSystem, err)).To(Equal(ClassBadRequest))
+			g.Expect(fake.received()).To(BeEmpty())
+			g.Expect(limiter.count()).To(BeZero())
+		})
+	}
+}

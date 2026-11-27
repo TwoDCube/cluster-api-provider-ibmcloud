@@ -1112,7 +1112,8 @@ func TestWorkerHasNewerFixPack(t *testing.T) {
 }
 
 func TestPoolMutationAllowed(t *testing.T) {
-	all := []PoolOperation{PoolOperationCreate, PoolOperationGrow, PoolOperationShrink, PoolOperationReplace, PoolOperationRemove}
+	all := []PoolOperation{PoolOperationCreate, PoolOperationGrow, PoolOperationShrink, PoolOperationReplace, PoolOperationRemove,
+		PoolOperationSetOperatingSystem}
 	testCases := []struct {
 		name    string
 		state   string
@@ -1277,4 +1278,45 @@ func TestRolloutDecisionPoints(t *testing.T) {
 	g := NewWithT(t)
 	g.Expect(IBMReplaceDrainForcesAfter).To(Equal(60 * time.Second))
 	g.Expect(SurgeSupported).To(BeFalse())
+}
+
+// TestOperatingSystemDecisionPoints pins the decision points of a change of a pool's operating system.
+func TestOperatingSystemDecisionPoints(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect(OperatingSystemUpdatePendingGrace).To(Equal(15 * time.Minute))
+	g.Expect(OperatingSystemUpdateResendAfter).To(Equal(time.Hour))
+	g.Expect(OperatingSystemUpdateResendAfter).To(BeNumerically(">", OperatingSystemUpdatePendingGrace),
+		"a refused request waits longer than one whose answer was lost")
+}
+
+func TestWorkerRunsOtherOperatingSystem(t *testing.T) {
+	steady := loadWorkers(t, "iks-getWorkers-normal.json")[0]
+	roksPending := loadWorkers(t, "roks-getWorkers-deployed.json")[0]
+	withOS := func(w kubernetesservice.Worker, actual string) kubernetesservice.Worker {
+		w.ActualOperatingSystem = actual
+		return w
+	}
+	deleted := withOS(steady, "UBUNTU_20_64")
+	deleted.ActualState = WorkerStateDeleted
+	testCases := []struct {
+		name   string
+		worker kubernetesservice.Worker
+		poolOS string
+		want   bool
+	}{
+		{name: "a captured IKS worker runs its pool's operating system", worker: steady, poolOS: "UBUNTU_24_64"},
+		{name: "a captured ROKS worker runs its pool's operating system",
+			worker: loadWorkers(t, "roks-getWorkers-normal.json")[0], poolOS: "RHCOS"},
+		{name: "a worker that runs another operating system than its pool", worker: withOS(steady, "UBUNTU_20_64"),
+			poolOS: "UBUNTU_24_64", want: true},
+		{name: "letter case aside", worker: withOS(steady, "ubuntu_24_64"), poolOS: "UBUNTU_24_64"},
+		{name: "a captured ROKS worker that reports no operating system yet", worker: roksPending, poolOS: "RHEL_9_64"},
+		{name: "a pool for which IBM reports no operating system", worker: withOS(steady, "UBUNTU_20_64"), poolOS: ""},
+		{name: "a deleted worker", worker: deleted, poolOS: "UBUNTU_24_64"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			NewWithT(t).Expect(WorkerRunsOtherOperatingSystem(tc.worker, tc.poolOS)).To(Equal(tc.want))
+		})
+	}
 }
