@@ -98,6 +98,15 @@ requests it right after the rotation. A master patch IBM queues while it waits f
 shown as a newer target version) does not hold the workers' replacements: IBM applies it only after the rotation, which
 waits for those replacements. A master update IBM applies right then still holds them until it has finished.
 
+**Other changes of the cluster.** A change of `spec.outboundTrafficProtection` waits while IBM works on a CA step
+(`create_in_progress`, `rotating`) and while a CA request CAPIBM has just sent is not shown by IBM yet
+(`OutboundTrafficProtectionUpToDate` `WaitingForCluster`); while the pools replace workers (`ready_for_rotation`) it goes
+out. When IBM answers a CA request as busy (`E27fd`, `Ef9cc` or another 409, for example while it refreshes the master for
+another change), it took nothing: `CertificateAuthorityUpToDate` is `WaitingForIBM` with IBM's code, and CAPIBM asks
+again ten minutes after a `createCA` or five after a `rotateCACert`, not an hour later as after a refusal. A change of a
+pool's `spec.operatingSystem` and the rotation share the replacements: a worker on another operating system that is older
+than the rotation's cutoff is replaced once, for its operating system, and comes back on the new CA as well.
+
 **IBM pools that no IBMCloudManagedMachinePool manages.** IBM refuses the rotate (`Effc1`) until every worker of the
 cluster has been replaced, also workers CAPIBM does not manage. CAPIBM starts and drives the rotation anyway, because a CA
 rotation can be urgent: it names each such pool and its worker count in `CertificateAuthorityUpToDate`, emits the Warning
