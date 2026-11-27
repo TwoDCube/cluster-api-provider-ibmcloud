@@ -676,6 +676,8 @@ func TestCreateCluster(t *testing.T) {
 		{name: "security group listed twice", mutate: func(r *CreateClusterRequest) { r.SecurityGroupIDs = []string{"sg-1", "sg-1"} },
 			messages: []string{`SecurityGroupIDs[1] "sg-1" appears twice`}},
 		{name: "empty flavor", mutate: func(r *CreateClusterRequest) { r.WorkerPool.Flavor = "" }, messages: []string{"WorkerPool.Flavor is empty"}},
+		{name: "lower-case operating system", mutate: func(r *CreateClusterRequest) { r.WorkerPool.OperatingSystem = "rhcos" },
+			messages: []string{`WorkerPool.OperatingSystem "rhcos" is not an IBM operating system name`}},
 		{name: "empty VPC", mutate: func(r *CreateClusterRequest) { r.WorkerPool.VPCID = "" }, messages: []string{"WorkerPool.VPCID is empty"}},
 		{name: "zero workers per zone", mutate: func(r *CreateClusterRequest) { r.WorkerPool.WorkerCountPerZone = 0 }, messages: []string{"WorkerPool.WorkerCountPerZone is 0; pass at least 1"}},
 		{name: "no zones", mutate: func(r *CreateClusterRequest) { r.WorkerPool.Zones = nil }, messages: []string{"WorkerPool.Zones is empty"}},

@@ -18,6 +18,7 @@ package kubernetesservice
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -539,6 +540,9 @@ func (p InitialWorkerPool) problems() []string {
 	if p.WorkerCountPerZone < 1 {
 		problems = append(problems, fmt.Sprintf("WorkerPool.WorkerCountPerZone is %d; pass at least 1", p.WorkerCountPerZone))
 	}
+	if problem := operatingSystemProblem("WorkerPool.OperatingSystem", p.OperatingSystem, true); problem != "" {
+		problems = append(problems, problem)
+	}
 	return append(problems, zoneProblems("WorkerPool.Zones", p.Zones)...)
 }
 
@@ -566,4 +570,33 @@ func zoneProblems(field string, zones []ZoneSubnet) []string {
 		}
 	}
 	return problems
+}
+
+// operatingSystemForm is the form of IBM's operating system names, for example UBUNTU_24_64, RHCOS or RHEL_9_64: an
+// upper-case letter, then upper-case letters, digits and underscores. IBMCloudManagedMachinePool spec.operatingSystem
+// has the same pattern, so a value the API server admitted always passes. IBM validates the name itself.
+var operatingSystemForm = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
+
+// maxOperatingSystemLength is the MaxLength of IBMCloudManagedMachinePool spec.operatingSystem.
+const maxOperatingSystemLength = 32
+
+// operatingSystemProblem returns what is wrong with an operating system name, with the accepted form, or "" when it is
+// fine. Only the form is checked: IBM's list of operating systems changes with its releases, and IBM refuses a name it
+// does not offer.
+//
+// Parameters:
+//   - field names the request field in the message, for example "OperatingSystem".
+//   - value is the name.
+//   - optional is true when "" means "send none" and is fine.
+func operatingSystemProblem(field, value string, optional bool) string {
+	switch {
+	case value == "" && optional:
+		return ""
+	case value == "":
+		return field + ` is empty; pass IBM's operating system name, for example "UBUNTU_24_64"`
+	case len(value) > maxOperatingSystemLength || !operatingSystemForm.MatchString(value):
+		return fmt.Sprintf(`%s %q is not an IBM operating system name; pass at most %d upper-case letters, digits and `+
+			`underscores starting with a letter, for example "UBUNTU_24_64" or "RHCOS"`, field, value, maxOperatingSystemLength)
+	}
+	return ""
 }
