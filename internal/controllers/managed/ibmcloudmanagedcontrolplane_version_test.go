@@ -987,7 +987,7 @@ func TestControlPlaneMasterVersionGuards(t *testing.T) {
 			wantMessage: "IBM refuses a master update to 1.37 while a worker runs more than 2 minor(s) below it: worker w1; the update " +
 				"waits until CAPIBM has replaced them with workers of the master's minor", wantAvailable: []string{"1.37"}},
 		// Row 4 at every step of a CA rotation, with IBM's exact values: the steps IBM works on poll every minute, the step
-		// that waits for the owner's ca rotate and an unknown status poll at the steady interval, and rotation_complete,
+		// that waits for the workers and the rotate and an unknown status poll at the steady interval, and rotation_complete,
 		// which stays for good after a rotation, holds nothing.
 		{name: "IBM creating a new CA blocks the request and polls every minute", desired: "1.37",
 			cluster: func(c *kubernetesservice.Cluster) {
@@ -997,17 +997,16 @@ func TestControlPlaneMasterVersionGuards(t *testing.T) {
 			wantMessage: "IBM is creating a new CA for cluster iksclusterid00000001 (CA rotation status create_in_progress); IBM " +
 				"holds master updates during a CA rotation, so the update to 1.37 waits until the rotation completes",
 			wantAvailable: []string{"1.37"}},
-		{name: "IBM waiting for the owner's ca rotate blocks the request and polls at the steady interval", desired: "1.37",
+		{name: "IBM waiting for the workers and the rotate blocks the request and polls at the steady interval", desired: "1.37",
 			cluster: func(c *kubernetesservice.Cluster) {
 				c.CARotationStatus, c.CARotationTriggerDate, c.CARotationCompletedDate = "ready_for_rotation",
 					"2026-11-16T02:00:00+0000", "2026-11-16T02:06:00+0000"
 			},
 			wantStatus: metav1.ConditionFalse, wantReason: "BlockedByCARotation", wantRequeue: 5 * time.Minute,
 			wantMessage: "IBM created a new CA for cluster iksclusterid00000001 and waits for its rotation (CA rotation status " +
-				"ready_for_rotation): replace every worker of the cluster (set spec.rollout.after on each of its " +
-				"IBMCloudManagedMachinePools; IBM refuses the rotate until all are replaced), then run " +
-				"`ibmcloud ks cluster ca rotate --cluster iksclusterid00000001`; IBM holds master updates until the rotation " +
-				"completes, so the update to 1.37 waits",
+				"ready_for_rotation): set spec.certificateAuthority.rotateAfter to 2026-11-16T02:00:00Z, when its create step began, to let " +
+				"CAPIBM replace every worker and rotate to the new CA; IBM holds master updates until the rotation completes, so " +
+				"the update to 1.37 waits",
 			wantAvailable: []string{"1.37"}},
 		{name: "IBM rotating blocks the request and polls every minute", desired: "1.37",
 			cluster: func(c *kubernetesservice.Cluster) {

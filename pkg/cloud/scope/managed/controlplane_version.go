@@ -168,6 +168,8 @@ func (s *ControlPlaneScope) masterInput(c *kubernetesservice.Cluster) MasterVers
 		CurrentUpToDate: masterConditionCopy(cp, controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateCondition),
 		Generation:      cp.Generation,
 		Available:       cp.Status.AvailableDistributionVersions,
+		CARotateAfter:   cp.Spec.CertificateAuthority.RotateAfter.Time,
+		CARotation:      cp.Status.CertificateAuthority.Rotation,
 		Now:             s.now().Time,
 	}
 }
@@ -499,9 +501,10 @@ func (s *ControlPlaneScope) applyMasterAction(action MasterAction) {
 // an up-to-date master; Terminal for what only a human fixes (a spec IBM cannot reach, rows 6-8, a kept refusal, and a
 // failed update, rows F and 11, which only IBM support repairs); the CA rotation poll while a step of a CA rotation
 // that IBM works on blocks the update (row 4, IsCARotationInProgress); the steady interval for the other holds (row 4
-// while IBM waits for the owner's `ca rotate` or reports an unknown status, which can last for days, and rows C, 5 and
-// 9) and for a master version that does not parse (Unknown), which change on IBM's or the owner's schedule. RecheckAt,
-// which the controller applies as well, brings a resend time or the end of a Held answer's hold forward.
+// while IBM waits for the workers and the rotate, which takes as long as the drained replacements or, for a rotation
+// CAPIBM does not drive, days, or reports an unknown status, and rows C, 5 and 9) and for a master version that does
+// not parse (Unknown), which change on IBM's or the owner's schedule. RecheckAt, which the controller applies as well,
+// brings a resend time or the end of a Held answer's hold forward.
 //
 // Parameters:
 //   - action is DecideMasterAction's answer; RequestUpdate is false.

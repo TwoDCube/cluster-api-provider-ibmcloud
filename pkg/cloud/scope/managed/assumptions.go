@@ -475,19 +475,25 @@ func masterURLProblem(u *url.URL) string {
 	return ""
 }
 
-// CA rotation: IBM's caCertRotationStatus, which holds master updates and moves the kubeconfig refresh.
+// CA rotation: IBM's caCertRotationStatus, which holds master updates and moves the kubeconfig refresh, and the two
+// requests with which CAPIBM drives a rotation.
 //
-// A CA rotation is two commands of the cluster's owner, `ibmcloud ks cluster ca create` and, after every worker of the
-// cluster was replaced, `ibmcloud ks cluster ca rotate` (`ibmcloud oc` on ROKS, the same commands;
+// A CA rotation is two IBM requests, createCA and, after every worker of the cluster was replaced, rotateCACert (the
+// CLI's `ibmcloud ks cluster ca create` and `ibmcloud ks cluster ca rotate`, `ibmcloud oc` on ROKS;
 // https://cloud.ibm.com/docs/containers?topic=containers-cert-rotate and
-// https://cloud.ibm.com/docs/openshift?topic=openshift-cert-rotate). CAPIBM starts neither: it only reads getCluster's
-// caCertRotationStatus {status, actionTriggerDate, actionCompletedDate}. IBM's documentation describes the steps with
-// the CLI's sentences ("CA certificate rotation complete." and so on); the API's status is one of the four exact
-// values below. Observed on IBM Cloud 2026-11-26 (IKS 1.36 twice and ROKS 4.22 once, in eu-de; the getCluster
-// captures of every step are kubernetesservice's testdata/{iks,roks}-getCluster-ca-*.json): exactly these four
-// values in this order, never a sentence; before the first `ca create` the object holds three empty strings; the
-// dates are in IBM's createdDate layout ("2026-11-26T00:18:14+0000"), which CAPIBM only compares as strings. Neither
-// masterURL nor the cluster state changed during any step.
+// https://cloud.ibm.com/docs/openshift?topic=openshift-cert-rotate). CAPIBM sends both while the control plane's
+// spec.certificateAuthority.rotateAfter asks for a rotation (DecideCARotation), and replaces the workers in between
+// (the pool rollout's CA cutoff); without the field it only reads getCluster's caCertRotationStatus {status,
+// actionTriggerDate, actionCompletedDate}. IBM's documentation describes the steps with the CLI's sentences ("CA
+// certificate rotation complete." and so on); the API's status is one of the four exact values below. Observed on IBM
+// Cloud 2026-11-26 (IKS 1.36 twice and ROKS 4.22 once, in eu-de; the getCluster captures of every step are
+// kubernetesservice's testdata/{iks,roks}-getCluster-ca-*.json): exactly these four values in this order, never a
+// sentence; before the first createCA the object holds three empty strings; the dates are in IBM's createdDate layout
+// ("2026-11-26T00:18:14+0000", caRotationDateLayout); createCA answered 201 and rotateCACert 204, both with an empty
+// body, and both showed the next status two seconds later; a createCA or rotateCACert for a cluster ID IBM does not know
+// answered 404 G0004; rotateCACert answered 400 Effc1 until every worker of the cluster had been replaced after the
+// create (refused with none and with one of two replaced). Neither masterURL nor the cluster state changed during any
+// step.
 
 // CARotationStatusCreateInProgress is caCertRotationStatus.status while IBM runs `ca create`: it creates the new CA,
 // issues the master's certificates with it and refreshes the API server.
@@ -499,7 +505,9 @@ func masterURLProblem(u *url.URL) string {
 const CARotationStatusCreateInProgress = "create_in_progress"
 
 // CARotationStatusReadyForRotation is caCertRotationStatus.status once `ca create` has ended: the master serves the
-// new CA, and IBM waits for the owner to replace every worker and run `ca rotate`, which can take days.
+// new CA, and IBM waits for every worker to be replaced and for the rotate request: CAPIBM's while
+// spec.certificateAuthority.rotateAfter asks for the rotation (it replaces the workers first, which takes as long as the
+// drained replacements do), else the owner's, which can take days.
 // Confirmed by the IKS API team (2026-11-23): this exact value; actionTriggerDate is the create request,
 // actionCompletedDate the end of the create. Observed on IBM Cloud 2026-11-26: the value and the dates as confirmed;
 // masterState back to "deployed" and "Ready"; getCACert and the admin kubeconfig carry one CA, the new one cross-signed
@@ -524,6 +532,109 @@ const CARotationStatusRotating = "rotating"
 // stayed unchanged until a second `ca create`, which set create_in_progress with a new trigger date and an empty
 // completed date; getCACert serves the new CA self-signed.
 const CARotationStatusComplete = "rotation_complete"
+
+// caRotationDateLayout is the layout of caCertRotationStatus.actionTriggerDate and actionCompletedDate.
+// Observed on IBM Cloud 2026-11-26 (eu-de, IKS 1.36 and ROKS 4.22): every date of three rotations had the form
+// "2026-11-26T00:18:14+0000", the layout of createdDate (a numeric zone without a colon, which time.RFC3339 does not
+// accept), in UTC.
+const caRotationDateLayout = "2006-01-02T15:04:05-0700"
+
+// ParseCARotationDate parses actionTriggerDate or actionCompletedDate of caCertRotationStatus with
+// caRotationDateLayout, as observed on IBM Cloud 2026-11-26 (see caRotationDateLayout). DecideCARotation reads the
+// dates only to compare them with spec.certificateAuthority.rotateAfter and to set the worker cutoff; a date that does
+// not parse stops it from sending anything (fail safe), so the error names the value and the accepted form.
+//
+// Parameters:
+//   - field: the name of the field, for the error, for example "actionTriggerDate".
+//   - value: the field's value as IBM returned it.
+func ParseCARotationDate(field, value string) (time.Time, error) {
+	parsed, err := time.Parse(caRotationDateLayout, strings.TrimSpace(value))
+	if err != nil {
+		return time.Time{}, fmt.Errorf("IBM's caCertRotationStatus.%s %q does not have the observed layout %q (for example "+
+			"2026-11-26T00:18:14+0000)", field, value, caRotationDateLayout)
+	}
+	return parsed.UTC(), nil
+}
+
+// CARotationReplaceWorkersCutoff returns the time before which a worker's Node must have been created for the worker
+// to be replaced in a CA rotation, from the cluster IBM reports in ready_for_rotation: the end of IBM's create step,
+// actionCompletedDate. Observed on IBM Cloud 2026-11-26 (IKS 1.36 in eu-de): the new CA appeared about 20 minutes into
+// the create step, without a change of the status, so a worker created during the step may still carry certificates of
+// the old CA; every worker created after the end of the step was created under the new CA; and IBM refused the rotate
+// with 400 Effc1 until every worker that existed at the end of the step had been replaced (0 of 2 and 1 of 2 were
+// refused, 2 of 2 accepted). The completed date can be read again from IBM after clusterctl move, and every
+// replacement CAPIBM makes is requested after it.
+// Not yet verified against IBM Cloud: which date IBM's Effc1 check compares a worker's creation with. Default: the
+// create's actionCompletedDate (above). Fallback: its actionTriggerDate, which replaces fewer workers only when one was
+// created during the step; switching is one line here plus its test.
+//
+// Parameters:
+//   - c: the cluster as GetCluster returned it; its status must be ready_for_rotation.
+//
+// It returns an error naming the value when the status is another one or the date does not parse.
+func CARotationReplaceWorkersCutoff(c *kubernetesservice.Cluster) (time.Time, error) {
+	if c == nil || strings.TrimSpace(c.CARotationStatus) != CARotationStatusReadyForRotation {
+		status := ""
+		if c != nil {
+			status = c.CARotationStatus
+		}
+		return time.Time{}, fmt.Errorf("the worker cutoff of a CA rotation exists only in %s, not in %q",
+			CARotationStatusReadyForRotation, status)
+	}
+	return ParseCARotationDate("actionCompletedDate", c.CARotationCompletedDate)
+}
+
+// CARotationStartSkew is how much earlier than spec.certificateAuthority.rotateAfter IBM's actionTriggerDate of a
+// create may be for the rotation to still count as one that began at or after it: IBM's clock and the controller's may
+// differ, and a rotateAfter of "now" is followed by CAPIBM's createCA within seconds.
+// Not yet verified against IBM Cloud: the clock skew itself; default 2 minutes (as CreatedDateSkew); fallback: a wider window once the skew is
+// measured. A rotation started outside CAPIBM within this window before rotateAfter also counts, which costs nothing:
+// it began as good as at rotateAfter.
+const CARotationStartSkew = 2 * time.Minute
+
+// CARotationRequestAllowed reports whether CAPIBM sends a CA rotation request (createCA or rotateCACert) for the cluster
+// as IBM reports it: masterState "deployed" (masterStateDeployed) and a cluster state in which CAPIBM would also send a
+// master update (not in MasterUpdateBlockedStates). Otherwise it returns false and the state that holds the request.
+// Observed on IBM Cloud 2026-11-26 (IKS 1.36 and ROKS 4.22 in eu-de): IBM took both requests with state normal and
+// masterState deployed, and refreshes the master in both steps. Not yet verified against IBM Cloud: whether IBM takes
+// them in the other states CAPIBM allows (for example warning, which IBM reports for clusters with few workers per zone);
+// default: the master update's rule, because both steps refresh the master; fallback: only state normal. IBM's refusal
+// in such a state is classified by its status (RotationRefused or a retry), so the default fails safe.
+//
+// Parameters:
+//   - c: the cluster as GetCluster returned it; nil is not allowed.
+func CARotationRequestAllowed(c *kubernetesservice.Cluster) (bool, string) {
+	switch {
+	case c == nil:
+		return false, "no IBM cluster"
+	case c.MasterState != masterStateDeployed:
+		return false, "masterState " + cpToken(c.MasterState)
+	case slices.Contains(MasterUpdateBlockedStates(), c.State):
+		return false, "state " + c.State
+	default:
+		return true, ""
+	}
+}
+
+// IsMasterUpdateRunning reports whether IBM is applying a master update or refresh right now: the cluster state or
+// masterState is "updating" (clusterStateUpdating), as opposed to an update IBM only shows queued (a " (pending)" marker
+// or a newer targetVersion with the master deployed, which IsMasterUpdatePending also counts). It is read only while a
+// CA rotation waits in ready_for_rotation for the workers, where a queued update must not hold the workers: IBM holds
+// master updates during a CA rotation (CARotationBlocksMasterUpdate: documented, and updateMaster answered 409 E27fd in
+// all three steps, observed on IBM Cloud 2026-11-26), and the rotation waits for those very workers, so the update
+// would wait for the workers and the workers for the update (MasterUpdateHoldsWorkers).
+// Not yet verified against IBM Cloud: whether IBM queues, or even applies, a master patch of its own while a CA
+// rotation waits in ready_for_rotation (the live rotations of 2026-11-26 showed targetVersion equal to the master's
+// version in every step). Default: IBM holds it like a requested update, so a queued patch does not hold the CA
+// replacements. Fallback: none needed in code; should IBM apply the patch anyway, it reports the cluster state or
+// masterState "updating", which this function reports, and the replacements wait until the update has finished. nil is
+// not running.
+//
+// Parameters:
+//   - c: the cluster as GetCluster returned it, or as the control plane's status recorded it.
+func IsMasterUpdateRunning(c *kubernetesservice.Cluster) bool {
+	return c != nil && (c.State == clusterStateUpdating || c.MasterState == clusterStateUpdating)
+}
 
 // masterStateDeployed is the masterState of a master IBM has deployed and is not changing. Observed on IBM Cloud: the
 // master was usable from masterState deployed on, and IBM returned to it after every step of a CA rotation
@@ -622,8 +733,10 @@ func IsMasterUpdatingInService(c *kubernetesservice.Cluster) bool {
 // Confirmed by the IKS API team (2026-11-23) for the values. Observed on IBM Cloud 2026-11-26: each of these steps took
 // 33 to 50 minutes, IBM refreshed the master meanwhile (IsMasterRefreshingForCA), and for about a minute of the
 // create's refresh some API server replicas rejected the new admin certificate. It is false for:
-//   - ready_for_rotation: IBM has finished and waits for the owner, for days if need be; a one-minute poll would last
-//     as long, so the steady poll notices the rotate (CARotationBlocksMasterUpdate still holds master updates);
+//   - ready_for_rotation: IBM has finished and waits for the workers to be replaced and for the rotate request, which
+//     takes as long as the drained replacements when CAPIBM drives the rotation, and days if need be otherwise; a
+//     one-minute poll would last as long, so the steady poll notices the next step (CARotationBlocksMasterUpdate still
+//     holds master updates);
 //   - rotation_complete and "": nothing runs; a cluster that rotated once stays at rotation_complete for good;
 //   - an unknown value: CAPIBM cannot tell whether IBM works on it, and a one-minute poll could last for good; it
 //     holds master updates (CARotationBlocksMasterUpdate), and the 401 and TLS rules of the kubeconfig step recover a

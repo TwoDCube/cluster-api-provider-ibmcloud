@@ -501,47 +501,61 @@ func TestAvailableHealthNote(t *testing.T) {
 
 // TestCARotationKubeconfigMessages pins what KubeconfigReady says at every step of a CA rotation: while IBM works on a
 // step (IsCARotationInProgress), the step's message, which starts an Unknown condition and is the CARotationInProgress
-// note of a True one; the note of a True condition while IBM waits for the cluster's owner or reports a status CAPIBM
-// does not know. Both flavors run the same commands (`ibmcloud ks` and
-// `ibmcloud oc` are one plugin), so one cluster ID stands for both.
+// note of a True one; the note of a True condition while IBM waits for the workers and the rotate (ready_for_rotation),
+// with what finishes the rotation for each state of spec.certificateAuthority.rotateAfter, never a CLI step for the
+// owner; and the note for a status CAPIBM does not know. Both flavors behave the same, so one cluster ID stands for both.
 func TestCARotationKubeconfigMessages(t *testing.T) {
 	const id = "iksclusterid00000001"
+	now := time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC)
 	cluster := func(status string) *kubernetesservice.Cluster {
-		return &kubernetesservice.Cluster{ID: id, CARotationStatus: status}
+		return &kubernetesservice.Cluster{ID: id, CARotationStatus: status, CARotationTriggerDate: "2026-11-26T00:18:14+0000",
+			CARotationCompletedDate: "2026-11-26T00:51:41+0000"}
 	}
+	waiting := "CARotationWaiting: IBM created a new CA for cluster " + id + " and waits for its rotation (CA rotation " +
+		"status ready_for_rotation): "
 	testCases := []struct {
+		name         string
 		status       string
+		rotateAfter  time.Time
 		wantProgress string
 		wantNote     string
 	}{
-		{status: ""},
-		{status: CARotationStatusCreateInProgress,
+		{name: "no rotation", status: ""},
+		{name: "create in progress", status: CARotationStatusCreateInProgress,
 			wantProgress: "IBM is creating a new CA for cluster " + id + " (CA rotation status create_in_progress); CAPIBM polls " +
 				"every minute and refreshes the kubeconfig when the create ends"},
-		{status: CARotationStatusReadyForRotation,
-			wantNote: "CARotationWaiting: IBM created a new CA for cluster " + id + " and waits for its rotation (CA rotation " +
-				"status ready_for_rotation): replace every worker of the cluster (set spec.rollout.after on each of its " +
-				"IBMCloudManagedMachinePools; IBM refuses the rotate until all are replaced), then run " +
-				"`ibmcloud ks cluster ca rotate --cluster " + id + "`; master updates wait until the rotation completes"},
-		{status: CARotationStatusRotating,
+		{name: "ready for rotation, CAPIBM drives it", status: CARotationStatusReadyForRotation, rotateAfter: now.Add(-time.Hour),
+			wantNote: waiting + "CAPIBM replaces every worker of the Cluster's IBMCloudManagedMachinePools and then rotates to " +
+				"the new CA (spec.certificateAuthority.rotateAfter; CertificateAuthorityUpToDate shows the progress); master " +
+				"updates wait until the rotation completes"},
+		{name: "ready for rotation, rotateAfter ahead", status: CARotationStatusReadyForRotation, rotateAfter: now.Add(time.Hour),
+			wantNote: waiting + "CAPIBM replaces every worker of the Cluster's IBMCloudManagedMachinePools and rotates to the new " +
+				"CA once spec.certificateAuthority.rotateAfter (2026-11-27T11:00:00Z) has passed; master updates wait until the " +
+				"rotation completes"},
+		{name: "ready for rotation started outside CAPIBM", status: CARotationStatusReadyForRotation,
+			wantNote: waiting + "set spec.certificateAuthority.rotateAfter to 2026-11-26T00:18:14Z, when its create step began, to let CAPIBM " +
+				"replace every worker and rotate to the new CA; master updates wait until the rotation completes"},
+		{name: "rotating", status: CARotationStatusRotating,
 			wantProgress: "IBM is rotating cluster " + id + " to its new CA (CA rotation status rotating); CAPIBM polls every " +
 				"minute and refreshes the kubeconfig when the rotation completes"},
-		{status: CARotationStatusComplete},
-		{status: "rotation_paused",
+		{name: "complete", status: CARotationStatusComplete},
+		{name: "unknown", status: "rotation_paused",
 			wantNote: `CARotationStatusUnknown: IBM reports CA rotation status "rotation_paused" for cluster ` + id + `, which ` +
 				`CAPIBM does not know; master updates wait until IBM reports a known status`},
 	}
 	for _, tc := range testCases {
-		t.Run("status "+tc.status, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
 			c := cluster(tc.status)
 			g.Expect(IsCARotationInProgress(tc.status)).To(Equal(tc.wantProgress != ""))
 			if tc.wantProgress != "" {
 				g.Expect(caRotationInProgressMessage(c)).To(Equal(tc.wantProgress))
-				g.Expect(caRotationNote(c)).To(Equal("CARotationInProgress: " + tc.wantProgress))
+				g.Expect(caRotationNote(c, tc.rotateAfter, controlplanev1.CertificateAuthorityRotation{}, now)).To(Equal("CARotationInProgress: " + tc.wantProgress))
 				return
 			}
-			g.Expect(caRotationNote(c)).To(Equal(tc.wantNote))
+			note := caRotationNote(c, tc.rotateAfter, controlplanev1.CertificateAuthorityRotation{}, now)
+			g.Expect(note).To(Equal(tc.wantNote))
+			g.Expect(note).NotTo(ContainSubstring("ibmcloud"), "the owner never runs a CLI step of a CA rotation")
 		})
 	}
 }
