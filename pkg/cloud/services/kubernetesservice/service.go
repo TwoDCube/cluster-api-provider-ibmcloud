@@ -17,13 +17,17 @@ limitations under the License.
 package kubernetesservice
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/go-logr/logr"
 
 	"github.com/IBM-Cloud/container-services-go-sdk/common"
 	"github.com/IBM-Cloud/container-services-go-sdk/kubernetesserviceapiv1"
@@ -64,6 +68,8 @@ type Service struct {
 	sdk *kubernetesserviceapiv1.KubernetesServiceApiV1
 	// userAgent is the User-Agent of every request; the compat path that bypasses BaseService.Request sets it itself.
 	userAgent string
+	// vpcsShapeLogged makes decodeVPCIDs log a vpcs it cannot read once per Service.
+	vpcsShapeLogged sync.Once
 }
 
 // NewService validates opts and builds the client. It makes no request.
@@ -133,15 +139,17 @@ func (o ServiceOptions) validate() error {
 // GetCluster implements KubernetesService.
 //
 // COMPAT(container-services-go-sdk@61af133): the SDK's GetClusterResponse has no virtualPrivateEndpointURL,
-// outboundTrafficProtection, secureByDefault or networkPlugin, although IBM's getCluster answer carries all four
+// outboundTrafficProtection, secureByDefault, networkPlugin or vpcs, although IBM's getCluster answer carries all five
 // (observed on IBM Cloud in every captured answer, IKS and ROKS: virtualPrivateEndpointURL "" until the master is
-// deployed, outboundTrafficProtection "enabled" or "disabled", secureByDefault "enabled", networkPlugin "Calico"), and
-// VpcGetClusterWithContext discards the raw answer. IBM's published spec lacks the last three on GetClusterResponse as
-// well (only the unreferenced VirtualPrivateCloudSingleClusterCommon defines outboundTrafficProtection and
-// secureByDefault), so a regenerated SDK needs that spec fix first. So GetCluster sends the SDK's own request (GET
+// deployed, outboundTrafficProtection "enabled" or "disabled", secureByDefault "enabled", networkPlugin "Calico", vpcs a
+// list of VPC IDs from the first answer on), and VpcGetClusterWithContext discards the raw answer. IBM's published spec
+// lacks the last four on GetClusterResponse as well (only the unreferenced VirtualPrivateCloudSingleClusterCommon defines
+// outboundTrafficProtection and secureByDefault; the swagger of 2026-11-17 documents neither virtualPrivateEndpointURL
+// nor vpcs), so a regenerated SDK needs that spec fix first. So GetCluster sends the SDK's own request (GET
 // /v2/vpc/getCluster with the SDK's headers, the cluster query and X-Auth-Resource-Group) through the SDK client's
 // BaseService.Request into raw JSON, decodes it with the SDK's own UnmarshalGetClusterResponse, and reads the four
-// fields from the same answer the way the SDK reads its other fields. Delete when GetClusterResponse carries all four:
+// string fields the way the SDK reads its other fields and vpcs (a list of strings, leniently: decodeVPCIDs) from the
+// same answer. Delete when GetClusterResponse carries all five (IBM's SDK team delivers the fields CAPIBM needs):
 // VpcGetClusterWithContext then gives everything again; callers do not change.
 func (s *Service) GetCluster(ctx context.Context, idOrName, resourceGroupID string) (*Cluster, error) {
 	if idOrName == "" {
@@ -194,7 +202,57 @@ func (s *Service) GetCluster(ctx context.Context, idOrName, resourceGroupID stri
 		}
 		*target = core.StringNilMapper(value)
 	}
+	cluster.VPCIDs = s.decodeVPCIDs(ctx, raw, cluster.ID)
 	return cluster, nil
+}
+
+// decodeVPCIDs reads getCluster's vpcs, the IDs of the cluster's VPCs, which neither the SDK model nor IBM's swagger
+// documents (the COMPAT decode of GetCluster). Unlike the fields the SDK models, it decodes leniently: vpcs absent,
+// null, or of another shape than a list of strings (a string, a list of objects or numbers) all return nil, never an
+// error. Only binding row 6 reads the field, and nil fails safe there (row 6 does not bind, row 7 reports the cluster
+// and changes nothing), while a decode error would fail every GetCluster of every Cluster, Default ones and clusters
+// being deleted too, as a transient error retried forever without a usable condition. The first answer of another
+// shape is logged once per Service (one per identity and region, as the client builder caches it) with the JSON type
+// IBM sent, so that a change of IBM's shape is noticed without a log line at every reconcile.
+//
+// Parameters:
+//   - ctx carries the reconcile's logger (logr.FromContextOrDiscard).
+//   - raw is IBM's getCluster answer as decoded JSON fields.
+//   - clusterID is the cluster's ID, for the log line.
+func (s *Service) decodeVPCIDs(ctx context.Context, raw map[string]json.RawMessage, clusterID string) []string {
+	var vpcIDs []string
+	if err := core.UnmarshalPrimitive(raw, "vpcs", &vpcIDs); err != nil {
+		s.vpcsShapeLogged.Do(func() {
+			logr.FromContextOrDiscard(ctx).Info("IBM's getCluster answer carries vpcs in a shape CAPIBM cannot read; CAPIBM "+
+				"treats the cluster as reporting no VPC, so binding row 6 does not adopt it", "ibmCluster", clusterID,
+				"jsonType", jsonType(raw["vpcs"]), "error", err.Error())
+		})
+		return nil
+	}
+	return vpcIDs
+}
+
+// jsonType names the JSON type of a raw value for a log line: object, array, string, boolean, null or number, and
+// "absent" for no value. raw is the value as IBM sent it.
+func jsonType(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "absent"
+	}
+	switch trimmed[0] {
+	case '{':
+		return "object"
+	case '[':
+		return "array"
+	case '"':
+		return "string"
+	case 't', 'f':
+		return "boolean"
+	case 'n':
+		return "null"
+	default:
+		return "number"
+	}
 }
 
 // CreateCluster implements KubernetesService. It validates req and sends nothing when req is invalid.
