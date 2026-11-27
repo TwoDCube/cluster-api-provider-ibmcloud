@@ -208,9 +208,9 @@ const (
 	// stored kubeconfig passes the probe: CAPIBM polls every minute and refreshes the kubeconfig when the step ends. It
 	// has the name of the reason KubeconfigReady Unknown takes when the probe or a refresh fails during such a step.
 	NoteCARotationInProgress KubeconfigReadyNote = "CARotationInProgress"
-	// NoteCARotationWaiting says that IBM created a new CA for the cluster (ready_for_rotation) and waits for the
-	// cluster's owner to replace every worker and run `ca rotate`; control plane updates wait until the rotation
-	// completes.
+	// NoteCARotationWaiting says that IBM created a new CA for the cluster (ready_for_rotation) and waits for every
+	// worker to be replaced and for the rotate, which CAPIBM does while spec.certificateAuthority.rotateAfter asks for
+	// the rotation (caRotationNextStep); control plane updates wait until the rotation completes.
 	NoteCARotationWaiting KubeconfigReadyNote = "CARotationWaiting"
 	// NoteCARotationStatusUnknown says that IBM reports a CA rotation status CAPIBM does not know; control plane
 	// updates wait until IBM reports a known one (CARotationBlocksVersionUpdate).
@@ -1548,8 +1548,8 @@ func (s *ControlPlaneScope) storedProbeMessage(server string, access controlPlan
 // readyNotes returns the message of a True KubeconfigReady: the EndpointMoving, EndpointChanged,
 // AdminCertificateExpiring, CARotationInProgress, CARotationWaiting and CARotationStatusUnknown notes, "" when none
 // applies. It emits the AdminCertificateExpiring Warning when that note is new. The CA rotation notes come without an
-// event: they describe a step the cluster's owner started, and VersionUpToDate names the same step while it
-// holds a control plane update.
+// event: CertificateAuthorityUpToDate reports a rotation CAPIBM drives, with its own events, and VersionUpToDate
+// names the same step while it holds a control plane update.
 //
 // Parameters:
 //   - ctx carries the reconcile's logger.
@@ -1575,40 +1575,41 @@ func (s *ControlPlaneScope) readyNotes(ctx context.Context, c *kubernetesservice
 		}
 		notes = append(notes, note)
 	}
-	if note := caRotationNote(c); note != "" {
+	if note := caRotationNote(c, s.ControlPlane.Spec.CertificateAuthority.RotateAfter.Time, s.ControlPlane.Status.CertificateAuthority.Rotation,
+		s.params.Clock.Now()); note != "" {
 		notes = append(notes, note)
 	}
 	return strings.Join(notes, "; ")
 }
 
 // caRotationNote returns the CA rotation note of a True KubeconfigReady: CARotationInProgress while IBM works on a step
-// (IsCARotationInProgress), CARotationWaiting while IBM waits for the owner's `ca rotate` (ready_for_rotation), which
-// CAPIBM cannot run and which can wait for days, CARotationStatusUnknown for a status CAPIBM does not know, "" otherwise.
-// Each changes only with the step, so a poll during a step writes the same condition. c is the cluster.
-func caRotationNote(c *kubernetesservice.Cluster) string {
+// (IsCARotationInProgress), CARotationWaiting while IBM waits for the workers to be replaced and the rotate
+// (ready_for_rotation), with what finishes the rotation (caRotationNextStep: CAPIBM while
+// spec.certificateAuthority.rotateAfter asks for this rotation, else setting that field), CARotationStatusUnknown for a
+// status CAPIBM does not know, "" otherwise. Each changes only with the step (and rotateAfter), so a poll during a step
+// writes the same condition.
+//
+// Parameters:
+//   - c is the cluster.
+//   - rotateAfter is spec.certificateAuthority.rotateAfter; the zero time means unset.
+//   - record is status.certificateAuthority.rotation, which tells whether CAPIBM drives the rotation.
+//   - now is the controller's clock reading.
+func caRotationNote(c *kubernetesservice.Cluster, rotateAfter time.Time, record controlplanev1.CertificateAuthorityRotation,
+	now time.Time) string {
 	status := strings.TrimSpace(c.CARotationStatus)
 	switch {
 	case IsCARotationInProgress(status):
 		return fmt.Sprintf("%s: %s", NoteCARotationInProgress, caRotationInProgressMessage(c))
 	case status == CARotationStatusReadyForRotation:
 		return fmt.Sprintf("%s: IBM created a new CA for cluster %s and waits for its rotation (CA rotation status %s): %s; "+
-			"control plane updates wait until the rotation completes", NoteCARotationWaiting, c.ID, status, caRotationOwnerSteps(c))
+			"control plane updates wait until the rotation completes", NoteCARotationWaiting, c.ID, status,
+			caRotationNextStep(c, rotateAfter, record, now))
 	case !IsKnownCARotationStatus(status):
 		return fmt.Sprintf("%s: IBM reports CA rotation status %q for cluster %s, which CAPIBM does not know; control plane updates "+
 			"wait until IBM reports a known status", NoteCARotationStatusUnknown, status, c.ID)
 	default:
 		return ""
 	}
-}
-
-// caRotationOwnerSteps says what the cluster's owner runs while IBM waits in ready_for_rotation, for the
-// CARotationWaiting note and the BlockedByCARotation message: replace every worker of the cluster with
-// spec.rollout.after, then `ibmcloud ks cluster ca rotate`. Observed on IBM Cloud 2026-11-26 (IKS 1.36 in eu-de): IBM
-// refused `ca rotate` with 400 Effc1 ("... replace the VPC cluster worker nodes") until every worker of the cluster had
-// been replaced after the create, one of two was not enough; so the message names every pool. c is the cluster.
-func caRotationOwnerSteps(c *kubernetesservice.Cluster) string {
-	return fmt.Sprintf("replace every worker of the cluster (set spec.rollout.after on each of its IBMCloudManagedMachinePools; "+
-		"IBM refuses the rotate until all are replaced), then run `ibmcloud ks cluster ca rotate --cluster %s`", c.ID)
 }
 
 // expiryNote is the AdminCertificateExpiring note: the stored certificate's notAfter, from the Secret in place, and

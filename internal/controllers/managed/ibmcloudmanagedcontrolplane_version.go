@@ -84,3 +84,91 @@ func resultWithControlPlaneVersion(ctx context.Context, outcome, controlPlane ma
 	}
 	return requeueAtKubeconfigDeadline(result, nil, deadline)
 }
+
+// mergeSteps merges the outcomes of the two steps that run after the access steps of one reconcile, the control plane
+// version step and the CA rotation step (ControlPlaneScope.CARotationOutcome), into the one step outcome and recheck
+// time that resultWithControlPlaneVersion merges with the flow's. The rules:
+//
+//   - a step that did not run (Kind "") leaves the other one's;
+//   - an error (Transient) wins, so that controller-runtime retries with backoff; then a rate limit, the longer
+//     Retry-After of the two, which no other requeue may shorten;
+//   - a Done step leaves the other one's, because Done asks for nothing sooner than the flow's own requeue;
+//   - otherwise the step that requeues earlier (Terminal counts as terminalRecheck), so a CA step IBM works on (one
+//     minute) is not slowed down by a control plane update that waits, and the other way round;
+//   - the recheck time is the earlier of the two that are set. resultWithControlPlaneVersion applies it only for a step
+//     that is not Done, so two Done steps with a recheck time (a rotation scheduled for later) become NotDone at the
+//     steady interval, which the recheck time then brings forward.
+//
+// A Terminal outcome of the step that is not returned is logged here, because resultWithControlPlaneVersion logs only
+// the one it gets.
+//
+// Parameters:
+//   - ctx carries the reconcile's logger.
+//   - controlPlane and controlPlaneRecheck are ControlPlaneScope.ControlPlaneVersionOutcome and
+//     ControlPlaneVersionRequeueAfter.
+//   - ca and caRecheck are ControlPlaneScope.CARotationOutcome and CARotationRequeueAfter.
+//
+// It returns an error only for an interval no scope step may name (a programming error).
+func mergeSteps(ctx context.Context, controlPlane managedscope.Outcome, controlPlaneRecheck time.Duration, ca managedscope.Outcome,
+	caRecheck time.Duration) (managedscope.Outcome, time.Duration, error) {
+	recheck := controlPlaneRecheck
+	if caRecheck > 0 && (recheck <= 0 || caRecheck < recheck) {
+		recheck = caRecheck
+	}
+	chosen, other, err := chooseStep(controlPlane, ca)
+	if err != nil {
+		return managedscope.Outcome{}, 0, err
+	}
+	logControlPlaneTerminal(ctx, other)
+	if chosen.Kind == managedscope.OutcomeDone && recheck > 0 {
+		chosen = managedscope.NotDone(managedscope.IntervalSteadyState, chosen.Reason)
+	}
+	return chosen, recheck, nil
+}
+
+// chooseStep returns the step outcome mergeSteps keeps and the one it drops, by the rules of mergeSteps.
+//
+// Parameters:
+//   - controlPlane is the control plane version step's outcome.
+//   - ca is the CA rotation step's outcome.
+func chooseStep(controlPlane, ca managedscope.Outcome) (chosen, other managedscope.Outcome, err error) {
+	switch {
+	case ca.Kind == "":
+		return controlPlane, ca, nil
+	case controlPlane.Kind == "":
+		return ca, controlPlane, nil
+	case controlPlane.Kind == managedscope.OutcomeTransient:
+		return controlPlane, ca, nil
+	case ca.Kind == managedscope.OutcomeTransient:
+		return ca, controlPlane, nil
+	case controlPlane.Kind == managedscope.OutcomeRateLimited && (ca.Kind != managedscope.OutcomeRateLimited || controlPlane.RetryAfter >= ca.RetryAfter):
+		return controlPlane, ca, nil
+	case ca.Kind == managedscope.OutcomeRateLimited:
+		return ca, controlPlane, nil
+	case ca.Kind == managedscope.OutcomeDone:
+		return controlPlane, ca, nil
+	case controlPlane.Kind == managedscope.OutcomeDone:
+		return ca, controlPlane, nil
+	}
+	controlPlaneWait, err := stepWait(controlPlane)
+	if err != nil {
+		return managedscope.Outcome{}, managedscope.Outcome{}, err
+	}
+	caWait, err := stepWait(ca)
+	if err != nil {
+		return managedscope.Outcome{}, managedscope.Outcome{}, err
+	}
+	if caWait < controlPlaneWait {
+		return ca, controlPlane, nil
+	}
+	return controlPlane, ca, nil
+}
+
+// stepWait returns how long the controller waits after a NotDone or Terminal step outcome, before jitter:
+// terminalRecheck for Terminal and the named interval for NotDone. outcome is NotDone or Terminal.
+func stepWait(outcome managedscope.Outcome) (time.Duration, error) {
+	if outcome.Kind == managedscope.OutcomeTerminal {
+		return requeueInterval(managedscope.IntervalTerminalRecheck)
+	}
+	return requeueInterval(outcome.Interval)
+}

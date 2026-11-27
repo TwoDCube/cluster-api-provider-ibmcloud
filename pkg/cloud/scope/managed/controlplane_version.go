@@ -172,6 +172,8 @@ func (s *ControlPlaneScope) controlPlaneInput(c *kubernetesservice.Cluster) Cont
 		CurrentUpToDate:      controlPlaneConditionCopy(cp, controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateCondition),
 		Generation:           cp.Generation,
 		Available:            cp.Status.ControlPlaneVersion.Available,
+		CARotateAfter:        cp.Spec.CertificateAuthority.RotateAfter.Time,
+		CARotation:           cp.Status.CertificateAuthority.Rotation,
 		Now:                  s.now().Time,
 	}
 }
@@ -511,12 +513,10 @@ func (s *ControlPlaneScope) applyControlPlaneAction(action ControlPlaneAction) {
 // Done for an up-to-date control plane; Terminal for what only a human fixes (a spec IBM cannot reach, rows 6-8, a kept
 // refusal, and a failed update, rows F and 11, which only IBM support repairs); the CA rotation poll while a step of a
 // CA rotation that IBM works on blocks the update (row 4, IsCARotationInProgress); the steady interval for the other
-// holds (row 4 while IBM waits for the owner's `ca rotate` or reports an unknown status, which can last for days, and
-// rows C, 5 and
-//  9. and for a control plane version that does not parse (Unknown), which change on IBM's or the owner's schedule.
-//     RecheckAt,
-//
-// which the controller applies as well, brings a resend time or the end of a Held answer's hold forward.
+// holds (row 4 while IBM waits for the workers and the rotate, which takes as long as the drained replacements or, for
+// a rotation CAPIBM does not drive, days, or reports an unknown status, and rows C, 5 and 9) and for a control plane
+// version that does not parse (Unknown), which change on IBM's or the owner's schedule. RecheckAt, which the controller
+// applies as well, brings a resend time or the end of a Held answer's hold forward.
 //
 // Parameters:
 //   - action is DecideControlPlaneAction's answer; RequestUpdate is false.

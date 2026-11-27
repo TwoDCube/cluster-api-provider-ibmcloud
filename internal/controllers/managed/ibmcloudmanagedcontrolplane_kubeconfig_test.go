@@ -1294,15 +1294,14 @@ func TestControlPlaneKubeconfigRefresh(t *testing.T) {
 		written := f.kubeconfigSecret()
 		g.Expect(written.Annotations).To(HaveKeyWithValue(managedscope.KubeconfigCARotationMarkerAnnotation,
 			"ready_for_rotation|2026-11-16T02:50:00+0000|2026-11-16T02:56:00+0000"))
-		g.Expect(written.Data["value"]).NotTo(Equal(value), "the certificate of the new CA is written before the owner's ca rotate")
+		g.Expect(written.Data["value"]).NotTo(Equal(value), "the certificate of the new CA is written before the rotate")
 		wantNote := "CARotationWaiting: IBM created a new CA for cluster iksclusterid00000001 and waits for its rotation (CA rotation " +
-			"status ready_for_rotation): replace every worker of the cluster (set spec.rollout.after on each of its " +
-			"IBMCloudManagedMachinePools; IBM refuses the rotate until all are replaced), then run " +
-			"`ibmcloud ks cluster ca rotate --cluster iksclusterid00000001`; control plane updates wait until the rotation completes"
+			"status ready_for_rotation): set spec.certificateAuthority.rotateAfter to 2026-11-16T02:50:00Z, when its create step began, to let " +
+			"CAPIBM replace every worker and rotate to the new CA; control plane updates wait until the rotation completes"
 		condition := expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition,
 			metav1.ConditionTrue, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyReason)
 		g.Expect(condition.Message).To(Equal(wantNote))
-		g.Expect(f.events()).To(BeEmpty(), "the note describes a step the owner started; it comes without an event")
+		g.Expect(f.events()).To(BeEmpty(), "the note comes without an event: CertificateAuthorityUpToDate reports a rotation CAPIBM drives")
 
 		// IBM waits for the owner, for days if need be: the next polls refresh nothing and keep the steady interval.
 		for _, after := range []time.Duration{5 * time.Minute, 10 * time.Minute, 3 * time.Hour} {

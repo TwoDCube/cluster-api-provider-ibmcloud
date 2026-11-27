@@ -156,16 +156,21 @@ func (r *IBMCloudManagedControlPlaneReconciler) Reconcile(ctx context.Context, r
 	return r.reconcileNormal(ctx, scope)
 }
 
-// reconcileNormal binds the control plane to its IBM cluster, reports the cluster, keeps its kubeconfig verified and
-// its control plane on spec.version, then requeues at the interval the scope chose, or at steadyStatePoll when
-// nothing is in progress, merged with the control plane version step's and no later than the kubeconfig deadline,
-// unless IBM rate limited a call: resultWithControlPlaneVersion composes all of it, so that no deadline brings the next
-// reconcile before IBM's Retry-After. scope is this reconcile's scope.
+// reconcileNormal binds the control plane to its IBM cluster, reports the cluster, keeps its kubeconfig verified, its
+// control plane on spec.version and its CA as spec.certificateAuthority asks, then requeues at the interval the scope
+// chose, or at steadyStatePoll when nothing is in progress, merged with the control plane version and CA rotation
+// steps' (mergeSteps) and no later than the kubeconfig deadline, unless IBM rate limited a call:
+// resultWithControlPlaneVersion composes all of it, so that no deadline brings the next reconcile before IBM's
+// Retry-After. scope is this reconcile's scope.
 func (r *IBMCloudManagedControlPlaneReconciler) reconcileNormal(ctx context.Context, scope *managedscope.ControlPlaneScope) (ctrl.Result, error) {
 	outcome := scope.ReconcileNormal(ctx)
 	logControlPlaneTerminal(ctx, outcome)
-	return resultWithControlPlaneVersion(ctx, outcome, scope.ControlPlaneVersionOutcome(), scope.ControlPlaneVersionRequeueAfter(),
-		scope.KubeconfigRequeueAfter())
+	step, recheck, err := mergeSteps(ctx, scope.ControlPlaneVersionOutcome(), scope.ControlPlaneVersionRequeueAfter(),
+		scope.CARotationOutcome(), scope.CARotationRequeueAfter())
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	return resultWithControlPlaneVersion(ctx, outcome, step, recheck, scope.KubeconfigRequeueAfter())
 }
 
 // scopeParams returns the reconciler's dependencies as the scope's parameters.
@@ -201,6 +206,7 @@ var controlPlaneOwnedConditions = []string{
 	controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition,
 	controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition,
 	controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateCondition,
+	controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition,
 	controlplanev1.IBMCloudManagedControlPlaneRollingOutCondition,
 	controlplanev1.IBMCloudManagedControlPlaneDeletingCondition,
 	controlplanev1.IBMCloudManagedControlPlanePausedCondition,

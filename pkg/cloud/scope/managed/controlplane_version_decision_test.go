@@ -605,17 +605,20 @@ func TestDecideControlPlaneAction(t *testing.T) {
 			in: func() ControlPlaneVersionInput {
 				return withCARotation(fx.iks("1.37"), "create_in_progress", "2026-11-20T10:00:00+0000", "")
 			}},
-		{name: "CA rotation: IBM waits for the owner's ca rotate", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
+		{name: "CA rotation: a rotation CAPIBM drives waits for the workers", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
 			message: []string{"IBM created a new CA for cluster", "(CA rotation status ready_for_rotation)",
-				"replace every worker of the cluster (set spec.rollout.after on each of its IBMCloudManagedMachinePools; " +
-					"IBM refuses the rotate until all are replaced)",
-				"then run `ibmcloud ks cluster ca rotate --cluster " + fx.iksCluster.ID + "`", "so the update to 1.37 waits"},
+				"CAPIBM replaces every worker of the Cluster's IBMCloudManagedMachinePools and then rotates to the new CA " +
+					"(spec.certificateAuthority.rotateAfter; CertificateAuthorityUpToDate shows the progress)",
+				"so the update to 1.37 waits"},
 			in: func() ControlPlaneVersionInput {
-				return withCARotation(fx.iks("1.37"), "ready_for_rotation", "2026-11-20T10:00:00+0000", "2026-11-20T10:06:00+0000")
+				in := withCARotation(fx.iks("1.37"), "ready_for_rotation", "2026-11-20T10:00:00+0000", "2026-11-20T10:06:00+0000")
+				in.CARotateAfter = in.Now.Add(-time.Hour)
+				return in
 			}},
-		{name: "CA rotation: ROKS waits for the owner's ca rotate", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
-			message: []string{"(CA rotation status ready_for_rotation)", "`ibmcloud ks cluster ca rotate --cluster " + fx.roksCluster.ID + "`",
-				"so the update to 4.22 waits"},
+		{name: "CA rotation: ROKS rotation started outside CAPIBM names the field that lets CAPIBM finish it", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
+			message: []string{"(CA rotation status ready_for_rotation)",
+				"set spec.certificateAuthority.rotateAfter to 2026-11-20T10:00:00Z, when its create step began, to let CAPIBM replace every worker " +
+					"and rotate to the new CA", "so the update to 4.22 waits"},
 			in: func() ControlPlaneVersionInput {
 				return withCARotation(fx.roks("4.22"), "ready_for_rotation", "2026-11-20T10:00:00+0000", "2026-11-20T10:06:00+0000")
 			}},

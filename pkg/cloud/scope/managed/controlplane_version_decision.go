@@ -130,6 +130,14 @@ type ControlPlaneVersionInput struct {
 	// so that an available update is visible while the condition stays True; nil or empty names nothing. Optional.
 	Available []string
 
+	// CARotateAfter is spec.certificateAuthority.rotateAfter (the zero time when unset); the BlockedByCARotation message
+	// of row 4 says from it what finishes a rotation IBM waits on (caRotationNextStep). Optional.
+	CARotateAfter time.Time
+
+	// CARotation is status.certificateAuthority.rotation, the record of the CA rotation CAPIBM drives; with
+	// CARotateAfter it tells whether CAPIBM drives the rotation IBM waits on (caRotationNextStep). Optional.
+	CARotation controlplanev1.CertificateAuthorityRotation
+
 	// Now is the caller's clock reading. Required.
 	Now time.Time
 }
@@ -255,7 +263,8 @@ type controlPlaneVersions struct {
 //     spec.version"; a CA rotation or a cluster state must not make an up-to-date control plane look outdated.
 //   - Row 4. A CA rotation before rotation_complete, or a CA rotation status CAPIBM does not know
 //     (CARotationBlocksVersionUpdate, fail safe): BlockedByCARotation, with a message for the step IBM reports
-//     (caRotationBlockMessage); for ready_for_rotation it names what the cluster's owner runs next.
+//     (caRotationBlockMessage); for ready_for_rotation it names what finishes the rotation (CAPIBM, while
+//     spec.certificateAuthority.rotateAfter asks for it).
 //   - Row 5. A state in VersionUpdateBlockedStates, or a masterState IBM takes no update in
 //     (ControlPlaneAcceptsUpdate): in practice a control plane IBM still deploys; a control plane IBM refreshes
 //     (refused with 400 Ef9cc) is decided earlier, by row 4 during a CA rotation step and by row 1 otherwise:
@@ -332,7 +341,7 @@ func DecideControlPlaneAction(in ControlPlaneVersionInput) (ControlPlaneAction, 
 	switch {
 	case CARotationBlocksVersionUpdate(in.Cluster.CARotationStatus):
 		action.UpToDate = controlPlaneCondition(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
-			caRotationBlockMessage(in.Cluster, target))
+			caRotationBlockMessage(in.Cluster, target, in.CARotateAfter, in.CARotation, in.Now))
 		return action, nil
 	case slices.Contains(VersionUpdateBlockedStates(), in.Cluster.State):
 		action.UpToDate = controlPlaneCondition(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByClusterStateReason,
@@ -1041,14 +1050,19 @@ func controlPlaneProduct(d controlplanev1.Distribution) string {
 }
 
 // caRotationBlockMessage returns the BlockedByCARotation message of row 4 for the step of the CA rotation IBM reports:
-// what IBM works on, or, for ready_for_rotation, what the cluster's owner runs next (caRotationOwnerSteps), because
-// CAPIBM can run no step of a CA rotation and IBM holds control plane updates until the rotation completes. The CLI
-// command is `ibmcloud ks` on both distributions (`ibmcloud oc` is the same plugin), as in every other CAPIBM message.
+// what IBM works on, or, for ready_for_rotation, what finishes the rotation (caRotationNextStep: CAPIBM replaces every
+// worker and rotates while spec.certificateAuthority.rotateAfter asks for this rotation; otherwise that field is what
+// lets CAPIBM finish it), because IBM holds control plane updates until the rotation completes. CAPIBM drives the
+// rotation to its end before it requests the update; the owner never runs a CLI step.
 //
 // Parameters:
 //   - c: the cluster; CARotationBlocksVersionUpdate is true for its status.
 //   - target: the minor the update waits to request, for example "1.37".
-func caRotationBlockMessage(c *kubernetesservice.Cluster, target string) string {
+//   - rotateAfter: spec.certificateAuthority.rotateAfter; the zero time means unset.
+//   - record: status.certificateAuthority.rotation, which tells whether CAPIBM drives the rotation.
+//   - now: the decision's clock reading.
+func caRotationBlockMessage(c *kubernetesservice.Cluster, target string, rotateAfter time.Time,
+	record controlplanev1.CertificateAuthorityRotation, now time.Time) string {
 	status := strings.TrimSpace(c.CARotationStatus)
 	switch status {
 	case CARotationStatusCreateInProgress:
@@ -1057,7 +1071,7 @@ func caRotationBlockMessage(c *kubernetesservice.Cluster, target string) string 
 	case CARotationStatusReadyForRotation:
 		return fmt.Sprintf("IBM created a new CA for cluster %s and waits for its rotation (CA rotation status %s): %s; IBM "+
 			"holds control plane updates until the rotation completes, so the update to %s waits", c.ID, status,
-			caRotationOwnerSteps(c), target)
+			caRotationNextStep(c, rotateAfter, record, now), target)
 	case CARotationStatusRotating:
 		return fmt.Sprintf("IBM is rotating cluster %s to its new CA (CA rotation status %s); the control plane update to %s waits "+
 			"until the rotation completes", c.ID, status, target)
