@@ -157,6 +157,18 @@ func TestConditionCatalogueIsValid(t *testing.T) {
 			},
 		},
 		{
+			conditionType: controlplanev1.IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateCondition,
+			reasons: []string{
+				controlplanev1.IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateReason,
+				controlplanev1.IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateNotManagedReason,
+				controlplanev1.IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateChangingReason,
+				controlplanev1.IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateWaitingForClusterReason,
+				controlplanev1.IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateChangeRefusedReason,
+				controlplanev1.IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDatePermissionDeniedReason,
+				controlplanev1.IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateNotReportedReason,
+			},
+		},
+		{
 			conditionType: controlplanev1.IBMCloudManagedControlPlaneRollingOutCondition,
 			reasons: []string{
 				controlplanev1.IBMCloudManagedControlPlaneRollingOutVersionUpdateInProgressReason,

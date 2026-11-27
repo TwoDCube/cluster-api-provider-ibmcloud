@@ -44,7 +44,20 @@ const (
 	publicEndpointMessage      = "endpoints.publicServiceEndpoint is immutable"
 	endpointRemovalMessage     = "controlPlaneEndpoint cannot be removed once set"
 	endpointHostPortMessage    = "controlPlaneEndpoint needs both host and port"
+	ovnVersionMessage          = "openShift.networkPlugin OVNKubernetes needs OpenShift 4.20 or later in version"
+	networkPluginMessage       = "openShift.networkPlugin is immutable and cannot be added or removed after creation"
 )
+
+// roksWithNetworkPlugin returns a constructor of a valid ROKS control plane in namespace at version with
+// spec.openShift.networkPlugin plugin, for the rows of the network plugin rules.
+func roksWithNetworkPlugin(namespace, version string, plugin controlplanev1.NetworkPlugin) func() *controlplanev1.IBMCloudManagedControlPlane {
+	return func() *controlplanev1.IBMCloudManagedControlPlane {
+		cp := newROKSControlPlane(namespace)
+		cp.Spec.Version = version
+		cp.Spec.OpenShift.NetworkPlugin = plugin
+		return cp
+	}
+}
 
 // newIKSControlPlane returns a valid IKS IBMCloudManagedControlPlane (distribution Kubernetes 1.36) in namespace.
 func newIKSControlPlane(namespace string) *controlplanev1.IBMCloudManagedControlPlane {
@@ -88,8 +101,9 @@ func openShiftWithCOS(crn string) controlplanev1.OpenShiftSpec {
 
 // TestIBMCloudManagedControlPlaneCreateValidation covers the create-time CEL and OpenAPI rules: the distribution and
 // version pairing with openShift presence, the MAJOR.MINOR grammar, the required COS instance for
-// OpenShift, the IBM name rules, the controlPlaneEndpoint shape (allowed at create for move), and the enum of
-// deletion.persistentStorage.
+// OpenShift, the IBM name rules, the controlPlaneEndpoint shape (allowed at create for move), the enum of
+// deletion.persistentStorage, the enum of outboundTrafficProtection, and the networkPlugin enum with its OpenShift 4.20
+// floor for OVNKubernetes.
 func TestIBMCloudManagedControlPlaneCreateValidation(t *testing.T) {
 	namespace := newTestNamespace(t, "ibmcmcp-create")
 
@@ -336,6 +350,63 @@ func TestIBMCloudManagedControlPlaneCreateValidation(t *testing.T) {
 			},
 			wantErr: "spec.controlPlaneEndpoint.port",
 		},
+		{
+			name: "outbound_traffic_protection_disabled_valid",
+			object: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newIKSControlPlane(namespace)
+				cp.Spec.OutboundTrafficProtection = controlplanev1.OutboundTrafficProtectionDisabled
+				return cp
+			},
+		},
+		{
+			name: "outbound_traffic_protection_enabled_valid_on_roks",
+			object: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newROKSControlPlane(namespace)
+				cp.Spec.OutboundTrafficProtection = controlplanev1.OutboundTrafficProtectionEnabled
+				return cp
+			},
+		},
+		{
+			name: "outbound_traffic_protection_unknown_value_rejected",
+			object: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newIKSControlPlane(namespace)
+				cp.Spec.OutboundTrafficProtection = "Off"
+				return cp
+			},
+			wantErr: "spec.outboundTrafficProtection: Unsupported value",
+		},
+		{
+			name:   "network_plugin_calico_valid_before_4_20",
+			object: roksWithNetworkPlugin(namespace, "4.19", controlplanev1.NetworkPluginCalico),
+		},
+		{
+			name:   "network_plugin_ovn_valid_at_4_20",
+			object: roksWithNetworkPlugin(namespace, "4.20", controlplanev1.NetworkPluginOVNKubernetes),
+		},
+		{
+			name:   "network_plugin_ovn_valid_at_4_22",
+			object: roksWithNetworkPlugin(namespace, "4.22", controlplanev1.NetworkPluginOVNKubernetes),
+		},
+		{
+			name:   "network_plugin_ovn_valid_at_4_100",
+			object: roksWithNetworkPlugin(namespace, "4.100", controlplanev1.NetworkPluginOVNKubernetes),
+		},
+		{
+			name:    "network_plugin_ovn_before_4_20_rejected",
+			object:  roksWithNetworkPlugin(namespace, "4.19", controlplanev1.NetworkPluginOVNKubernetes),
+			wantErr: ovnVersionMessage,
+		},
+		{
+			// 4.2 is two minors older than 4.20 and must not pass for "starts with 4.2".
+			name:    "network_plugin_ovn_at_4_2_rejected",
+			object:  roksWithNetworkPlugin(namespace, "4.2", controlplanev1.NetworkPluginOVNKubernetes),
+			wantErr: ovnVersionMessage,
+		},
+		{
+			name:    "network_plugin_unknown_value_rejected",
+			object:  roksWithNetworkPlugin(namespace, "4.21", "OVN"),
+			wantErr: "spec.openShift.networkPlugin: Unsupported value",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -420,7 +491,8 @@ func TestIBMCloudManagedControlPlaneVersionGrammar(t *testing.T) {
 // endpoints.publicServiceEndpoint; that controlPlaneEndpoint cannot be removed once set but can change (IBM can change a
 // control plane URL and the controller follows it); and that deletion.persistentStorage stays mutable within its enum.
 // The minor step rule (+1 only, never down) needs the old and new values together with the gate and is the validating
-// webhook's job, so here a raise and a lowering both pass CEL.
+// webhook's job, so here a raise and a lowering both pass CEL. outboundTrafficProtection is mutable in every
+// direction; openShift.networkPlugin can be neither changed, added nor removed.
 func TestIBMCloudManagedControlPlaneUpdateValidation(t *testing.T) {
 	namespace := newTestNamespace(t, "ibmcmcp-update")
 	endpoint := controlplanev1.APIEndpoint{Host: "c111.us-south.containers.cloud.ibm.com", Port: 30101}
@@ -657,6 +729,63 @@ func TestIBMCloudManagedControlPlaneUpdateValidation(t *testing.T) {
 			},
 			wantErr: endpointRemovalMessage,
 		},
+		// spec.outboundTrafficProtection is mutable in every direction: CAPIBM changes the IBM cluster to it.
+		{
+			name:    "outbound_traffic_protection_set_to_disabled_allowed",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane { return newIKSControlPlane(namespace) },
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.OutboundTrafficProtection = controlplanev1.OutboundTrafficProtectionDisabled
+			},
+		},
+		{
+			name: "outbound_traffic_protection_disabled_to_enabled_allowed",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newROKSControlPlane(namespace)
+				cp.Spec.OutboundTrafficProtection = controlplanev1.OutboundTrafficProtectionDisabled
+				return cp
+			},
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.OutboundTrafficProtection = controlplanev1.OutboundTrafficProtectionEnabled
+			},
+		},
+		{
+			name: "outbound_traffic_protection_removed_allowed",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newIKSControlPlane(namespace)
+				cp.Spec.OutboundTrafficProtection = controlplanev1.OutboundTrafficProtectionDisabled
+				return cp
+			},
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.OutboundTrafficProtection = "" },
+		},
+		// spec.openShift.networkPlugin is create-only at IBM: no change, no addition, no removal.
+		{
+			name:    "network_plugin_unchanged_allowed",
+			initial: roksWithNetworkPlugin(namespace, "4.21", controlplanev1.NetworkPluginOVNKubernetes),
+			update:  func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "4.22" },
+		},
+		{
+			name:    "network_plugin_changed_rejected",
+			initial: roksWithNetworkPlugin(namespace, "4.21", controlplanev1.NetworkPluginCalico),
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.OpenShift.NetworkPlugin = controlplanev1.NetworkPluginOVNKubernetes
+			},
+			wantErr: networkPluginMessage,
+		},
+		{
+			// Omitted means IBM's choice, which is not the same as asking for Calico: IBM may change its default.
+			name:    "network_plugin_added_rejected",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane { return newROKSControlPlane(namespace) },
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.OpenShift.NetworkPlugin = controlplanev1.NetworkPluginCalico
+			},
+			wantErr: networkPluginMessage,
+		},
+		{
+			name:    "network_plugin_removed_rejected",
+			initial: roksWithNetworkPlugin(namespace, "4.21", controlplanev1.NetworkPluginCalico),
+			update:  func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.OpenShift.NetworkPlugin = "" },
+			wantErr: networkPluginMessage,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -716,6 +845,14 @@ func TestIBMCloudManagedControlPlaneStatusValidation(t *testing.T) {
 					EndOfSupport: "2027-06-30",
 					Available:    []string{"1.37", "1.38"},
 				},
+				OutboundTrafficProtection: controlplanev1.OutboundTrafficProtectionEnabled,
+				OutboundTrafficProtectionChange: controlplanev1.OutboundTrafficProtectionChange{
+					Value:           controlplanev1.OutboundTrafficProtectionDisabled,
+					LastRequestTime: now,
+					Attempts:        1,
+					AcceptedTime:    now,
+				},
+				NetworkPlugin: "Calico",
 				CertificateAuthority: controlplanev1.CertificateAuthorityStatus{Rotation: controlplanev1.CertificateAuthorityRotation{
 					RequestedAfter:              now,
 					StartTime:                   now,
@@ -753,6 +890,30 @@ func TestIBMCloudManagedControlPlaneStatusValidation(t *testing.T) {
 					RequestedAfter: now, Step: "CA certificate rotation complete."}},
 			},
 			wantErr: "status.certificateAuthority.rotation.step: Too long",
+		},
+		{
+			name: "outbound_traffic_protection_change_without_attempts_rejected",
+			status: controlplanev1.IBMCloudManagedControlPlaneStatus{
+				OutboundTrafficProtectionChange: controlplanev1.OutboundTrafficProtectionChange{
+					Value: controlplanev1.OutboundTrafficProtectionDisabled, LastRequestTime: now,
+				},
+			},
+			wantErr: "status.outboundTrafficProtectionChange.attempts: Required value",
+		},
+		{
+			name: "outbound_traffic_protection_change_without_value_rejected",
+			status: controlplanev1.IBMCloudManagedControlPlaneStatus{
+				OutboundTrafficProtectionChange: controlplanev1.OutboundTrafficProtectionChange{LastRequestTime: now, Attempts: 1},
+			},
+			wantErr: "status.outboundTrafficProtectionChange.value: Required value",
+		},
+		{
+			// The controller maps IBM's lower-case value and omits one it does not know.
+			name: "outbound_traffic_protection_raw_ibm_value_rejected",
+			status: controlplanev1.IBMCloudManagedControlPlaneStatus{
+				OutboundTrafficProtection: "enabled",
+			},
+			wantErr: "status.outboundTrafficProtection: Unsupported value",
 		},
 		{
 			// IBM Cloud was observed to report masterHealth "" right after the control plane reports Ready; the empty
