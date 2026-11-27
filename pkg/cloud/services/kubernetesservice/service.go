@@ -260,29 +260,50 @@ func (s *Service) CreateCluster(ctx context.Context, req CreateClusterRequest) (
 }
 
 // DeleteCluster implements KubernetesService. It validates its arguments and sends nothing when one is invalid.
-func (s *Service) DeleteCluster(ctx context.Context, clusterID, resourceGroupID string, persistentStorage PersistentStorage) error {
+//
+// COMPAT(container-services-go-sdk@61af133): RemoveClusterOptions has no deleteOpenShiftRegistryCOSBucket, although
+// IBM's published API description has that query parameter on the same operation (RemoveCluster, DELETE
+// /v1/clusters/{idOrName}). So DeleteCluster sends the SDK's own RemoveCluster request, rebuilt as
+// RemoveClusterWithContext builds it (the idOrName path parameter, the SDK headers of RemoveCluster,
+// X-Auth-Resource-Group, deleteResources), plus deleteOpenShiftRegistryCOSBucket when options carry a registry bucket
+// choice, through the SDK client's BaseService.Request, which keeps the URL, the authenticator, the User-Agent, the
+// limited transport, the SDK's retries (off) and the error model. Without a registry bucket choice (IKS, and a ROKS
+// cluster whose bucket is kept) the request is the SDK's own, header for header (TestDeleteClusterMatchesTheSDKRequest). Delete when RemoveClusterOptions carries
+// DeleteOpenShiftRegistryCOSBucket: RemoveClusterWithContext then sends it; callers do not change.
+func (s *Service) DeleteCluster(ctx context.Context, clusterID, resourceGroupID string, options DeleteClusterOptions) error {
 	if clusterID == "" {
 		return invalidRequest(OpDeleteCluster, "the cluster ID is empty; pass status.clusterID of the IBMCloudManagedControlPlane (CAPIBM never deletes by name)")
 	}
-	// deleteResources is always sent, never left to IBM's default, so that the request says what happens to the data.
-	deleteResources, ok := persistentStorage.deleteResources()
-	if !ok {
-		return invalidRequest(OpDeleteCluster, fmt.Sprintf("the persistent storage choice %q is neither %q nor %q; pass the "+
-			"IBMCloudManagedControlPlane's spec.deletion.persistentStorage, with Retain for an omitted value",
-			persistentStorage, RetainPersistentStorage, DeletePersistentStorage))
+	if err := options.validate(); err != nil {
+		return err
 	}
-	// TODO: IBM's DELETE also takes deleteOpenShiftRegistryCOSBucket, which deletes a ROKS cluster's registry bucket and
-	// its service key, but RemoveClusterOptions of the pinned container-services-go-sdk has no field for it, so CAPIBM
-	// never sends it and the bucket always stays. Offer it as a deletion option once a regenerated SDK carries it.
-	options := &kubernetesserviceapiv1.RemoveClusterOptions{
-		IdOrName:        core.StringPtr(clusterID),
-		DeleteResources: core.StringPtr(deleteResources),
+	// deleteResources is always sent, never left to IBM's default, so that the request says what happens to the data;
+	// deleteOpenShiftRegistryCOSBucket only when the caller chose a value for it (NoRegistryBucket sends none, the form
+	// IBM was observed to keep a ROKS registry bucket with). validate has checked both.
+	deleteResources, _ := options.PersistentStorage.deleteResources()
+	deleteBucket, sendBucket, _ := options.RegistryBucket.deleteOpenShiftRegistryCOSBucket()
+	ctx, tracker := trackCall(ctx)
+	builder := core.NewRequestBuilder(core.DELETE).WithContext(ctx)
+	builder.EnableGzipCompression = s.sdk.GetEnableGzipCompression()
+	if _, err := builder.ResolveRequestURL(s.sdk.Service.GetServiceURL(), "/v1/clusters/{idOrName}",
+		map[string]string{"idOrName": clusterID}); err != nil {
+		return fmt.Errorf("kubernetesservice: %s: building the request: %w", OpDeleteCluster, err)
+	}
+	for name, value := range common.GetSdkHeaders("kubernetes_service_api", "V1", "RemoveCluster") {
+		builder.AddHeader(name, value)
 	}
 	if resourceGroupID != "" {
-		options.XAuthResourceGroup = core.StringPtr(resourceGroupID)
+		builder.AddHeader("X-Auth-Resource-Group", resourceGroupID)
 	}
-	ctx, tracker := trackCall(ctx)
-	response, err := s.sdk.RemoveClusterWithContext(ctx, options)
+	builder.AddQuery("deleteResources", deleteResources)
+	if sendBucket {
+		builder.AddQuery("deleteOpenShiftRegistryCOSBucket", deleteBucket)
+	}
+	request, err := builder.Build()
+	if err != nil {
+		return fmt.Errorf("kubernetesservice: %s: building the request: %w", OpDeleteCluster, err)
+	}
+	response, err := s.sdk.Service.Request(request, nil)
 	if err != nil {
 		return callError(OpDeleteCluster, tracker, response, err)
 	}

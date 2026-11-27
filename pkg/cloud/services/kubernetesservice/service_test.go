@@ -749,28 +749,49 @@ func TestListVersions(t *testing.T) {
 }
 
 func TestDeleteCluster(t *testing.T) {
-	// The persistent storage choice is the only thing that decides deleteResources, and it is always sent: a request
-	// without it would leave IBM's default in charge of the data.
-	storageCases := []struct {
+	// The persistent storage choice decides deleteResources, which is always sent: a request without it would leave
+	// IBM's default in charge of the data. The registry bucket choice decides deleteOpenShiftRegistryCOSBucket: nothing
+	// for NoRegistryBucket (an IKS cluster, and a ROKS cluster whose bucket the control plane keeps), false for
+	// RetainRegistryBucket, true for DeleteRegistryBucket. url.Values encodes the query sorted by name.
+	optionCases := []struct {
 		name      string
-		storage   PersistentStorage
+		options   DeleteClusterOptions
 		wantQuery string
 	}{
-		{name: "Retain asks IBM to keep the storage", storage: RetainPersistentStorage, wantQuery: "deleteResources=false"},
-		{name: "Delete asks IBM to delete the storage", storage: DeletePersistentStorage, wantQuery: "deleteResources=true"},
+		{name: "IKS, Retain asks IBM to keep the storage and names no registry bucket",
+			options: DeleteClusterOptions{PersistentStorage: RetainPersistentStorage}, wantQuery: "deleteResources=false"},
+		{name: "IKS, Delete asks IBM to delete the storage and names no registry bucket",
+			options: DeleteClusterOptions{PersistentStorage: DeletePersistentStorage}, wantQuery: "deleteResources=true"},
+		{name: "ROKS, the control plane's Retain for the registry bucket sends no bucket parameter",
+			options:   DeleteClusterOptions{PersistentStorage: DeletePersistentStorage, RegistryBucket: NoRegistryBucket},
+			wantQuery: "deleteResources=true"},
+		{name: "ROKS, an explicit false for the registry bucket asks IBM to keep it",
+			options:   DeleteClusterOptions{PersistentStorage: RetainPersistentStorage, RegistryBucket: RetainRegistryBucket},
+			wantQuery: "deleteOpenShiftRegistryCOSBucket=false&deleteResources=false"},
+		{name: "ROKS, Delete for both asks IBM to delete the storage and the registry bucket",
+			options:   DeleteClusterOptions{PersistentStorage: DeletePersistentStorage, RegistryBucket: DeleteRegistryBucket},
+			wantQuery: "deleteOpenShiftRegistryCOSBucket=true&deleteResources=true"},
+		{name: "ROKS, the two choices are independent: keep the storage, delete the registry bucket",
+			options:   DeleteClusterOptions{PersistentStorage: RetainPersistentStorage, RegistryBucket: DeleteRegistryBucket},
+			wantQuery: "deleteOpenShiftRegistryCOSBucket=true&deleteResources=false"},
+		{name: "ROKS, the two choices are independent: delete the storage, an explicit false for the registry bucket",
+			options:   DeleteClusterOptions{PersistentStorage: DeletePersistentStorage, RegistryBucket: RetainRegistryBucket},
+			wantQuery: "deleteOpenShiftRegistryCOSBucket=false&deleteResources=true"},
 	}
-	for _, tc := range storageCases {
+	for _, tc := range optionCases {
 		t.Run("DELETE by ID with the resource group: "+tc.name, func(t *testing.T) {
 			g := NewWithT(t)
 			fake := newFakeIKS(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
-			service, _ := newTestService(t, fake)
-			g.Expect(service.DeleteCluster(context.Background(), testIKSClusterID, testResourceGroupID, tc.storage)).To(Succeed())
+			service, limiter := newTestService(t, fake)
+			g.Expect(service.DeleteCluster(context.Background(), testIKSClusterID, testResourceGroupID, tc.options)).To(Succeed())
+			g.Expect(fake.received()).To(HaveLen(1), "DeleteCluster is sent exactly once")
+			g.Expect(limiter.count()).To(Equal(1), "the request passes the limiter")
 			request := fake.last(t)
 			g.Expect(request.Method).To(Equal(http.MethodDelete))
 			g.Expect(request.Path).To(Equal("/global/v1/clusters/" + testIKSClusterID))
-			// Only deleteResources: the pinned SDK cannot send deleteOpenShiftRegistryCOSBucket, so the bucket stays.
 			g.Expect(request.RawQuery).To(Equal(tc.wantQuery))
 			g.Expect(request.Header.Get("Authorization")).To(Equal("Bearer " + testToken))
+			g.Expect(request.Header.Get("User-Agent")).To(Equal(testUserAgent))
 			g.Expect(request.Header.Get("X-Auth-Resource-Group")).To(Equal(testResourceGroupID))
 			g.Expect(request.Body).To(BeEmpty())
 		})
@@ -780,7 +801,8 @@ func TestDeleteCluster(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 		service, _ := newTestService(t, fake)
-		g.Expect(service.DeleteCluster(context.Background(), testROKSClusterID, "", RetainPersistentStorage)).To(Succeed())
+		g.Expect(service.DeleteCluster(context.Background(), testROKSClusterID, "",
+			DeleteClusterOptions{PersistentStorage: RetainPersistentStorage, RegistryBucket: RetainRegistryBucket})).To(Succeed())
 		g.Expect(fake.last(t).Header.Values("X-Auth-Resource-Group")).To(BeEmpty())
 	})
 
@@ -802,13 +824,14 @@ func TestDeleteCluster(t *testing.T) {
 			g := NewWithT(t)
 			fake := newFakeIKS(t, reply(tc.status, tc.body))
 			service, _ := newTestService(t, fake)
-			err := service.DeleteCluster(context.Background(), testIKSClusterID, "", RetainPersistentStorage)
+			err := service.DeleteCluster(context.Background(), testIKSClusterID, "",
+				DeleteClusterOptions{PersistentStorage: RetainPersistentStorage, RegistryBucket: DeleteRegistryBucket})
 			g.Expect(Classify(OpDeleteCluster, err)).To(Equal(tc.expected))
 			var apiErr *APIError
 			g.Expect(errors.As(err, &apiErr)).To(BeTrue())
 			g.Expect(apiErr.StatusCode).To(Equal(tc.status))
 			g.Expect(apiErr.Operation).To(Equal(OpDeleteCluster))
-			g.Expect(fake.received()).To(HaveLen(1), "DeleteCluster is sent exactly once")
+			g.Expect(fake.received()).To(HaveLen(1), "DeleteCluster is sent exactly once: the SDK's retries stay off")
 		})
 	}
 
@@ -816,7 +839,8 @@ func TestDeleteCluster(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 		service, limiter := newTestService(t, fake)
-		err := service.DeleteCluster(context.Background(), "", testResourceGroupID, RetainPersistentStorage)
+		err := service.DeleteCluster(context.Background(), "", testResourceGroupID,
+			DeleteClusterOptions{PersistentStorage: RetainPersistentStorage})
 		g.Expect(err).To(MatchError(ErrInvalidRequest))
 		g.Expect(err.Error()).To(ContainSubstring("DeleteCluster: the cluster ID is empty"))
 		g.Expect(fake.received()).To(BeEmpty())
@@ -830,12 +854,95 @@ func TestDeleteCluster(t *testing.T) {
 			g := NewWithT(t)
 			fake := newFakeIKS(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 			service, limiter := newTestService(t, fake)
-			err := service.DeleteCluster(context.Background(), testIKSClusterID, testResourceGroupID, storage)
+			err := service.DeleteCluster(context.Background(), testIKSClusterID, testResourceGroupID,
+				DeleteClusterOptions{PersistentStorage: storage})
 			g.Expect(err).To(MatchError(ErrInvalidRequest))
 			g.Expect(err.Error()).To(ContainSubstring(`DeleteCluster: the persistent storage choice "` + string(storage) +
 				`" is neither "Retain" nor "Delete"; pass the IBMCloudManagedControlPlane's spec.deletion.persistentStorage`))
+			g.Expect(err.Error()).NotTo(ContainSubstring("registry bucket"), "a valid registry bucket choice is not reported")
 			g.Expect(fake.received()).To(BeEmpty())
 			g.Expect(limiter.count()).To(BeZero())
+		})
+	}
+
+	// A registry bucket choice other than none, Retain or Delete is refused the same way: the registry's images are
+	// never deleted on a guess, and a lower-case typo is not Delete.
+	for _, bucket := range []RegistryBucket{"delete", "true", "false", "Keep"} {
+		t.Run(`the registry bucket choice "`+string(bucket)+`" is refused before sending`, func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+			service, limiter := newTestService(t, fake)
+			err := service.DeleteCluster(context.Background(), testROKSClusterID, testResourceGroupID,
+				DeleteClusterOptions{PersistentStorage: DeletePersistentStorage, RegistryBucket: bucket})
+			g.Expect(err).To(MatchError(ErrInvalidRequest))
+			g.Expect(err.Error()).To(ContainSubstring(`DeleteCluster: the registry bucket choice "` + string(bucket) +
+				`" is none of "" (sends no deleteOpenShiftRegistryCOSBucket: an IKS cluster, or a ROKS cluster whose bucket ` +
+				`is to be kept), "Retain" (sends false) and "Delete" (sends true); derive it from the ` +
+				`IBMCloudManagedControlPlane's spec.deletion.registryBucket`))
+			g.Expect(Classify(OpDeleteCluster, err)).To(Equal(ClassBadRequest))
+			g.Expect(fake.received()).To(BeEmpty())
+			g.Expect(limiter.count()).To(BeZero())
+		})
+	}
+
+	t.Run("every invalid choice is reported at once", func(t *testing.T) {
+		g := NewWithT(t)
+		fake := newFakeIKS(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+		service, _ := newTestService(t, fake)
+		err := service.DeleteCluster(context.Background(), testROKSClusterID, "", DeleteClusterOptions{RegistryBucket: "yes"})
+		g.Expect(err).To(MatchError(ErrInvalidRequest))
+		g.Expect(err.Error()).To(ContainSubstring(`the persistent storage choice "" is neither`))
+		g.Expect(err.Error()).To(ContainSubstring(`; the registry bucket choice "yes" is none of`))
+		g.Expect(fake.received()).To(BeEmpty())
+	})
+}
+
+// TestDeleteClusterMatchesTheSDKRequest proves the COMPAT claim of Service.DeleteCluster: without a registry bucket
+// choice (an IKS cluster, and a ROKS cluster whose bucket the control plane keeps) the compat request is the request of
+// the SDK's own RemoveClusterWithContext, sent through the same client: the same method, path, query, body and every
+// header, so that switching back to the SDK method once it carries deleteOpenShiftRegistryCOSBucket changes nothing on
+// the wire for those deletions, and the default ROKS deletion is the SDK's own request today.
+func TestDeleteClusterMatchesTheSDKRequest(t *testing.T) {
+	testCases := []struct {
+		name            string
+		storage         PersistentStorage
+		resourceGroupID string
+	}{
+		{name: "Retain with a resource group", storage: RetainPersistentStorage, resourceGroupID: testResourceGroupID},
+		{name: "Delete with a resource group", storage: DeletePersistentStorage, resourceGroupID: testResourceGroupID},
+		{name: "Retain without a resource group", storage: RetainPersistentStorage},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+			service, _ := newTestService(t, fake)
+
+			deleteResources, ok := tc.storage.deleteResources()
+			g.Expect(ok).To(BeTrue())
+			sdkOptions := &kubernetesserviceapiv1.RemoveClusterOptions{
+				IdOrName:        core.StringPtr(testIKSClusterID),
+				DeleteResources: core.StringPtr(deleteResources),
+			}
+			if tc.resourceGroupID != "" {
+				sdkOptions.XAuthResourceGroup = core.StringPtr(tc.resourceGroupID)
+			}
+			_, err := service.sdk.RemoveClusterWithContext(context.Background(), sdkOptions)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(service.DeleteCluster(context.Background(), testIKSClusterID, tc.resourceGroupID,
+				DeleteClusterOptions{PersistentStorage: tc.storage})).To(Succeed())
+
+			requests := fake.received()
+			g.Expect(requests).To(HaveLen(2))
+			sdkRequest, compatRequest := requests[0], requests[1]
+			g.Expect(compatRequest.Method).To(Equal(sdkRequest.Method))
+			g.Expect(compatRequest.Path).To(Equal(sdkRequest.Path))
+			g.Expect(compatRequest.RawQuery).To(Equal(sdkRequest.RawQuery))
+			g.Expect(compatRequest.Body).To(Equal(sdkRequest.Body))
+			g.Expect(compatRequest.Header).To(Equal(sdkRequest.Header), "every header, Authorization, "+
+				"X-Auth-Resource-Group and the User-Agent included")
+			// GetSdkHeaders sets the SDK's generic User-Agent on both; CAPIBM's default header replaces it on both.
+			g.Expect(compatRequest.Header.Get("User-Agent")).To(Equal(testUserAgent))
 		})
 	}
 }

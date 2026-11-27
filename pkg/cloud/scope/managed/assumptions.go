@@ -338,6 +338,61 @@ func ClearIntentStatusCodes() []int {
 // first, short enough that a lost one is sent again soon.
 const DeleteReissueAfter = 10 * time.Minute
 
+// RegistryBucketNamePattern returns the name pattern of the registry bucket of a ROKS cluster, roks-<clusterID>-*, as
+// the LeftoverResources event names it, so that a user can find the bucket in the Cloud Object Storage instance.
+// Observed on IBM Cloud 2026-11-26 (night-nlr, eu-de, ROKS 4.22): IBM created the buckets roks-dc3n7nkf024gfd3v55f0-c451
+// and roks-dc3n7o0f0nil4atfug70-c46c for the clusters dc3n7nkf024gfd3v55f0 and dc3n7o0f0nil4atfug70, before
+// createCluster answered, in the instance named at create. IBM documents the form only for a registry bucket created
+// by hand (https://cloud.ibm.com/docs/openshift?topic=openshift-registry#cos-registry-steps).
+//
+// Parameters:
+//   - clusterID is the ID of the ROKS cluster.
+func RegistryBucketNamePattern(clusterID string) string {
+	return "roks-" + clusterID + "-*"
+}
+
+// RegistryBucketOnDelete maps spec.deletion.registryBucket to the registry bucket choice of IBM's DELETE: for an
+// OpenShift cluster an explicit Delete asks IBM to delete the bucket (deleteOpenShiftRegistryCOSBucket=true), and an
+// omitted value, Retain and a value the schema would refuse send no such parameter, the form that IBM was observed to
+// answer by keeping the bucket, because deleted images cannot be recovered and must never be deleted on a guess; a
+// Kubernetes (IKS) cluster has no registry bucket, so its DELETE carries no such parameter either. Without the
+// parameter the request is the SDK's own RemoveCluster request (kubernetesservice.Service.DeleteCluster).
+//
+// What each choice does:
+//   - Observed on IBM Cloud 2026-11-26 (eu-de, ROKS 4.22): the night-nca teardown sent DELETE
+//     /v1/clusters/<id>?deleteResources=true&deleteOpenShiftRegistryCOSBucket=true, and the cluster's Cloud Object
+//     Storage instance held no bucket after the cluster's 404 (first check 15 minutes after it). The night-nep teardown
+//     in ca-mon (ROKS 4.22) did the same: no bucket at the first check, 8 minutes after the 404.
+//   - Observed on IBM Cloud 2026-11-26 (night-nlr, eu-de, ROKS 4.22): without the parameter the registry bucket stays,
+//     with deleteResources=false and with deleteResources=true alike (both buckets were still listed 95 and 69 minutes
+//     after their clusters' 404, when the run deleted them). So Retain sends no parameter.
+//   - Not yet verified against IBM Cloud: that an explicit deleteOpenShiftRegistryCOSBucket=false keeps the bucket as
+//     an absent parameter does; IBM's API description documents only true, and no run ever sent false. Default:
+//     Retain sends no parameter (kubernetesservice.NoRegistryBucket), the observed form, since a server that read any
+//     value of the parameter as a request to delete would delete the images of every default ROKS deletion. Once IBM
+//     confirms that it handles false as the absent parameter, return kubernetesservice.RetainRegistryBucket for Retain
+//     here (one line, plus the Retain case of TestRegistryBucketOnDelete), so that the request names the choice as
+//     deleteResources=false does for the storage; the LeftoverResources event already has a sentence for it.
+//   - Not yet verified against IBM Cloud: when IBM deletes the bucket, before it answers 404 for the cluster or after.
+//     Default: by the time IBM answers 404 or shortly after, as both teardowns found it gone at their first check.
+//     Fallback: the ROKS e2e lane waits for it, bounded, within its existing window after the 404 and fails naming
+//     the bucket if it remains, so a slower IBM shows there; the LeftoverResources event therefore names only what
+//     CAPIBM asked for, never that the bucket is gone.
+//
+// Parameters:
+//   - d is spec.distribution.
+//   - policy is spec.deletion.registryBucket, or the registryBucket of status.deletionRequest.
+func RegistryBucketOnDelete(d controlplanev1.Distribution, policy controlplanev1.RegistryBucketPolicy) kubernetesservice.RegistryBucket {
+	if d != controlplanev1.DistributionOpenShift {
+		return kubernetesservice.NoRegistryBucket
+	}
+	if policy == controlplanev1.RegistryBucketDelete {
+		return kubernetesservice.DeleteRegistryBucket
+	}
+	// Retain, omitted or a value the schema refuses: no parameter, the form IBM was observed to keep the bucket with.
+	return kubernetesservice.NoRegistryBucket
+}
+
 // Kubeconfig, endpoint and versions.
 
 // AdminKubeconfigFormat is the format CAPIBM requests IBM's admin kubeconfig in (kubernetesservice's

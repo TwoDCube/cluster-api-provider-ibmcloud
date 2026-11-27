@@ -37,14 +37,18 @@ type KubernetesService interface {
 	// (outbound traffic protection, security groups, network plugin, worker operating system), sent as a compat request
 	// (CreateCluster in service.go).
 	CreateCluster(ctx context.Context, req CreateClusterRequest) (*CreateClusterResult, error)
-	// DeleteCluster deletes a cluster by ID. persistentStorage is the caller's explicit choice for the cluster's
-	// persistent storage, sent as deleteResources (RetainPersistentStorage false, DeletePersistentStorage true); any
-	// other value is refused without a request. On VPC, deleteResources=true asks IBM to delete only the persistent
-	// storage (which of it IBM deletes, see DeletePersistentStorage): IBM removes subnets with a cluster only on classic
+	// DeleteCluster deletes a cluster by ID. options are the caller's explicit choices: PersistentStorage for the
+	// cluster's persistent storage, sent as deleteResources (RetainPersistentStorage false, DeletePersistentStorage
+	// true), and RegistryBucket for a ROKS cluster's registry bucket, sent as deleteOpenShiftRegistryCOSBucket
+	// (NoRegistryBucket sends nothing, for IKS and for a ROKS bucket to keep; DeleteRegistryBucket true;
+	// RetainRegistryBucket false, whose handling by IBM is not yet verified); any other value is refused without a
+	// request. On VPC, deleteResources=true asks IBM to delete only the persistent storage
+	// (which of it IBM deletes, see DeletePersistentStorage): IBM removes subnets with a cluster only on classic
 	// infrastructure, so the user's VPC resources stay either way. IBM answers 204 and was observed to report 404 about
-	// 5 minutes later. resourceGroupID ("" = none) is sent as X-Auth-Resource-Group. SDK RemoveClusterWithContext
-	// (DELETE /v1/clusters/{idOrName}).
-	DeleteCluster(ctx context.Context, clusterID, resourceGroupID string, persistentStorage PersistentStorage) error
+	// 5 minutes later. resourceGroupID ("" = none) is sent as X-Auth-Resource-Group. DELETE /v1/clusters/{idOrName}:
+	// the SDK's RemoveCluster request with deleteOpenShiftRegistryCOSBucket added, a compat request (see
+	// Service.DeleteCluster).
+	DeleteCluster(ctx context.Context, clusterID, resourceGroupID string, options DeleteClusterOptions) error
 	// UpdateMaster requests a master minor update to version ("1.37", "4.22_openshift"; that IBM accepts a minor without
 	// a patch here is not yet verified against IBM Cloud); force is never set, so IBM's own checks stay in force. IBM
 	// answers 409 when the version is already requested (ClassMasterUpdateAlreadyRequested), and, observed on IBM Cloud

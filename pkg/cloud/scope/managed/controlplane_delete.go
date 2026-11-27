@@ -211,9 +211,12 @@ func (s *ControlPlaneScope) deleteUnprovenCluster(ctx context.Context, clients *
 
 // deleteKnownCluster deletes the bound IBM cluster: it waits while IBM deletes it, never sends DELETE again for
 // delete_failed, and otherwise records status.deletionRequestTime before it sends DELETE, at most once per
-// DeleteReissueAfter. Each DELETE carries spec.deletion.persistentStorage as it is when the DELETE is sent
-// (storageOnDelete): it asks IBM to keep the storage unless the user asked for Delete. On VPC, IBM's DELETE never
-// deletes VPC resources either way, which matters because CAPIBM only references the user's VPC.
+// DeleteReissueAfter. Each DELETE carries spec.deletion as it is when the DELETE is sent (deletionRequestOf): it asks
+// IBM to keep the storage and the registry bucket unless the user asked for Delete. What it carries is recorded in
+// status.deletionRequest in the same status write as the time, and the DELETE is built from that record
+// (deleteOptions), so that the record and the request cannot differ and the LeftoverResources event can name what the
+// DELETE carried even after spec.deletion changed. On VPC, IBM's DELETE never deletes VPC resources either way, which
+// matters because CAPIBM only references the user's VPC.
 // When row 1 found the cluster by its ID, IBM lists it, so status.createIntent is cleared as observe does in the normal
 // flow: an intent left on record would make reportGoneCluster take a cluster that IBM listed, and someone else then
 // deleted, for a create IBM may still have queued (recordQueuedCreate).
@@ -245,7 +248,7 @@ func (s *ControlPlaneScope) deleteKnownCluster(ctx context.Context, clients *con
 		return NotDone(IntervalTerminalRecheck, reason), false
 	}
 
-	last := cp.Status.DeletionRequestTime
+	last, lastRequest := cp.Status.DeletionRequestTime, cp.Status.DeletionRequest
 	if !last.IsZero() && s.params.Clock.Now().Before(last.Add(DeleteReissueAfter)) {
 		s.setDeleting(requested, fmt.Sprintf("CAPIBM requested the deletion of %s at %s; IBM reports state %s", label,
 			bindingTime(last.Time), c.State))
@@ -253,14 +256,16 @@ func (s *ControlPlaneScope) deleteKnownCluster(ctx context.Context, clients *con
 	}
 
 	cp.Status.DeletionRequestTime = s.now()
+	cp.Status.DeletionRequest = deletionRequestOf(cp)
 	s.setDeleting(requested, fmt.Sprintf("CAPIBM requests the deletion of %s at %s", label, bindingTime(cp.Status.DeletionRequestTime.Time)))
 	if err := s.persist(ctx); err != nil {
-		// No DELETE without its time on record: the reissue delay is measured from it.
-		cp.Status.DeletionRequestTime = last
-		return Transient(fmt.Errorf("recording the deletion request time of %s before the DELETE: %w", label, err)), false
+		// No DELETE without its time and its choices on record: the reissue delay is measured from the time, and the
+		// LeftoverResources event names the choices.
+		cp.Status.DeletionRequestTime, cp.Status.DeletionRequest = last, lastRequest
+		return Transient(fmt.Errorf("recording the deletion request time and choices of %s before the DELETE: %w", label, err)), false
 	}
-	storage := storageOnDelete(cp.Spec.Deletion.PersistentStorage)
-	if err := clients.kubernetes.DeleteCluster(ctx, c.ID, s.InfraCluster.Spec.ResourceGroup.ID, storage); err != nil {
+	options := deleteOptions(cp.Spec.Distribution, cp.Status.DeletionRequest)
+	if err := clients.kubernetes.DeleteCluster(ctx, c.ID, s.InfraCluster.Spec.ResourceGroup.ID, options); err != nil {
 		return s.deleteCallFailed(ctx, clients, label, err), false
 	}
 	s.setDeleting(requested, fmt.Sprintf("CAPIBM requested the deletion of %s at %s; IBM reports state %s", label,
@@ -407,34 +412,83 @@ func (s *ControlPlaneScope) recordQueuedCreate(clusterID, name string, accepted 
 // recordLeftovers emits the LeftoverResources Warning once the IBM cluster is gone. clusterID is the deleted cluster's
 // ID, always status.clusterID: CAPIBM never names leftovers of a cluster it has no record of.
 //
-// What the event says about the cluster's storage depends on whether CAPIBM sent a DELETE. status.deletionRequestTime
-// is recorded before every DELETE and kept when the DELETE fails, whatever IBM answers (400, 401, 403, 404, 409, 429,
-// 5xx) and when the call times out, so it proves only that CAPIBM sent one, not that IBM accepted it: a refused DELETE
+// What the event says about the cluster's data depends on whether CAPIBM sent a DELETE. status.deletionRequestTime is
+// recorded before every DELETE and kept when the DELETE fails, whatever IBM answers (400, 401, 403, 404, 409, 429, 5xx)
+// and when the call times out, so it proves only that CAPIBM sent one, not that IBM accepted it: a refused DELETE
 // followed by a deletion in the IBM Cloud console ends the same way as an accepted one. The event therefore names what
-// CAPIBM's last DELETE asked for (spec.deletion.persistentStorage, read here again) and adds that whoever deleted the
-// cluster decided if that DELETE failed; it claims no outcome. Without the time, the cluster was deleted outside
-// CAPIBM. A change of the field after CAPIBM's last DELETE would be reported as if that DELETE had carried it; the
-// field's documentation asks for it to be set before the Cluster is deleted. Both gaps would close only with a status
-// record, written after IBM accepted the DELETE, of the choice that DELETE carried.
+// CAPIBM's last DELETE asked for, as status.deletionRequest recorded it (lastDeleteOptions), and adds that whoever
+// deleted the cluster decided if that DELETE failed; it claims no outcome. Without the time, the cluster was deleted
+// outside CAPIBM.
 func (s *ControlPlaneScope) recordLeftovers(clusterID string) {
 	vpcID := ""
 	if s.InfraCluster != nil {
 		vpcID = s.InfraCluster.Status.VPC.ID
 	}
-	var sent kubernetesservice.PersistentStorage
-	if !s.ControlPlane.Status.DeletionRequestTime.IsZero() {
-		sent = storageOnDelete(s.ControlPlane.Spec.Deletion.PersistentStorage)
-	}
 	s.params.Recorder.Event(s.ControlPlane, corev1.EventTypeWarning, EventReasonLeftoverResources,
-		LeftoverResourcesMessage(clusterID, vpcID, s.ControlPlane.Spec.Distribution, sent))
+		LeftoverResourcesMessage(clusterID, vpcID, s.ControlPlane.Spec.Distribution, lastDeleteOptions(s.ControlPlane)))
 }
 
-// storageOnDelete maps spec.deletion.persistentStorage to the persistent storage choice of IBM's DELETE. Only an
-// explicit Delete asks IBM to delete the storage: an omitted value means Retain, and a value the schema would refuse
-// keeps the storage too, because deleted data cannot be recovered and must never be deleted on a guess.
+// lastDeleteOptions returns the choices of CAPIBM's last DELETE of the control plane's IBM cluster, or the zero value
+// when CAPIBM sent none (status.deletionRequestTime is not set). They come from status.deletionRequest, which
+// deleteKnownCluster writes with the time before every DELETE and builds the DELETE from, so a change of spec.deletion
+// after that DELETE, which IBM never received unless CAPIBM sent the DELETE again, does not change what the event
+// names. A time without a record can only come from a status that was edited or restored by hand, because CAPIBM
+// writes both in one status write; then spec.deletion as it is now is the best remaining account of that DELETE.
 //
 // Parameters:
-//   - policy is spec.deletion.persistentStorage.
+//   - cp is the control plane whose IBM cluster is gone.
+func lastDeleteOptions(cp *controlplanev1.IBMCloudManagedControlPlane) kubernetesservice.DeleteClusterOptions {
+	if cp.Status.DeletionRequestTime.IsZero() {
+		return kubernetesservice.DeleteClusterOptions{}
+	}
+	request := cp.Status.DeletionRequest
+	if request.PersistentStorage == "" {
+		request = deletionRequestOf(cp)
+	}
+	return deleteOptions(cp.Spec.Distribution, request)
+}
+
+// deletionRequestOf returns what a DELETE sent now asks IBM to delete with the control plane's IBM cluster, in the
+// form status.deletionRequest records it: spec.deletion with every value other than Delete recorded as Retain,
+// because only an explicit Delete asks IBM to delete anything (storageOnDelete, RegistryBucketOnDelete), and the
+// registry bucket for an OpenShift cluster only, because an IKS cluster has none.
+//
+// Parameters:
+//   - cp is the control plane being deleted.
+func deletionRequestOf(cp *controlplanev1.IBMCloudManagedControlPlane) controlplanev1.DeletionRequest {
+	request := controlplanev1.DeletionRequest{PersistentStorage: controlplanev1.PersistentStorageRetain}
+	if cp.Spec.Deletion.PersistentStorage == controlplanev1.PersistentStorageDelete {
+		request.PersistentStorage = controlplanev1.PersistentStorageDelete
+	}
+	if cp.Spec.Distribution == controlplanev1.DistributionOpenShift {
+		request.RegistryBucket = controlplanev1.RegistryBucketRetain
+		if cp.Spec.Deletion.RegistryBucket == controlplanev1.RegistryBucketDelete {
+			request.RegistryBucket = controlplanev1.RegistryBucketDelete
+		}
+	}
+	return request
+}
+
+// deleteOptions maps a deletion request to the choices of IBM's DELETE: the persistent storage (storageOnDelete) and,
+// for an OpenShift cluster, the registry bucket (RegistryBucketOnDelete, which also decides whether Retain sends a
+// parameter at all); an IKS cluster has no registry bucket and its DELETE names none.
+//
+// Parameters:
+//   - d is spec.distribution of the control plane.
+//   - request is what the DELETE asks for (deletionRequestOf, or status.deletionRequest).
+func deleteOptions(d controlplanev1.Distribution, request controlplanev1.DeletionRequest) kubernetesservice.DeleteClusterOptions {
+	return kubernetesservice.DeleteClusterOptions{
+		PersistentStorage: storageOnDelete(request.PersistentStorage),
+		RegistryBucket:    RegistryBucketOnDelete(d, request.RegistryBucket),
+	}
+}
+
+// storageOnDelete maps a persistent storage policy to the persistent storage choice of IBM's DELETE. Only an explicit
+// Delete asks IBM to delete the storage: an omitted value means Retain, and a value the schema would refuse keeps the
+// storage too, because deleted data cannot be recovered and must never be deleted on a guess.
+//
+// Parameters:
+//   - policy is spec.deletion.persistentStorage, or the persistentStorage of status.deletionRequest.
 func storageOnDelete(policy controlplanev1.PersistentStoragePolicy) kubernetesservice.PersistentStorage {
 	if policy == controlplanev1.PersistentStorageDelete {
 		return kubernetesservice.DeletePersistentStorage
@@ -464,17 +518,17 @@ func storageOnDelete(policy controlplanev1.PersistentStoragePolicy) kubernetesse
 //     mount target, which a user who keeps the share for its data deletes alone.
 //
 // It ends with the cluster's data (leftoverStorageText): what CAPIBM's last DELETE asked IBM to do with the storage of
-// its persistent volumes, never what IBM did, and that CAPIBM never asks IBM to delete the OpenShift registry bucket in
-// the user's Cloud Object Storage instance.
+// its persistent volumes and, for OpenShift, with the registry bucket in the user's Cloud Object Storage instance, never
+// what IBM did.
 //
 // Parameters:
 //   - clusterID is the deleted cluster's ID.
 //   - vpcID is status.vpc.id of the IBMCloudManagedCluster; "" when unknown, then the names show <vpc-id>.
 //   - distribution is spec.distribution; the registry bucket exists for OpenShift only.
-//   - sent is the persistent storage choice of CAPIBM's last DELETE, which IBM may have refused, or "" when CAPIBM sent
-//     no DELETE for the cluster.
+//   - sent are the choices of CAPIBM's last DELETE as status.deletionRequest recorded them (lastDeleteOptions), which
+//     IBM may have refused, or the zero value when CAPIBM sent no DELETE for the cluster.
 func LeftoverResourcesMessage(clusterID, vpcID string, distribution controlplanev1.Distribution,
-	sent kubernetesservice.PersistentStorage) string {
+	sent kubernetesservice.DeleteClusterOptions) string {
 	if vpcID == "" {
 		vpcID = "<vpc-id>"
 	}
@@ -522,21 +576,21 @@ func LeftoverResourcesMessage(clusterID, vpcID string, distribution controlplane
 // Parameters:
 //   - clusterID is the deleted cluster's ID, which IBM's storage drivers were seen to put into the clusterid: tag.
 //   - distribution is spec.distribution; the registry bucket exists for OpenShift only.
-//   - sent is the persistent storage choice of CAPIBM's last DELETE, which IBM may have refused, or "" when CAPIBM sent
-//     no DELETE for the cluster.
+//   - sent are the choices of CAPIBM's last DELETE, which IBM may have refused, or the zero value when CAPIBM sent no
+//     DELETE for the cluster.
 func leftoverStorageText(clusterID string, distribution controlplanev1.Distribution,
-	sent kubernetesservice.PersistentStorage) string {
+	sent kubernetesservice.DeleteClusterOptions) string {
 	decided := "what happened to the storage of its persistent volumes, such as VPC Block volumes, VPC File shares and " +
 		"VPC Block snapshots"
-	bucket := ""
 	if distribution == controlplanev1.DistributionOpenShift {
-		decided += ", and to the registry bucket in the Cloud Object Storage instance"
-		bucket = ". CAPIBM never asks IBM to delete the registry bucket in the Cloud Object Storage instance"
+		decided += ", and to the registry bucket " + RegistryBucketNamePattern(clusterID) + " in the Cloud Object " +
+			"Storage instance"
 	}
+	bucket := leftoverRegistryBucketText(clusterID, distribution, sent.RegistryBucket)
 	// status.deletionRequestTime is kept when the DELETE fails, and a cluster deleted elsewhere afterwards disappears
 	// all the same, so a sent DELETE proves nothing about the outcome.
 	failed := ". If that DELETE failed, or the cluster was deleted elsewhere, whoever deleted it decided " + decided
-	switch sent {
+	switch sent.PersistentStorage {
 	case kubernetesservice.DeletePersistentStorage:
 		return "CAPIBM's last DELETE asked IBM to delete the cluster's persistent storage (spec.deletion.persistentStorage " +
 			"Delete, deleteResources=true). Such a DELETE was observed to remove only the VPC Block volumes and VPC File " +
@@ -552,6 +606,47 @@ func leftoverStorageText(clusterID string, distribution controlplanev1.Distribut
 			"Block snapshots of its persistent volumes, which are billed until you delete them" + bucket + failed
 	default:
 		return "CAPIBM sent no DELETE for this cluster, so whoever deleted it decided " + decided
+	}
+}
+
+// leftoverRegistryBucketText is the sentence of the LeftoverResources event about the registry bucket of an OpenShift
+// cluster, which follows the storage sentence of a DELETE that CAPIBM sent: what that DELETE asked IBM to do with the
+// bucket (RegistryBucketOnDelete), with the bucket named by its pattern so that the user can find it. Like the storage
+// sentence it never says what IBM did: CAPIBM cannot tell whether IBM accepted that DELETE (see recordLeftovers), and
+// neither when IBM deletes a bucket it was asked to delete nor how it handles an explicit false is verified (see
+// RegistryBucketOnDelete). So:
+//   - DeleteRegistryBucket: IBM was asked to delete the bucket, its images and its service key.
+//   - NoRegistryBucket, the form in which CAPIBM sends Retain: CAPIBM did not ask IBM to delete the bucket, and what a
+//     kept bucket means for the user is said only for a bucket that IBM keeps.
+//   - RetainRegistryBucket, an explicit false, which RegistryBucketOnDelete does not send until IBM confirms how it
+//     handles it: CAPIBM asked IBM to keep the bucket, with the same condition.
+//
+// It is "" for an IKS cluster, which has no registry bucket, and for a choice that is none of these.
+//
+// Parameters:
+//   - clusterID is the deleted cluster's ID, which the bucket's name carries (RegistryBucketNamePattern).
+//   - distribution is spec.distribution.
+//   - sent is the registry bucket choice of CAPIBM's last DELETE.
+func leftoverRegistryBucketText(clusterID string, distribution controlplanev1.Distribution,
+	sent kubernetesservice.RegistryBucket) string {
+	if distribution != controlplanev1.DistributionOpenShift {
+		return ""
+	}
+	bucket := RegistryBucketNamePattern(clusterID)
+	const kept = "a bucket IBM keeps stays in the Cloud Object Storage instance with the registry's images until you delete it"
+	switch sent {
+	case kubernetesservice.DeleteRegistryBucket:
+		return ". It asked IBM to delete the registry bucket " + bucket + " in the Cloud Object Storage instance, with " +
+			"the images in it, and the bucket's service key (spec.deletion.registryBucket Delete, " +
+			"deleteOpenShiftRegistryCOSBucket=true)"
+	case kubernetesservice.NoRegistryBucket:
+		return ". It did not ask IBM to delete the registry bucket " + bucket + " (spec.deletion.registryBucket Retain, " +
+			"also when omitted, sends no deleteOpenShiftRegistryCOSBucket): " + kept
+	case kubernetesservice.RetainRegistryBucket:
+		return ". It asked IBM to keep the registry bucket " + bucket + " (spec.deletion.registryBucket Retain, also " +
+			"when omitted; deleteOpenShiftRegistryCOSBucket=false): " + kept
+	default:
+		return ""
 	}
 }
 

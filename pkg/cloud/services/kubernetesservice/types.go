@@ -315,6 +315,79 @@ func (p PersistentStorage) deleteResources() (string, bool) {
 	}
 }
 
+// RegistryBucket is what DeleteCluster asks IBM to do with the bucket of a ROKS cluster's internal image registry,
+// which IBM created in the Cloud Object Storage instance named at create, together with a service key for it. It is
+// IBM's deleteOpenShiftRegistryCOSBucket query parameter as a named choice of three: no parameter, false and true.
+// Unlike PersistentStorage its zero value is valid: NoRegistryBucket sends no parameter, as the SDK's own RemoveCluster
+// request does, which is the only choice for an IKS cluster (it has no registry bucket) and the form in which the
+// control plane asks IBM to keep the bucket of a ROKS cluster (managed.RegistryBucketOnDelete), because IBM was observed
+// to keep the bucket without the parameter, while how it handles an explicit false is not yet verified.
+type RegistryBucket string
+
+const (
+	// NoRegistryBucket sends no deleteOpenShiftRegistryCOSBucket: the choice for a cluster without a registry bucket
+	// (IKS), and for a ROKS cluster whose bucket is to be kept. Observed on IBM Cloud 2026-11-26 (ROKS 4.22, eu-de):
+	// without the parameter IBM kept the registry bucket, with deleteResources=false and true alike.
+	NoRegistryBucket RegistryBucket = ""
+	// RetainRegistryBucket sends deleteOpenShiftRegistryCOSBucket=false: it asks IBM to keep the registry bucket, the
+	// images in it and its service key. IBM's API description documents only true, and that IBM handles false as it
+	// handles the absent parameter is not yet verified against IBM Cloud, so the control plane does not send it until
+	// IBM confirms that (managed.RegistryBucketOnDelete) and keeps a bucket with NoRegistryBucket meanwhile.
+	RetainRegistryBucket RegistryBucket = "Retain"
+	// DeleteRegistryBucket sends deleteOpenShiftRegistryCOSBucket=true: it asks IBM to delete the registry bucket, with
+	// every image in it, and its service key (IBM's API description of the parameter: "To delete the COS bucket and the
+	// associated service key that holds OpenShift registry backups, pass true"). Deleted images cannot be recovered.
+	DeleteRegistryBucket RegistryBucket = "Delete"
+)
+
+// deleteOpenShiftRegistryCOSBucket returns IBM's deleteOpenShiftRegistryCOSBucket query value for b and whether to send
+// it at all: nothing for NoRegistryBucket, "false" for Retain, "true" for Delete. ok is false when b is none of them.
+func (b RegistryBucket) deleteOpenShiftRegistryCOSBucket() (value string, send, ok bool) {
+	switch b {
+	case NoRegistryBucket:
+		return "", false, true
+	case RetainRegistryBucket:
+		return "false", true, true
+	case DeleteRegistryBucket:
+		return "true", true, true
+	default:
+		return "", false, false
+	}
+}
+
+// DeleteClusterOptions is what DeleteCluster asks IBM to delete together with the cluster. DeleteCluster validates it
+// before it sends anything.
+type DeleteClusterOptions struct {
+	// PersistentStorage is the choice for the cluster's persistent storage, sent as deleteResources. Required: Retain or
+	// Delete, never the zero value.
+	PersistentStorage PersistentStorage
+	// RegistryBucket is the choice for the registry bucket, sent as deleteOpenShiftRegistryCOSBucket: NoRegistryBucket
+	// (the zero value, no parameter) for an IKS cluster and for a ROKS cluster whose bucket is to be kept, Delete for a
+	// ROKS cluster whose bucket is to be deleted; RetainRegistryBucket sends an explicit false.
+	RegistryBucket RegistryBucket
+}
+
+// validate checks o before DeleteCluster sends it. The error names every invalid choice and what to pass instead, and
+// wraps ErrInvalidRequest.
+func (o DeleteClusterOptions) validate() error {
+	var problems []string
+	if _, ok := o.PersistentStorage.deleteResources(); !ok {
+		problems = append(problems, fmt.Sprintf("the persistent storage choice %q is neither %q nor %q; pass the "+
+			"IBMCloudManagedControlPlane's spec.deletion.persistentStorage, with Retain for an omitted value",
+			o.PersistentStorage, RetainPersistentStorage, DeletePersistentStorage))
+	}
+	if _, _, ok := o.RegistryBucket.deleteOpenShiftRegistryCOSBucket(); !ok {
+		problems = append(problems, fmt.Sprintf("the registry bucket choice %q is none of %q (sends no "+
+			"deleteOpenShiftRegistryCOSBucket: an IKS cluster, or a ROKS cluster whose bucket is to be kept), %q (sends "+
+			"false) and %q (sends true); derive it from the IBMCloudManagedControlPlane's spec.deletion.registryBucket",
+			o.RegistryBucket, NoRegistryBucket, RetainRegistryBucket, DeleteRegistryBucket))
+	}
+	if len(problems) == 0 {
+		return nil
+	}
+	return invalidRequest(OpDeleteCluster, strings.Join(problems, "; "))
+}
+
 // CreateWorkerPoolRequest is the input of CreateWorkerPool. CreateWorkerPool validates it before sending anything.
 type CreateWorkerPoolRequest struct {
 	// ClusterID is the IBM cluster ID. Required.
