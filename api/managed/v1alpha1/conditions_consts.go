@@ -98,7 +98,7 @@ const (
 // IBMCloudManagedMachinePool conditions and reasons: Ready and Paused.
 const (
 	// IBMCloudManagedMachinePoolReadyCondition is the summary of IBMCloudManagedMachinePoolWorkerPoolReadyCondition only: a
-	// fix pack waiting under the Manual policy must not make a healthy pool look broken.
+	// minor or fix pack waiting under the Manual policy must not make a healthy pool look broken.
 	IBMCloudManagedMachinePoolReadyCondition = clusterv1.ReadyCondition
 
 	// IBMCloudManagedMachinePoolPausedCondition reports whether reconciliation is paused (util/paused).
@@ -227,8 +227,8 @@ const (
 	IBMCloudManagedMachinePoolWorkerPoolReadyOperatingSystemChangeRefusedReason = "OperatingSystemChangeRefused"
 )
 
-// WorkersUpToDate reports whether the pool's workers run the newest fix pack of the control plane minor and the pool's
-// operating system. It is not part of the Ready summary.
+// WorkersUpToDate reports whether the pool's workers run the control plane minor, the newest fix pack IBM offers them
+// and the pool's operating system. It is not part of the Ready summary.
 const (
 	// IBMCloudManagedMachinePoolWorkersUpToDateCondition is True when no worker is due for replacement, none has an
 	// update available, and every worker runs the operating system IBM records for the pool. It is also False (reason
@@ -241,8 +241,17 @@ const (
 	IBMCloudManagedMachinePoolWorkersUpToDateReason = clusterv1.UpToDateReason
 
 	// IBMCloudManagedMachinePoolWorkersUpToDatePatchUpdateAvailableReason surfaces under the Manual policy while workers
-	// can move to a newer fix pack and no due spec.rollout.after asks for it.
+	// can move to a newer fix pack of their minor, none runs a minor below the control plane's, and no due
+	// spec.rollout.after asks for it.
 	IBMCloudManagedMachinePoolWorkersUpToDatePatchUpdateAvailableReason = "PatchUpdateAvailable"
+
+	// IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason surfaces under the Manual policy while workers
+	// run a minor below the control plane's and no due spec.rollout.after asks for their replacement: the Manual policy
+	// holds minors like fix packs. The message counts them and names their minors, names a newer fix pack of other
+	// workers too, says how spec.rollout.after or the Automatic policy rolls them, that the pool runs several minors when
+	// some workers run the control plane's minor already (IBM creates the workers it adds on the control plane's minor),
+	// and that the next control plane minor upgrade waits for them when they would lag it by more than IBM allows.
+	IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason = "MinorUpdateAvailable"
 
 	// IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemUpdateAvailableReason surfaces while workers of the pool
 	// run another operating system than IBM records for the pool and spec.operatingSystem does not name the pool's (it is
@@ -281,7 +290,8 @@ const (
 	IBMCloudManagedMachinePoolWorkersUpToDateWorkersNotReadyReason = "WorkersNotReady"
 
 	// IBMCloudManagedMachinePoolWorkersUpToDateWaitingForControlPlaneUpgradeReason surfaces while the control plane is
-	// pending or updating (a requested minor or an IBM patch).
+	// pending or updating (a requested minor or an IBM patch), the control plane reports RollingOut, or the control
+	// plane version is not known yet, before a replacement starts: a replacement already draining is not held by it.
 	IBMCloudManagedMachinePoolWorkersUpToDateWaitingForControlPlaneUpgradeReason = "WaitingForControlPlaneUpgrade"
 
 	// IBMCloudManagedMachinePoolWorkersUpToDateWaitingForCapacityReason surfaces when the pool is too small for a rolling
