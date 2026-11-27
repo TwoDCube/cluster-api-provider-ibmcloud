@@ -19,6 +19,7 @@ package managed
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -391,4 +392,146 @@ func TestProveOwnershipNeedsAUsableMasterURL(t *testing.T) {
 	g.Expect(failure).To(Equal("IBM reports no master URL of the cluster that CAPIBM can use"))
 	g.Expect(f.prober.probed).To(BeEmpty(), "the credential is never sent to a URL that is not IBM's https master")
 	g.Expect(masterURLProblemText(nil)).To(BeEmpty())
+}
+
+// TestProveOwnershipThroughTheManagementEndpoint proves possession through the endpoint spec.endpoints.management
+// selects, with that endpoint's trust first: the credential is sent only to that URL of the candidate, never to its
+// masterURL, which the management cluster may not reach.
+func TestProveOwnershipThroughTheManagementEndpoint(t *testing.T) {
+	notBefore := time.Date(2026, 11, 16, 3, 40, 8, 0, time.UTC)
+	cert := newCPTestCertificate(t, "KubeCert#<synthetic-iam-id>", notBefore, notBefore.AddDate(2, 0, 0))
+	admin := workloadprobe.Result{Username: "KubeCert#<synthetic-iam-id>", Groups: []string{"ibm-admins"}, GitVersion: "v1.34.9", ClusterAdmin: true}
+	const (
+		privateURL = "https://c111.private.us-south.containers.cloud.ibm.com:30101"
+		vpeURL     = "https://iksclusterid00000001.vpe.private.us-south.containers.cloud.ibm.com:30101"
+	)
+	candidate := func() *kubernetesservice.Cluster {
+		c := ownershipCandidate()
+		c.PrivateServiceEndpointURL, c.VirtualPrivateEndpointURL = privateURL, vpeURL
+		return c
+	}
+
+	t.Run("ROKS Private: the private service endpoint with the cluster CA first", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newOwnershipFixture(t, controlplanev1.DistributionOpenShift, movedKubeconfig(t, cert))
+		f.scope.ControlPlane.Spec.Endpoints.Management = controlplanev1.ManagementEndpointPrivate
+		f.kube.EXPECT().GetCACertificate(gomock.Any(), "iksclusterid00000001").Return(&kubernetesservice.CACertificate{PEM: cert.caPEM}, nil)
+		f.prober.answer = func(kubeconfig []byte) (workloadprobe.Result, error) {
+			info, err := managedkubeconfig.Inspect(kubeconfig)
+			if err != nil || info.Server != privateURL || info.Trust != managedkubeconfig.ClusterCA {
+				return workloadprobe.Result{}, errors.New("the proof must use the private service endpoint with the cluster CA")
+			}
+			return admin, nil
+		}
+
+		proof, failure, err := f.scope.proveOwnership(context.Background(), f.clients, candidate())
+
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(proof).To(Equal(OwnershipProofProven), failure)
+		g.Expect(f.prober.probed).To(HaveLen(1))
+	})
+
+	t.Run("ROKS VPE: the VPE URL with the system roots, no CA fetched", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newOwnershipFixture(t, controlplanev1.DistributionOpenShift, movedKubeconfig(t, cert))
+		f.scope.ControlPlane.Spec.Endpoints.Management = controlplanev1.ManagementEndpointVirtualPrivateEndpoint
+		f.prober.answer = func(kubeconfig []byte) (workloadprobe.Result, error) {
+			info, err := managedkubeconfig.Inspect(kubeconfig)
+			if err != nil || info.Server != vpeURL || info.Trust != managedkubeconfig.SystemRoots {
+				return workloadprobe.Result{}, errors.New("the proof must use the VPE URL with the system roots")
+			}
+			return admin, nil
+		}
+
+		proof, _, err := f.scope.proveOwnership(context.Background(), f.clients, candidate())
+
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(proof).To(Equal(OwnershipProofProven))
+		g.Expect(f.prober.probed).To(HaveLen(1))
+	})
+
+	// In ca-mon IBM names one per-cluster host for the private service endpoint and the VPE, so the proof tries the trust
+	// of that host first whichever endpoint selected it: the system roots, without a getCACert call that a ClusterCA
+	// first try would depend on (observed URLs of 2026-11-26; the certificate of that host is not yet verified).
+	t.Run("ROKS Private on a per-cluster private host: the system roots, no CA fetched", func(t *testing.T) {
+		g := NewWithT(t)
+		const caMonPrivate = "https://roksclusterid0000002.api.private.ca-mon.containers.cloud.ibm.com:443"
+		f := newOwnershipFixture(t, controlplanev1.DistributionOpenShift, movedKubeconfig(t, cert))
+		f.scope.ControlPlane.Spec.Endpoints.Management = controlplanev1.ManagementEndpointPrivate
+		f.prober.answer = func(kubeconfig []byte) (workloadprobe.Result, error) {
+			info, err := managedkubeconfig.Inspect(kubeconfig)
+			if err != nil || info.Server != caMonPrivate || info.Trust != managedkubeconfig.SystemRoots {
+				return workloadprobe.Result{}, errors.New("the proof must use the per-cluster private host with the system roots")
+			}
+			return admin, nil
+		}
+		c := candidate()
+		c.PrivateServiceEndpointURL, c.VirtualPrivateEndpointURL = caMonPrivate, caMonPrivate
+
+		proof, failure, err := f.scope.proveOwnership(context.Background(), f.clients, c)
+
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(proof).To(Equal(OwnershipProofProven), failure)
+		g.Expect(f.prober.probed).To(HaveLen(1))
+	})
+
+	// A Private or VPE URL that IBM has not reported yet is a wait, not a failed proof: no review ran, and a new Secret
+	// would not help (the binding's rows 2w and 5w).
+	for _, tc := range []struct {
+		name       string
+		management controlplanev1.ManagementEndpoint
+		clear      func(c *kubernetesservice.Cluster)
+		want       string
+	}{
+		{name: "a VPE URL IBM has not reported yet is waited for, and nothing is probed",
+			management: controlplanev1.ManagementEndpointVirtualPrivateEndpoint,
+			clear:      func(c *kubernetesservice.Cluster) { c.VirtualPrivateEndpointURL = "" },
+			want:       "IBM does not report the cluster's virtualPrivateEndpointURL yet (IBM sets it once the master is deployed)"},
+		{name: "a private service endpoint URL IBM has not reported yet is waited for, and nothing is probed",
+			management: controlplanev1.ManagementEndpointPrivate,
+			clear:      func(c *kubernetesservice.Cluster) { c.PrivateServiceEndpointURL = "" },
+			want:       "IBM does not report the cluster's privateServiceEndpointURL yet (IBM sets it once the master is deployed)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			f := newOwnershipFixture(t, controlplanev1.DistributionKubernetes, movedKubeconfig(t, cert))
+			f.scope.ControlPlane.Spec.Endpoints.Management = tc.management
+			c := candidate()
+			tc.clear(c)
+
+			proof, waitsFor, err := f.scope.proveOwnership(context.Background(), f.clients, c)
+
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(proof).To(Equal(OwnershipProofWaiting))
+			g.Expect(waitsFor).To(Equal(tc.want))
+			g.Expect(f.prober.probed).To(BeEmpty(), "the credential is never sent to another URL instead")
+		})
+	}
+
+	// Default keeps the failed proof for an empty masterURL, as before the management endpoint existed: a Secret to
+	// prove exists only for a cluster whose master was deployed.
+	t.Run("an empty masterURL with Default is still a failed proof", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newOwnershipFixture(t, controlplanev1.DistributionKubernetes, movedKubeconfig(t, cert))
+		c := candidate()
+		c.MasterURL = ""
+
+		proof, failure, err := f.scope.proveOwnership(context.Background(), f.clients, c)
+
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(proof).To(Equal(OwnershipProofFailed))
+		g.Expect(failure).To(Equal("IBM reports no master URL of the cluster that CAPIBM can use"))
+		g.Expect(f.prober.probed).To(BeEmpty())
+	})
+}
+
+// TestProofURLWait pins which ManagementServerURL errors make the proof wait: only a Private or VPE URL IBM has not
+// reported yet.
+func TestProofURLWait(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect(proofURLWait(nil)).To(BeEmpty())
+	g.Expect(proofURLWait(errors.New("IBM masterURL uses scheme http"))).To(BeEmpty())
+	g.Expect(proofURLWait(&ManagementURLNotReportedError{ClusterID: "c1", Field: "masterURL"})).To(BeEmpty())
+	g.Expect(proofURLWait(fmt.Errorf("wrapped: %w", &ManagementURLNotReportedError{ClusterID: "c1", Field: "virtualPrivateEndpointURL"}))).
+		To(Equal("IBM does not report the cluster's virtualPrivateEndpointURL yet (IBM sets it once the master is deployed)"))
 }
