@@ -111,3 +111,92 @@ func TestIBMCloudManagedMachinePoolWebhookUpdate(t *testing.T) {
 		})
 	}
 }
+
+// rhelOperatingSystemWarning is the admission warning for spec.operatingSystem RHEL_9_64, written out so that a change
+// of the webhook's text shows in the tests.
+const rhelOperatingSystemWarning = "spec.operatingSystem RHEL_9_64: IBM deprecated RHEL worker nodes on Red Hat OpenShift " +
+	"on IBM Cloud VPC clusters; OpenShift 4.22 is the last version that supports them, and RHCOS is IBM's default since " +
+	"4.18. Omit spec.operatingSystem or set RHCOS for a new pool; IBM's way from RHEL to RHCOS is a new pool"
+
+// TestIBMCloudManagedMachinePoolOperatingSystemWarnings checks the admission warning for a RHEL spec.operatingSystem: on
+// create and on a change to it, never for another value or an unchanged one, and never a rejection.
+func TestIBMCloudManagedMachinePoolOperatingSystemWarnings(t *testing.T) {
+	validator := &IBMCloudManagedMachinePool{ManagedKubernetesEnabled: true}
+	withOS := func(operatingSystem string) *infrav1.IBMCloudManagedMachinePool {
+		pool := newMachinePool(unitNamespace, "os-pool", "dev")
+		pool.Spec.OperatingSystem = operatingSystem
+		return pool
+	}
+	rhelWarning := rhelOperatingSystemWarning
+
+	t.Run("create", func(t *testing.T) {
+		for _, tc := range []struct {
+			operatingSystem string
+			want            []string
+		}{
+			{operatingSystem: "", want: nil},
+			{operatingSystem: "UBUNTU_24_64", want: nil},
+			{operatingSystem: "RHCOS", want: nil},
+			{operatingSystem: "RHEL_9_64", want: []string{rhelWarning}},
+		} {
+			g := NewWithT(t)
+			warnings, err := validator.ValidateCreate(context.Background(), withOS(tc.operatingSystem))
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect([]string(warnings)).To(Equal(tc.want), "operatingSystem %q", tc.operatingSystem)
+		}
+	})
+	t.Run("update", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			old, new string
+			want     []string
+		}{
+			{name: "a change to RHEL warns", old: "RHCOS", new: "RHEL_9_64", want: []string{rhelWarning}},
+			{name: "adding RHEL warns", old: "", new: "RHEL_9_64", want: []string{rhelWarning}},
+			{name: "an unchanged RHEL stays quiet", old: "RHEL_9_64", new: "RHEL_9_64"},
+			{name: "a change away from RHEL stays quiet", old: "RHEL_9_64", new: "RHCOS"},
+			{name: "removing it stays quiet", old: "RHEL_9_64", new: ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				g := NewWithT(t)
+				warnings, err := validator.ValidateUpdate(context.Background(), withOS(tc.old), withOS(tc.new))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect([]string(warnings)).To(Equal(tc.want))
+			})
+		}
+	})
+}
+
+// TestIBMCloudManagedMachinePoolOperatingSystemWebhook checks through the API server that spec.operatingSystem is
+// mutable, that a RHEL value is admitted and its warning reaches the client (so the webhook registration passes the
+// validator's warnings on), that an unrelated update of a RHEL pool and the removal of the value warn no more, and that
+// a value of another form is rejected by the schema.
+func TestIBMCloudManagedMachinePoolOperatingSystemWebhook(t *testing.T) {
+	namespace := newTestNamespace(t, "ibmcmmp-webhook-os")
+	g := NewWithT(t)
+	c, recorder := newWarningClient(g)
+	pool := newMachinePool(namespace, "os-pool", "pool-os")
+	pool.Spec.OperatingSystem = "UBUNTU_24_64"
+	g.Expect(c.Create(ctx, pool)).To(Succeed())
+	g.Expect(recorder.warnings).To(BeEmpty(), "no warning for an Ubuntu value")
+
+	pool.Spec.OperatingSystem = "RHEL_9_64"
+	g.Expect(c.Update(ctx, pool)).To(Succeed(), "mutable; a RHEL value only warns")
+	g.Expect(recorder.warnings).To(Equal([]string{rhelOperatingSystemWarning}), "the RHEL warning reaches the client")
+
+	recorder.warnings = nil
+	if pool.Labels == nil {
+		pool.Labels = map[string]string{}
+	}
+	pool.Labels["example.com/unrelated"] = "update"
+	g.Expect(c.Update(ctx, pool)).To(Succeed())
+	g.Expect(recorder.warnings).To(BeEmpty(), "an unrelated update of a RHEL pool stays quiet")
+
+	pool.Spec.OperatingSystem = ""
+	g.Expect(c.Update(ctx, pool)).To(Succeed(), "removable")
+	g.Expect(recorder.warnings).To(BeEmpty(), "removing the value stays quiet")
+	pool.Spec.OperatingSystem = "ubuntu_24_64"
+	err := c.Update(ctx, pool)
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(err.Error()).To(ContainSubstring("spec.operatingSystem"))
+}
