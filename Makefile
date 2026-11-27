@@ -217,6 +217,7 @@ generate-e2e-templates: $(KUSTOMIZE) ## Generate E2E cluster templates
 # The managed (IKS and ROKS) e2e templates are plain copies of the hand-written flavor templates, so the e2e tests
 # create exactly what users get; a kustomize build would drop the quotes they need (templates/README.md).
 	cp $(TEMPLATES_DIR)/cluster-template-managed-iks.yaml $(E2E_TEMPLATES)/cluster-template-managed-iks.yaml
+	cp $(TEMPLATES_DIR)/cluster-template-managed-iks-single-zone.yaml $(E2E_TEMPLATES)/cluster-template-managed-iks-single-zone.yaml
 	cp $(TEMPLATES_DIR)/cluster-template-managed-roks-single-zone.yaml $(E2E_TEMPLATES)/cluster-template-managed-roks-single-zone.yaml
 
 .PHONY: generate-modules

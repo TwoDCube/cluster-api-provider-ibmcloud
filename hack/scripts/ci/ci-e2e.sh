@@ -155,14 +155,15 @@ require_managed_variable(){
 }
 
 # validate_managed_flavor fails the run, before a Boskos lease is taken, unless E2E_FLAVOR names a managed lane. Any
-# other managed-* flavor selects the managed e2e config and the managed specs (make set-flavor, GINKGO_FOCUS), but both
-# lanes then skip themselves, so the job would pass without testing anything.
+# other managed-* flavor selects the managed e2e config and the managed specs (make set-flavor, GINKGO_FOCUS), but every
+# lane then skips itself, so the job would pass without testing anything.
 validate_managed_flavor(){
     case "${E2E_FLAVOR}" in
-        managed-iks|managed-roks-single-zone) ;;
+        managed-iks|managed-roks-single-zone|managed-iks-single-zone) ;;
         *)
             echo "managed e2e: E2E_FLAVOR=${E2E_FLAVOR} runs no managed lane; set E2E_FLAVOR=managed-iks (IKS lane," \
-                "3 zones x 2 workers) or E2E_FLAVOR=managed-roks-single-zone (ROKS lane, 1 zone x 2 workers)" >&2
+                "3 zones x 2 workers), E2E_FLAVOR=managed-roks-single-zone (ROKS lane, 1 zone x 2 workers) or" \
+                "E2E_FLAVOR=managed-iks-single-zone (the opt-in CA rotation lane, 1 zone x 3 workers)" >&2
             exit 1
             ;;
     esac
@@ -198,7 +199,14 @@ prerequisites_managed(){
     # 10 m, the ROKS lane's registry bucket cleanup 45 m, inventory diff 45 m), and Ginkgo v2 grants a cleanup that
     # starts after the suite timeout its full NodeTimeout, so the IBM backstop always runs and a run can last up to
     # GINKGO_TIMEOUT plus 145 m (IKS) or 190 m (ROKS). The Boskos lease is held for all of it (heartbeat_managed_lease).
-    export GINKGO_FOCUS="Managed Kubernetes"
+    # The CA rotation lane (E2E_FLAVOR=managed-iks-single-zone, test/e2e/managed_carotation_test.go) is its own Describe,
+    # "Managed CA rotation", which the default focus never runs: a CA rotation is two IBM steps of 30 to 50 minutes plus
+    # a drained replacement of every worker. Its flavor, and only its flavor, focuses on it.
+    if [[ "${E2E_FLAVOR}" == "managed-iks-single-zone" ]]; then
+        export GINKGO_FOCUS="Managed CA rotation"
+    else
+        export GINKGO_FOCUS="Managed Kubernetes"
+    fi
     export GINKGO_TIMEOUT=${GINKGO_TIMEOUT:-"5h30m"}
 }
 

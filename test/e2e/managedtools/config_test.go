@@ -154,6 +154,33 @@ func TestIKSWorkerRolloutWaitCoversEveryReplacement(t *testing.T) {
 			"worker of both pools, one at a time", rollout, upgradeReplacements, replacementBudget)
 }
 
+// TestCARotationWaitCoversTheRotation guards the interval with which the opt-in CA rotation lane waits for each step
+// of the rotation it asks CAPIBM for (managed_carotation_test.go): the longest wait spans IBM's create step, the drained
+// replacement of the lane's 3 workers and IBM's rotate step. IBM's steps took up to 50 and 45 minutes when observed
+// (IKS 1.36 and ROKS 4.22, 2026-11-26), a replacement gets the 20 minutes of wait-worker-rollout, and CAPIBM looks at a
+// rotation that waits for the pools every 5 minutes, at most twice in a row.
+func TestCARotationWaitCoversTheRotation(t *testing.T) {
+	const (
+		// observedCreateStep and observedRotateStep are the longest IBM CA steps observed.
+		observedCreateStep = 50 * time.Minute
+		observedRotateStep = 45 * time.Minute
+		// laneReplacements is the number of workers the lane's rotation replaces: 2 in the initial pool, 1 added.
+		laneReplacements = 3
+		// replacementBudget is the share of the wait each replacement gets, as for wait-worker-rollout.
+		replacementBudget = 20 * time.Minute
+		// steadyPolls is the time the control plane may take to notice that the pools are done, and IBM's next step.
+		steadyPolls = 2 * 5 * time.Minute
+	)
+	g := NewWithT(t)
+	cfg := loadManagedE2EConfig(t)
+	wait := cfg.timeout(t, "managed-iks-ca", "wait-ca-rotation")
+	need := observedCreateStep + laneReplacements*replacementBudget + observedRotateStep + steadyPolls
+	g.Expect(wait).To(BeNumerically(">=", need), "managed-iks-ca/wait-ca-rotation (%s) must cover a whole CA rotation (%s)",
+		wait, need)
+	g.Expect(wait).To(BeNumerically("<", 4*time.Hour-time.Hour), "the CA rotation lane's 4 h must still hold the create and "+
+		"the deletion of its cluster")
+}
+
 // TestRegistryClusterGoneWaitCoversROKSDeletion guards the interval with which the ROKS lane's registry bucket cleanup
 // waits for IBM to answer 404 for the run's clusters. In the case the IBM backstop exists for, CAPIBM never deleted
 // the cluster and the backstop sends the DELETE just before that wait, so the wait must cover a whole ROKS deletion
