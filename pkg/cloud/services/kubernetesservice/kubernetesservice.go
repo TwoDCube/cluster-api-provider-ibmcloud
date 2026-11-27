@@ -126,8 +126,10 @@ type KubernetesService interface {
 	// (GET /v2/vpc/getWorkers), decoded from the raw answer because the SDK's model lacks the two operating systems
 	// (compat, service.go).
 	ListWorkers(ctx context.Context, clusterID string) ([]Worker, error)
-	// ReplaceWorker replaces one worker; CAPIBM always sends update=true (newest fix pack of the master minor, and the
-	// pool's operating system when it changed: IBM's CLI reference for worker replace --update).
+	// ReplaceWorker replaces one worker; the caller chooses update. update=true installs IBM's newest worker fix pack of
+	// the master's minor and the pool's operating system when it changed (IBM's CLI reference for worker replace
+	// --update); update=false keeps the worker's minor (observed on IBM Cloud 2026-11-27: a 1.36 worker under a 1.37
+	// master came back on 1.36; which fix pack of that minor it installs is not yet verified against IBM Cloud).
 	// POST /v2/vpc/replaceWorker {cluster, update, workerID}; IBM answers 204 (observed on IBM Cloud). SDK
 	// VpcReplaceWorkerWithContext.
 	ReplaceWorker(ctx context.Context, clusterID, workerID string, update bool) error
