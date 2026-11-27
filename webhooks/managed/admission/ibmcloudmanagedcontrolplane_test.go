@@ -422,6 +422,81 @@ func TestIBMCloudManagedControlPlaneValidateUpdate(t *testing.T) {
 	}
 }
 
+// Admission warnings of a change of spec.outboundTrafficProtection, as outboundTrafficProtectionWarning words them.
+const (
+	protectionEnabledWarning  = "spec.outboundTrafficProtection changes to Enabled: CAPIBM asks IBM to block the public outbound traffic"
+	protectionDisabledWarning = "spec.outboundTrafficProtection changes to Disabled: CAPIBM asks IBM to let every worker"
+)
+
+// TestIBMCloudManagedControlPlaneOutboundTrafficProtectionWarning covers the warning of ValidateUpdate when an update of
+// spec.outboundTrafficProtection makes CAPIBM change the IBM cluster: the update is always allowed, with a warning that
+// says what the change does. An omitted value is never enforced, so removing the field warns nothing, and setting it on a
+// control plane that omitted it warns unless IBM already reports that value (status.outboundTrafficProtection). With the
+// feature gate off nothing is checked or warned. A version step error keeps the warning.
+func TestIBMCloudManagedControlPlaneOutboundTrafficProtectionWarning(t *testing.T) {
+	enabled, disabled := controlplanev1.OutboundTrafficProtectionEnabled, controlplanev1.OutboundTrafficProtectionDisabled
+	testCases := []struct {
+		name        string
+		before      controlplanev1.OutboundTrafficProtectionPolicy
+		reported    controlplanev1.OutboundTrafficProtectionPolicy
+		after       controlplanev1.OutboundTrafficProtectionPolicy
+		gateOff     bool
+		newVersion  string
+		wantWarning string
+		wantErr     string
+	}{
+		{name: "omitted to Disabled on a cluster IBM reports enabled warns", before: "", reported: enabled, after: disabled,
+			wantWarning: protectionDisabledWarning},
+		{name: "omitted to Enabled on a cluster IBM reports disabled warns", before: "", reported: disabled, after: enabled,
+			wantWarning: protectionEnabledWarning},
+		{name: "omitted to a value while IBM reported none warns", before: "", after: enabled, wantWarning: protectionEnabledWarning},
+		{name: "omitted to the value IBM reports changes nothing", before: "", reported: disabled, after: disabled},
+		{name: "Enabled to Disabled warns", before: enabled, reported: enabled, after: disabled, wantWarning: protectionDisabledWarning},
+		{name: "Disabled to Enabled warns", before: disabled, reported: disabled, after: enabled, wantWarning: protectionEnabledWarning},
+		{name: "the stored spec wins over a stale report", before: disabled, reported: enabled, after: enabled,
+			wantWarning: protectionEnabledWarning},
+		{name: "Disabled to omitted changes nothing: CAPIBM stops managing it", before: disabled, reported: disabled, after: ""},
+		{name: "Enabled to omitted changes nothing", before: enabled, after: ""},
+		{name: "omitted stays omitted", before: "", reported: disabled, after: ""},
+		{name: "unchanged Disabled is no change", before: disabled, after: disabled},
+		{name: "feature gate off: no warning", before: enabled, after: disabled, gateOff: true},
+		{
+			name: "a refused version step keeps the warning", before: enabled, after: disabled, newVersion: "1.38",
+			wantWarning: protectionDisabledWarning, wantErr: tooHighMessage,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			oldCP := newControlPlane(unitNamespace, "dev")
+			oldCP.Spec.Version = "1.36"
+			oldCP.Status.ControlPlaneVersion.Current = "1.36.5_1537"
+			oldCP.Spec.OutboundTrafficProtection = tc.before
+			oldCP.Status.OutboundTrafficProtection = tc.reported
+			newCP := oldCP.DeepCopy()
+			newCP.Spec.OutboundTrafficProtection = tc.after
+			if tc.newVersion != "" {
+				newCP.Spec.Version = tc.newVersion
+			}
+			validator := &IBMCloudManagedControlPlane{ManagedKubernetesEnabled: !tc.gateOff, Reader: newStrictReader(t, nil, nil)}
+
+			warnings, err := validator.ValidateUpdate(context.Background(), oldCP, newCP)
+
+			if tc.wantWarning == "" {
+				g.Expect(warnings).To(BeEmpty())
+			} else {
+				g.Expect(warnings).To(ConsistOf(HavePrefix(tc.wantWarning)))
+			}
+			if tc.wantErr == "" {
+				g.Expect(err).NotTo(HaveOccurred())
+				return
+			}
+			g.Expect(apierrors.IsInvalid(err)).To(BeTrue(), "want Invalid, got %v", err)
+			g.Expect(err.Error()).To(ContainSubstring(tc.wantErr))
+		})
+	}
+}
+
 // TestIBMCloudManagedControlPlaneValidateDelete covers every case of the delete guard on the typed validator with a
 // strict reader, which also proves which reads each case makes (none for the exemptions that need no read). Every case
 // runs with the feature gate on and off, because the guard does not depend on it.
@@ -800,6 +875,35 @@ func TestIBMCloudManagedControlPlaneWebhookUpdate(t *testing.T) {
 				g.Expect(err.Error()).To(ContainSubstring(tc.wantErr))
 			}
 		})
+	}
+}
+
+// TestIBMCloudManagedControlPlaneWebhookOutboundTrafficProtection changes spec.outboundTrafficProtection through the API
+// server: both directions are admitted (the field is mutable), each with its warning, and removing the field (CAPIBM
+// then stops managing it) returns none.
+func TestIBMCloudManagedControlPlaneWebhookOutboundTrafficProtection(t *testing.T) {
+	g := NewWithT(t)
+	namespace := newTestNamespace(t, "ibmcmcp-webhook-protection")
+	c, recorder := newWarningClient(g)
+	cp := newControlPlane(namespace, "protection")
+	g.Expect(c.Create(ctx, cp)).To(Succeed())
+
+	for _, step := range []struct {
+		value       controlplanev1.OutboundTrafficProtectionPolicy
+		wantWarning string
+	}{
+		{value: controlplanev1.OutboundTrafficProtectionDisabled, wantWarning: protectionDisabledWarning},
+		{value: controlplanev1.OutboundTrafficProtectionEnabled, wantWarning: protectionEnabledWarning},
+		{value: ""},
+	} {
+		recorder.warnings = nil
+		cp.Spec.OutboundTrafficProtection = step.value
+		g.Expect(c.Update(ctx, cp)).To(Succeed(), "spec.outboundTrafficProtection %q must be admitted", step.value)
+		if step.wantWarning == "" {
+			g.Expect(recorder.warnings).To(BeEmpty(), "removing the field changes nothing on the cluster")
+			continue
+		}
+		g.Expect(recorder.warnings).To(ConsistOf(HavePrefix(step.wantWarning)))
 	}
 }
 
