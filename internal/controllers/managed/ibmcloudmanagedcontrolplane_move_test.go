@@ -206,6 +206,80 @@ func TestControlPlaneMoveBinding(t *testing.T) {
 		cp := expectDeleting(g, f, controlplanev1.IBMCloudManagedControlPlaneDeletingDeletionRequestedReason)
 		g.Expect(cp.Status.ClusterID).To(Equal(cpIKSClusterID))
 	})
+
+	// The proof of possession goes only to the URL spec.endpoints.management selects. While IBM does not report it (the
+	// VPE URL is "" until the control plane is deployed and may come after masterURL, observed on IBM Cloud), the proof
+	// cannot run: that is a wait (binding row 2w), not a failed review, and a new Secret is not asked for.
+	waitingMessage := "the cluster-id annotation of the kubeconfig Secret names IBM cluster " + cpIKSClusterID + ", which passes " +
+		"the candidate checks; CAPIBM proves that this control plane owns it with the kubeconfig Secret's credential through the " +
+		"URL spec.endpoints.management selects, but IBM does not report the cluster's virtualPrivateEndpointURL yet (IBM sets it " +
+		"once the control plane is deployed), so the proof has not run. CAPIBM changes nothing on the cluster and writes no kubeconfig " +
+		"Secret; it runs the proof once IBM reports the URL"
+	// movedVPESecret is the Secret clusterctl carries for a VirtualPrivateEndpoint control plane: its server is the VPE URL.
+	movedVPESecret := func(t *testing.T, creds kubeconfigCredentials) *corev1.Secret {
+		t.Helper()
+		return ownedKubeconfigSecret(t, buildTestKubeconfig(t, mepVPEServer, managedkubeconfig.ClusterCA, creds), cpTestStart.Add(-time.Hour), nil)
+	}
+	withMovedVPE := func(objs *cpObjects, moved *corev1.Secret) {
+		withMovedStatus(objs, moved)
+		objs.cp.Spec.ControlPlaneEndpoint = mepVPEEndpoint
+		objs.cp.Spec.Endpoints.Management = controlplanev1.ManagementEndpointVirtualPrivateEndpoint
+	}
+
+	t.Run("a_moved_vpe_control_plane_waits_for_the_vpe_url_before_the_proof", func(t *testing.T) {
+		g := NewWithT(t)
+		creds := newKubeconfigCredentials(t, time.Hour)
+		f, prober := newKubeconfigFixture(t, func(objs *cpObjects) { withMovedVPE(objs, movedVPESecret(t, creds)) })
+		// The lookup only: no getCACert, no admin kubeconfig, no probe while the VPE URL is not reported.
+		f.expectObserve(mepCluster("", mepPrivateServer))
+		before := f.kubeconfigSecret()
+
+		result, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		expectRequeue(g, result, time.Minute)
+		cp := f.controlPlane()
+		g.Expect(cp.Status.ClusterID).To(BeEmpty(), "not bound before the proof")
+		condition := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition, metav1.ConditionFalse,
+			controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedOwnershipNotProvenReason)
+		g.Expect(condition.Message).To(Equal(waitingMessage + " and binds this control plane to the cluster once it passes"))
+		g.Expect(condition.Message).NotTo(ContainSubstring("ibmcloud ks cluster config"), "a new Secret would not help")
+		expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneAvailableCondition, metav1.ConditionFalse,
+			controlplanev1.IBMCloudManagedControlPlaneAvailableWaitingForIBMClusterReason)
+		g.Expect(prober.calls()).To(BeEmpty(), "the credential is never sent to masterURL instead")
+		g.Expect(f.kubeconfigSecret()).To(Equal(before))
+
+		// IBM reports the VPE URL: the proof runs against it (IKS: the cluster CA) and binds.
+		f.clock.SetTime(cpTestStart.Add(time.Minute))
+		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
+		gomock.InOrder(f.expectObserve(mepCluster(mepVPEServer, mepPrivateServer)), f.expectCAForProof(creds.ca))
+		_, err = f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(f.controlPlane().Status.ClusterID).To(Equal(cpIKSClusterID), "row 2: Known through the proof")
+		g.Expect(mepServers(prober)[0]).To(Equal(mepVPEServer), "the proof uses the selected URL")
+	})
+
+	t.Run("a_moved_vpe_control_plane_that_is_deleted_keeps_the_finalizer_while_the_proof_waits", func(t *testing.T) {
+		g := NewWithT(t)
+		creds := newKubeconfigCredentials(t, time.Hour)
+		f, prober := newKubeconfigFixture(t, func(objs *cpObjects) {
+			withMovedVPE(objs, movedVPESecret(t, creds))
+			objs.cp.DeletionTimestamp = ptr.To(metav1.NewTime(cpTestStart.Add(-time.Minute)))
+		})
+		f.expectObserve(mepCluster("", mepPrivateServer)) // no DeleteCluster: gomock fails the test on one
+
+		result, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		expectRequeue(g, result, time.Minute)
+		condition := expectCondition(g, expectDeleting(g, f, controlplanev1.IBMCloudManagedControlPlaneDeletingOwnershipNotProvenReason),
+			controlplanev1.IBMCloudManagedControlPlaneDeletingCondition, metav1.ConditionTrue,
+			controlplanev1.IBMCloudManagedControlPlaneDeletingOwnershipNotProvenReason)
+		g.Expect(condition.Message).To(Equal(waitingMessage + ", deletes the cluster only once it passes, and keeps the finalizer " +
+			"until then"))
+		g.Expect(prober.calls()).To(BeEmpty())
+	})
 }
 
 // tokenKubeconfigValue is a kubeconfig whose user holds a bearer token, as a user-provided Secret may. The ownership

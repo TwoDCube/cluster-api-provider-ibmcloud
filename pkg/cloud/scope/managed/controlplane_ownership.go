@@ -49,10 +49,12 @@ import (
 
 // proveOwnership runs the proof of possession for candidate c of DecideBinding rows 2 and 5 and returns its result and,
 // when it failed, the failing check for the condition message (BindingInput.ProofFailure), which quotes neither the
-// API server nor a user name: the user name of IBM's admin certificate names an IAM identity. The kubeconfig is
-// rebuilt with managedkubeconfig.Build, which takes only an inline client certificate and key, so a Secret whose user
-// holds a bearer token, an exec plugin or an auth-provider cannot be proven: that is reported as a failed proof that
-// names the client-certificate kubeconfig the proof needs.
+// API server nor a user name: the user name of IBM's admin certificate names an IAM identity. When IBM does not report
+// the candidate's URL that spec.endpoints.management selects yet, the proof does not run and the result is
+// OwnershipProofWaiting with what it waits for (proofURLWait). The kubeconfig is rebuilt with managedkubeconfig.Build,
+// which takes only an inline client certificate and key, so a Secret whose user holds a bearer token, an exec plugin
+// or an auth-provider cannot be proven: that is reported as a failed proof that names the client-certificate
+// kubeconfig the proof needs.
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -73,11 +75,30 @@ func (s *ControlPlaneScope) proveOwnership(ctx context.Context, clients *control
 	if err != nil {
 		return OwnershipProofFailed, credentialProblem(err), nil
 	}
-	server, err := ManagementServerURL(s.ControlPlane.Spec.Distribution, c)
+	server, err := ManagementServerURL(s.ControlPlane.Spec.Distribution, s.ControlPlane.Spec.Endpoints.Management, c)
+	if waitsFor := proofURLWait(err); waitsFor != "" {
+		return OwnershipProofWaiting, waitsFor, nil
+	}
 	if err != nil {
 		return OwnershipProofFailed, controlPlaneURLProblemText(err), nil
 	}
 	return s.probeOwnership(ctx, clients, c, server, credential)
+}
+
+// proofURLWait says what the proof waits for when IBM does not report the candidate's private service endpoint or VPE
+// URL that spec.endpoints.management selects, and returns "" for any other result of ManagementServerURL. IBM sets
+// those URLs once the control plane is deployed and may report them after masterURL (observed on IBM Cloud, see
+// ManagementServerURL), and the credential goes to no other URL, so the proof has not run: the binding waits (rows 2w
+// and 5w) instead of reporting a failed review and asking for a new Secret, which would not help. An empty masterURL
+// (Default) keeps the failed proof of controlPlaneURLProblemText, as before the management endpoint existed: a Secret
+// to prove exists only for a cluster whose control plane was deployed, which always had a masterURL. err is
+// ManagementServerURL's error.
+func proofURLWait(err error) string {
+	var notReported *ManagementURLNotReportedError
+	if !errors.As(err, &notReported) || notReported.Field == "masterURL" {
+		return ""
+	}
+	return fmt.Sprintf("IBM does not report the cluster's %s yet (IBM sets it once the control plane is deployed)", notReported.Field)
 }
 
 // controlPlaneURLProblemText says that the candidate has no control plane URL the proof can use. The URL itself is
@@ -101,9 +122,9 @@ func credentialProblem(err error) string {
 	return "the Secret's value is not a kubeconfig whose current context names a user"
 }
 
-// probeOwnership rebuilds the kubeconfig for the candidate with the flavor's trust mode and, after a TLS failure, the
-// other one (a changed masterURL may need it; see CATrustFor), probes it, and reads the cluster-admin access review
-// (ProvesOwnership).
+// probeOwnership rebuilds the kubeconfig for the candidate with the trust mode of the flavor, the management endpoint
+// and the host of server (CATrustFor) and, after a TLS failure, the other one (a changed URL may need it; see
+// CATrustFor), probes it, and reads the cluster-admin access review (ProvesOwnership).
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -113,7 +134,7 @@ func credentialProblem(err error) string {
 //   - credential is the Secret's client certificate and key.
 func (s *ControlPlaneScope) probeOwnership(ctx context.Context, clients *controlPlaneClients, c *kubernetesservice.Cluster, server string,
 	credential managedkubeconfig.ClientCredential) (OwnershipProof, string, error) {
-	primary := CATrustFor(s.ControlPlane.Spec.Distribution)
+	primary := CATrustFor(s.ControlPlane.Spec.Distribution, s.ControlPlane.Spec.Endpoints.Management, server)
 	var ca []byte
 	for _, trust := range []managedkubeconfig.CATrust{primary, primary.Other()} {
 		in := managedkubeconfig.Input{ClusterName: s.Cluster.Name, Server: server, Trust: trust, Credential: credential}
