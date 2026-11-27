@@ -20,6 +20,7 @@ import (
 	"context"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/gomega"
@@ -48,6 +49,11 @@ func TestValidateCOSInstanceCRN(t *testing.T) {
 		{name: "old CRN version", crn: "crn:v0:bluemix:public:cloud-object-storage:global:a/0123:1111::", wantErr: true},
 		{name: "trailing newline", crn: testCOSInstanceCRN + "\n", wantErr: true},
 		{name: "space inside", crn: "crn:v1:bluemix:public:cloud-object-storage:global:a/0123: 1111::", wantErr: true},
+		// The rule of the control plane API: an instance CRN, never a bucket CRN, always with an account scope.
+		{name: "staging instance CRN", crn: strings.Replace(testCOSInstanceCRN, ":bluemix:", ":staging:", 1)},
+		{name: "bucket CRN", crn: strings.TrimSuffix(testCOSInstanceCRN, "::") + ":bucket:roks-registry", wantErr: true},
+		{name: "no account scope", crn: "crn:v1:bluemix:public:cloud-object-storage:global::11111111-2222-3333-4444-555555555555::", wantErr: true},
+		{name: "no instance", crn: "crn:v1:bluemix:public:cloud-object-storage:global:a/0123456789abcdef0123456789abcdef:::", wantErr: true},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {

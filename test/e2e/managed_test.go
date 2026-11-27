@@ -336,6 +336,9 @@ type managedLane struct {
 	// leaseLostFile is E2E_MANAGED_LEASE_LOST_FILE: where the CI heartbeat reports that Boskos refused to renew the
 	// run's lease (managedtools.CheckLease); empty for a run without a lease.
 	leaseLostFile string
+	// cosReference is how the control plane of a lane with RegistryBuckets references the COS instance COS_INSTANCE_CRN
+	// (E2E_MANAGED_COS_REFERENCE: by CRN, GUID or name); the zero value for a lane without RegistryBuckets.
+	cosReference managedtools.COSReference
 }
 
 // laneIBMClients are the lane's IBM clients, built with the identity fixture's authenticator.
@@ -511,15 +514,26 @@ func (l *managedLane) setUp(specCtx SpecContext) {
 	l.clusterctlLogFolder = filepath.Join(os.TempDir(), "clusters", l.mgmt.GetName())
 	vars, err := l.input.Identity.Setup(ctx, l.mgmt, l.namespace.Name)
 	Expect(err).NotTo(HaveOccurred(), "setting up the identity fixture %T", l.input.Identity)
+	if l.input.RegistryBuckets {
+		// The ROKS flavors read the registry instance from COS_INSTANCE and COS_INSTANCE_REFERENCE; the lane sets both, so
+		// that E2E_MANAGED_COS_REFERENCE alone chooses the path CAPIBM resolves on IBM Cloud.
+		if vars == nil {
+			vars = map[string]string{}
+		}
+		maps.Copy(vars, l.cosReference.ClusterctlVariables())
+		Byf("The %s lane's control plane references the COS instance %s by %s", l.input.Lane,
+			e2eConfig.GetVariableOrEmpty(managedtools.COSInstanceCRNVariable), l.cosReference)
+	}
 	l.clusterctlVariables = vars
 }
 
 // validateVariables fails unless every required variable is set, the janitor switch and the leftover scope are valid
 // (for a part of the IKS lane: the janitor off and the cluster scope), the templates will ask IBM to delete the
 // cluster's persistent storage with the cluster, for a lane with RegistryBuckets the templates will ask IBM to delete
-// the cluster's registry bucket with the cluster, COS_INSTANCE_CRN is a COS instance CRN and the 404 wait of the
-// registry bucket check leaves it registryBucketGoneTimeout, and, for the IKS lane, the upgrade is one minor. It also
-// reads the path through which the CI heartbeat reports a lost Boskos lease.
+// the cluster's registry bucket with the cluster, COS_INSTANCE_CRN is a COS instance CRN, E2E_MANAGED_COS_REFERENCE
+// names a field of the reference (with COS_INSTANCE_NAME for name) and the 404 wait of the registry bucket check leaves
+// it registryBucketGoneTimeout, and, for the IKS lane, the upgrade is one minor. It also reads the path through which
+// the CI heartbeat reports a lost Boskos lease.
 func (l *managedLane) validateVariables() {
 	var missing []string
 	for _, name := range l.input.RequiredVariables {
@@ -548,6 +562,9 @@ func (l *managedLane) validateVariables() {
 			e2eConfig.GetVariableOrEmpty(managedtools.RegistryBucketVariable))).To(Succeed())
 		Expect(managedtools.ValidateCOSInstanceCRN(e2eConfig.GetVariableOrEmpty(managedtools.COSInstanceCRNVariable))).
 			To(Succeed())
+		l.cosReference, err = managedtools.ParseCOSReference(e2eConfig.GetVariableOrEmpty(managedtools.COSReferenceVariable),
+			e2eConfig.GetVariableOrEmpty(managedtools.COSInstanceCRNVariable), e2eConfig.GetVariableOrEmpty(managedtools.COSInstanceNameVariable))
+		Expect(err).NotTo(HaveOccurred())
 		// The check waits with the interval's full timeout and must still have time to wait for the buckets after it.
 		Expect(managedtools.ValidateWaitWithinNodeTimeout(registryClusterGoneInterval,
 			l.configuredIntervals(registryClusterGoneInterval), registryBucketGoneTimeout,
@@ -706,7 +723,9 @@ func (l *managedLane) snapshot(ctx context.Context) (managedtools.Snapshot, erro
 // checks the variable, this checks what the rendered template made of it. Likewise it checks
 // spec.outboundTrafficProtection Disabled (OUTBOUND_TRAFFIC_PROTECTION), and that IBM reports the cluster created that
 // way: status.outboundTrafficProtection Disabled and OutboundTrafficProtectionUpToDate True, which the create request
-// alone achieves (no day-2 change and no change outside CAPIBM).
+// alone achieves (no day-2 change and no change outside CAPIBM). For a lane with RegistryBuckets it checks the registry
+// instance: the control plane references it as E2E_MANAGED_COS_REFERENCE chose, and status.cosInstance names
+// COS_INSTANCE_CRN, which proves that CAPIBM resolved a name or a GUID to the instance whose buckets the lane checks.
 func (l *managedLane) create(specCtx SpecContext) {
 	ctx := l.stepContext(specCtx)
 	l.result = new(clusterctl.ApplyClusterTemplateAndWaitResult)
@@ -754,6 +773,15 @@ func (l *managedLane) create(specCtx SpecContext) {
 		Expect(cp.Spec.Deletion.RegistryBucket).To(Equal(controlplanev1.RegistryBucketDelete),
 			"spec.deletion.registryBucket of the control plane: the lane's cluster must be deleted with Delete (%s)",
 			managedtools.RegistryBucketVariable)
+		Expect(cp.Spec.OpenShift.ImageRegistry.COS).To(Equal(controlplanev1.COSInstanceSource{
+			Type: controlplanev1.SourceTypeReference, Reference: l.cosReference.Identifier()}),
+			"spec.openShift.imageRegistry.cos of the control plane: the flavor must render the reference %s chose (%s)",
+			managedtools.COSReferenceVariable, l.cosReference)
+		// The create carried the CRN of status.cosInstance; it must be the instance whose buckets the registry bucket
+		// check lists, whichever identifier the reference uses.
+		Expect(cp.Status.COSInstance.CRN).To(Equal(e2eConfig.GetVariableOrEmpty(managedtools.COSInstanceCRNVariable)),
+			"status.cosInstance.crn of the control plane: CAPIBM must resolve the reference %s to %s", l.cosReference,
+			managedtools.COSInstanceCRNVariable)
 	}
 }
 
