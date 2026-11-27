@@ -34,17 +34,25 @@ limitations under the License.
 //   - The sharing switches (scope.go): E2E_MANAGED_JANITOR and E2E_MANAGED_LEFTOVER_SCOPE. By default the janitor and
 //     the inventory diff cover every e2e cluster and VPC resource of the resource group, which is right for an account
 //     that holds one managed run at a time. With the janitor off and the lane scope, a lane answers only for its run's
-//     clusters and the VPC resources of its own VPC, so it can run next to other runs that use VPCs of their own.
+//     clusters and the VPC resources of its own VPC, so it can run next to other runs that use VPCs of their own; with
+//     the cluster scope, only for its own cluster and the VPC resources IBM names after that cluster's ID, so it can
+//     share its VPC with other runs too.
+//   - The lane parts (laneparts.go): E2E_MANAGED_LANE_PART replaces the IKS lane by one of its independent parts, each
+//     with a cluster of its own, so that a local run can run the parts side by side. The whole lane and its parts come
+//     from one table of steps, and the rules that make a part able to run on its own (what each step needs from the
+//     earlier ones, the initial pool's size per zone, no step lost or run twice, a timeout that covers the estimate)
+//     are pure functions with table tests, so that a step added to the lane cannot silently fall out of the parts.
+//     The selection rules fail every selection that would pass having tested nothing.
 //   - The registry bucket check (buckets.go, cos.go): IBM creates a bucket in the COS instance of a ROKS cluster for
-//     its image registry and keeps it when the cluster is deleted, and the IBM SDK that CAPIBM pins cannot ask for its
-//     deletion. The ROKS lane lists the instance's buckets before it starts and, once its cluster is gone, deletes
-//     each new bucket named after that cluster, roks-<cluster ID>-<suffix>. That name form comes from IBM's procedure
-//     for a registry bucket created by hand; that the bucket IBM creates has it too is assumed. The lane never touches
-//     any other new bucket: the account scope fails the lane naming it, the lane scope only names it in the log. Should
-//     IBM name the registry bucket otherwise, the account scope therefore fails every ROKS run on the run's own
-//     registry bucket, and the lane scope leaves that bucket in the instance. The ownership rule and the diff are pure
-//     functions with table tests, and the COS client is tested against httptest servers that stand in for IBM's
-//     endpoints of several locations.
+//     its image registry and keeps it when the cluster is deleted unless the cluster's DELETE asks for its deletion,
+//     as the lane's does (spec.deletion.registryBucket Delete). The ROKS lane lists the instance's buckets before it
+//     starts and, once its cluster is gone, checks that IBM no longer lists a new bucket named after that cluster,
+//     roks-<cluster ID>-<suffix> (observed on IBM Cloud), and fails naming one that remains; the tooling deletes no
+//     bucket. The lane never touches any other new bucket: the account scope fails the lane naming it, the lane and
+//     cluster scopes only name it in the log. Should IBM name the registry bucket otherwise, the account scope
+//     therefore fails every ROKS run on the run's own registry bucket, and the lane and cluster scopes only log it.
+//     The ownership rule and the diff are pure functions with table tests, and the COS client is tested against
+//     httptest servers that stand in for IBM's endpoints of several locations.
 //   - The disruption recorder (disruption.go) and the version helpers (versions.go): the pure parts of the
 //     PodDisruptionBudget probe and of the upgrade checks, so that the lanes only orchestrate.
 //   - The pinned check (pins.go): the worker-by-worker proof of a drain. A drain step pins a probe pod to every worker

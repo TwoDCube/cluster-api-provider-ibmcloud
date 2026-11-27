@@ -156,7 +156,11 @@ require_managed_variable(){
 
 # validate_managed_flavor fails the run, before a Boskos lease is taken, unless E2E_FLAVOR names a managed lane. Any
 # other managed-* flavor selects the managed e2e config and the managed specs (make set-flavor, GINKGO_FOCUS), but every
-# lane then skips itself, so the job would pass without testing anything.
+# lane then skips itself, so the job would pass without testing anything. It also fails the run when
+# E2E_MANAGED_LANE_PART is set: the IKS lane's opt-in split mode (test/e2e/managed_parts_test.go) is for local runs
+# that run the lane's parts side by side, each with its own cluster, without the janitor and with a leftover check of
+# their own clusters only; CI runs the whole lanes, one per account under the Boskos lease, and the focus below selects
+# no part, so every managed lane would refuse to run.
 validate_managed_flavor(){
     case "${E2E_FLAVOR}" in
         managed-iks|managed-roks-single-zone|managed-iks-single-zone) ;;
@@ -167,6 +171,11 @@ validate_managed_flavor(){
             exit 1
             ;;
     esac
+    if [[ -n "${E2E_MANAGED_LANE_PART:-}" ]]; then
+        echo "managed e2e: E2E_MANAGED_LANE_PART=${E2E_MANAGED_LANE_PART} selects one part of the IKS lane, which only" \
+            "local split runs use; ci-e2e.sh runs the whole lanes under a Boskos lease: unset E2E_MANAGED_LANE_PART" >&2
+        exit 1
+    fi
 }
 
 prerequisites_managed(){
