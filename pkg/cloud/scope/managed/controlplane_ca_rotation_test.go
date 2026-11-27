@@ -1034,7 +1034,7 @@ func TestReconcileCARotationAfterTheOtherSteps(t *testing.T) {
 			g := NewWithT(t)
 			kube := ksmock.NewMockKubernetesService(gomock.NewController(t))
 			if tc.wantRun {
-				kube.EXPECT().CreateCA(gomock.Any(), "iksclusterid00000001").Return(nil)
+				kube.EXPECT().CreateCA(gomock.Any(), "iksclusterid00000001", "rg-1").Return(nil)
 			}
 			scope, _ := caScope(t, kube, controlplanev1.CertificateAuthorityRotation{}, nil, nil)
 			scope.masterStep = masterVersionStep{outcome: tc.master}
