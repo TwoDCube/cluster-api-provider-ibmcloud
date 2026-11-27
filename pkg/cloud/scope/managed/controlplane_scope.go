@@ -447,6 +447,7 @@ func (s *ControlPlaneScope) decideBinding(ctx context.Context, clients *controlP
 		Intent:          cp.Status.CreateIntent,
 		Name:            name,
 		ResourceGroupID: s.InfraCluster.Spec.ResourceGroup.ID,
+		VPCID:           s.InfraCluster.Status.VPC.ID,
 		Distribution:    cp.Spec.Distribution,
 		Proof:           OwnershipProofNotAttempted,
 		Now:             s.params.Clock.Now(),
