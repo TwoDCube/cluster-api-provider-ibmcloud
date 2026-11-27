@@ -144,6 +144,12 @@ const (
 	// distribution does not support, such as entitlement on a Kubernetes cluster.
 	IBMCloudManagedMachinePoolWorkerPoolReadyInvalidForDistributionReason = "InvalidForDistribution"
 
+	// IBMCloudManagedMachinePoolWorkerPoolReadySubnetOverlapsNetworkPluginReason surfaces when the pool would put workers on
+	// a zone subnet that overlaps a range the cluster's network plugin uses (OVN-Kubernetes on IBM Cloud: 100.64.0.0/16,
+	// 100.88.0.0/16 and 169.254.64.0/18), where pod networking to and from those workers fails; CAPIBM does not create
+	// the pool. The zones of the pool and their subnets are immutable, so the fix is a pool in other zones.
+	IBMCloudManagedMachinePoolWorkerPoolReadySubnetOverlapsNetworkPluginReason = "SubnetOverlapsNetworkPlugin"
+
 	// IBMCloudManagedMachinePoolWorkerPoolReadyPoolNameConflictReason surfaces on every IBMCloudManagedMachinePool of the
 	// Cluster that claims the same poolName; none publishes or mutates.
 	IBMCloudManagedMachinePoolWorkerPoolReadyPoolNameConflictReason = "PoolNameConflict"
