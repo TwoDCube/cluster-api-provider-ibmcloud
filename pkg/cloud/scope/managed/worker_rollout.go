@@ -190,42 +190,73 @@ func ClassifyWorkerUpdate(w kubernetesservice.Worker, masterMinor ibmversion.Min
 	if err := validateRolloutSettings(policy, now); err != nil {
 		return WorkerUpdateDecision{}, err
 	}
-	availability := UpdateAvailability(w, masterMinor)
-	otherOperatingSystem := WorkerRunsOtherOperatingSystem(w, operatingSystem.Pool)
-	operatingSystemDue := otherOperatingSystem && operatingSystem.Replace && !nodeCreated.IsZero() &&
+	listed := w.ActualState != WorkerStateDeleted && !nodeCreated.IsZero()
+	t := workerTriggers{
+		availability:         UpdateAvailability(w, masterMinor),
+		otherOperatingSystem: WorkerRunsOtherOperatingSystem(w, operatingSystem.Pool),
+		automatic:            policy == infrav1.WorkerUpdatePolicyAutomatic,
+		caRotationRequested:  listed && !caCutoff.IsZero() && nodeCreated.Before(caCutoff),
+		rolloutRequested:     listed && !rolloutAfter.IsZero() && !rolloutAfter.After(now) && nodeCreated.Before(rolloutAfter),
+	}
+	t.operatingSystemDue = t.otherOperatingSystem && operatingSystem.Replace && !nodeCreated.IsZero() &&
 		nodeCreated.Before(operatingSystem.Since)
-	rolloutRequested := w.ActualState != WorkerStateDeleted && !rolloutAfter.IsZero() && !rolloutAfter.After(now) &&
-		!nodeCreated.IsZero() && nodeCreated.Before(rolloutAfter)
-	caRotationRequested := w.ActualState != WorkerStateDeleted && !caCutoff.IsZero() && !nodeCreated.IsZero() &&
-		nodeCreated.Before(caCutoff)
-
-	decision := WorkerUpdateDecision{Class: WorkerUpdateUpToDate}
-	switch {
-	case availability == WorkerUpdateMinorBehind:
-		decision.Class = availability
-	case otherOperatingSystem:
-		decision.Class = WorkerUpdateOperatingSystemChanged
-	case availability != WorkerUpdateUpToDate:
-		decision.Class = availability
-	case caRotationRequested:
-		decision.Class = WorkerUpdateCARotationRequested
-	case rolloutRequested:
-		decision.Class = WorkerUpdateRolloutRequested
-	}
-	switch {
-	case availability == WorkerUpdateMinorBehind:
-		decision.DueBecause = WorkerUpdateMinorBehind
-	case operatingSystemDue:
-		decision.DueBecause = WorkerUpdateOperatingSystemChanged
-	case availability == WorkerUpdatePatchAvailable && policy == infrav1.WorkerUpdatePolicyAutomatic:
-		decision.DueBecause = WorkerUpdatePatchAvailable
-	case caRotationRequested:
-		decision.DueBecause = WorkerUpdateCARotationRequested
-	case rolloutRequested:
-		decision.DueBecause = WorkerUpdateRolloutRequested
-	}
+	decision := WorkerUpdateDecision{Class: t.class(), DueBecause: t.dueBecause()}
 	decision.Due = decision.DueBecause != ""
 	return decision, nil
+}
+
+// workerTriggers are the triggers ClassifyWorkerUpdate found for one worker. They are kept apart from the two orders
+// that read them (class and dueBecause), so that each order is one plain list.
+type workerTriggers struct {
+	// availability is UpdateAvailability's answer.
+	availability WorkerUpdateClass
+	// otherOperatingSystem is true when the worker runs another operating system than its pool.
+	otherOperatingSystem bool
+	// operatingSystemDue is true when the pool's OperatingSystemRollout replaces the worker for its operating system.
+	operatingSystemDue bool
+	// automatic is true under the Automatic policy, which makes PatchAvailable due.
+	automatic bool
+	// caRotationRequested is true when the worker's Node is older than the CA rotation's cutoff.
+	caRotationRequested bool
+	// rolloutRequested is true when spec.rollout.after has passed and the worker's Node is older.
+	rolloutRequested bool
+}
+
+// class returns the class the worker reports: the first match in the order MinorBehind, OperatingSystemChanged,
+// PatchAvailable, CARotationRequested, RolloutRequested, else UpToDate.
+func (t workerTriggers) class() WorkerUpdateClass {
+	switch {
+	case t.availability == WorkerUpdateMinorBehind:
+		return t.availability
+	case t.otherOperatingSystem:
+		return WorkerUpdateOperatingSystemChanged
+	case t.availability != WorkerUpdateUpToDate:
+		return t.availability
+	case t.caRotationRequested:
+		return WorkerUpdateCARotationRequested
+	case t.rolloutRequested:
+		return WorkerUpdateRolloutRequested
+	default:
+		return WorkerUpdateUpToDate
+	}
+}
+
+// dueBecause returns the first class, in the same order, that makes the worker due, "" when none does.
+func (t workerTriggers) dueBecause() WorkerUpdateClass {
+	switch {
+	case t.availability == WorkerUpdateMinorBehind:
+		return WorkerUpdateMinorBehind
+	case t.operatingSystemDue:
+		return WorkerUpdateOperatingSystemChanged
+	case t.availability == WorkerUpdatePatchAvailable && t.automatic:
+		return WorkerUpdatePatchAvailable
+	case t.caRotationRequested:
+		return WorkerUpdateCARotationRequested
+	case t.rolloutRequested:
+		return WorkerUpdateRolloutRequested
+	default:
+		return ""
+	}
 }
 
 // validateRolloutSettings returns an error naming the first invalid rollout input.
