@@ -422,7 +422,8 @@ func newDeletingROKSObjects() *cpObjects {
 	objs.cp.Spec.Distribution = controlplanev1.DistributionOpenShift
 	objs.cp.Spec.Version = "4.21"
 	objs.cp.Spec.OpenShift = controlplanev1.OpenShiftSpec{ImageRegistry: controlplanev1.ImageRegistrySpec{
-		COS: controlplanev1.COSInstanceReference{InstanceCRN: cpTestCOSCRN},
+		COS: controlplanev1.COSInstanceSource{Type: controlplanev1.SourceTypeReference,
+			Reference: controlplanev1.COSInstanceIdentifier{CRN: cpTestCOSCRN}},
 	}}
 	return objs
 }
