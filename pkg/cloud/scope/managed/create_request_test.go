@@ -146,6 +146,42 @@ func TestBuildCreateClusterRequestGolden(t *testing.T) {
 		NewWithT(t).Expect(err).NotTo(HaveOccurred())
 		createRequestGolden(t, req, "iks-custom-pool-name.json")
 	})
+	t.Run("ROKS with outbound traffic protection disabled, two security groups and OVN-Kubernetes", func(t *testing.T) {
+		o := createRequestROKS()
+		o.cp.Spec.OutboundTrafficProtection = controlplanev1.OutboundTrafficProtectionDisabled
+		o.cp.Spec.OpenShift.NetworkPlugin = controlplanev1.NetworkPluginOVNKubernetes
+		o.infra.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{Name: "allow-registry"}, {ID: "r010-00000000-0000-0000-0000-0000000000a2"}}
+		o.infra.Status.SecurityGroups = []infrav1.ResolvedResource{
+			{ID: "r010-00000000-0000-0000-0000-0000000000a1", Name: "allow-registry"},
+			{ID: "r010-00000000-0000-0000-0000-0000000000a2", Name: "allow-ntp"},
+		}
+		req, err := o.build()
+		NewWithT(t).Expect(err).NotTo(HaveOccurred())
+		createRequestGolden(t, req, "roks-outbound-security-groups-ovn.json")
+	})
+	t.Run("outbound traffic protection: omitted and Enabled send false, Disabled sends true", func(t *testing.T) {
+		g := NewWithT(t)
+		for policy, wantDisabled := range map[controlplanev1.OutboundTrafficProtectionPolicy]bool{
+			"": false, controlplanev1.OutboundTrafficProtectionEnabled: false, controlplanev1.OutboundTrafficProtectionDisabled: true,
+		} {
+			o := createRequestIKS()
+			o.cp.Spec.OutboundTrafficProtection = policy
+			req, err := o.build()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(req.OutboundTrafficProtectionDisabled).To(Equal(wantDisabled), "spec.outboundTrafficProtection %q", policy)
+		}
+	})
+	t.Run("Calico is sent when it is asked for, nothing when the plugin is omitted", func(t *testing.T) {
+		g := NewWithT(t)
+		o := createRequestROKS()
+		req, err := o.build()
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(req.NetworkPlugin).To(BeEmpty(), "an omitted plugin is IBM's choice")
+		o.cp.Spec.OpenShift.NetworkPlugin = controlplanev1.NetworkPluginCalico
+		req, err = o.build()
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(req.NetworkPlugin).To(Equal(kubernetesservice.NetworkPluginCalico))
+	})
 	t.Run("the request passes the service's own validation fields", func(t *testing.T) {
 		g := NewWithT(t)
 		req, err := createRequestIKS().build()
@@ -257,6 +293,32 @@ func TestBuildCreateClusterRequestGuards(t *testing.T) {
 			mutate: func(o createRequestObjects) {
 				o.cluster.Spec.ClusterNetwork.Services.CIDRBlocks = []string{"192.168.255.0/24"}
 			}},
+		{name: "OVN-Kubernetes before OpenShift 4.20", objs: createRequestROKS,
+			mutate: func(o createRequestObjects) {
+				o.cp.Spec.Version = "4.19"
+				o.cp.Spec.OpenShift.NetworkPlugin = controlplanev1.NetworkPluginOVNKubernetes
+			},
+			want: []string{"sets spec.openShift.networkPlugin OVNKubernetes, which IBM offers from OpenShift 4.20 on; spec.version is 4.19"}},
+		{name: "OVN-Kubernetes with a worker subnet in its join range", objs: createRequestROKS,
+			mutate: func(o createRequestObjects) {
+				o.cp.Spec.OpenShift.NetworkPlugin = controlplanev1.NetworkPluginOVNKubernetes
+				o.infra.Status.Zones[1].IPv4CIDRBlock = "100.64.8.0/24"
+				o.infra.Status.Zones[2].IPv4CIDRBlock = "100.88.0.0/24"
+			},
+			want: []string{"subnet 100.64.8.0/24 (zone eu-de-2 of IBMCloudManagedCluster dev-iks) overlaps 100.64.0.0/16, which " +
+				"OVN-Kubernetes uses on IBM Cloud, so pod networking would fail", "subnet 100.88.0.0/24 (zone eu-de-3",
+				"or spec.openShift.networkPlugin Calico"}, count: 2},
+		{name: "Calico with a worker subnet in the OVN join range is fine", objs: createRequestROKS,
+			mutate: func(o createRequestObjects) {
+				o.cp.Spec.OpenShift.NetworkPlugin = controlplanev1.NetworkPluginCalico
+				o.infra.Status.Zones[1].IPv4CIDRBlock = "100.64.8.0/24"
+			}},
+		{name: "network plugin on Kubernetes", objs: createRequestIKS,
+			mutate: func(o createRequestObjects) { o.cp.Spec.OpenShift.NetworkPlugin = controlplanev1.NetworkPluginCalico },
+			want:   []string{"sets spec.openShift.networkPlugin, which only distribution OpenShift accepts"}},
+		{name: "unknown network plugin", objs: createRequestROKS,
+			mutate: func(o createRequestObjects) { o.cp.Spec.OpenShift.NetworkPlugin = "Flannel" },
+			want:   []string{`has spec.openShift.networkPlugin "Flannel"; set Calico or OVNKubernetes, or omit it`}},
 		{name: "every problem is listed", objs: createRequestROKS,
 			mutate: func(o createRequestObjects) {
 				o.mp.Spec.Replicas = ptr.To[int32](5)
@@ -309,6 +371,16 @@ func TestBuildCreateClusterRequestInputs(t *testing.T) {
 			want: "has not resolved its VPC"},
 		{name: "zone declared but not resolved yet", mutate: func(o *createRequestObjects) { o.infra.Status.Zones = o.infra.Status.Zones[:1] },
 			want: "has not resolved the subnet of zone(s) eu-de-2, eu-de-3 yet"},
+		// IBM applies cluster security groups only at creation: a create without them would leave the workers without
+		// them for good, so the create waits for the InfraCluster.
+		{name: "security groups not resolved yet", mutate: func(o *createRequestObjects) {
+			o.infra.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{Name: "allow-registry"}, {Name: "allow-ntp"}}
+			o.infra.Status.SecurityGroups = []infrav1.ResolvedResource{{ID: "r010-sg-1", Name: "allow-registry"}}
+		}, want: "IBMCloudManagedCluster dev-iks has resolved 1 of the 2 security groups of spec.securityGroups (status.securityGroups)"},
+		{name: "a resolved security group without an ID", mutate: func(o *createRequestObjects) {
+			o.infra.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{Name: "allow-registry"}}
+			o.infra.Status.SecurityGroups = []infrav1.ResolvedResource{{Name: "allow-registry"}}
+		}, want: "has no ID for status.securityGroups[0] yet"},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -377,4 +449,34 @@ func TestConfigurationError(t *testing.T) {
 	err := &ConfigurationError{Problems: []string{"first", "second"}}
 	g.Expect(err.Error()).To(Equal("first; second"))
 	g.Expect(strings.Count(err.Error(), ";")).To(Equal(1))
+}
+
+// TestCreateOnlySettingsAssumptions pins the IBM facts the create request's new keys rest on: the protection is
+// disabled at create only for Disabled, OVN-Kubernetes starts at OpenShift 4.20, and four security groups fit next to
+// IBM's own kube-<clusterID> group.
+func TestCreateOnlySettingsAssumptions(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect(DisableOutboundTrafficProtectionAtCreate("")).To(BeFalse(), "omitted keeps IBM's default, protection on")
+	g.Expect(DisableOutboundTrafficProtectionAtCreate(controlplanev1.OutboundTrafficProtectionEnabled)).To(BeFalse())
+	g.Expect(DisableOutboundTrafficProtectionAtCreate(controlplanev1.OutboundTrafficProtectionDisabled)).To(BeTrue())
+	g.Expect(OVNKubernetesMinimumMinor().String()).To(Equal("4.20"))
+	g.Expect(ClusterSecurityGroupLimit).To(Equal(4))
+	g.Expect(ClusterSecurityGroupLimit).To(Equal(kubernetesservice.MaxClusterSecurityGroups))
+}
+
+// TestBuildCreateClusterRequestSecurityGroupLimit checks the guard behind the CRD's limit: more security groups than IBM
+// applies is the user's to fix (a ConfigurationError), not something to wait for.
+func TestBuildCreateClusterRequestSecurityGroupLimit(t *testing.T) {
+	g := NewWithT(t)
+	o := createRequestIKS()
+	for i := range ClusterSecurityGroupLimit + 1 {
+		name := fmt.Sprintf("sg-%d", i)
+		o.infra.Spec.SecurityGroups = append(o.infra.Spec.SecurityGroups, infrav1.ResourceIdentifier{Name: name})
+		o.infra.Status.SecurityGroups = append(o.infra.Status.SecurityGroups, infrav1.ResolvedResource{ID: "r010-" + name, Name: name})
+	}
+	_, err := o.build()
+	var configErr *ConfigurationError
+	g.Expect(errors.As(err, &configErr)).To(BeTrue(), "want a ConfigurationError, got %v", err)
+	g.Expect(err.Error()).To(ContainSubstring("IBMCloudManagedCluster dev-iks lists 5 security groups in spec.securityGroups; " +
+		"IBM applies at most 4 besides its own kube-<clusterID> group"))
 }

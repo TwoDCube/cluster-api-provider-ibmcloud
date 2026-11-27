@@ -2002,6 +2002,8 @@ func TestControlPlaneCreate(t *testing.T) {
 		wantErr     bool
 		wantRequeue time.Duration
 		wantMessage string
+		// wantEvent is the IBMCreateRefused Warning event the refusal emits; "" when it emits none.
+		wantEvent string
 	}{
 		{
 			name: "a 400 P4102 clears the intent", err: ibmError(kubernetesservice.OpCreateCluster, http.StatusBadRequest, "P4102"),
@@ -2009,6 +2011,25 @@ func TestControlPlaneCreate(t *testing.T) {
 			wantRequeue: 15 * time.Minute,
 			wantMessage: "IBM Cloud refused to create cluster dev because a subnet of the request does not exist (IBM code P4102); " +
 				"check the subnets of IBMCloudManagedCluster dev (status.zones)",
+			wantEvent: "Warning IBMCreateRefused IBM Cloud refused to create cluster dev with HTTP 400 (IBM code P4102): IBM sent no " +
+				"description",
+		},
+		{
+			name: "a 422 is InvalidConfiguration, and its event carries IBM's description, never the condition",
+			err: &kubernetesservice.APIError{Operation: kubernetesservice.OpCreateCluster, StatusCode: http.StatusUnprocessableEntity,
+				Code: "E0000", Description: "synthesized: OVN-Kubernetes needs RHCOS workers", IncidentID: "incident-1"},
+			wantReason:  controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedInvalidConfigurationReason,
+			wantRequeue: 15 * time.Minute,
+			wantMessage: "IBM Cloud refused to create cluster dev with HTTP 422 (IBM code E0000); the IBMCreateRefused event and the " +
+				"controller log have IBM's description of the configuration to fix",
+			wantEvent: "Warning IBMCreateRefused IBM Cloud refused to create cluster dev with HTTP 422 (IBM code E0000): synthesized: " +
+				"OVN-Kubernetes needs RHCOS workers",
+		},
+		{
+			name:        "a request CAPIBM refused to send is InvalidConfiguration without an event",
+			err:         fmt.Errorf("%w: CreateCluster: NetworkPlugin \"Cilium\" is not supported", kubernetesservice.ErrInvalidRequest),
+			wantReason:  controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedInvalidConfigurationReason,
+			wantRequeue: 15 * time.Minute,
 		},
 		{
 			name: "a 400 E7278 clears the intent", err: ibmError(kubernetesservice.OpCreateCluster, http.StatusBadRequest, "E7278"),
@@ -2016,6 +2037,8 @@ func TestControlPlaneCreate(t *testing.T) {
 			wantRequeue: 15 * time.Minute,
 			wantMessage: "IBM Cloud refused to create cluster dev because an OpenShift cluster on VPC needs a standard Cloud Object " +
 				"Storage instance for its registry (IBM code E7278); set spec.openShift.imageRegistry.cos.instanceCRN",
+			wantEvent: "Warning IBMCreateRefused IBM Cloud refused to create cluster dev with HTTP 400 (IBM code E7278): IBM sent no " +
+				"description",
 		},
 		{
 			name: "a 500 moves the attempt into the unknown-outcome bounds", err: ibmError(kubernetesservice.OpCreateCluster, http.StatusInternalServerError, ""),
@@ -2107,8 +2130,20 @@ func TestControlPlaneCreate(t *testing.T) {
 				g.Expect(condition.Message).To(Equal(tc.wantMessage))
 			}
 			expectNoIdentityDetails(g, condition.Message)
+			g.Expect(condition.Message).NotTo(ContainSubstring("synthesized"), "IBM's description goes to the event, never into status")
 			for _, body := range f.patches() {
 				g.Expect(emptyStatusStrings(t, body)).To(BeEmpty(), "no status patch writes an empty string: %s", body)
+			}
+			var refusedEvents []string
+			for _, event := range f.events() {
+				if strings.HasPrefix(event, "Warning "+managedscope.EventReasonIBMCreateRefused+" ") {
+					refusedEvents = append(refusedEvents, event)
+				}
+			}
+			if tc.wantEvent == "" {
+				g.Expect(refusedEvents).To(BeEmpty(), "only a refusal IBM sent as invalid emits IBMCreateRefused")
+			} else {
+				g.Expect(refusedEvents).To(ConsistOf(tc.wantEvent))
 			}
 		})
 	}

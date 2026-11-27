@@ -198,6 +198,48 @@ func CreateVersion(d controlplanev1.Distribution, minor ibmversion.Minor) string
 	return ibmMinorVersion(d, minor)
 }
 
+// Create-only cluster settings: outbound traffic protection at create, cluster security groups, the ROKS network
+// plugin. createCluster carries all three in keys that the pinned SDK lacks (kubernetesservice.CreateCluster, a compat
+// request).
+
+// DisableOutboundTrafficProtectionAtCreate reports whether CAPIBM's create request asks IBM for a cluster without
+// outbound traffic protection (disableOutboundTrafficProtection true): only for spec.outboundTrafficProtection Disabled;
+// an omitted value and Enabled send false, IBM's default. Observed on IBM Cloud 2026-11-25 and 2026-11-26 (eu-de: IKS
+// 1.36 and ROKS 4.22 of the CA rotation runs, two IKS 1.36 clusters of the worker removal runs, two ROKS 4.22 clusters;
+// ca-mon: ROKS 4.21): createCluster accepted disableOutboundTrafficProtection true with 201, and getCluster reported
+// outboundTrafficProtection "disabled" from its first answer on; clusters created without the key reported "enabled"
+// (IKS 1.35 and 1.36, ROKS 4.21 and 4.22, 2026-11-16 to 2026-11-18). Not yet verified against IBM Cloud: an explicit
+// false, which CAPIBM sends for Enabled so that the request says what happens; default: send it (a boolean of IBM's
+// published spec, false being IBM's own default); fallback: leave the key out for Enabled.
+//
+// Parameters:
+//   - policy: spec.outboundTrafficProtection of the IBMCloudManagedControlPlane.
+func DisableOutboundTrafficProtectionAtCreate(policy controlplanev1.OutboundTrafficProtectionPolicy) bool {
+	return policy == controlplanev1.OutboundTrafficProtectionDisabled
+}
+
+// ClusterSecurityGroupLimit is the most security groups CAPIBM asks IBM to apply to the workers of a new cluster
+// (createCluster's securityGroupIDs, from IBMCloudManagedCluster spec.securityGroups): IBM applies at most five to a
+// worker, its own kube-<clusterID> group included (IBM docs vpc-security-group-manage.md, last updated 2026-07-27), and
+// CAPIBM creates no pool with security groups of its own. Not yet verified against IBM Cloud: that createCluster accepts
+// securityGroupIDs (the key of IBM's published spec, which IBM's Go client bluemix-go and terraform-provider-ibm send
+// too) and applies the groups to every worker next to kube-<clusterID>; default: send the resolved IDs as the spec says;
+// fallback: IBM's refusal (HTTP 400) is InvalidConfiguration with IBM's code and a note naming the groups, and IBM's
+// description goes to the IBMCreateRefused event.
+const ClusterSecurityGroupLimit = kubernetesservice.MaxClusterSecurityGroups
+
+// OVNKubernetesMinimumMinor returns the first OpenShift minor for which IBM offers the OVN-Kubernetes network plugin:
+// 4.20 (IBM docs openshift cni.md, last updated 2026-11-10: from 4.20 on, "VPC clusters that use RHCOS worker nodes
+// have the option of selecting Open Virtual Network (OVN)"; terraform-provider-ibm: "Requires OpenShift >= 4.20").
+// Not yet verified against IBM Cloud: that createCluster accepts networkPlugin "OVNKubernetes" and "Calico" (the values
+// of IBM's CLI option --cni; the published spec lists the key without values, and bluemix-go passes the value through)
+// and refuses OVNKubernetes before 4.20 and with RHEL workers; default: send the CLI's value; fallback: IBM's refusal
+// (HTTP 400) is InvalidConfiguration with IBM's code and a note naming the plugin, and IBM's description goes to the
+// IBMCreateRefused event.
+func OVNKubernetesMinimumMinor() ibmversion.Minor {
+	return ibmversion.Minor{Major: 4, Minor: 20}
+}
+
 // MinWorkersPerZoneAtCreate returns the smallest number of workers per zone CAPIBM accepts for the initial worker pool
 // of createCluster: 1 for either distribution, because IBM's workerCount is per zone (observed on IBM Cloud) and every
 // zone of the pool gets at least one worker. Confirmed by the IKS API team (2026-11-23): the OpenShift minimum of 2

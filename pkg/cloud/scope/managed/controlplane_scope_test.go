@@ -668,8 +668,8 @@ func TestControlPlaneCreateRefusedMessage(t *testing.T) {
 				"to IBM Cloud: CreateCluster: Name is empty"},
 		{name: "another 400", err: &kubernetesservice.APIError{Operation: kubernetesservice.OpCreateCluster, StatusCode: http.StatusBadRequest,
 			Code: "E9999", Description: "IBM free text", IncidentID: "inc-2"},
-			want: "IBM Cloud refused to create cluster dev with HTTP 400 (IBM code E9999); the controller log has " +
-				"IBM's description of the configuration to fix"},
+			want: "IBM Cloud refused to create cluster dev with HTTP 400 (IBM code E9999); the IBMCreateRefused event and the " +
+				"controller log have IBM's description of the configuration to fix"},
 		{name: "not an IBM answer", err: errors.New("unexpected"),
 			want: "IBM Cloud refused to create cluster dev; the controller log has the cause"},
 	}
@@ -680,6 +680,94 @@ func TestControlPlaneCreateRefusedMessage(t *testing.T) {
 			g.Expect(message).To(Equal(tc.want))
 			g.Expect(message).NotTo(ContainSubstring("IBM free text"), "IBM's description stays in the controller log")
 			g.Expect(message).NotTo(ContainSubstring("inc-2"), "IBM's per-answer incident ID never reaches status")
+		})
+	}
+}
+
+// TestControlPlaneCreateRefusedEvent checks createRefusedEvent: IBM's refusal of a create as invalid is recorded in an
+// IBMCreateRefused Warning event with IBM's status, code and description (the text that says what to fix, which status
+// never carries), with "IBM sent no description" when IBM sent none; a refusal CAPIBM made itself (ErrInvalidRequest)
+// and an error that is no IBM answer record nothing, because the condition carries CAPIBM's own text then.
+func TestControlPlaneCreateRefusedEvent(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want []string
+	}{
+		{name: "a 400 with IBM's description", err: &kubernetesservice.APIError{Operation: kubernetesservice.OpCreateCluster,
+			StatusCode: http.StatusBadRequest, Code: "E0000", Description: "synthesized: OVN-Kubernetes needs RHCOS workers", IncidentID: "inc-2"},
+			want: []string{"Warning IBMCreateRefused IBM Cloud refused to create cluster dev with HTTP 400 (IBM code E0000): synthesized: " +
+				"OVN-Kubernetes needs RHCOS workers"}},
+		{name: "a 422 without a code or a description", err: &kubernetesservice.APIError{Operation: kubernetesservice.OpCreateCluster,
+			StatusCode: http.StatusUnprocessableEntity},
+			want: []string{"Warning IBMCreateRefused IBM Cloud refused to create cluster dev with HTTP 422: IBM sent no description"}},
+		{name: "a wrapped IBM answer", err: fmt.Errorf("creating: %w", &kubernetesservice.APIError{Operation: kubernetesservice.OpCreateCluster,
+			StatusCode: http.StatusBadRequest, Code: "P4102", Description: "synthesized: subnet not found"}),
+			want: []string{"Warning IBMCreateRefused IBM Cloud refused to create cluster dev with HTTP 400 (IBM code P4102): synthesized: " +
+				"subnet not found"}},
+		{name: "CAPIBM refused to send", err: fmt.Errorf("%w: CreateCluster: Name is empty", kubernetesservice.ErrInvalidRequest)},
+		{name: "not an IBM answer", err: errors.New("unexpected")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			recorder := record.NewFakeRecorder(5)
+			scope := &ControlPlaneScope{params: &ScopeParams{Recorder: recorder},
+				ControlPlane: &controlplanev1.IBMCloudManagedControlPlane{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "dev"}}}
+
+			scope.createRefusedEvent("dev", tc.err)
+
+			close(recorder.Events)
+			var events []string
+			for event := range recorder.Events {
+				events = append(events, event)
+			}
+			g.Expect(events).To(Equal(tc.want))
+			for _, event := range events {
+				g.Expect(event).NotTo(ContainSubstring("inc-2"), "the incident goes to the controller log")
+			}
+		})
+	}
+}
+
+// TestControlPlaneCreateRefusedNamesCreateOnlySettings checks that the message of a create IBM refused as invalid names
+// the settings IBM checks only at create, when the request carried them: OVN-Kubernetes (IBM accepts it only with RHCOS
+// workers) and the security groups of the InfraCluster. IBM's description stays out of the message.
+func TestControlPlaneCreateRefusedNamesCreateOnlySettings(t *testing.T) {
+	refusal := &kubernetesservice.APIError{Operation: kubernetesservice.OpCreateCluster, StatusCode: http.StatusBadRequest,
+		Code: "E0000", Description: "synthesized: IBM free text"}
+	for _, tc := range []struct {
+		name           string
+		plugin         controlplanev1.NetworkPlugin
+		securityGroups []infrav1.ResourceIdentifier
+		want           []string
+		wantNone       bool
+	}{
+		{name: "neither", plugin: controlplanev1.NetworkPluginCalico, wantNone: true},
+		{name: "OVN-Kubernetes", plugin: controlplanev1.NetworkPluginOVNKubernetes,
+			want: []string{"the request also carried settings IBM checks only at create: spec.openShift.networkPlugin " +
+				"OVNKubernetes, which IBM accepts only with RHCOS workers (check the operating system of the initial pool)"}},
+		{name: "security groups", securityGroups: []infrav1.ResourceIdentifier{{Name: "allow-registry"}},
+			want: []string{"settings IBM checks only at create: the security groups of IBMCloudManagedCluster dev (status.securityGroups)"}},
+		{name: "both", plugin: controlplanev1.NetworkPluginOVNKubernetes, securityGroups: []infrav1.ResourceIdentifier{{ID: "sg-1"}},
+			want: []string{"OVNKubernetes, which IBM accepts only with RHCOS workers", " and the security groups of IBMCloudManagedCluster dev"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			scope := &ControlPlaneScope{
+				ControlPlane: &controlplanev1.IBMCloudManagedControlPlane{Spec: controlplanev1.IBMCloudManagedControlPlaneSpec{
+					OpenShift: controlplanev1.OpenShiftSpec{NetworkPlugin: tc.plugin}}},
+				InfraCluster: &infrav1.IBMCloudManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "dev"},
+					Spec: infrav1.IBMCloudManagedClusterSpec{SecurityGroups: tc.securityGroups}},
+			}
+			message := scope.createRefusedMessage("dev", refusal)
+			g.Expect(message).To(HavePrefix("IBM Cloud refused to create cluster dev with HTTP 400 (IBM code E0000)"))
+			g.Expect(message).NotTo(ContainSubstring("IBM free text"))
+			if tc.wantNone {
+				g.Expect(message).NotTo(ContainSubstring("settings IBM checks only at create"))
+			}
+			for _, part := range tc.want {
+				g.Expect(message).To(ContainSubstring(part))
+			}
 		})
 	}
 }

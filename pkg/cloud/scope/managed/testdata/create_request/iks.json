@@ -7,6 +7,9 @@
   "ServiceSubnet": "",
   "COSInstanceCRN": "",
   "DefaultWorkerPoolEntitlement": "",
+  "OutboundTrafficProtectionDisabled": false,
+  "SecurityGroupIDs": null,
+  "NetworkPlugin": "",
   "WorkerPool": {
     "Name": "default",
     "Flavor": "bx2.4x16",
@@ -25,6 +28,7 @@
         "Zone": "eu-de-3",
         "SubnetID": "02b7-00000000-0000-0000-0000-000000000003"
       }
-    ]
+    ],
+    "OperatingSystem": ""
   }
 }
