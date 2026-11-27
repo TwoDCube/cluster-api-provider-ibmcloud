@@ -470,7 +470,9 @@ type CertificateAuthoritySpec struct {
 	// already has a newer CA and is not rotated, so a template may carry the field. Otherwise CAPIBM rotates: it asks
 	// IBM for a new CA (IBM's "ca create", 30 to 50 minutes), replaces every worker of the Cluster's
 	// IBMCloudManagedMachinePools one at a time and drained, as spec.rollout.after does, so that each comes back with
-	// certificates of the new CA, then asks IBM to rotate to the new CA (IBM's "ca rotate", 30 to 45 minutes), which
+	// certificates of the new CA (a worker of a pool whose spec.workerUpdates.policy is not Automatic, and that nothing
+	// else makes due, is replaced with update=false, which keeps its minor: the rotation upgrades no Manual pool), then
+	// asks IBM to rotate to the new CA (IBM's "ca rotate", 30 to 45 minutes), which
 	// removes the old CA and invalidates every certificate it issued. A whole rotation takes two to three hours plus
 	// the worker replacements. CAPIBM refreshes the kubeconfig Secret at every step. Master updates wait while IBM
 	// rotates, and a rotation waits for a master update in flight. A CA rotation IBM already runs (for example one
