@@ -38,6 +38,7 @@ spec:
   - name: us-south-1
   - name: us-south-2
   - name: us-south-3
+  operatingSystem: UBUNTU_24_64        # optional; omitted means IBM's default, see below
   workerUpdates:
     policy: Manual                     # see Upgrades
 ```
@@ -70,12 +71,133 @@ Rules checked before any IBM call (each a `WorkerPoolReady=False` reason, see th
 * `MachinePool.spec.template.spec.version` is ignored (workers follow the control plane minor), and so is
   `MachinePool.spec.failureDomains` (`spec.zones` is used); the condition message says so.
 * IBM's cluster state can block worker operations: `scaled_down` and `unsupported` block every one of them (create,
-  grow, shrink, replace and pool removal; on `unsupported`: "upgrade the control plane first"), every other state allows
-  them, `unavailable` and IBM's update states included, as the IKS API team confirmed; the reason is
-  `WaitingForClusterState`. Deleting the whole Cluster is not affected.
+  grow, shrink, replace, a change of the operating system and pool removal; on `unsupported`: "upgrade the control plane
+  first"), every other state allows them, `unavailable` and IBM's update states included, as the IKS API team
+  confirmed; the reason is `WaitingForClusterState`. Deleting the whole Cluster is not affected.
 
 The flavor and the zones cannot change. To change them, add a new pool and then remove the old one (in GitOps, in two
-commits; see [GitOps](./gitops.md#changing-a-pool-flavor)).
+commits; see [GitOps](./gitops.md#changing-a-pool-flavor)). The operating system can change in place
+([below](#changing-the-operating-system-of-a-pool)).
+
+## The worker operating system
+
+IBM keeps the operating system as a property of the pool: the one it gives the pool's new and replaced workers.
+`spec.operatingSystem` sets it, with IBM's own name for it, for example `UBUNTU_24_64` on IKS or `RHCOS` on OpenShift.
+
+* **Omitted** means no opinion. When CAPIBM creates the pool, IBM applies its default for the cluster version (observed
+  on IBM Cloud: `UBUNTU_24_64` on IKS 1.36, `RHCOS` on OpenShift 4.21). CAPIBM never changes the operating system of an
+  existing pool for an omitted field and never replaces a worker for its operating system, so when IBM changes its
+  default later, or someone changes the pool's operating system outside CAPIBM, no worker is replaced. Removing the
+  field from a pool changes nothing at IBM either.
+* **Set at create**, the value goes into IBM's create request of the pool (`createWorkerPool`; for the
+  [initial pool](./creating-a-cluster.md#the-initial-worker-pool-creation-withcluster), the cluster's create request).
+  IBM's refusal of it is reported like any refused create, see [refusals](#when-ibm-refuses-the-operating-system) below.
+* The values are IBM's and the API does not list them, because IBM's list changes with its releases. The API checks
+  only the form (upper-case letters, digits and `_`, at most 32 characters); IBM checks the value.
+* OpenShift: IBM deprecated RHEL workers on VPC clusters; OpenShift 4.22 is the last version that supports them, and
+  RHCOS has been IBM's default since 4.18. Setting a `RHEL...` value is admitted with a warning. IBM's way from RHEL to
+  RHCOS is a new pool ([below](#from-rhel-to-rhcos-on-openshift)).
+
+`status.operatingSystem` is the operating system IBM records for the pool, `status.operatingSystemObservedTime` when
+CAPIBM first saw the pool with it, `status.workerOperatingSystems` counts the workers per operating system they actually
+run (a worker that is still provisioning and reports none is not counted), and `kubectl get ibmcmmp -o wide` shows the
+pool's in the `OS` column.
+
+### Changing the operating system of a pool
+
+Edit `spec.operatingSystem` of the `IBMCloudManagedMachinePool`:
+
+```console
+kubectl patch ibmcloudmanagedmachinepool my-iks-compute -n default --type merge -p '{"spec":{"operatingSystem":"UBUNTU_24_64"}}'
+```
+
+CAPIBM then does what IBM documents for a migration of the operating system
+([IBM: Migrating to a new Ubuntu version](https://cloud.ibm.com/docs/containers?topic=containers-ubuntu-migrate)), drained:
+
+1. It asks IBM once to change the pool's operating system (`setWorkerPoolOperatingSystem`), after recording the request
+   in `status.operatingSystemUpdate` (`operatingSystem`, `lastRequestTime`, `attempts`), so that a restart never sends
+   it twice. `WorkersUpToDate=False`, reason `RollingOut`, and the Normal event `OperatingSystemChangeRequested` say so.
+   IBM changes no running worker: a worker keeps its operating system until it is replaced.
+2. It waits until IBM's pool shows the new operating system (`status.operatingSystem`). Should IBM still show the old one
+   15 minutes after the request, CAPIBM asks again (`attempts` counts); the `RollingOut` message names that time. While
+   the control plane is busy IBM takes no change of a pool (IBM answered `Ef9cc`, "The master must be in the deployed
+   state", while it updated the control plane during a CA rotation step): that answer is no refusal, `WorkersUpToDate`
+   says when CAPIBM asks again (15 minutes later), and the pool's other work goes on meanwhile.
+3. It replaces every worker that runs another operating system than the pool's and whose Node joined before IBM's pool
+   showed it (`status.operatingSystemObservedTime`), one at a time per Cluster and drained, with `update=true` (which
+   also moves a worker to the pool's operating system, as IBM's CLI reference for `worker replace --update` says). Such
+   a worker is due whatever `spec.workerUpdates.policy` says, as a worker a minor behind is
+   ([update classes](./upgrades.md#worker-fix-packs-and-the-update-policy): `OperatingSystemChanged`). Every
+   [disruption check](#one-disruption-at-a-time) applies, the capacity rule included (an IKS cluster needs 2 workers to
+   roll one, a ROKS cluster 3), and replacements wait while the control plane updates. The progress names the workers
+   left:
+   "replaced 1 of 4 (3 workers still run another operating system than the pool's UBUNTU_24_64); ...".
+
+While no worker removal of the pool is in flight, the request goes before the pool's other work in the same reconcile,
+so a growth the `MachinePool` asks for at the same time already comes on the new operating system. Plan the time of a
+pool of N workers as for any rollout: roughly N × (drain time + 6 minutes), longer on OpenShift, whose workers take
+longer to provision. A change in a cluster state that allows no worker operation (`scaled_down`, `unsupported`) waits
+for another state. Workers on another operating system read their Nodes' creation times through the workload cluster:
+while it is not connected, `WorkersUpToDate` says so (`WaitingForWorkloadCluster`) and none is replaced.
+
+CAPIBM replaces workers for their operating system only for the one `spec.operatingSystem` names. When the pool's
+operating system was changed outside CAPIBM (`ibmcloud ks worker-pool operating-system set`) and the field is omitted,
+the workers that run another operating system are only reported: `WorkersUpToDate=False`, reason
+`OperatingSystemUpdateAvailable`, "3 of 4 workers run another operating system than IBM's pool workers (UBUNTU_24_64),
+and spec.operatingSystem is omitted (no opinion), so CAPIBM does not replace them for it; set spec.operatingSystem:
+UBUNTU_24_64 to have CAPIBM replace them, one at a time and drained". Setting the field to the pool's value finishes such
+a migration with CAPIBM's drained replacements instead of IBM's own, undrained ones; it sends no request, because IBM's
+pool has it already.
+
+### When a replacement does not get the operating system
+
+A worker that IBM created after its pool showed the new operating system should run it. When one does not (IBM's
+replacement with `update=true` did not move it, or IBM names the pool's and the worker's operating system differently),
+a replacement would not give the other workers the pool's operating system either. So CAPIBM never replaces a worker for
+its operating system when its Node joined after IBM's pool showed it, and as long as such a worker runs another
+operating system it replaces no worker of the pool for its operating system at all: `WorkersUpToDate=False`, reason
+`OperatingSystemNotApplied`, "worker w4 joined after IBM's pool workers showed UBUNTU_24_64 (2026-11-16T12:00:00Z) and
+still runs another operating system: IBM did not give a worker it created since then the pool's operating system, so
+CAPIBM replaces no worker of the pool for its operating system while such a worker remains (4 workers run another
+operating system than UBUNTU_24_64); check the pool and the workers at IBM (`ibmcloud ks worker-pool get`,
+`ibmcloud ks worker get`), then replace them, for example with spec.rollout.after". That way each worker is replaced at
+most once for one operating system, and never over and over. Replacements for other reasons (a minor behind, a fix pack
+under `Automatic`, `spec.rollout.after`) go on as usual.
+
+Check the pool and the workers with IBM's CLI. A worker that IBM was already creating when the pool changed, whose Node
+joined after CAPIBM saw the change, can also show this; replacing it (for example with `spec.rollout.after`, which
+replaces every worker whose Node is older, drained) brings it onto the pool's operating system, and the report ends once
+no such worker is left. Should IBM's replacements keep coming back on another operating system, open an IBM support case
+with the pool and worker IDs. Whether IBM's replace with `update=true` always moves a worker to the pool's operating
+system is not yet verified against IBM Cloud.
+
+### When IBM refuses the operating system
+
+| When | IBM's answer | Reported on | What CAPIBM does |
+|---|---|---|---|
+| a pool CAPIBM adds to the cluster (`createWorkerPool`) | HTTP 400 | `WorkerPoolReady=False`, reason `IBMAPIError`: "IBM Cloud refused the request (HTTP 400, code \<code\>) while creating worker pool \<pool\> in IBM cluster \<id\>; check spec.flavor, spec.zones and spec.operatingSystem of IBMCloudManagedMachinePool/\<name\>; the controller log has IBM's description" | creates the pool again about every 15 minutes; correct or remove `spec.operatingSystem` |
+| the initial pool, in the cluster's create request (`createCluster`) | HTTP 400 | the control plane's `IBMClusterProvisioned=False`, reason `InvalidConfiguration`, which names the pool's `spec.operatingSystem` among the settings IBM checks only at create; the `IBMCreateRefused` event carries IBM's description | as for any refused create ([Creating a cluster](./creating-a-cluster.md#the-initial-worker-pool-creation-withcluster)) |
+| a change of `spec.operatingSystem` (`setWorkerPoolOperatingSystem`) | HTTP 400 (for example an operating system IBM does not offer for the cluster's version) | `WorkerPoolReady=False`, reason `InvalidConfiguration`, with IBM's explanation | asks again an hour after the refused request, or at once when `spec.operatingSystem` changes |
+| a change of `spec.operatingSystem` | HTTP 403 (IBM's swagger: "The worker pool's operating system is not suitable for an upgrade this way"; the same status also means a missing Operator role) | `WorkerPoolReady=False`, reason `OperatingSystemChangeRefused`, with IBM's explanation | asks again an hour after the refused request, or at once when `spec.operatingSystem` changes |
+| a change of `spec.operatingSystem` | `Ef9cc` (the control plane is not deployed) or `E27fd` (a CA rotation is in progress) | `WorkersUpToDate=False`, reason `RollingOut`, with IBM's explanation | no refusal: asks again 15 minutes later, and the pool's other work goes on |
+
+A refused change also emits the Warning event `OperatingSystemChangeRefused` with the same text. While it stands, CAPIBM
+makes **no other change to the pool**: no growth, no scale-down and no worker replacement start, as for any other
+invalid pool configuration; a removal already in flight runs to its end. The refusal belongs to the request: other edits
+of the pool, and CAPIBM's own updates of `spec.providerIDList`, do not end it; a new `spec.operatingSystem` does, and so
+does the hourly request, because IBM answers HTTP 400 for more than a value it does not offer. Should a request get no
+answer (a 5xx or a timeout), the earlier refusal ends, and the request waits 15 minutes like any unanswered one. Correct
+`spec.operatingSystem`, or remove it to keep the pool's current operating system. Whether IBM answers a refused
+operating system exactly this way is not yet verified against IBM Cloud.
+
+### From RHEL to RHCOS on OpenShift
+
+IBM's documented migration from RHEL to RHCOS is a new pool, not a change of the pool's operating system
+([IBM: Migrating to RHCOS](https://cloud.ibm.com/docs/openshift?topic=openshift-rhel_migrate)): add a pool
+with `operatingSystem: RHCOS` and the same zones and size, let the workloads move (CAPIBM drains), then delete the RHEL
+pool ([GitOps](./gitops.md#changing-a-pool-flavor) shows the two steps). A change of `spec.operatingSystem` from
+`RHEL_9_64` to `RHCOS` on the existing pool is sent to IBM like any other, and IBM may refuse it
+(`OperatingSystemChangeRefused`).
 
 ## Taking over a hand-made IBM pool
 
@@ -238,8 +360,8 @@ what they record: uncordon the Node if `cordoned` is `true`, and remove the labe
 `node.kubernetes.io/exclude-from-external-load-balancers` if `excluded-from-lb` is `true`. A paused Cluster stops
 evictions, uncordons and IBM calls.
 
-Events: `DrainStarted`, `DrainCompleted`, `NodeUncordoned`, `WorkerReplaceRequested` (Normal); `DrainBlocked`,
-`DrainTimeoutExceeded`, `UnexpectedScaleDownVictim` (Warning).
+Events: `DrainStarted`, `DrainCompleted`, `NodeUncordoned`, `WorkerReplaceRequested`, `OperatingSystemChangeRequested`
+(Normal); `DrainBlocked`, `DrainTimeoutExceeded`, `UnexpectedScaleDownVictim`, `OperatingSystemChangeRefused` (Warning).
 
 ## Things to know
 
