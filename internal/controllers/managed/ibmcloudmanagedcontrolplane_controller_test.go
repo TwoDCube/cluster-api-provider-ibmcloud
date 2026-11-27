@@ -1977,6 +1977,39 @@ func TestControlPlaneCreate(t *testing.T) {
 		g.Expect(f.controlPlane().Status.ClusterID).To(Equal(cpIKSClusterID))
 	})
 
+	// Row 6 binds only a cluster in the IBMCloudManagedCluster's VPC: every create request names that VPC, so a
+	// same-named cluster IBM reports in another VPC is not adopted as the answer to the lost one. It is reported as a name
+	// conflict that names both VPCs as IBM's report, and CAPIBM neither binds it nor writes anything for it.
+	t.Run("a same-named cluster in another VPC is not adopted after a lost create response", func(t *testing.T) {
+		g := NewWithT(t)
+		objs := newCPObjects()
+		withInitialPool(objs)
+		f := newCPFixture(t, objs)
+		f.failStatusPatch = func(body string) bool { return strings.Contains(body, `"clusterID"`) }
+		gomock.InOrder(
+			f.expectLookupByName(nil),
+			f.kube.EXPECT().ListVersions(gomock.Any()).Return(cpOfferedVersions(), nil),
+			f.expectCreate(&kubernetesservice.CreateClusterResult{ClusterID: cpIKSClusterID}, nil).Times(1),
+		)
+		_, err := f.reconcile()
+		g.Expect(err).To(MatchError(ContainSubstring("injected status patch failure")))
+
+		f.failStatusPatch = nil
+		f.clock.SetTime(cpTestStart.Add(time.Minute))
+		elsewhere := cpCluster("deploying")
+		elsewhere.VPCIDs = []string{"r010-00000000-0000-4000-8000-0000000000ff"}
+		f.expectLookupByName(elsewhere)
+		_, err = f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		cp := f.controlPlane()
+		g.Expect(cp.Status.ClusterID).To(BeEmpty())
+		condition := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition, metav1.ConditionFalse,
+			controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedClusterNameConflictReason)
+		g.Expect(condition.Message).To(ContainSubstring("(IBM reports the cluster in VPC r010-00000000-0000-4000-8000-0000000000ff, " +
+			"not in VPC " + testVPCID + " of the IBMCloudManagedCluster"))
+	})
+
 	t.Run("a failed intent patch sends no POST", func(t *testing.T) {
 		g := NewWithT(t)
 		objs := newCPObjects()
