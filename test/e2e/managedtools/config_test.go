@@ -201,3 +201,19 @@ func TestRegistryClusterGoneWaitCoversROKSDeletion(t *testing.T) {
 		"managed-roks/wait-registry-cluster-gone (%s) must be at least %s: the backstop's DELETE may start just before "+
 			"it, and a ROKS deletion took %s when measured", wait, minimumWait, measuredROKSDeletion)
 }
+
+// TestManagedE2ECreatesWithoutOutboundTrafficProtection guards the variable that the managed flavor templates read into
+// the control plane's spec.outboundTrafficProtection: the lanes create their clusters Disabled, so that their workers
+// pull public images (the PodDisruptionBudget probe) through the public gateways of their subnets, through CAPIBM and
+// without any change outside it. A fixed value, like DELETION_PERSISTENT_STORAGE; an environment variable of that name
+// still wins in the lanes, which then stop before they create anything (ValidateLaneOutboundTrafficProtection in
+// validateVariables).
+func TestManagedE2ECreatesWithoutOutboundTrafficProtection(t *testing.T) {
+	g := NewWithT(t)
+	cfg := loadManagedE2EConfig(t)
+	value, ok := cfg.Variables[OutboundTrafficProtectionVariable]
+	g.Expect(ok).To(BeTrue(), "the managed e2e config must set %s", OutboundTrafficProtectionVariable)
+	g.Expect(ValidateLaneOutboundTrafficProtection(value)).To(Succeed())
+	g.Expect(cfg.Intervals).To(HaveKey("managed-roks/wait-outbound-traffic-protection"),
+		"the ROKS lane's change of the protection needs its own wait")
+}

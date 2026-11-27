@@ -241,6 +241,7 @@ var _ = Describe("Managed Kubernetes (IKS and ROKS)", Label("managed"), func() {
 		BeforeAll(lane.setUp)
 		It("creates a ROKS cluster with 1 zone x 2 workers from the managed-roks-single-zone flavor", lane.create)
 		It("fulfils the CAPI control plane and MachinePool contracts", lane.expectContract)
+		It("changes the outbound traffic protection of the cluster to Enabled through CAPIBM's day-2 change", lane.enableOutboundTrafficProtection)
 		It("deletes the cluster: IBM answers 404 and the LeftoverResources event is recorded", lane.delete)
 	})
 })
@@ -505,6 +506,8 @@ func (l *managedLane) validateVariables() {
 	Expect(err).NotTo(HaveOccurred())
 	Expect(managedtools.ValidateLanePersistentStorage(
 		e2eConfig.GetVariableOrEmpty(managedtools.PersistentStorageVariable))).To(Succeed())
+	Expect(managedtools.ValidateLaneOutboundTrafficProtection(
+		e2eConfig.GetVariableOrEmpty(managedtools.OutboundTrafficProtectionVariable))).To(Succeed())
 	l.leaseLostFile = e2eConfig.GetVariableOrEmpty(managedtools.LeaseLostFileVariable)
 	if l.input.RegistryBuckets {
 		Expect(managedtools.ValidateCOSInstanceCRN(e2eConfig.GetVariableOrEmpty(managedtools.COSInstanceCRNVariable))).
@@ -647,7 +650,10 @@ func (l *managedLane) snapshot(ctx context.Context) (managedtools.Snapshot, erro
 // create applies the lane's flavor and waits for the control plane and the initial MachinePool. It then checks that
 // the control plane carries spec.deletion.persistentStorage Delete, so that a template that drops or misspells
 // DELETION_PERSISTENT_STORAGE fails the lane before its long steps, not only after the deletion: validateVariables
-// checks the variable, this checks what the rendered template made of it.
+// checks the variable, this checks what the rendered template made of it. Likewise it checks
+// spec.outboundTrafficProtection Disabled (OUTBOUND_TRAFFIC_PROTECTION), and that IBM reports the cluster created that
+// way: status.outboundTrafficProtection Disabled and OutboundTrafficProtectionUpToDate True, which the create request
+// alone achieves (no day-2 change and no change outside CAPIBM).
 func (l *managedLane) create(specCtx SpecContext) {
 	ctx := l.stepContext(specCtx)
 	l.result = new(clusterctl.ApplyClusterTemplateAndWaitResult)
@@ -687,6 +693,10 @@ func (l *managedLane) create(specCtx SpecContext) {
 	Expect(cp.Spec.Deletion.PersistentStorage).To(Equal(controlplanev1.PersistentStorageDelete),
 		"spec.deletion.persistentStorage of the control plane: the lane's cluster must be deleted with Delete (%s)",
 		managedtools.PersistentStorageVariable)
+	Expect(cp.Spec.OutboundTrafficProtection).To(Equal(controlplanev1.OutboundTrafficProtectionDisabled),
+		"spec.outboundTrafficProtection of the control plane: the lane's cluster must be created Disabled (%s)",
+		managedtools.OutboundTrafficProtectionVariable)
+	l.expectOutboundTrafficProtection(ctx, controlplanev1.OutboundTrafficProtectionDisabled, l.intervals("wait-contract"))
 }
 
 // cluster returns the lane's CAPI Cluster as the create step left it (name and namespace).
@@ -773,6 +783,45 @@ func (l *managedLane) expectContract(specCtx SpecContext) {
 			expectMachinePoolContract(ctx, g, c, workload, &machinePools.Items[i])
 		}
 	}, l.intervals("wait-contract")).Should(Succeed())
+}
+
+// expectOutboundTrafficProtection waits until the control plane reports the outbound traffic protection value from
+// IBM (status.outboundTrafficProtection) and OutboundTrafficProtectionUpToDate is True, with no change pending
+// (status.outboundTrafficProtectionChange empty).
+//
+// Parameters:
+//   - ctx bounds the wait.
+//   - value is the protection the lane expects IBM to report.
+//   - intervals are the Eventually timeout and polling interval.
+func (l *managedLane) expectOutboundTrafficProtection(ctx context.Context, value controlplanev1.OutboundTrafficProtectionPolicy,
+	intervals []interface{}) {
+	Byf("Waiting for IBM to report outbound traffic protection %s", value)
+	c := managedClient(l.mgmt)
+	eventually(ctx, func(g Gomega) {
+		cp, err := getControlPlane(ctx, c, l.cluster())
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(cp.Status.OutboundTrafficProtection).To(Equal(value), "status.outboundTrafficProtection")
+		expectConditionTrue(g, cp, controlplanev1.IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateCondition)
+		g.Expect(cp.Status.OutboundTrafficProtectionChange).To(BeZero(), "status.outboundTrafficProtectionChange")
+	}, intervals).Should(Succeed())
+}
+
+// enableOutboundTrafficProtection changes the lane's cluster, created Disabled, to spec.outboundTrafficProtection
+// Enabled and waits until IBM reports it: CAPIBM's day-2 change (POST /network/v2/outbound-traffic-protection) on
+// IBM Cloud, confirmed through getCluster. The ROKS lane runs it after its contract checks, when nothing of the lane
+// needs public egress any more.
+func (l *managedLane) enableOutboundTrafficProtection(specCtx SpecContext) {
+	ctx := l.stepContext(specCtx)
+	c := managedClient(l.mgmt)
+	cp, err := getControlPlane(ctx, c, l.cluster())
+	Expect(err).NotTo(HaveOccurred())
+	Expect(cp.Status.OutboundTrafficProtection).To(Equal(controlplanev1.OutboundTrafficProtectionDisabled),
+		"the lane's cluster was created Disabled")
+	Byf("Changing spec.outboundTrafficProtection of %s to %s", cp.Name, controlplanev1.OutboundTrafficProtectionEnabled)
+	patch := client.MergeFrom(cp.DeepCopy())
+	cp.Spec.OutboundTrafficProtection = controlplanev1.OutboundTrafficProtectionEnabled
+	Expect(c.Patch(ctx, cp, patch)).To(Succeed())
+	l.expectOutboundTrafficProtection(ctx, controlplanev1.OutboundTrafficProtectionEnabled, l.intervals("wait-outbound-traffic-protection"))
 }
 
 // expectMachinePoolContract checks one MachinePool and its IBMCloudManagedMachinePool against the Nodes of their IBM

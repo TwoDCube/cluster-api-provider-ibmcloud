@@ -336,8 +336,9 @@ func waitForProbeHealthy(ctx context.Context, workload client.Client, name strin
 		g.Expect(workload.Get(ctx, key, budget)).To(Succeed())
 		g.Expect(budget.Status.ObservedGeneration).To(BeNumerically(">=", budget.Generation))
 		g.Expect(budget.Status.CurrentHealthy).To(Equal(replicas), "PodDisruptionBudget %s healthy pods (if the "+
-			"probe pods cannot pull their image because the workers have no public egress, set %s to a copy the "+
-			"workers reach over private endpoints)", name, varProbeImage)
+			"probe pods cannot pull their image, the workers have no public egress: check the public gateways of their "+
+			"subnets and status.outboundTrafficProtection of the control plane, which OUTBOUND_TRAFFIC_PROTECTION "+
+			"makes Disabled, or set %s to a copy the workers reach over private endpoints)", name, varProbeImage)
 		g.Expect(budget.Status.ExpectedPods).To(Equal(replicas), "PodDisruptionBudget %s expected pods", name)
 	}, intervals).Should(Succeed())
 }
@@ -364,8 +365,9 @@ func waitForPinnedPods(ctx context.Context, workload client.Client, pins []manag
 			g.Expect(pod.DeletionTimestamp).To(BeNil(), "pinned probe pod %s is terminating before the step", pins[i].Name)
 			g.Expect(pod.Status.Conditions).To(ContainElement(And(HaveField("Type", corev1.PodReady),
 				HaveField("Status", corev1.ConditionTrue))), "pinned probe pod %s on Node %s is not Ready (if it "+
-				"cannot pull its image because the workers have no public egress, set %s to a copy the workers reach "+
-				"over private endpoints)", pins[i].Name, pins[i].Node, varProbeImage)
+				"cannot pull its image, the workers have no public egress: check the public gateways of their subnets and "+
+				"status.outboundTrafficProtection of the control plane, which OUTBOUND_TRAFFIC_PROTECTION makes Disabled, "+
+				"or set %s to a copy the workers reach over private endpoints)", pins[i].Name, pins[i].Node, varProbeImage)
 			pins[i].UID = pod.UID
 		}
 	}, intervals).Should(Succeed())

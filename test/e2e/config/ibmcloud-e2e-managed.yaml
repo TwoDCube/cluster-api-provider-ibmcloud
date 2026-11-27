@@ -131,9 +131,17 @@ variables:
   # checked here: the lanes create no PersistentVolumeClaim, and IBM's behaviour was observed separately
   # (docs/book/src/topics/managed/deleting.md, "What IBM deletes").
   DELETION_PERSISTENT_STORAGE: "Delete"
+  # The templates read it into the control plane's spec.outboundTrafficProtection (default Enabled, IBM's default, which
+  # blocks the workers' public egress). Every lane creates its cluster Disabled, through CAPIBM's create request, so that
+  # its workers pull the probe image below from registry.k8s.io through the public gateways of their subnets without any
+  # change outside CAPIBM; the lanes stop before they create anything when it is not Disabled, and the create step
+  # checks that IBM reports it. The ROKS lane then changes its cluster to Enabled (wait-outbound-traffic-protection),
+  # which exercises CAPIBM's day-2 change on IBM Cloud.
+  OUTBOUND_TRAFFIC_PROTECTION: "Disabled"
   # Image of the PodDisruptionBudget probe pods (test/e2e/data/managed); it needs a POSIX shell. The default is pulled
-  # over public egress, so the workers' subnets need a public gateway; without one, set a copy in a registry the
-  # workers reach over private endpoints, or the IKS lane fails at its first PodDisruptionBudget step (wait-probe).
+  # over public egress, which OUTBOUND_TRAFFIC_PROTECTION Disabled allows, so the workers' subnets need a public
+  # gateway; without one, set a copy in a registry the workers reach over private endpoints, or the IKS lane fails at
+  # its first PodDisruptionBudget step (wait-probe).
   MANAGED_E2E_PROBE_IMAGE: "${MANAGED_E2E_PROBE_IMAGE:-registry.k8s.io/e2e-test-images/busybox:1.36.1-1}"
   # Optional endpoint overrides of the lanes' own IBM clients; empty means the public defaults
   # (https://containers.cloud.ibm.com/global and https://<region>.iaas.cloud.ibm.com/v1). The ROKS lane's COS client
@@ -193,3 +201,6 @@ intervals:
   managed-roks/wait-cluster: ["120m", "30s"]
   managed-roks/wait-control-plane: ["120m", "30s"]
   managed-roks/wait-worker-nodes: ["90m", "30s"]
+  # The ROKS lane's change of the outbound traffic protection: CAPIBM sends it once IBM reports the cluster normal or
+  # warning, IBM applied a change within about 25 s on IBM Cloud, and CAPIBM reads the cluster every minute meanwhile.
+  managed-roks/wait-outbound-traffic-protection: ["15m", "15s"]
