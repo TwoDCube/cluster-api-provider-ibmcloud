@@ -91,6 +91,45 @@ spec:
                 x-kubernetes-validations:
                 - message: resourceGroup is immutable
                   rule: self == oldSelf
+              securityGroups:
+                description: |-
+                  securityGroups are up to four existing security groups of spec.vpc, each by id or by name (looked up inside the
+                  VPC; a name that matches more than one group is rejected), that IBM applies to every worker of the cluster in
+                  addition to its own kube-<clusterID> group. Use them, for example, to allow the workers outbound traffic to chosen
+                  destinations while IBM's outbound traffic protection stays on. Omitted means IBM's own groups only. IBM applies
+                  at most five security groups to a worker, kube-<clusterID> included, hence four. Immutable, and they cannot be
+                  added or removed after creation: IBM applies cluster security groups only when it creates the cluster and cannot
+                  change them afterwards (the rules inside the groups can change at any time). CAPIBM resolves them into
+                  status.securityGroups and sends their IDs when it creates the cluster; it never changes the groups or their rules.
+                items:
+                  description: ResourceIdentifier identifies an existing IBM Cloud
+                    resource by exactly one of id or name (PowerVS v1beta3 shape).
+                  minProperties: 1
+                  properties:
+                    id:
+                      description: id of the resource.
+                      maxLength: 64
+                      minLength: 1
+                      type: string
+                    name:
+                      description: name of the resource.
+                      maxLength: 128
+                      minLength: 1
+                      type: string
+                  type: object
+                  x-kubernetes-validations:
+                  - message: exactly one of id or name must be specified
+                    rule: '(has(self.id) ? 1 : 0) + (has(self.name) ? 1 : 0) == 1'
+                maxItems: 4
+                minItems: 1
+                type: array
+                x-kubernetes-list-type: atomic
+                x-kubernetes-validations:
+                - message: securityGroups lists a security group twice; list each
+                    one once
+                  rule: self.all(a, self.filter(b, (has(a.id) && has(b.id) && a.id
+                    == b.id) || (has(a.name) && has(b.name) && a.name == b.name)).size()
+                    == 1)
               vpc:
                 description: vpc is the existing VPC the workers attach to. Immutable.
                 properties:
@@ -186,6 +225,11 @@ spec:
             - message: every zone must belong to region, for example us-south-1 for
                 us-south
               rule: self.zones.all(z, z.name.startsWith(self.region + '-'))
+            - message: 'securityGroups is immutable and cannot be added or removed
+                after creation: IBM applies cluster security groups only when it creates
+                the cluster'
+              rule: has(self.securityGroups) == has(oldSelf.securityGroups) && (!has(self.securityGroups)
+                || self.securityGroups == oldSelf.securityGroups)
           status:
             description: status is the observed state.
             minProperties: 1
@@ -282,6 +326,31 @@ spec:
                       It is a *bool because the CAPI InfraCluster contract defines it so (a KAL exclusion in .golangci-kal.yml).
                     type: boolean
                 type: object
+              securityGroups:
+                description: |-
+                  securityGroups are the resolved security groups of spec.securityGroups, in spec order: the groups the control
+                  plane asks IBM to apply to every worker when it creates the cluster. Once every group resolved, they stay: a later
+                  lookup that fails (a group renamed, deleted or moved to another VPC) is only noted in the NetworkReady message,
+                  because IBM applies the groups only when it creates the cluster and a created cluster keeps them; a later lookup
+                  that succeeds publishes its result.
+                items:
+                  description: ResolvedResource is an observed IBM Cloud resource.
+                  minProperties: 1
+                  properties:
+                    id:
+                      description: id of the resource.
+                      maxLength: 64
+                      minLength: 1
+                      type: string
+                    name:
+                      description: name of the resource.
+                      maxLength: 128
+                      minLength: 1
+                      type: string
+                  type: object
+                maxItems: 4
+                type: array
+                x-kubernetes-list-type: atomic
               vpc:
                 description: vpc is the resolved VPC.
                 minProperties: 1
