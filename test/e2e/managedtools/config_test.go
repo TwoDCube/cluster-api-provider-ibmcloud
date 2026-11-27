@@ -181,11 +181,11 @@ func TestCARotationWaitCoversTheRotation(t *testing.T) {
 		"the deletion of its cluster")
 }
 
-// TestRegistryClusterGoneWaitCoversROKSDeletion guards the interval with which the ROKS lane's registry bucket cleanup
+// TestRegistryClusterGoneWaitCoversROKSDeletion guards the interval with which the ROKS lane's registry bucket check
 // waits for IBM to answer 404 for the run's clusters. In the case the IBM backstop exists for, CAPIBM never deleted
 // the cluster and the backstop sends the DELETE just before that wait, so the wait must cover a whole ROKS deletion
-// (measured at 18 minutes) with room for a slower IBM; a shorter wait fails the cleanup before it deletes the run's
-// registry bucket, and the next run's baseline then hides that bucket. It is its own interval, not the delete step's
+// (measured at 18 minutes) with room for a slower IBM; a shorter wait fails the check before it looks at the run's
+// registry bucket, which IBM deletes only with the cluster. It is its own interval, not the delete step's
 // wait-ibm-404, so that tuning one never changes the other.
 func TestRegistryClusterGoneWaitCoversROKSDeletion(t *testing.T) {
 	const (

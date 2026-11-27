@@ -71,7 +71,8 @@ variables:
   # Name contract: <E2E_NAME_PREFIX>-<E2E_RUN_ID>-<iks|roks>; "<prefix>-<run-id>" must fit into 24 characters and the
   # whole name, which is the IBM cluster name, into IBM's limit of 32. An empty E2E_RUN_ID gets a random 6-character
   # ID. The janitor deletes, by ID, clusters named "<E2E_NAME_PREFIX>-..." that are older than 4 hours, and asks IBM to
-  # delete their persistent storage too (deleteResources=true), like the lanes' own deletions.
+  # delete their persistent storage too (deleteResources=true) and, for a ROKS cluster, its registry bucket
+  # (deleteOpenShiftRegistryCOSBucket=true), like the lanes' own deletions.
   E2E_NAME_PREFIX: "${E2E_NAME_PREFIX:-capibm-e2e}"
   E2E_RUN_ID: "${E2E_RUN_ID:-}"
   # Sharing the e2e account with other runs. The defaults suit an account that holds one managed run at a time (CI: the
@@ -113,16 +114,15 @@ variables:
   IKS_VERSION_UPGRADE_TO: "${IKS_VERSION_UPGRADE_TO:-1.36}"
   ROKS_VERSION: "${ROKS_VERSION:-4.21}"
   # The ROKS lane's image registry storage: the CRN of an existing standard COS instance (IBM rejects a ROKS VPC
-  # cluster without one, E7278). IBM creates a bucket in it for the cluster's registry and keeps it when the cluster is
-  # deleted, because the IBM SDK that CAPIBM pins cannot ask for its deletion (deleteOpenShiftRegistryCOSBucket). So the
-  # lane lists the instance's buckets before it creates anything and, once IBM answers 404 for its cluster
-  # (wait-registry-cluster-gone below), empties and deletes each new bucket named roks-<its cluster ID>-<suffix>. That
-  # name form comes from IBM's procedure for a registry bucket created by hand; that the bucket IBM creates has it too
-  # is assumed. The lane never touches any other new bucket: the account scope (E2E_MANAGED_LEFTOVER_SCOPE) fails the
-  # lane naming it, the lane scope only names it in the log. Should IBM name the registry bucket otherwise, the account
-  # scope fails every ROKS run on the run's own registry bucket, and the lane scope leaves that bucket in the instance.
-  # The API key needs at least the Writer role on the instance. That cleanup goes away once CAPIBM can send
-  # deleteOpenShiftRegistryCOSBucket.
+  # cluster without one, E7278). IBM creates a bucket in it for the cluster's registry, named roks-<cluster ID>-<suffix>
+  # (observed on IBM Cloud), and deletes it with the cluster only when the DELETE asks for it: the lane deletes its
+  # cluster with DELETION_REGISTRY_BUCKET (below) Delete, and the IBM backstop and the janitor ask for it too. The lane
+  # lists the instance's buckets before it creates anything and, once IBM answers 404 for its cluster
+  # (wait-registry-cluster-gone below), waits up to 15 m for IBM to have removed every new bucket named
+  # roks-<its cluster ID>-<suffix>; a bucket still listed then fails the lane, naming it. The e2e tooling deletes no
+  # bucket. A new bucket of any other name is never attributed to the run: the account scope (E2E_MANAGED_LEFTOVER_SCOPE)
+  # fails the lane naming it, the lane scope only names it in the log. The API key needs at least the Reader role on the
+  # instance, for the bucket listing.
   COS_INSTANCE_CRN: "${COS_INSTANCE_CRN:-}"
   WORKER_UPDATE_POLICY: "Manual"
   # The templates read it into the control plane's spec.deletion.persistentStorage (default Retain). Every lane deletes
@@ -138,6 +138,11 @@ variables:
   # checks that IBM reports it. The ROKS lane then changes its cluster to Enabled (wait-outbound-traffic-protection),
   # which exercises CAPIBM's day-2 change on IBM Cloud.
   OUTBOUND_TRAFFIC_PROTECTION: "Disabled"
+  # The ROKS templates read it into the control plane's spec.deletion.registryBucket (default Retain). The ROKS lane
+  # deletes its cluster with Delete, so that its DELETE asks IBM to delete the cluster's registry bucket and its service
+  # key too, and checks that IBM did (COS_INSTANCE_CRN above); the lane stops before it creates anything when it is not
+  # Delete. The IKS templates do not read it: IKS clusters have no registry bucket.
+  DELETION_REGISTRY_BUCKET: "Delete"
   # Image of the PodDisruptionBudget probe pods (test/e2e/data/managed); it needs a POSIX shell. The default is pulled
   # over public egress, which OUTBOUND_TRAFFIC_PROTECTION Disabled allows, so the workers' subnets need a public
   # gateway; without one, set a copy in a registry the workers reach over private endpoints, or the IKS lane fails at
@@ -145,8 +150,7 @@ variables:
   MANAGED_E2E_PROBE_IMAGE: "${MANAGED_E2E_PROBE_IMAGE:-registry.k8s.io/e2e-test-images/busybox:1.36.1-1}"
   # Optional endpoint overrides of the lanes' own IBM clients; empty means the public defaults
   # (https://containers.cloud.ibm.com/global and https://<region>.iaas.cloud.ibm.com/v1). The ROKS lane's COS client
-  # has no override: it lists the buckets at https://s3.<IBMCLOUD_REGION>.cloud-object-storage.appdomain.cloud and
-  # sends every request about a bucket to the public endpoint of the bucket's own location.
+  # has no override: it only lists the buckets, at https://s3.<IBMCLOUD_REGION>.cloud-object-storage.appdomain.cloud.
   IBMCLOUD_CONTAINERS_URL: "${IBMCLOUD_CONTAINERS_URL:-}"
   IBMCLOUD_VPC_URL: "${IBMCLOUD_VPC_URL:-}"
 
@@ -154,7 +158,7 @@ variables:
 # begins. That holds for the create step's wait-control-plane and wait-worker-nodes too, although the ROKS lane's
 # 120 + 120 + 90 m exceed 4 h: the lanes run those waits themselves instead of leaving them to the CAPI framework, which
 # would take their intervals when the step starts (managed_test.go create). The cleanups (wait-delete-cluster in the
-# CAPI deletion, wait-registry-cluster-gone in the ROKS lane's registry bucket cleanup, wait-inventory-clean) are not
+# CAPI deletion, wait-registry-cluster-gone in the ROKS lane's registry bucket check, wait-inventory-clean) are not
 # lowered: they run after the hard timeout, within their own node timeouts.
 intervals:
   default/wait-controllers: ["3m", "10s"]
@@ -164,13 +168,13 @@ intervals:
   default/wait-cluster: ["10m", "10s"]
   default/wait-move: ["30m", "15s"]
   default/wait-ibm-404: ["15m", "30s"]
-  # The ROKS lane's registry bucket cleanup waits this long for IBM to answer 404 for every cluster of the run before it
-  # deletes their registry buckets. When CAPIBM did not delete the cluster, the IBM backstop sends the DELETE just
-  # before this wait, and a ROKS cluster deletion took 18 m when measured, so the wait is 30 m; a wait that runs out
-  # first leaves the run's registry bucket behind. It is not wait-ibm-404, the delete step's check after CAPIBM's own
-  # deletion, so that tuning one never changes the other. The cleanup's node timeout (registryBucketCleanupTimeout in
-  # test/e2e/managed_test.go) holds this wait plus 15 m for the bucket deletion; the lane refuses a longer wait before
-  # it creates anything.
+  # The ROKS lane's registry bucket check waits this long for IBM to answer 404 for every cluster of the run before it
+  # waits for IBM to remove their registry buckets. When CAPIBM did not delete the cluster, the IBM backstop sends the
+  # DELETE just before this wait, and a ROKS cluster deletion took 18 m when measured, so the wait is 30 m; a wait that
+  # runs out first fails the check without having looked at the buckets. It is not wait-ibm-404, the delete step's
+  # check after CAPIBM's own deletion, so that tuning one never changes the other. The check's node timeout
+  # (registryBucketCheckTimeout in test/e2e/managed_test.go) holds this wait plus 15 m (registryBucketGoneTimeout) for
+  # IBM to remove the buckets; the lane refuses a longer wait before it creates anything.
   default/wait-registry-cluster-gone: ["30m", "30s"]
   default/wait-inventory-clean: ["30m", "60s"]
   # The Cluster reaches the Provisioned phase only once IBM has created the cluster (IKS about 25 min, ROKS up to

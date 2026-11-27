@@ -74,10 +74,10 @@ const (
 	// BeforeAll. No step waits past them: every step's context ends there, and l.intervals lowers every Eventually
 	// timeout to the time left, including those of the CAPI framework helpers that poll without a context. The
 	// cleanups that BeforeAll registers run after the steps, each within its own NodeTimeout (CAPI deletion 90 m, IBM
-	// backstop 10 m, registry bucket cleanup 45 m, which only the ROKS lane uses, inventory diff 45 m), so a lane can
+	// backstop 10 m, registry bucket check 45 m, which only the ROKS lane uses, inventory diff 45 m), so a lane can
 	// run for up to its hard timeout plus 145 m (IKS) or 190 m (ROKS). Ginkgo's --timeout (ci-e2e.sh) does not cut that
 	// short where it matters: Ginkgo v2 gives a cleanup node that starts after the suite timeout its full NodeTimeout,
-	// so the IBM backstop, the registry bucket cleanup and the inventory diff still run.
+	// so the IBM backstop, the registry bucket check and the inventory diff still run.
 	// The IKS lane's steps take about 177 to 192 m: set-up 1, create 23 (measured 20 to 23), scale-down 6 (the drain, the
 	// removal by name in about 1 m, and the final resize no earlier than DisruptionSettleDelay after it), pool add 5,
 	// control plane upgrade 19 (measured 18.5 from 1.35 to 1.36) and 2 more until the pools see it, the blocked-drain
@@ -133,25 +133,23 @@ const (
 	// machinePoolRecheckPolling is the polling interval of that recheck.
 	machinePoolRecheckPolling = 10 * time.Second
 
-	// registryBucketCleanupTimeout is the NodeTimeout of the registry bucket cleanup: the wait for IBM's 404 for the
-	// run's clusters (registryClusterGoneInterval, 30 m in the e2e config) and then registryBucketDeletionBudget for
-	// the emptying and deletion of their registry buckets. validateVariables refuses an interval that leaves less.
-	registryBucketCleanupTimeout = 45 * time.Minute
-	// registryBucketDeletionBudget is the part of registryBucketCleanupTimeout kept for the work after the wait: one
-	// bucket listing, then up to registryBucketAttempts attempts per bucket, registryBucketRetryWait apart, of about six
-	// requests each (versioning, object listing and deletion, upload listing, bucket deletion, listing), which take
-	// seconds. 15 m still covers the listing and one request per attempt that runs into ibmRequestTimeout
-	// (2 + 3 x 2 + 2 x 0.5 = 9 m).
-	registryBucketDeletionBudget = 15 * time.Minute
-	// registryClusterGoneInterval is the e2e config interval of the cleanup's wait for IBM's 404. It is not the delete
+	// registryBucketCheckTimeout is the NodeTimeout of the registry bucket check: the wait for IBM's 404 for the run's
+	// clusters (registryClusterGoneInterval, 30 m in the e2e config) and then registryBucketGoneTimeout for IBM to
+	// remove their registry buckets. validateVariables refuses an interval that leaves less.
+	registryBucketCheckTimeout = 45 * time.Minute
+	// registryBucketGoneTimeout is the part of registryBucketCheckTimeout kept for the wait after the 404: how long the
+	// check lists the COS instance's buckets, registryBucketGonePoll apart, until IBM no longer lists a registry bucket
+	// of the run's clusters, which their DELETE asked IBM to delete (deleteOpenShiftRegistryCOSBucket=true). When IBM
+	// deletes the bucket is not yet verified against IBM Cloud (managed.RegistryBucketOnDelete): two teardowns found
+	// it gone at their first check, 8 and 15 minutes after the cluster's 404. This bound is that window; a bucket still
+	// listed after it fails the lane, naming the bucket.
+	registryBucketGoneTimeout = 15 * time.Minute
+	// registryBucketGonePoll is the pause between two bucket listings of that wait.
+	registryBucketGonePoll = 30 * time.Second
+	// registryClusterGoneInterval is the e2e config interval of the check's wait for IBM's 404. It is not the delete
 	// step's wait-ibm-404: in the case the IBM backstop exists for, the backstop sends the DELETE just before this
 	// wait, which must then cover a whole ROKS deletion (18 m when measured).
 	registryClusterGoneInterval = "wait-registry-cluster-gone"
-	// registryBucketAttempts is how often the cleanup tries to empty and delete one registry bucket before it fails the
-	// lane; registryBucketRetryWait is the pause between two attempts. An attempt fails on any error, a transient 5xx
-	// or a bucket that IBM still lists after the DELETE, so a few spaced attempts let those pass.
-	registryBucketAttempts  = 3
-	registryBucketRetryWait = 30 * time.Second
 
 	// ibmRequestTimeout bounds every IBM request of the lanes' own clients.
 	ibmRequestTimeout = 2 * time.Minute
@@ -263,9 +261,9 @@ type managedLaneInput struct {
 	// MoveTargetIdentity provides the credentials on the clusterctl move target; nil for lanes without a move.
 	MoveTargetIdentity IdentityFixture
 	// RegistryBuckets is true for a lane whose clusters store their image registry in a bucket that IBM creates in the
-	// COS instance COS_INSTANCE_CRN (ROKS). Such a lane lists the instance's buckets before it creates anything and,
-	// once IBM answers 404 for its cluster, deletes that cluster's registry bucket (registryBucketCleanup), which the
-	// cluster's deletion keeps.
+	// COS instance COS_INSTANCE_CRN (ROKS). Such a lane deletes its cluster with spec.deletion.registryBucket Delete
+	// (DELETION_REGISTRY_BUCKET), lists the instance's buckets before it creates anything and, once IBM answers 404 for
+	// its cluster, checks that IBM removed that cluster's registry bucket (registryBucketCheck).
 	RegistryBuckets bool
 	// RequiredVariables must be set (non-empty) in the e2e config or the environment.
 	RequiredVariables []string
@@ -312,7 +310,8 @@ type managedLane struct {
 	bucketBaseline      []managedtools.Bucket
 	bucketBaselineTaken bool
 	// runClusterIDs are the IBM IDs of the run's clusters, as the lane learnt them from the control plane's
-	// status.clusterID or from the IBM backstop; the registry bucket cleanup deletes only buckets named after them.
+	// status.clusterID or from the IBM backstop; the registry bucket check attributes to the run only buckets named
+	// after them.
 	runClusterIDs []string
 
 	// janitor is E2E_MANAGED_JANITOR: whether setUp runs the janitor.
@@ -336,8 +335,8 @@ type laneIBMClients struct {
 	// service is CAPIBM's own IBM Cloud Kubernetes Service client, for the 404 assertion and the move step's worker
 	// listings. It sends one request per call and never retries.
 	service kubernetesservice.KubernetesService
-	// buckets lists, empties and deletes buckets of the COS instance COS_INSTANCE_CRN for the registry bucket cleanup;
-	// nil for a lane without RegistryBuckets.
+	// buckets lists the buckets of the COS instance COS_INSTANCE_CRN for the registry bucket check; nil for a lane
+	// without RegistryBuckets.
 	buckets *managedtools.BucketService
 	// resourceGroupID scopes every IBM call.
 	resourceGroupID string
@@ -456,11 +455,11 @@ func (l *managedLane) setUp(specCtx SpecContext) {
 
 	// The cleanups are registered before anything is created, and each checks what exists, so that a set-up that
 	// fails half-way is cleaned up too. DeferCleanup runs them in reverse order: the CAPI deletion first, then the
-	// IBM backstop, then the registry bucket cleanup (a lane with RegistryBuckets only), then the inventory diff. Each
+	// IBM backstop, then the registry bucket check (a lane with RegistryBuckets only), then the inventory diff. Each
 	// is its own node with its own timeout, so an interrupted CAPI deletion still leaves time for the backstop, and a
-	// failed bucket cleanup does not keep the inventory diff from running.
+	// failed bucket check does not keep the inventory diff from running.
 	DeferCleanup(l.finalCleanup, NodeTimeout(45*time.Minute))
-	DeferCleanup(l.registryBucketCleanup, NodeTimeout(registryBucketCleanupTimeout))
+	DeferCleanup(l.registryBucketCheck, NodeTimeout(registryBucketCheckTimeout))
 	DeferCleanup(l.ibmBackstop, NodeTimeout(10*time.Minute))
 	DeferCleanup(l.capiCleanup, NodeTimeout(90*time.Minute))
 
@@ -487,9 +486,10 @@ func (l *managedLane) setUp(specCtx SpecContext) {
 
 // validateVariables fails unless every required variable is set, the janitor switch and the leftover scope are valid,
 // the templates will ask IBM to delete the cluster's persistent storage with the cluster, for a lane with
-// RegistryBuckets COS_INSTANCE_CRN is a COS instance CRN and the wait of the registry bucket cleanup leaves it
-// registryBucketDeletionBudget, and, for the IKS lane, the upgrade is one minor. It also reads the path through which
-// the CI heartbeat reports a lost Boskos lease.
+// RegistryBuckets the templates will ask IBM to delete the cluster's registry bucket with the cluster, COS_INSTANCE_CRN
+// is a COS instance CRN and the 404 wait of the registry bucket check leaves it registryBucketGoneTimeout, and, for the
+// IKS lane, the upgrade is one minor. It also reads the path through which the CI heartbeat reports a lost Boskos
+// lease.
 func (l *managedLane) validateVariables() {
 	var missing []string
 	for _, name := range l.input.RequiredVariables {
@@ -510,12 +510,14 @@ func (l *managedLane) validateVariables() {
 		e2eConfig.GetVariableOrEmpty(managedtools.OutboundTrafficProtectionVariable))).To(Succeed())
 	l.leaseLostFile = e2eConfig.GetVariableOrEmpty(managedtools.LeaseLostFileVariable)
 	if l.input.RegistryBuckets {
+		Expect(managedtools.ValidateLaneRegistryBucket(
+			e2eConfig.GetVariableOrEmpty(managedtools.RegistryBucketVariable))).To(Succeed())
 		Expect(managedtools.ValidateCOSInstanceCRN(e2eConfig.GetVariableOrEmpty(managedtools.COSInstanceCRNVariable))).
 			To(Succeed())
-		// The cleanup waits with the interval's full timeout and must still have time to delete the buckets after it.
+		// The check waits with the interval's full timeout and must still have time to wait for the buckets after it.
 		Expect(managedtools.ValidateWaitWithinNodeTimeout(registryClusterGoneInterval,
-			l.configuredIntervals(registryClusterGoneInterval), registryBucketDeletionBudget,
-			registryBucketCleanupTimeout)).To(Succeed(), "the %s lane's registry bucket cleanup", l.input.Lane)
+			l.configuredIntervals(registryClusterGoneInterval), registryBucketGoneTimeout,
+			registryBucketCheckTimeout)).To(Succeed(), "the %s lane's registry bucket check", l.input.Lane)
 	}
 	if l.input.Lane == managedtools.LaneIKS {
 		Expect(managedtools.ValidateUpgradeStep(e2eConfig.GetVariableOrEmpty(varIKSVersion),
@@ -617,8 +619,8 @@ func (l *managedLane) buildInventoryScope(ctx context.Context) {
 }
 
 // takeBaseline takes the inventory snapshot that the final diff compares with and, for a lane with RegistryBuckets,
-// the bucket listing of the COS instance that the registry bucket cleanup compares with. A listing that fails stops
-// the lane here, before it creates a cluster whose registry bucket it could not clean up.
+// the bucket listing of the COS instance that the registry bucket check compares with. A listing that fails stops the
+// lane here, before it creates a cluster whose registry bucket it could not check.
 func (l *managedLane) takeBaseline(ctx context.Context) {
 	var err error
 	l.baseline, err = l.snapshot(ctx)
@@ -629,7 +631,7 @@ func (l *managedLane) takeBaseline(ctx context.Context) {
 	}
 	l.bucketBaseline, err = l.ibm.buckets.ListBuckets(ctx)
 	Expect(err).NotTo(HaveOccurred(), "listing the buckets of the COS instance %s (%s); the API key needs at least the "+
-		"Writer role on it", e2eConfig.GetVariableOrEmpty(managedtools.COSInstanceCRNVariable), managedtools.COSInstanceCRNVariable)
+		"Reader role on it", e2eConfig.GetVariableOrEmpty(managedtools.COSInstanceCRNVariable), managedtools.COSInstanceCRNVariable)
 	l.bucketBaselineTaken = true
 	Byf("The COS instance holds %d buckets before the %s lane", len(l.bucketBaseline), l.input.Lane)
 }
@@ -697,6 +699,11 @@ func (l *managedLane) create(specCtx SpecContext) {
 		"spec.outboundTrafficProtection of the control plane: the lane's cluster must be created Disabled (%s)",
 		managedtools.OutboundTrafficProtectionVariable)
 	l.expectOutboundTrafficProtection(ctx, controlplanev1.OutboundTrafficProtectionDisabled, l.intervals("wait-contract"))
+	if l.input.RegistryBuckets {
+		Expect(cp.Spec.Deletion.RegistryBucket).To(Equal(controlplanev1.RegistryBucketDelete),
+			"spec.deletion.registryBucket of the control plane: the lane's cluster must be deleted with Delete (%s)",
+			managedtools.RegistryBucketVariable)
+	}
 }
 
 // cluster returns the lane's CAPI Cluster as the create step left it (name and namespace).
@@ -1382,8 +1389,10 @@ func (l *managedLane) createMoveTarget(ctx context.Context) {
 // delete deletes the Cluster and checks that IBM reports the cluster as gone (404 from CAPIBM's own client) and that
 // CAPIBM recorded the LeftoverResources warning naming what IKS leaves in the VPC (the shared VPE gateways and
 // security group, which IKS never deletes). The control plane must ask IBM to delete the persistent storage too
-// (DELETION_PERSISTENT_STORAGE=Delete in the flavor template; create checks the rendered control plane), and the
-// warning must say that CAPIBM's DELETE asked for that, never that IBM deleted it: CAPIBM cannot know.
+// (DELETION_PERSISTENT_STORAGE=Delete in the flavor template; create checks the rendered control plane), and, on a lane
+// with RegistryBuckets, the registry bucket (DELETION_REGISTRY_BUCKET=Delete); the warning must say that CAPIBM's
+// DELETE asked for that, never that IBM deleted it: CAPIBM cannot know. Whether IBM removed the registry bucket is the
+// registry bucket check's to prove (registryBucketCheck).
 func (l *managedLane) delete(specCtx SpecContext) {
 	ctx := l.stepContext(specCtx)
 	c := managedClient(l.mgmt)
@@ -1415,6 +1424,13 @@ func (l *managedLane) delete(specCtx SpecContext) {
 	Expect(event.Message).To(ContainSubstring("CAPIBM's last DELETE asked IBM to delete the cluster's persistent storage "+
 		"(spec.deletion.persistentStorage Delete, deleteResources=true). Such a DELETE was observed to remove only"),
 		"the LeftoverResources event says that the DELETE asked IBM to delete the persistent storage")
+	if l.input.RegistryBuckets {
+		Expect(event.Message).To(ContainSubstring("It asked IBM to delete the registry bucket "+
+			managedtools.RegistryBucketNamePrefix(clusterID)+"* in the Cloud Object Storage instance, with the images "+
+			"in it, and the bucket's service key (spec.deletion.registryBucket Delete, "+
+			"deleteOpenShiftRegistryCOSBucket=true)"),
+			"the LeftoverResources event says that the DELETE asked IBM to delete the registry bucket")
+	}
 }
 
 // capiCleanup dumps the namespace's resources and, unless -e2e.skip-resource-cleanup is set, deletes every Cluster
@@ -1443,11 +1459,11 @@ func (l *managedLane) capiCleanup(ctx SpecContext) {
 	})
 }
 
-// ibmBackstop deletes, by ID and asking IBM to delete its persistent storage too, the run's own IBM cluster if it still
-// exists after the CAPI deletion: an interrupted or failed lane must not leave a billable cluster and its billable
-// volumes until the janitor's next run, which may be far off, or never come with E2E_MANAGED_JANITOR=false. It fails
-// the lane when the CAPI deletion had reported success, because then CAPIBM let the Cluster go while IBM still had the
-// cluster.
+// ibmBackstop deletes, by ID and asking IBM to delete its persistent storage and, for ROKS, its registry bucket too
+// (managedtools.ExecutePlan), the run's own IBM cluster if it still exists after the CAPI deletion: an interrupted or
+// failed lane must not leave a billable cluster and its billable volumes until the janitor's next run, which may be
+// far off, or never come with E2E_MANAGED_JANITOR=false. It fails the lane when the CAPI deletion had reported
+// success, because then CAPIBM let the Cluster go while IBM still had the cluster.
 func (l *managedLane) ibmBackstop(ctx SpecContext) {
 	if l.runStart.IsZero() {
 		return
@@ -1465,7 +1481,7 @@ func (l *managedLane) ibmBackstop(ctx SpecContext) {
 	report, err := managedtools.DeleteRunClusters(ctx, l.ibm.clusters, []string{l.clusterName}, l.runStart, false)
 	Byf("IBM backstop for %s:\n%s", l.clusterName, report)
 	// The backstop's clusters carry the run's cluster name and were created after the run started, so they are the
-	// run's, even when CAPIBM never wrote their ID into a control plane; the registry bucket cleanup needs their IDs.
+	// run's, even when CAPIBM never wrote their ID into a control plane; the registry bucket check needs their IDs.
 	// A cluster the backstop skipped is not recorded: one that IBM is already deleting may be an earlier run's with
 	// the same E2E_RUN_ID, since the backstop checks the creation time only of the clusters it deletes.
 	for _, cluster := range slices.Concat(report.Deleted, report.AlreadyGone) {
@@ -1481,7 +1497,7 @@ func (l *managedLane) ibmBackstop(ctx SpecContext) {
 }
 
 // recordClusterID adds id to the run's cluster IDs, once. "" (a control plane without an IBM cluster yet) is skipped,
-// and so is a value that is not an IBM cluster ID, with a note in the log: the registry bucket cleanup would never
+// and so is a value that is not an IBM cluster ID, with a note in the log: the registry bucket check would never
 // attribute a bucket to it.
 //
 // Parameters:
@@ -1500,8 +1516,9 @@ func (l *managedLane) recordClusterID(id string) {
 // recordControlPlaneClusterIDs records the status.clusterID of every IBMCloudManagedControlPlane in the lane's
 // namespace, on the management cluster that owns them now, before the CAPI deletion removes them: a step that failed
 // before the delete step leaves the cluster's ID only there. A failed read is logged and not fatal, because the CAPI
-// deletion must run anyway; a registry bucket whose cluster ID the lane missed is then never deleted, and the registry
-// bucket cleanup reports it as a leftover in the account scope and as not attributed to the run in the lane scope.
+// deletion must run anyway; the registry bucket check then cannot attribute that cluster's registry bucket to the run,
+// should IBM leave it, and reports it as a leftover in the account scope and as not attributed to the run in the lane
+// scope.
 //
 // Parameters:
 //   - ctx bounds the read.
@@ -1516,57 +1533,62 @@ func (l *managedLane) recordControlPlaneClusterIDs(ctx context.Context) {
 	}
 }
 
-// registryBucketCleanup deletes, for a lane with RegistryBuckets, the registry buckets that IBM created in the COS
-// instance COS_INSTANCE_CRN for the run's ROKS clusters, and fails the lane on every other new bucket of its leftover
-// scope, which it leaves untouched (managedtools.CleanUpRegistryBuckets); the lane scope only logs those. IBM keeps a
-// ROKS cluster's registry bucket when the cluster is deleted, unless the DELETE carries
-// deleteOpenShiftRegistryCOSBucket=true, which the IBM SDK that CAPIBM pins cannot send; so CAPIBM keeps the bucket,
-// and without this cleanup every ROKS run would leave one behind. This cleanup becomes unnecessary once CAPIBM can pass
-// that parameter.
+// registryBucketCheck checks, for a lane with RegistryBuckets, that IBM removed the registry buckets it created in the
+// COS instance COS_INSTANCE_CRN for the run's ROKS clusters, and fails the lane on every other new bucket of its
+// leftover scope (managedtools.CheckRegistryBuckets); the lane scope only logs those. IBM keeps a ROKS cluster's
+// registry bucket when the cluster is deleted, unless the DELETE carries deleteOpenShiftRegistryCOSBucket=true, as
+// CAPIBM's DELETE of the lane's cluster does (spec.deletion.registryBucket Delete) and the IBM backstop's and the
+// janitor's do. So this check proves live that the option works end to end. It deletes nothing: a bucket that IBM left
+// fails the lane naming it, so that the finding is reported rather than cleaned up silently.
 //
-// It first waits until IBM answers 404 for every cluster of the run (registryClusterGoneInterval): a cluster that still
-// exists may still write to its registry bucket, and its bucket stays until the cluster is gone. When CAPIBM did not
-// delete the cluster, the IBM backstop sends the DELETE just before, so the wait covers a whole ROKS deletion.
-func (l *managedLane) registryBucketCleanup(ctx SpecContext) {
+// It first waits until IBM answers 404 for every cluster of the run (registryClusterGoneInterval): IBM deletes the
+// bucket with the cluster. When CAPIBM did not delete the cluster, the IBM backstop sends the DELETE just before, so the
+// wait covers a whole ROKS deletion. Then it lists the buckets every registryBucketGonePoll until IBM no longer lists a
+// registry bucket of the run, for at most registryBucketGoneTimeout, because when IBM deletes the bucket, before or
+// after the 404, is not yet verified (managed.RegistryBucketOnDelete).
+func (l *managedLane) registryBucketCheck(ctx SpecContext) {
 	if !l.bucketBaselineTaken {
 		return
 	}
 	instance := e2eConfig.GetVariableOrEmpty(managedtools.COSInstanceCRNVariable)
 	ids := slices.Clone(l.runClusterIDs)
+	if skipCleanup {
+		// The flag skips the cleanup nodes only, not the lane's delete step, which may have deleted the clusters.
+		Byf("%s", managedtools.SkippedRegistryBucketCheckMessage(instance, ids, l.clusterDeleted))
+		return
+	}
 	prefixes := make([]string, 0, len(ids))
 	for _, id := range ids {
 		prefixes = append(prefixes, managedtools.RegistryBucketNamePrefix(id)+"...")
 	}
-	if skipCleanup {
-		Byf("Skipping the registry bucket cleanup (-e2e.skip-resource-cleanup): the registry buckets of clusters %v "+
-			"stay in COS instance %s; delete the buckets named %v by hand once IBM answers 404 for their clusters",
-			ids, instance, prefixes)
-		return
-	}
 	if len(ids) > 0 {
-		Byf("Waiting for IBM to answer 404 for the run's clusters %v before deleting their registry buckets", ids)
-		// One wait for all clusters, not one per cluster, so that registryBucketCleanupTimeout holds however many
+		Byf("Waiting for IBM to answer 404 for the run's clusters %v before checking their registry buckets", ids)
+		// One wait for all clusters, not one per cluster, so that registryBucketCheckTimeout holds however many
 		// clusters the run had: they are deleted side by side, not one after the other.
 		eventually(ctx, func(g Gomega) {
 			for _, id := range ids {
 				_, err := l.ibm.service.GetCluster(ctx, id, l.ibm.resourceGroupID)
 				g.Expect(kubernetesservice.Classify(kubernetesservice.OpGetCluster, err)).To(
 					Equal(kubernetesservice.ClassNotFound), "IBM has not answered 404 for cluster %s (GetCluster: %v), "+
-						"so its registry bucket stays: once IBM does, delete the buckets named %s of COS instance %s "+
-						"by hand", id, err, managedtools.RegistryBucketNamePrefix(id)+"...", instance)
+						"so IBM has not deleted its registry bucket yet: once IBM does, check COS instance %s for "+
+						"buckets named %s", id, err, instance, managedtools.RegistryBucketNamePrefix(id)+"...")
 			}
 		}, l.configuredIntervals(registryClusterGoneInterval)).Should(Succeed())
 	}
-	report, err := managedtools.CleanUpRegistryBuckets(ctx, l.ibm.buckets, managedtools.RegistryBucketCleanup{
-		Baseline:      l.bucketBaseline,
-		RunClusterIDs: ids,
-		Scope:         l.scope,
-		Attempts:      registryBucketAttempts,
-		Wait:          registryBucketRetryWait,
-	})
-	Byf("Registry bucket cleanup in COS instance %s for the run's clusters %v (%s scope):\n%s", instance, ids,
+	check := managedtools.RegistryBucketCheck{Baseline: l.bucketBaseline, RunClusterIDs: ids, Scope: l.scope}
+	var report managedtools.BucketCheckReport
+	Byf("Waiting for IBM to remove the registry buckets %v of the run's clusters from COS instance %s", prefixes, instance)
+	eventually(ctx, func(g Gomega) {
+		var err error
+		report, err = managedtools.CheckRegistryBuckets(ctx, l.ibm.buckets, check)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(report.RemainingError()).NotTo(HaveOccurred())
+	}, []interface{}{registryBucketGoneTimeout, registryBucketGonePoll}).Should(Succeed(),
+		"IBM did not remove the registry buckets of the %s lane's clusters within %s of their 404", l.input.Lane,
+		registryBucketGoneTimeout)
+	Byf("Registry bucket check in COS instance %s for the run's clusters %v (%s scope):\n%s", instance, ids,
 		l.scope.Scope(), report)
-	Expect(err).NotTo(HaveOccurred(), "the registry bucket cleanup of the %s lane", l.input.Lane)
+	Expect(report.Err()).NotTo(HaveOccurred(), "the registry bucket check of the %s lane", l.input.Lane)
 }
 
 // finalCleanup compares the inventory with the baseline, within the lane's leftover scope, until the run left nothing

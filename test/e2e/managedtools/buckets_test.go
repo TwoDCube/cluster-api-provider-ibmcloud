@@ -21,13 +21,12 @@ import (
 	"net/http"
 	"slices"
 	"testing"
-	"time"
 
 	. "github.com/onsi/gomega"
 )
 
-// The cluster IDs, bucket names and CRN of the bucket tests are made up; the bucket names follow IBM's documented form
-// roks-<cluster ID>-<random suffix>.
+// The cluster IDs, bucket names and CRN of the bucket tests are made up; the bucket names follow the form IBM was observed
+// to create, roks-<cluster ID>-<random suffix>.
 const (
 	testCOSInstanceCRN  = "crn:v1:bluemix:public:cloud-object-storage:global:a/0123456789abcdef0123456789abcdef:11111111-2222-3333-4444-555555555555::"
 	otherRunClusterID   = "c0otheraaaaaaaaaaaaa"
@@ -60,40 +59,6 @@ func TestValidateCOSInstanceCRN(t *testing.T) {
 			}
 			g.Expect(err).To(MatchError(And(ContainSubstring(COSInstanceCRNVariable),
 				ContainSubstring("crn:v1:bluemix:public:cloud-object-storage:global:"))))
-		})
-	}
-}
-
-func TestBucketLocation(t *testing.T) {
-	testCases := []struct {
-		constraint string
-		want       string
-		wantErr    bool
-	}{
-		{constraint: "us-south-smart", want: "us-south"},
-		{constraint: "eu-de-standard", want: "eu-de"},
-		{constraint: "us-standard", want: "us"},
-		{constraint: "ams03-cold", want: "ams03"},
-		{constraint: "us-south-onerate_active", want: "us-south"},
-		{constraint: "", wantErr: true},
-		{constraint: "standard", wantErr: true},
-		{constraint: "us-", wantErr: true},
-		{constraint: "-standard", wantErr: true},
-		{constraint: "US-SOUTH-STANDARD", wantErr: true},
-		{constraint: "evil.example.com-standard", wantErr: true},
-		{constraint: "evil/path-standard", wantErr: true},
-		{constraint: "us--standard", wantErr: true},
-	}
-	for _, tc := range testCases {
-		t.Run(tc.constraint, func(t *testing.T) {
-			g := NewWithT(t)
-			location, err := BucketLocation(tc.constraint)
-			if tc.wantErr {
-				g.Expect(err).To(MatchError(ContainSubstring("<location>-<storage class>")))
-				return
-			}
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(location).To(Equal(tc.want))
 		})
 	}
 }
@@ -215,34 +180,20 @@ func TestDiffBuckets(t *testing.T) {
 	}
 }
 
-// fakeBucketAPI is an in-memory BucketAPI with scripted errors, for the tests of CleanUpRegistryBuckets.
-type fakeBucketAPI struct {
+// fakeBucketLister is an in-memory BucketLister with scripted listing errors, for the tests of CheckRegistryBuckets.
+type fakeBucketLister struct {
 	// buckets is the instance's current listing.
 	buckets []Bucket
 	// listErrs are the errors of the next ListBuckets calls, in order; a nil entry, or none left, lists.
 	listErrs []error
-	// emptyErrs and deleteErrs map a bucket name to the errors of its next EmptyBucket and DeleteBucket calls.
-	emptyErrs, deleteErrs map[string][]error
-	// stuck are buckets that a successful or 404 DeleteBucket leaves in the listing.
-	stuck map[string]bool
-	// calls records every call, for example "list" and "delete roks-...".
-	calls []string
+	// calls counts the ListBuckets calls.
+	calls int
 }
 
-var _ BucketAPI = &fakeBucketAPI{}
+var _ BucketLister = &fakeBucketLister{}
 
-// pop removes and returns the first error of errs[name] (nil when none is left).
-func pop(errs map[string][]error, name string) error {
-	if len(errs[name]) == 0 {
-		return nil
-	}
-	err := errs[name][0]
-	errs[name] = errs[name][1:]
-	return err
-}
-
-func (f *fakeBucketAPI) ListBuckets(context.Context) ([]Bucket, error) {
-	f.calls = append(f.calls, "list")
+func (f *fakeBucketLister) ListBuckets(context.Context) ([]Bucket, error) {
+	f.calls++
 	if len(f.listErrs) > 0 {
 		err := f.listErrs[0]
 		f.listErrs = f.listErrs[1:]
@@ -253,26 +204,15 @@ func (f *fakeBucketAPI) ListBuckets(context.Context) ([]Bucket, error) {
 	return slices.Clone(f.buckets), nil
 }
 
-func (f *fakeBucketAPI) EmptyBucket(_ context.Context, bucket Bucket) error {
-	f.calls = append(f.calls, "empty "+bucket.Name)
-	return pop(f.emptyErrs, bucket.Name)
-}
-
-func (f *fakeBucketAPI) DeleteBucket(_ context.Context, bucket Bucket) error {
-	f.calls = append(f.calls, "delete "+bucket.Name)
-	err := pop(f.deleteErrs, bucket.Name)
-	if (err == nil || IsNotFound(err)) && !f.stuck[bucket.Name] {
-		f.buckets = slices.DeleteFunc(f.buckets, func(b Bucket) bool { return b.Name == bucket.Name })
-	}
-	return err
-}
-
 // apiError returns an APIError with the status code, as BucketService returns it.
 func apiError(operation string, status int) error {
 	return &APIError{Operation: operation, StatusCode: status, Message: http.StatusText(status)}
 }
 
-func TestCleanUpRegistryBuckets(t *testing.T) {
+// TestCheckRegistryBuckets checks the ROKS lane's bucket check: one listing, no other request, the run's registry
+// buckets that IBM still lists reported as remaining (IBM was asked to delete them), the other new buckets judged by
+// the scope, and an error only for a failed listing.
+func TestCheckRegistryBuckets(t *testing.T) {
 	lane, err := NewLaneScope(DefaultNamePrefix, laneRunID, testVPCID)
 	if err != nil {
 		t.Fatalf("building the lane scope: %v", err)
@@ -281,177 +221,184 @@ func TestCleanUpRegistryBuckets(t *testing.T) {
 	others := Bucket{Name: otherRegistryBucket, LocationConstraint: "eu-de-smart"}
 	stranger := Bucket{Name: "zz-new-by-someone", LocationConstraint: "eu-de-standard"}
 	shared := Bucket{Name: sharedBucket, LocationConstraint: "eu-de-standard"}
-	ownDeleted := []string{"list", "empty " + own.Name, "delete " + own.Name, "list"}
 
 	testCases := []struct {
-		name string
-		api  *fakeBucketAPI
-		opts RegistryBucketCleanup
-		// wantCalls are the expected calls, in order.
-		wantCalls []string
-		// wantReport is the expected report, without the errors of Failed, which wantErr checks.
-		wantReport BucketCleanupReport
-		// wantFailed are the names of the buckets in the report's Failed.
-		wantFailed []string
-		// wantErr are substrings of the error; none means no error.
-		wantErr []string
+		name       string
+		api        *fakeBucketLister
+		check      RegistryBucketCheck
+		wantReport BucketCheckReport
+		// wantRemainingErr and wantErr are substrings of RemainingError and Err; none means nil.
+		wantRemainingErr []string
+		wantErr          []string
 	}{
 		{
-			name:       "deletes the run's registry bucket and checks that IBM no longer lists it",
-			api:        &fakeBucketAPI{buckets: []Bucket{shared, own}},
-			opts:       RegistryBucketCleanup{Baseline: []Bucket{shared}, RunClusterIDs: []string{testClusterID}, Attempts: 3},
-			wantCalls:  ownDeleted,
-			wantReport: BucketCleanupReport{Deleted: []Bucket{own}},
+			name:       "IBM deleted the run's registry bucket: nothing remains",
+			api:        &fakeBucketLister{buckets: []Bucket{shared}},
+			check:      RegistryBucketCheck{Baseline: []Bucket{shared}, RunClusterIDs: []string{testClusterID}},
+			wantReport: BucketCheckReport{},
 		},
 		{
-			name: "account scope: fails on every other new bucket, naming it, and never touches it",
-			api:  &fakeBucketAPI{buckets: []Bucket{shared, stranger, own, others}},
-			opts: RegistryBucketCleanup{Baseline: []Bucket{shared}, RunClusterIDs: []string{testClusterID}, Attempts: 3},
-			// The run's bucket is deleted although the others fail the cleanup.
-			wantCalls:  ownDeleted,
-			wantReport: BucketCleanupReport{Deleted: []Bucket{own}, Leftovers: []Bucket{others, stranger}},
-			wantErr:    []string{others.Name, stranger.Name, "left untouched"},
+			name:             "IBM still lists the run's registry bucket: it is named, and nothing is deleted",
+			api:              &fakeBucketLister{buckets: []Bucket{shared, own}},
+			check:            RegistryBucketCheck{Baseline: []Bucket{shared}, RunClusterIDs: []string{testClusterID}},
+			wantReport:       BucketCheckReport{Remaining: []Bucket{own}},
+			wantRemainingErr: []string{own.Name, "deleteOpenShiftRegistryCOSBucket=true", "deletes no bucket"},
+			wantErr:          []string{own.Name},
 		},
 		{
-			name:       "lane scope: other new buckets are not the lane's; reported, untouched, without an error",
-			api:        &fakeBucketAPI{buckets: []Bucket{shared, stranger, own, others}},
-			opts:       RegistryBucketCleanup{Baseline: []Bucket{shared}, RunClusterIDs: []string{testClusterID}, Scope: lane, Attempts: 3},
-			wantCalls:  ownDeleted,
-			wantReport: BucketCleanupReport{Deleted: []Bucket{own}, NotAttributed: []Bucket{others, stranger}},
+			name: "account scope: every other new bucket fails the check, named, and is never touched",
+			api:  &fakeBucketLister{buckets: []Bucket{shared, stranger, others}},
+			check: RegistryBucketCheck{Baseline: []Bucket{shared}, RunClusterIDs: []string{testClusterID},
+				Scope: AccountScope()},
+			wantReport: BucketCheckReport{Leftovers: []Bucket{others, stranger}},
+			wantErr:    []string{others.Name + ", " + stranger.Name, "left untouched"},
 		},
 		{
-			name:       "lane scope, no run cluster ID: the run's own registry bucket is reported, untouched",
-			api:        &fakeBucketAPI{buckets: []Bucket{shared, own}},
-			opts:       RegistryBucketCleanup{Baseline: []Bucket{shared}, Scope: lane, Attempts: 3},
-			wantCalls:  []string{"list"},
-			wantReport: BucketCleanupReport{NotAttributed: []Bucket{own}},
+			name: "lane scope: other new buckets are not the lane's; reported without an error",
+			api:  &fakeBucketLister{buckets: []Bucket{shared, stranger, others}},
+			check: RegistryBucketCheck{Baseline: []Bucket{shared}, RunClusterIDs: []string{testClusterID},
+				Scope: lane},
+			wantReport: BucketCheckReport{NotAttributed: []Bucket{others, stranger}},
 		},
 		{
-			name:      "no run cluster ID: a registry-looking bucket is a leftover and stays",
-			api:       &fakeBucketAPI{buckets: []Bucket{shared, own}},
-			opts:      RegistryBucketCleanup{Baseline: []Bucket{shared}, Attempts: 3},
-			wantCalls: []string{"list"}, wantReport: BucketCleanupReport{Leftovers: []Bucket{own}},
-			wantErr: []string{own.Name},
+			name:       "lane scope, no run cluster ID: the run's own registry bucket is reported, without an error",
+			api:        &fakeBucketLister{buckets: []Bucket{shared, own}},
+			check:      RegistryBucketCheck{Baseline: []Bucket{shared}, Scope: lane},
+			wantReport: BucketCheckReport{NotAttributed: []Bucket{own}},
 		},
 		{
-			name: "retries a failed attempt",
-			api: &fakeBucketAPI{buckets: []Bucket{own},
-				emptyErrs: map[string][]error{own.Name: {apiError("ListObjectsV2", http.StatusServiceUnavailable)}}},
-			opts:       RegistryBucketCleanup{RunClusterIDs: []string{testClusterID}, Attempts: 3, Wait: time.Millisecond},
-			wantCalls:  []string{"list", "empty " + own.Name, "empty " + own.Name, "delete " + own.Name, "list"},
-			wantReport: BucketCleanupReport{Deleted: []Bucket{own}},
+			name:       "account scope, no run cluster ID: a registry-looking bucket is a leftover",
+			api:        &fakeBucketLister{buckets: []Bucket{shared, own}},
+			check:      RegistryBucketCheck{Baseline: []Bucket{shared}},
+			wantReport: BucketCheckReport{Leftovers: []Bucket{own}},
+			wantErr:    []string{own.Name},
 		},
 		{
-			name: "gives up after the attempts and reports the last error",
-			api: &fakeBucketAPI{buckets: []Bucket{own}, deleteErrs: map[string][]error{own.Name: {
-				apiError("DeleteBucket", http.StatusConflict), apiError("DeleteBucket", http.StatusConflict),
-			}}},
-			opts: RegistryBucketCleanup{RunClusterIDs: []string{testClusterID}, Attempts: 2},
-			wantCalls: []string{"list", "empty " + own.Name, "delete " + own.Name, "empty " + own.Name,
-				"delete " + own.Name},
-			wantFailed: []string{own.Name},
-			wantErr:    []string{own.Name, "gave up after 2 attempts", "deleting it", "HTTP 409"},
-		},
-		{
-			name: "a 404 is not trusted while IBM still lists the bucket",
-			api: &fakeBucketAPI{buckets: []Bucket{own}, stuck: map[string]bool{own.Name: true},
-				deleteErrs: map[string][]error{own.Name: {apiError("DeleteBucket", http.StatusNotFound)}}},
-			opts:       RegistryBucketCleanup{RunClusterIDs: []string{testClusterID}, Attempts: 1},
-			wantCalls:  ownDeleted,
-			wantFailed: []string{own.Name},
-			wantErr:    []string{own.Name, "IBM still lists it", `"eu-de-smart"`},
-		},
-		{
-			name: "a bucket that is already gone counts as deleted once IBM no longer lists it",
-			api: &fakeBucketAPI{buckets: []Bucket{own},
-				emptyErrs:  map[string][]error{own.Name: {apiError("GetBucketVersioning", http.StatusNotFound)}},
-				deleteErrs: map[string][]error{own.Name: {apiError("DeleteBucket", http.StatusNotFound)}}},
-			opts:       RegistryBucketCleanup{RunClusterIDs: []string{testClusterID}, Attempts: 1},
-			wantCalls:  ownDeleted,
-			wantReport: BucketCleanupReport{Deleted: []Bucket{own}},
-		},
-		{
-			name: "a failed check of the deletion is retried",
-			api: &fakeBucketAPI{buckets: []Bucket{own},
-				listErrs: []error{nil, apiError("ListBuckets", http.StatusInternalServerError)}},
-			opts: RegistryBucketCleanup{RunClusterIDs: []string{testClusterID}, Attempts: 2},
-			wantCalls: []string{"list", "empty " + own.Name, "delete " + own.Name, "list", "empty " + own.Name,
-				"delete " + own.Name, "list"},
-			wantReport: BucketCleanupReport{Deleted: []Bucket{own}},
-		},
-		{
-			name:      "a failed listing deletes nothing",
-			api:       &fakeBucketAPI{buckets: []Bucket{own}, listErrs: []error{apiError("ListBuckets", http.StatusForbidden)}},
-			opts:      RegistryBucketCleanup{RunClusterIDs: []string{testClusterID}, Attempts: 3},
-			wantCalls: []string{"list"},
-			wantErr:   []string{"listing the buckets", "HTTP 403"},
-		},
-		{
-			name:    "invalid options send no request",
-			api:     &fakeBucketAPI{buckets: []Bucket{own}},
-			opts:    RegistryBucketCleanup{RunClusterIDs: []string{testClusterID}, Wait: -time.Second},
-			wantErr: []string{"Attempts is 0", "must be at least 1", "Wait is -1s"},
+			name:             "a remaining bucket and a leftover are both named",
+			api:              &fakeBucketLister{buckets: []Bucket{own, stranger}},
+			check:            RegistryBucketCheck{RunClusterIDs: []string{testClusterID}},
+			wantReport:       BucketCheckReport{Remaining: []Bucket{own}, Leftovers: []Bucket{stranger}},
+			wantRemainingErr: []string{own.Name},
+			wantErr:          []string{own.Name, stranger.Name},
 		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-			report, err := CleanUpRegistryBuckets(context.Background(), tc.api, tc.opts)
-			if len(tc.wantErr) == 0 {
-				g.Expect(err).NotTo(HaveOccurred())
-			} else {
-				for _, want := range tc.wantErr {
-					g.Expect(err).To(MatchError(ContainSubstring(want)))
-				}
-			}
-			g.Expect(tc.api.calls).To(Equal(tc.wantCalls))
-			var failed []string
-			for _, f := range report.Failed {
-				g.Expect(f.Err).To(HaveOccurred())
-				failed = append(failed, f.Bucket.Name)
-			}
-			g.Expect(failed).To(Equal(tc.wantFailed))
-			report.Failed = nil
+			report, err := CheckRegistryBuckets(context.Background(), tc.api, tc.check)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(tc.api.calls).To(Equal(1), "one listing, no other request")
 			g.Expect(report).To(Equal(tc.wantReport))
+			expectErrorContaining(g, report.RemainingError(), tc.wantRemainingErr)
+			expectErrorContaining(g, report.Err(), tc.wantErr)
 		})
+	}
+
+	t.Run("a failed listing is the only error and reports nothing", func(t *testing.T) {
+		g := NewWithT(t)
+		api := &fakeBucketLister{buckets: []Bucket{own}, listErrs: []error{apiError("ListBuckets", http.StatusForbidden)}}
+		report, err := CheckRegistryBuckets(context.Background(), api,
+			RegistryBucketCheck{RunClusterIDs: []string{testClusterID}})
+		g.Expect(err).To(MatchError(And(ContainSubstring("listing the buckets"), ContainSubstring("HTTP 403"))))
+		g.Expect(report).To(Equal(BucketCheckReport{}))
+	})
+
+	t.Run("a bucket IBM removes between two listings stops remaining", func(t *testing.T) {
+		g := NewWithT(t)
+		api := &fakeBucketLister{buckets: []Bucket{own}}
+		check := RegistryBucketCheck{RunClusterIDs: []string{testClusterID}}
+		first, err := CheckRegistryBuckets(context.Background(), api, check)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(first.RemainingError()).To(HaveOccurred())
+		api.buckets = nil
+		second, err := CheckRegistryBuckets(context.Background(), api, check)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(second.Err()).NotTo(HaveOccurred())
+	})
+}
+
+// expectErrorContaining expects err to be nil when wants is empty, and otherwise to contain every one of wants.
+//
+// Parameters:
+//   - g is the test's gomega.
+//   - err is the error under test.
+//   - wants are the substrings the error must contain.
+func expectErrorContaining(g *WithT, err error, wants []string) {
+	if len(wants) == 0 {
+		g.Expect(err).NotTo(HaveOccurred())
+		return
+	}
+	for _, want := range wants {
+		g.Expect(err).To(MatchError(ContainSubstring(want)))
 	}
 }
 
-func TestCleanUpRegistryBucketsStopsWhenTheContextEnds(t *testing.T) {
+func TestBucketCheckReportString(t *testing.T) {
 	g := NewWithT(t)
-	own := Bucket{Name: runRegistryBucket, LocationConstraint: "eu-de-smart"}
-	api := &fakeBucketAPI{buckets: []Bucket{own},
-		emptyErrs: map[string][]error{own.Name: {apiError("ListObjectsV2", http.StatusServiceUnavailable)}}}
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	report, err := CleanUpRegistryBuckets(ctx, api, RegistryBucketCleanup{
-		RunClusterIDs: []string{testClusterID}, Attempts: 3, Wait: time.Hour,
-	})
-	g.Expect(time.Since(start)).To(BeNumerically("<", time.Minute), "the wait between attempts ends with the context")
-	g.Expect(err).To(MatchError(And(ContainSubstring("stopped after 1 of 3 attempts"), ContainSubstring("HTTP 503"))))
-	g.Expect(err).To(MatchError(context.DeadlineExceeded))
-	g.Expect(report.Failed).To(HaveLen(1))
-	g.Expect(api.calls).To(Equal([]string{"list", "empty " + own.Name}))
-}
-
-func TestBucketCleanupReportString(t *testing.T) {
-	g := NewWithT(t)
-	g.Expect(BucketCleanupReport{}.String()).To(Equal("no new bucket\n"))
-	report := BucketCleanupReport{
-		Deleted:   []Bucket{{Name: runRegistryBucket, LocationConstraint: "eu-de-smart"}},
-		Failed:    []FailedBucketDeletion{{Bucket: Bucket{Name: otherRegistryBucket, LocationConstraint: "us-south-smart"}, Err: apiError("DeleteBucket", http.StatusConflict)}},
+	g.Expect(BucketCheckReport{}.String()).To(Equal("no new bucket: IBM deleted the registry buckets of the run's clusters\n"))
+	report := BucketCheckReport{
+		Remaining: []Bucket{{Name: runRegistryBucket, LocationConstraint: "eu-de-smart"}},
 		Leftovers: []Bucket{{Name: "zz-new-by-someone", LocationConstraint: "eu-de-standard"}},
 	}
 	g.Expect(report.String()).To(Equal(
-		"deleted registry bucket " + runRegistryBucket + " (eu-de-smart)\n" +
-			"NOT deleted: registry bucket " + otherRegistryBucket + " (us-south-smart): DeleteBucket: IBM Cloud answered HTTP 409: Conflict\n" +
+		"registry bucket " + runRegistryBucket + " (eu-de-smart) of a cluster of this run is still listed\n" +
 			"leftover bucket zz-new-by-someone (eu-de-standard), left untouched: its name does not start with roks-<ID of a cluster of this run>-\n"))
 
 	// The lane scope's report: the buckets it does not attribute to the run are named, so that none leaks unseen.
-	laneReport := BucketCleanupReport{NotAttributed: []Bucket{{Name: otherRegistryBucket, LocationConstraint: "us-south-smart"}}}
+	laneReport := BucketCheckReport{NotAttributed: []Bucket{{Name: otherRegistryBucket, LocationConstraint: "us-south-smart"}}}
 	g.Expect(laneReport.String()).To(Equal(
 		"new bucket " + otherRegistryBucket + " (us-south-smart), not attributed to this run, left untouched: its name " +
 			"does not start with roks-<ID of a cluster of this run>-; if it is the registry bucket of a cluster of this " +
-			"run, delete it by hand\n"))
+			"run, IBM left it: delete it by hand\n"))
+}
+
+// TestSkippedRegistryBucketCheckMessage checks what a ROKS lane logs when -e2e.skip-resource-cleanup skips its registry
+// bucket check. The flag does not skip the lane's delete step, so once that step deleted the Cluster the message must
+// not claim that the clusters keep running: it says that IBM was asked to delete the buckets and that nothing checked
+// it. Every variant names the instance and the bucket name prefixes, so that an operator finds the buckets.
+func TestSkippedRegistryBucketCheckMessage(t *testing.T) {
+	ids := []string{testClusterID, otherRunClusterID}
+	prefixes := "roks-" + testClusterID + "-..., roks-" + otherRunClusterID + "-..."
+	testCases := []struct {
+		name           string
+		clusterIDs     []string
+		clusterDeleted bool
+		want           []string
+		wantNot        []string
+	}{
+		{
+			name: "the delete step deleted the Cluster", clusterIDs: ids, clusterDeleted: true,
+			want: []string{"Skipping the registry bucket check (-e2e.skip-resource-cleanup). The delete step deleted the " +
+				"lane's Cluster, so CAPIBM's DELETE asked IBM to delete the registry buckets of the clusters [" +
+				testClusterID + " " + otherRunClusterID + "] with them (spec.deletion.registryBucket Delete), and nothing " +
+				"checked that IBM did: once IBM answers 404 for those clusters, look in COS instance " + testCOSInstanceCRN +
+				" for buckets named " + prefixes + " and delete those that remain by hand"},
+			wantNot: []string{"keep running", "may still run"},
+		},
+		{
+			name: "the delete step did not delete the Cluster", clusterIDs: ids,
+			want: []string{"The delete step did not delete the lane's Cluster, so the clusters [" + testClusterID + " " +
+				otherRunClusterID + "] may still run, with their registry buckets named " + prefixes + " in COS instance " +
+				testCOSInstanceCRN, "deleteOpenShiftRegistryCOSBucket=true"},
+			wantNot: []string{"CAPIBM's DELETE asked IBM"},
+		},
+		{
+			name: "no cluster ID was recorded",
+			want: []string{"Skipping the registry bucket check (-e2e.skip-resource-cleanup): the run recorded no IBM " +
+				"cluster ID, so no bucket in COS instance " + testCOSInstanceCRN + " can be attributed to it"},
+			wantNot: []string{"roks-"},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			message := SkippedRegistryBucketCheckMessage(testCOSInstanceCRN, tc.clusterIDs, tc.clusterDeleted)
+			for _, want := range tc.want {
+				g.Expect(message).To(ContainSubstring(want))
+			}
+			for _, notWanted := range tc.wantNot {
+				g.Expect(message).NotTo(ContainSubstring(notWanted))
+			}
+		})
+	}
 }

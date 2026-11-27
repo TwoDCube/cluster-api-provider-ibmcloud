@@ -43,7 +43,7 @@ func janitorFixture() []map[string]any {
 	return []map[string]any{
 		// Deleted: prefixed and older than 4 h.
 		ibmCluster("c0stale1aaaaaaaaaaaa", "capibm-e2e-old111-iks", old, "normal"),
-		ibmCluster("c0stale2aaaaaaaaaaaa", "capibm-e2e-old222-roks", ibmDate(janitorNow.Add(-JanitorMinimumAge)), "warning"),
+		ibmROKSCluster("c0stale2aaaaaaaaaaaa", "capibm-e2e-old222-roks", ibmDate(janitorNow.Add(-JanitorMinimumAge)), "warning"),
 		// Kept: young (a run that may still be going).
 		ibmCluster("c0youngaaaaaaaaaaaaa", "capibm-e2e-new333-iks", ibmDate(janitorNow.Add(-3*time.Hour)), "deploying"),
 		// Never selected: no prefix, a lookalike prefix, the prefix without its separator.
@@ -68,13 +68,17 @@ func TestRunJanitorDeletesOnlyStalePrefixedClustersByID(t *testing.T) {
 	g.Expect(err).NotTo(HaveOccurred())
 	// Exactly the two stale prefixed clusters, each addressed by its ID.
 	g.Expect(fake.deletes()).To(ConsistOf("/global/v1/clusters/c0stale1aaaaaaaaaaaa", "/global/v1/clusters/c0stale2aaaaaaaaaaaa"))
-	// The janitor asks IBM to delete the persistent storage of the stale clusters too, like the backstop for the run's
-	// own clusters, and its report says that it asked, not that IBM deleted it.
-	g.Expect(fake.deleteQueries()).To(Equal([]string{"deleteResources=true", "deleteResources=true"}))
+	// The janitor asks IBM to delete the persistent storage of the stale clusters too, and the registry bucket of the
+	// ROKS one, like the backstop for the run's own clusters, and its report says that it asked, not that IBM deleted
+	// anything.
+	g.Expect(fake.deleteQueries()).To(Equal([]string{"deleteResources=true",
+		"deleteOpenShiftRegistryCOSBucket=true&deleteResources=true"}))
 	g.Expect(report.PersistentStorage).To(Equal(kubernetesservice.DeletePersistentStorage))
-	for _, deleted := range []string{`capibm-e2e-old111-iks \(ID c0stale1aaaaaaaaaaaa`, `capibm-e2e-old222-roks \(ID c0stale2aaaaaaaaaaaa`} {
-		g.Expect(report.String()).To(MatchRegexp(`(?m)^deleted ` + deleted + `, created [^)]+\), asking IBM to delete its persistent storage$`))
-	}
+	g.Expect(report.RegistryBucket).To(Equal(kubernetesservice.DeleteRegistryBucket))
+	g.Expect(report.String()).To(MatchRegexp(`(?m)^deleted capibm-e2e-old111-iks \(ID c0stale1aaaaaaaaaaaa, created [^)]+\), ` +
+		`asking IBM to delete its persistent storage$`))
+	g.Expect(report.String()).To(MatchRegexp(`(?m)^deleted capibm-e2e-old222-roks \(ID c0stale2aaaaaaaaaaaa, created [^)]+\), ` +
+		`asking IBM to delete its persistent storage and its registry bucket$`))
 	for _, path := range fake.deletes() {
 		for _, cluster := range janitorFixture() {
 			g.Expect(path).NotTo(HaveSuffix("/"+cluster["name"].(string)), "a DELETE addressed a cluster by name")
@@ -319,16 +323,18 @@ func TestExecutePlanWithFakeAPI(t *testing.T) {
 	g := NewWithT(t)
 	api := &recordingAPI{errs: map[string]error{"c0bbbbbbbbbbbbbbbbbb": errors.New("connection reset")}}
 	plan := DeletionPlan{Delete: []Cluster{
-		{ID: "c0aaaaaaaaaaaaaaaaaa", Name: "capibm-e2e-a-iks"},
-		{ID: "c0bbbbbbbbbbbbbbbbbb", Name: "capibm-e2e-b-iks"},
-	}, PersistentStorage: kubernetesservice.DeletePersistentStorage}
+		{ID: "c0aaaaaaaaaaaaaaaaaa", Name: "capibm-e2e-a-iks", Type: "kubernetes"},
+		{ID: "c0bbbbbbbbbbbbbbbbbb", Name: "capibm-e2e-b-roks", Type: "openshift"},
+	}, PersistentStorage: kubernetesservice.DeletePersistentStorage, RegistryBucket: kubernetesservice.DeleteRegistryBucket}
 
 	report, err := ExecutePlan(context.Background(), api, plan, false)
 
 	g.Expect(api.deleted).To(Equal([]string{"c0aaaaaaaaaaaaaaaaaa", "c0bbbbbbbbbbbbbbbbbb"}))
-	g.Expect(api.storage).To(Equal([]kubernetesservice.PersistentStorage{kubernetesservice.DeletePersistentStorage,
-		kubernetesservice.DeletePersistentStorage}), "every DELETE carries the plan's storage choice")
-	g.Expect(err).To(MatchError(ContainSubstring("deleting cluster capibm-e2e-b-iks (ID c0bbbbbbbbbbbbbbbbbb): connection reset")))
+	g.Expect(api.options).To(Equal([]kubernetesservice.DeleteClusterOptions{
+		{PersistentStorage: kubernetesservice.DeletePersistentStorage},
+		{PersistentStorage: kubernetesservice.DeletePersistentStorage, RegistryBucket: kubernetesservice.DeleteRegistryBucket},
+	}), "every DELETE carries the plan's storage choice, and only the ROKS cluster's its registry bucket choice")
+	g.Expect(err).To(MatchError(ContainSubstring("deleting cluster capibm-e2e-b-roks (ID c0bbbbbbbbbbbbbbbbbb): connection reset")))
 	g.Expect(names(report.Deleted)).To(ConsistOf("capibm-e2e-a-iks"))
 	g.Expect(report.Failed).To(HaveLen(1))
 }
@@ -341,7 +347,8 @@ func TestExecutePlanRefusesAPlanWithoutAStorageChoice(t *testing.T) {
 		t.Run(fmt.Sprintf("dry run %t", dryRun), func(t *testing.T) {
 			g := NewWithT(t)
 			api := &recordingAPI{}
-			plan := DeletionPlan{Delete: []Cluster{{ID: "c0aaaaaaaaaaaaaaaaaa", Name: "capibm-e2e-a-iks"}}}
+			plan := DeletionPlan{Delete: []Cluster{{ID: "c0aaaaaaaaaaaaaaaaaa", Name: "capibm-e2e-a-iks"}},
+				RegistryBucket: kubernetesservice.DeleteRegistryBucket}
 
 			report, err := ExecutePlan(context.Background(), api, plan, dryRun)
 
@@ -352,17 +359,59 @@ func TestExecutePlanRefusesAPlanWithoutAStorageChoice(t *testing.T) {
 	}
 }
 
+// TestExecutePlanRefusesAPlanWithoutARegistryBucketChoice checks the same for the registry bucket: a plan decides for
+// every ROKS cluster it may meet, so a plan without the choice, or with one that is not IBM's, sends nothing, even
+// when it holds no ROKS cluster.
+func TestExecutePlanRefusesAPlanWithoutARegistryBucketChoice(t *testing.T) {
+	for _, bucket := range []kubernetesservice.RegistryBucket{"", "delete"} {
+		t.Run(fmt.Sprintf("%q", bucket), func(t *testing.T) {
+			g := NewWithT(t)
+			api := &recordingAPI{}
+			plan := DeletionPlan{Delete: []Cluster{{ID: "c0aaaaaaaaaaaaaaaaaa", Name: "capibm-e2e-a-iks"}},
+				PersistentStorage: kubernetesservice.DeletePersistentStorage, RegistryBucket: bucket}
+
+			report, err := ExecutePlan(context.Background(), api, plan, false)
+
+			g.Expect(err).To(MatchError(ContainSubstring(fmt.Sprintf(`deletion plan: the registry bucket choice %q is `+
+				`neither "Retain" nor "Delete"`, bucket))))
+			g.Expect(api.deleted).To(BeEmpty())
+			g.Expect(report.Deleted).To(BeEmpty())
+		})
+	}
+}
+
 // TestPlansChooseThePersistentStorage locks that both plans ask IBM to delete the persistent storage of the clusters
-// they delete: the backstop's plan of the run's own clusters and the janitor's plan of stale clusters alike, also when
-// they select nothing, so that no e2e deletion leaves billed volumes behind.
+// they delete, and the registry bucket of a ROKS cluster: the backstop's plan of the run's own clusters and the
+// janitor's plan of stale clusters alike, also when they select nothing, so that no e2e deletion leaves billed volumes
+// or a registry bucket behind.
 func TestPlansChooseThePersistentStorage(t *testing.T) {
 	g := NewWithT(t)
 	stale, err := PlanStaleClusters(nil, DefaultNamePrefix, JanitorMinimumAge, janitorNow)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(stale.PersistentStorage).To(Equal(kubernetesservice.DeletePersistentStorage))
+	g.Expect(stale.RegistryBucket).To(Equal(kubernetesservice.DeleteRegistryBucket))
 	run, err := PlanRunClusters(nil, []string{"capibm-e2e-abc123-iks"}, janitorNow)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(run.PersistentStorage).To(Equal(kubernetesservice.DeletePersistentStorage))
+	g.Expect(run.RegistryBucket).To(Equal(kubernetesservice.DeleteRegistryBucket))
+}
+
+// TestDeleteRunClustersAsksForTheRegistryBucketOfAROKSCluster checks the backstop of the ROKS lane: its DELETE of the
+// run's ROKS cluster also asks IBM to delete the cluster's registry bucket, which the lane's bucket check then verifies.
+func TestDeleteRunClustersAsksForTheRegistryBucketOfAROKSCluster(t *testing.T) {
+	g := NewWithT(t)
+	runStart := janitorNow.Add(-time.Hour)
+	fake := newFakeIBM(t)
+	fake.clusters = []map[string]any{
+		ibmROKSCluster("c0runaaaaaaaaaaaaaaa", "capibm-e2e-abc123-roks", ibmDate(runStart.Add(time.Minute)), "normal"),
+	}
+
+	report, err := DeleteRunClusters(context.Background(), fake.clusterService(""), []string{"capibm-e2e-abc123-roks"},
+		runStart, false)
+
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(fake.deleteQueries()).To(Equal([]string{"deleteOpenShiftRegistryCOSBucket=true&deleteResources=true"}))
+	g.Expect(report.String()).To(HaveSuffix(", asking IBM to delete its persistent storage and its registry bucket\n"))
 }
 
 func TestDeletionReportStringEmpty(t *testing.T) {
@@ -370,18 +419,18 @@ func TestDeletionReportStringEmpty(t *testing.T) {
 	g.Expect(DeletionReport{}.String()).To(Equal("no matching cluster\n"))
 }
 
-// recordingAPI is a ClusterAPI that records the deleted IDs and their storage choices and fails the IDs in errs.
+// recordingAPI is a ClusterAPI that records the deleted IDs and their deletion choices and fails the IDs in errs.
 type recordingAPI struct {
 	deleted []string
-	storage []kubernetesservice.PersistentStorage
+	options []kubernetesservice.DeleteClusterOptions
 	errs    map[string]error
 }
 
 func (a *recordingAPI) ListClusters(context.Context) ([]Cluster, error) { return nil, nil }
 
-func (a *recordingAPI) DeleteCluster(_ context.Context, clusterID string, storage kubernetesservice.PersistentStorage) error {
+func (a *recordingAPI) DeleteCluster(_ context.Context, clusterID string, options kubernetesservice.DeleteClusterOptions) error {
 	a.deleted = append(a.deleted, clusterID)
-	a.storage = append(a.storage, storage)
+	a.options = append(a.options, options)
 	return a.errs[clusterID]
 }
 

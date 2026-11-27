@@ -31,47 +31,43 @@ import (
 //
 // A ROKS cluster on VPC is created with a Cloud Object Storage instance (openShift.imageRegistry.cos.instanceCRN, which
 // the ROKS flavors fill from COS_INSTANCE_CRN), and IBM creates a bucket in that instance to back the cluster's
-// internal image registry. Deleting the cluster keeps the bucket and everything in it
-// (https://cloud.ibm.com/docs/openshift?topic=openshift-registry#cos_image_registry: "Any data that is stored in the
-// object storage bucket remains even if you delete the cluster"); only a cluster DELETE with
-// deleteOpenShiftRegistryCOSBucket=true removes it. The IBM SDK that CAPIBM pins cannot send that parameter
-// (kubernetesserviceapiv1.RemoveClusterOptions has no field for it), so CAPIBM keeps the bucket, and every ROKS run
-// would leave one behind in the CI's instance. The inventory diff (inventory.go) lists no buckets and would not notice.
+// internal image registry. Deleting the cluster keeps the bucket and everything in it unless the DELETE carries
+// deleteOpenShiftRegistryCOSBucket=true, which asks IBM to delete the bucket and its service key. The lane's cluster
+// is created with spec.deletion.registryBucket: Delete (DELETION_REGISTRY_BUCKET in the e2e config), so CAPIBM's
+// DELETE carries that parameter, and so do the DELETEs of the IBM backstop and the janitor (ClusterService.DeleteCluster).
+// The inventory diff (inventory.go) lists no buckets and would not notice a bucket that IBM left.
 //
 // So the ROKS lane lists the instance's buckets before it creates anything and, once IBM answers 404 for its cluster,
-// empties and deletes every new bucket named after that cluster. It touches no other new bucket: the account scope
-// fails the lane naming them, and the lane scope only reports them as not attributed to the run. This cleanup becomes
-// unnecessary once CAPIBM can pass deleteOpenShiftRegistryCOSBucket on the cluster DELETE: the lane would then only
-// check that no bucket is left.
+// waits, bounded, until IBM no longer lists a new bucket named after that cluster, and fails naming the bucket if one
+// remains (CheckRegistryBuckets). That proves live that CAPIBM's DELETE asked for the deletion and that IBM carried it
+// out. The e2e tooling deletes no bucket itself: a bucket IBM left is a finding to report, not something to clean up
+// silently. It touches no other new bucket either: the account scope fails the lane naming them, and the lane scope only
+// reports them as not attributed to the run.
 
 // COSInstanceCRNVariable is the e2e configuration variable with the CRN of the Cloud Object Storage instance that the
 // ROKS lane's clusters store their image registry in, and whose buckets the lane checks.
 const COSInstanceCRNVariable = "COS_INSTANCE_CRN"
 
-// registryBucketPrefix starts the name of every ROKS registry bucket that the cleanup attributes to a cluster, which it
-// takes to be roks-<cluster ID>-<random suffix>. IBM documents that form only for a registry bucket created by hand
-// (https://cloud.ibm.com/docs/openshift?topic=openshift-registry#cos-registry-steps, "Configuring the COS bucket");
-// that the bucket IBM creates with the cluster has the same form is not documented, so the cleanup deletes only buckets
-// of exactly this form and touches no other new bucket (see DiffBuckets for what each scope does with those).
+// registryBucketPrefix starts the name of every ROKS registry bucket that the check attributes to a cluster, which it
+// takes to be roks-<cluster ID>-<random suffix>: the form IBM was observed to create (managed.RegistryBucketNamePattern,
+// for example roks-dc3n7nkf024gfd3v55f0-c451) and documents for a registry bucket created by hand
+// (https://cloud.ibm.com/docs/openshift?topic=openshift-registry#cos-registry-steps, "Configuring the COS bucket"). A
+// new bucket of another form is never attributed to the run (see DiffBuckets for what each scope does with those).
 const registryBucketPrefix = "roks-"
 
 // cosLocationPattern accepts the COS locations that IBM's endpoints are named after: regions such as "us-south", the
 // cross-region geographies "us", "eu" and "ap", and single sites such as "ams03"
 // (https://cloud.ibm.com/docs/cloud-object-storage?topic=cloud-object-storage-endpoints). It never accepts a dot, a
-// slash or a colon, so a location from IBM's answer cannot turn an endpoint into another host.
+// slash or a colon, so a location cannot turn an endpoint into another host.
 var cosLocationPattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
-
-// cosStorageClassPattern accepts the storage class part of a LocationConstraint, for example "standard", "smart" or
-// "onerate_active".
-var cosStorageClassPattern = regexp.MustCompile(`^[a-z0-9_]+$`)
 
 // Bucket is one bucket of a Cloud Object Storage instance, as the extended bucket listing returns it.
 type Bucket struct {
 	// Name is the bucket name. Bucket names are unique across all of Cloud Object Storage, so the name identifies the
 	// bucket across listings.
 	Name string
-	// LocationConstraint is IBM's location and storage class of the bucket, for example "us-south-smart",
-	// "us-standard" or "ams03-cold" (see BucketLocation).
+	// LocationConstraint is IBM's location and storage class of the bucket, for example "us-south-smart" or
+	// "eu-de-standard"; the check only reports it.
 	LocationConstraint string
 	// Created is the bucket's creation time; zero when IBM sent none.
 	Created time.Time
@@ -81,16 +77,6 @@ type Bucket struct {
 type BucketLister interface {
 	// ListBuckets returns every bucket of the instance, whatever its location.
 	ListBuckets(ctx context.Context) ([]Bucket, error)
-}
-
-// BucketAPI is what the registry bucket cleanup needs from Cloud Object Storage. BucketService implements it.
-type BucketAPI interface {
-	BucketLister
-	// EmptyBucket deletes every object, object version, delete marker and incomplete multipart upload of the bucket,
-	// because IBM deletes only an empty bucket.
-	EmptyBucket(ctx context.Context, bucket Bucket) error
-	// DeleteBucket deletes the bucket, which must be empty.
-	DeleteBucket(ctx context.Context, bucket Bucket) error
 }
 
 // ValidateCOSInstanceCRN returns an error unless crn has the form of a Cloud Object Storage instance CRN: the form that
@@ -109,28 +95,9 @@ func ValidateCOSInstanceCRN(crn string) error {
 	return nil
 }
 
-// BucketLocation returns the location part of a bucket's LocationConstraint, which is "<location>-<storage class>"
-// (https://cloud.ibm.com/docs/cloud-object-storage?topic=cloud-object-storage-classes#classes-locationconstraint):
-// "us-south" for "us-south-smart", "us" for "us-standard", "ams03" for "ams03-cold". Every request about one bucket
-// goes to the endpoint of its location
-// (https://cloud.ibm.com/docs/cloud-object-storage?topic=cloud-object-storage-endpoints), while the bucket listing
-// answers on any endpoint.
-//
-// Parameters:
-//   - constraint is the LocationConstraint of a ListBuckets result.
-func BucketLocation(constraint string) (string, error) {
-	cut := strings.LastIndex(constraint, "-")
-	if cut < 0 || !cosLocationPattern.MatchString(constraint[:cut]) ||
-		!cosStorageClassPattern.MatchString(constraint[cut+1:]) {
-		return "", fmt.Errorf("location constraint %q is not of the form <location>-<storage class> (for example "+
-			"us-south-smart or us-standard), so the endpoint of the bucket is unknown", constraint)
-	}
-	return constraint[:cut], nil
-}
-
 // RegistryBucketNamePrefix returns "roks-<cluster ID>-", the start of the name of every registry bucket that the
-// cleanup attributes to the cluster (RegistryBucketOwner). The lanes also name it in their messages, so that an
-// operator can find a registry bucket that a failed or skipped cleanup left behind.
+// check attributes to the cluster (RegistryBucketOwner). The lanes also name it in their messages, so that an operator
+// can find a registry bucket that IBM left behind or that a skipped check did not look at.
 //
 // Parameters:
 //   - clusterID is the IBM ID of a ROKS cluster.
@@ -140,7 +107,7 @@ func RegistryBucketNamePrefix(clusterID string) string {
 
 // RegistryBucketOwner returns the ID, among clusterIDs, of the ROKS cluster that the bucket name belongs to: the name
 // starts with the cluster's RegistryBucketNamePrefix and goes on after it. That prefix is the only proof of ownership
-// the cleanup accepts. An entry that is not an IBM cluster ID (ValidateClusterID), "" in particular, never matches, so
+// the check accepts. An entry that is not an IBM cluster ID (ValidateClusterID), "" in particular, never matches, so
 // a bucket can never be attributed to a missing ID. IBM cluster IDs contain no hyphen, so at most one ID matches.
 //
 // Parameters:
@@ -162,7 +129,7 @@ func RegistryBucketOwner(name string, clusterIDs []string) (string, bool) {
 // BucketDiff is what a run added to a Cloud Object Storage instance, split by the lane's leftover scope.
 type BucketDiff struct {
 	// RunRegistry are the new buckets named after one of the run's clusters (RegistryBucketOwner): the registry
-	// buckets IBM created for them, which the lane deletes.
+	// buckets IBM created for them, which IBM was asked to delete with their clusters.
 	RunRegistry []Bucket
 	// Leftovers are the other new buckets in the account scope. The lane fails naming them and never touches them.
 	Leftovers []Bucket
@@ -211,63 +178,59 @@ func DiffBuckets(before, after []Bucket, runClusterIDs []string, scope Inventory
 	return diff
 }
 
-// RegistryBucketCleanup configures CleanUpRegistryBuckets.
-type RegistryBucketCleanup struct {
+// RegistryBucketCheck configures CheckRegistryBuckets.
+type RegistryBucketCheck struct {
 	// Baseline is the instance's bucket listing taken before the lane created anything.
 	Baseline []Bucket
-	// RunClusterIDs are the IBM IDs of the run's clusters; only new buckets named after one of them are deleted. IBM
-	// must answer 404 for every one of them before the cleanup runs: a cluster that still exists may still write to its
-	// registry bucket.
+	// RunClusterIDs are the IBM IDs of the run's clusters. IBM must answer 404 for every one of them before the check
+	// counts: IBM deletes a registry bucket only with its cluster.
 	RunClusterIDs []string
 	// Scope is the lane's leftover scope (see DiffBuckets).
 	Scope InventoryScope
-	// Attempts is how often the emptying and deletion of one bucket is tried before the cleanup gives up on it; at
-	// least 1.
-	Attempts int
-	// Wait is the pause between two attempts; not negative.
-	Wait time.Duration
 }
 
-// validate returns one error naming every invalid field of c.
-func (c RegistryBucketCleanup) validate() error {
-	var errs []error
-	if c.Attempts < 1 {
-		errs = append(errs, fmt.Errorf("registry bucket cleanup: Attempts is %d; it must be at least 1", c.Attempts))
+// BucketCheckReport is what one listing of CheckRegistryBuckets found.
+type BucketCheckReport struct {
+	// Remaining are the run's registry buckets that IBM still lists, although the DELETE of their clusters asked IBM
+	// to delete them. Each fails the check once the lane's wait for them is over (RemainingError).
+	Remaining []Bucket
+	// Leftovers are the other new buckets in the account scope, untouched; each fails the check.
+	Leftovers []Bucket
+	// NotAttributed are the other new buckets in the lane scope, untouched; they do not fail the check.
+	NotAttributed []Bucket
+}
+
+// RemainingError returns nil when IBM lists none of the run's registry buckets, and otherwise an error that names each
+// one, so that the run's report says which bucket IBM left and where.
+func (r BucketCheckReport) RemainingError() error {
+	if len(r.Remaining) == 0 {
+		return nil
 	}
-	if c.Wait < 0 {
-		errs = append(errs, fmt.Errorf("registry bucket cleanup: Wait is %s; it must not be negative", c.Wait))
+	return fmt.Errorf("IBM still lists the registry buckets %s of the run's clusters, although their DELETE asked IBM to "+
+		"delete them (deleteOpenShiftRegistryCOSBucket=true); the e2e tooling deletes no bucket: delete them by hand "+
+		"once you have recorded the finding", bucketNames(r.Remaining))
+}
+
+// Err returns nil when the listing shows nothing that fails the check, and otherwise one error that names every
+// remaining registry bucket of the run (RemainingError) and every leftover of the account scope.
+func (r BucketCheckReport) Err() error {
+	var errs []error
+	if err := r.RemainingError(); err != nil {
+		errs = append(errs, err)
+	}
+	if len(r.Leftovers) > 0 {
+		errs = append(errs, fmt.Errorf("new buckets that are not the registry bucket of a cluster of this run, left "+
+			"untouched: %s; delete them by hand once you know whose they are", bucketNames(r.Leftovers)))
 	}
 	return errors.Join(errs...)
 }
 
-// FailedBucketDeletion is a run registry bucket that the cleanup could not delete.
-type FailedBucketDeletion struct {
-	// Bucket is the bucket that stays.
-	Bucket Bucket
-	// Err is the error of the last attempt.
-	Err error
-}
-
-// BucketCleanupReport is the outcome of CleanUpRegistryBuckets.
-type BucketCleanupReport struct {
-	// Deleted are the run's registry buckets that are gone: IBM no longer lists them.
-	Deleted []Bucket
-	// Failed are the run's registry buckets that stay.
-	Failed []FailedBucketDeletion
-	// Leftovers are the other new buckets in the account scope, untouched; each fails the cleanup.
-	Leftovers []Bucket
-	// NotAttributed are the other new buckets in the lane scope, untouched; they do not fail the cleanup.
-	NotAttributed []Bucket
-}
-
 // String renders the report for the suite log, one bucket per line.
-func (r BucketCleanupReport) String() string {
+func (r BucketCheckReport) String() string {
 	var b strings.Builder
-	for _, bucket := range r.Deleted {
-		fmt.Fprintf(&b, "deleted registry bucket %s (%s)\n", bucket.Name, bucket.LocationConstraint)
-	}
-	for _, f := range r.Failed {
-		fmt.Fprintf(&b, "NOT deleted: registry bucket %s (%s): %v\n", f.Bucket.Name, f.Bucket.LocationConstraint, f.Err)
+	for _, bucket := range r.Remaining {
+		fmt.Fprintf(&b, "registry bucket %s (%s) of a cluster of this run is still listed\n", bucket.Name,
+			bucket.LocationConstraint)
 	}
 	for _, bucket := range r.Leftovers {
 		fmt.Fprintf(&b, "leftover bucket %s (%s), left untouched: its name does not start with %s<ID of a cluster of "+
@@ -275,128 +238,79 @@ func (r BucketCleanupReport) String() string {
 	}
 	for _, bucket := range r.NotAttributed {
 		fmt.Fprintf(&b, "new bucket %s (%s), not attributed to this run, left untouched: its name does not start with "+
-			"%s<ID of a cluster of this run>-; if it is the registry bucket of a cluster of this run, delete it by hand\n",
-			bucket.Name, bucket.LocationConstraint, registryBucketPrefix)
+			"%s<ID of a cluster of this run>-; if it is the registry bucket of a cluster of this run, IBM left it: "+
+			"delete it by hand\n", bucket.Name, bucket.LocationConstraint, registryBucketPrefix)
 	}
 	if b.Len() == 0 {
-		return "no new bucket\n"
+		return "no new bucket: IBM deleted the registry buckets of the run's clusters\n"
 	}
 	return b.String()
 }
 
-// CleanUpRegistryBuckets lists the instance's buckets, deletes the run's new registry buckets (DiffBuckets) and
-// returns an error for each one it could not delete and for every leftover, which it never touches. The new buckets
-// that the lane scope does not attribute to the run go into the report only, untouched and without an error. It sends
-// no request about a bucket that is not one of the run's registry buckets.
-//
-// A bucket counts as deleted only once IBM no longer lists it. IBM's answer to the DELETE alone is not enough: a 404
-// from the endpoint of the wrong location would look like an earlier deletion while the bucket stays. Each attempt
-// therefore empties the bucket (EmptyBucket; a 404 passes), deletes it (DeleteBucket; a 404 passes) and lists the
-// buckets again; the next attempt starts opts.Wait later. The cleanup gives up on a bucket after opts.Attempts attempts
-// and goes on with the next one.
+// SkippedRegistryBucketCheckMessage is the suite log line of a ROKS lane whose registry bucket check is skipped
+// (-e2e.skip-resource-cleanup). The flag skips only the cleanup nodes, not the lane's delete step, so what is left
+// depends on whether that step deleted the lane's Cluster. If it did, CAPIBM's DELETE asked IBM to delete the
+// clusters' registry buckets with them (the lane runs with spec.deletion.registryBucket Delete), and the clusters no
+// longer run: the message says that nothing checked whether IBM deleted the buckets and where to look. If it did not,
+// the clusters may still run, with their buckets. Either way it names the instance and the bucket name prefixes, so
+// that an operator can find what the skipped check would have looked at.
 //
 // Parameters:
-//   - ctx bounds the requests and the waits.
-//   - api is the Cloud Object Storage client, built with the credentials that create the run's clusters.
-//   - opts are the baseline, the run's cluster IDs, the scope and the retry bounds.
-func CleanUpRegistryBuckets(ctx context.Context, api BucketAPI, opts RegistryBucketCleanup) (BucketCleanupReport, error) {
-	if err := opts.validate(); err != nil {
-		return BucketCleanupReport{}, err
+//   - instance is the CRN of the Cloud Object Storage instance (COSInstanceCRNVariable).
+//   - clusterIDs are the IBM IDs of the run's clusters.
+//   - clusterDeleted is true once the lane's delete step saw its Cluster deleted.
+func SkippedRegistryBucketCheckMessage(instance string, clusterIDs []string, clusterDeleted bool) string {
+	const skipped = "Skipping the registry bucket check (-e2e.skip-resource-cleanup)"
+	if len(clusterIDs) == 0 {
+		return fmt.Sprintf("%s: the run recorded no IBM cluster ID, so no bucket in COS instance %s can be attributed "+
+			"to it", skipped, instance)
 	}
+	prefixes := make([]string, 0, len(clusterIDs))
+	for _, id := range clusterIDs {
+		prefixes = append(prefixes, RegistryBucketNamePrefix(id)+"...")
+	}
+	if clusterDeleted {
+		return fmt.Sprintf("%s. The delete step deleted the lane's Cluster, so CAPIBM's DELETE asked IBM to delete the "+
+			"registry buckets of the clusters %v with them (spec.deletion.registryBucket Delete), and nothing checked "+
+			"that IBM did: once IBM answers 404 for those clusters, look in COS instance %s for buckets named %v and "+
+			"delete those that remain by hand", skipped, clusterIDs, instance, strings.Join(prefixes, ", "))
+	}
+	return fmt.Sprintf("%s. The delete step did not delete the lane's Cluster, so the clusters %v may still run, with "+
+		"their registry buckets named %v in COS instance %s; a deletion with deleteOpenShiftRegistryCOSBucket=true "+
+		"(spec.deletion.registryBucket Delete, or the janitor) asks IBM to delete the buckets with the clusters: once "+
+		"IBM answers 404 for them, look in the instance for those buckets and delete those that remain by hand",
+		skipped, clusterIDs, strings.Join(prefixes, ", "), instance)
+}
+
+// CheckRegistryBuckets lists the instance's buckets once and compares the listing with the baseline (DiffBuckets): the
+// run's registry buckets that IBM still lists, and the other new buckets of the scope. It sends no request but the
+// listing and changes nothing. The returned error is the listing's only; what the listing shows is in the report
+// (BucketCheckReport.Err), so that a caller can wait for IBM to delete the run's buckets (RemainingError) before it
+// judges the leftovers.
+//
+// Parameters:
+//   - ctx bounds the listing.
+//   - api lists the buckets of the COS instance, with the credentials that create the run's clusters.
+//   - check is the baseline, the run's cluster IDs and the scope.
+func CheckRegistryBuckets(ctx context.Context, api BucketLister, check RegistryBucketCheck) (BucketCheckReport, error) {
 	after, err := api.ListBuckets(ctx)
 	if err != nil {
-		return BucketCleanupReport{}, fmt.Errorf("registry bucket cleanup: listing the buckets: %w", err)
+		return BucketCheckReport{}, fmt.Errorf("registry bucket check: listing the buckets: %w", err)
 	}
-	diff := DiffBuckets(opts.Baseline, after, opts.RunClusterIDs, opts.Scope)
-	report := BucketCleanupReport{Leftovers: diff.Leftovers, NotAttributed: diff.NotAttributed}
-	var errs []error
-	for _, bucket := range diff.RunRegistry {
-		if err := deleteRegistryBucket(ctx, api, bucket, opts.Attempts, opts.Wait); err != nil {
-			report.Failed = append(report.Failed, FailedBucketDeletion{Bucket: bucket, Err: err})
-			errs = append(errs, fmt.Errorf("registry bucket %s: %w", bucket.Name, err))
-			continue
-		}
-		report.Deleted = append(report.Deleted, bucket)
-	}
-	if len(diff.Leftovers) > 0 {
-		names := make([]string, 0, len(diff.Leftovers))
-		for _, bucket := range diff.Leftovers {
-			names = append(names, bucket.Name)
-		}
-		errs = append(errs, fmt.Errorf("new buckets that are not the registry bucket of a cluster of this run, left "+
-			"untouched: %s; delete them by hand once you know whose they are", strings.Join(names, ", ")))
-	}
-	return report, errors.Join(errs...)
+	diff := DiffBuckets(check.Baseline, after, check.RunClusterIDs, check.Scope)
+	return BucketCheckReport{Remaining: diff.RunRegistry, Leftovers: diff.Leftovers, NotAttributed: diff.NotAttributed}, nil
 }
 
-// deleteRegistryBucket tries up to attempts times to empty and delete bucket, waiting wait between two attempts, and
-// returns nil once IBM no longer lists it.
+// bucketNames returns the names of buckets, comma-separated, for an error message.
 //
 // Parameters:
-//   - ctx bounds the requests and the waits.
-//   - api is the Cloud Object Storage client.
-//   - bucket is one of the run's registry buckets.
-//   - attempts is at least 1.
-//   - wait is the pause between two attempts.
-func deleteRegistryBucket(ctx context.Context, api BucketAPI, bucket Bucket, attempts int, wait time.Duration) error {
-	var lastErr error
-	for attempt := 1; attempt <= attempts; attempt++ {
-		if attempt > 1 {
-			if err := sleepContext(ctx, wait); err != nil {
-				return fmt.Errorf("stopped after %d of %d attempts: %w (last attempt: %w)", attempt-1, attempts, err, lastErr)
-			}
-		}
-		if lastErr = tryDeleteBucket(ctx, api, bucket); lastErr == nil {
-			return nil
-		}
+//   - buckets are the buckets to name.
+func bucketNames(buckets []Bucket) string {
+	names := make([]string, 0, len(buckets))
+	for _, bucket := range buckets {
+		names = append(names, bucket.Name)
 	}
-	return fmt.Errorf("gave up after %d attempts: %w", attempts, lastErr)
-}
-
-// tryDeleteBucket makes one attempt: it empties and deletes the bucket and checks that IBM no longer lists it.
-//
-// Parameters:
-//   - ctx bounds the requests.
-//   - api is the Cloud Object Storage client.
-//   - bucket is one of the run's registry buckets.
-func tryDeleteBucket(ctx context.Context, api BucketAPI, bucket Bucket) error {
-	if err := api.EmptyBucket(ctx, bucket); err != nil && !IsNotFound(err) {
-		return fmt.Errorf("emptying it: %w", err)
-	}
-	if err := api.DeleteBucket(ctx, bucket); err != nil && !IsNotFound(err) {
-		return fmt.Errorf("deleting it: %w", err)
-	}
-	listed, err := api.ListBuckets(ctx)
-	if err != nil {
-		return fmt.Errorf("checking its deletion: %w", err)
-	}
-	if slices.ContainsFunc(listed, func(b Bucket) bool { return b.Name == bucket.Name }) {
-		return fmt.Errorf("IBM still lists it after its deletion; check that location constraint %q leads to the "+
-			"endpoint of its location", bucket.LocationConstraint)
-	}
-	return nil
-}
-
-// sleepContext waits for d, or until ctx ends, whichever comes first; it returns ctx's error in the second case.
-//
-// Parameters:
-//   - ctx bounds the wait.
-//   - d is the time to wait; 0 or less returns at once (unless ctx has ended).
-func sleepContext(ctx context.Context, d time.Duration) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if d <= 0 {
-		return nil
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
+	return strings.Join(names, ", ")
 }
 
 // compareBuckets orders buckets by name.

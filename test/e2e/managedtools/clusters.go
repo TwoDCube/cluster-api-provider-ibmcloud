@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"regexp"
 
+	"github.com/IBM-Cloud/container-services-go-sdk/common"
 	"github.com/IBM-Cloud/container-services-go-sdk/kubernetesserviceapiv1"
 	"github.com/IBM/go-sdk-core/v5/core"
 
@@ -42,6 +43,18 @@ type Cluster struct {
 	State string
 	// ResourceGroupID is the ID of the cluster's resource group.
 	ResourceGroupID string
+	// Type is IBM's cluster type: "kubernetes" (IKS) or "openshift" (ROKS), whose clusters have a registry bucket.
+	Type string
+}
+
+// ibmTypeOpenShift is IBM's cluster type of a ROKS cluster (observed on IBM Cloud in every getCluster answer of a ROKS
+// cluster; the cluster list carries the same field, GetClustersResponse.Type).
+const ibmTypeOpenShift = "openshift"
+
+// IsOpenShift reports whether IBM lists the cluster as a ROKS cluster, which has a registry bucket that a DELETE can ask
+// IBM to delete with it.
+func (c Cluster) IsOpenShift() bool {
+	return c.Type == ibmTypeOpenShift
 }
 
 // ClusterLister lists IBM Cloud Kubernetes Service clusters; the inventory needs only this. ClusterService implements
@@ -55,10 +68,11 @@ type ClusterLister interface {
 // ClusterAPI is what the janitor needs from IBM Cloud Kubernetes Service. ClusterService implements it.
 type ClusterAPI interface {
 	ClusterLister
-	// DeleteCluster deletes one cluster by its IBM cluster ID; a name is refused (see ValidateClusterID). storage is
-	// what the DELETE asks IBM to do with the cluster's persistent storage; a value that is neither choice is refused
-	// (see deleteResourcesQuery).
-	DeleteCluster(ctx context.Context, clusterID string, storage kubernetesservice.PersistentStorage) error
+	// DeleteCluster deletes one cluster by its IBM cluster ID; a name is refused (see ValidateClusterID). options are
+	// what the DELETE asks IBM to delete with the cluster: its persistent storage (Retain or Delete, see
+	// deleteResourcesQuery) and, for a ROKS cluster, its registry bucket (Retain or Delete; NoRegistryBucket for IKS,
+	// see registryBucketQuery); any other value is refused.
+	DeleteCluster(ctx context.Context, clusterID string, options kubernetesservice.DeleteClusterOptions) error
 }
 
 // PersistentStorageVariable is the e2e configuration variable that the managed flavor templates read into the control
@@ -83,6 +97,35 @@ func ValidateLanePersistentStorage(value string) error {
 	return nil
 }
 
+// RegistryBucketVariable is the e2e configuration variable that the ROKS flavor templates read into the control
+// plane's spec.deletion.registryBucket.
+const RegistryBucketVariable = "DELETION_REGISTRY_BUCKET"
+
+// ValidateLaneRegistryBucket returns an error unless value, the value of RegistryBucketVariable, is "Delete". The ROKS
+// templates default to Retain, which asks IBM to keep the registry bucket of a deleted cluster, but every e2e cluster
+// is a test cluster: a bucket it left behind would stay in the CI's COS instance until someone deletes it by hand, and
+// the ROKS lane checks that IBM deleted the run's bucket (docs/book/src/topics/managed/deleting.md, "Registry
+// bucket").
+//
+// Parameters:
+//   - value is the variable's value as the lane reads it from the e2e configuration or the environment.
+func ValidateLaneRegistryBucket(value string) error {
+	if value != string(controlplanev1.RegistryBucketDelete) {
+		return fmt.Errorf("%s is %q; the ROKS lane needs %q (test/e2e/config/ibmcloud-e2e-managed.yaml sets it), so "+
+			"that the DELETE of its cluster asks IBM to delete the cluster's registry bucket instead of keeping it in the "+
+			"COS instance; unset it in the environment", RegistryBucketVariable, value,
+			controlplanev1.RegistryBucketDelete)
+	}
+	return nil
+}
+
+// queryFalse and queryTrue are the values of IBM's boolean query parameters deleteResources and
+// deleteOpenShiftRegistryCOSBucket, which IBM's API types as strings.
+const (
+	queryFalse = "false"
+	queryTrue  = "true"
+)
+
 // deleteResourcesQuery returns IBM's deleteResources query value for storage: "false" asks IBM to keep the cluster's
 // persistent storage, "true" asks IBM to delete it (on VPC nothing else: IBM removes subnets with a cluster only on
 // classic infrastructure). Any other value is an error, so that no DELETE leaves the storage to IBM's default or to a
@@ -93,13 +136,35 @@ func ValidateLanePersistentStorage(value string) error {
 func deleteResourcesQuery(storage kubernetesservice.PersistentStorage) (string, error) {
 	switch storage {
 	case kubernetesservice.RetainPersistentStorage:
-		return "false", nil
+		return queryFalse, nil
 	case kubernetesservice.DeletePersistentStorage:
-		return "true", nil
+		return queryTrue, nil
 	default:
 		return "", fmt.Errorf("the persistent storage choice %q is neither %q nor %q; the janitor and the backstop ask "+
 			"IBM to delete the storage of every e2e cluster they delete", storage,
 			kubernetesservice.RetainPersistentStorage, kubernetesservice.DeletePersistentStorage)
+	}
+}
+
+// registryBucketQuery returns IBM's deleteOpenShiftRegistryCOSBucket query value for bucket and whether to send it:
+// nothing for NoRegistryBucket (an IKS cluster has no registry bucket), "false" for Retain, "true" for Delete. Any
+// other value is an error, so that no DELETE deletes the registry's images on a guess.
+//
+// Parameters:
+//   - bucket is the registry bucket choice of the deletion.
+func registryBucketQuery(bucket kubernetesservice.RegistryBucket) (value string, send bool, err error) {
+	switch bucket {
+	case kubernetesservice.NoRegistryBucket:
+		return "", false, nil
+	case kubernetesservice.RetainRegistryBucket:
+		return queryFalse, true, nil
+	case kubernetesservice.DeleteRegistryBucket:
+		return queryTrue, true, nil
+	default:
+		return "", false, fmt.Errorf("the registry bucket choice %q is none of %q (no registry bucket: IKS), %q and %q; "+
+			"the janitor and the backstop ask IBM to delete the registry bucket of every ROKS e2e cluster they delete",
+			bucket, kubernetesservice.NoRegistryBucket, kubernetesservice.RetainRegistryBucket,
+			kubernetesservice.DeleteRegistryBucket)
 	}
 }
 
@@ -183,6 +248,7 @@ func (s *ClusterService) ListClusters(ctx context.Context) ([]Cluster, error) {
 			CreatedDate:     core.StringNilMapper(result[i].CreatedDate),
 			State:           core.StringNilMapper(result[i].State),
 			ResourceGroupID: core.StringNilMapper(result[i].ResourceGroup),
+			Type:            core.StringNilMapper(result[i].Type),
 		}
 		if s.resourceGroupID != "" && cluster.ResourceGroupID != s.resourceGroupID {
 			continue
@@ -192,32 +258,60 @@ func (s *ClusterService) ListClusters(ctx context.Context) ([]Cluster, error) {
 	return clusters, nil
 }
 
-// DeleteCluster implements ClusterAPI with DELETE /v1/clusters/{clusterID}?deleteResources=<false|true>. It refuses,
-// without a request, every value that is not an IBM cluster ID (ValidateClusterID) and every storage choice that is
-// neither Retain nor Delete (deleteResourcesQuery). On VPC, deleteResources=true asks IBM to delete only the cluster's
-// persistent storage, so the VPC resources stay either way and the inventory diff reports what IBM leaves behind.
+// DeleteCluster implements ClusterAPI with DELETE /v1/clusters/{clusterID}?deleteResources=<false|true>, plus
+// deleteOpenShiftRegistryCOSBucket=<false|true> when options carry a registry bucket choice (a ROKS cluster). It
+// refuses, without a request, every value that is not an IBM cluster ID (ValidateClusterID) and every choice that is not
+// one of IBM's (deleteResourcesQuery, registryBucketQuery). On VPC, deleteResources=true asks IBM to delete only the
+// cluster's persistent storage, so the VPC resources stay either way and the inventory diff reports what IBM leaves
+// behind; deleteOpenShiftRegistryCOSBucket=true asks IBM to delete the registry bucket and its service key, which the
+// ROKS lane's bucket check verifies.
+//
+// COMPAT(container-services-go-sdk@61af133): RemoveClusterOptions has no deleteOpenShiftRegistryCOSBucket, although
+// IBM's published API description has the query parameter on the same operation. So DeleteCluster sends the SDK's own
+// RemoveCluster request, rebuilt as RemoveClusterWithContext builds it (path parameter, the SDK headers of
+// RemoveCluster, X-Auth-Resource-Group, deleteResources) plus deleteOpenShiftRegistryCOSBucket, through the SDK
+// client's BaseService.Request, exactly as CAPIBM's own kubernetesservice.Service.DeleteCluster does; the e2e tooling
+// keeps its own client so that the backstop does not depend on the code it backs up. Delete when RemoveClusterOptions
+// carries DeleteOpenShiftRegistryCOSBucket, together with the product's compat request.
 //
 // Parameters:
 //   - ctx bounds the request.
 //   - clusterID is the IBM cluster ID from a ListClusters result, never its name.
-//   - storage is what the DELETE asks IBM to do with the cluster's persistent storage: RetainPersistentStorage sends
-//     deleteResources=false, DeletePersistentStorage deleteResources=true.
-func (s *ClusterService) DeleteCluster(ctx context.Context, clusterID string, storage kubernetesservice.PersistentStorage) error {
+//   - options are the deletion choices: PersistentStorage sends deleteResources (Retain false, Delete true),
+//     RegistryBucket sends deleteOpenShiftRegistryCOSBucket (Retain false, Delete true, NoRegistryBucket nothing).
+func (s *ClusterService) DeleteCluster(ctx context.Context, clusterID string, options kubernetesservice.DeleteClusterOptions) error {
 	if err := ValidateClusterID(clusterID); err != nil {
 		return err
 	}
-	deleteResources, err := deleteResourcesQuery(storage)
+	deleteResources, err := deleteResourcesQuery(options.PersistentStorage)
 	if err != nil {
 		return err
 	}
-	options := &kubernetesserviceapiv1.RemoveClusterOptions{
-		IdOrName:        core.StringPtr(clusterID),
-		DeleteResources: core.StringPtr(deleteResources),
+	deleteBucket, sendBucket, err := registryBucketQuery(options.RegistryBucket)
+	if err != nil {
+		return err
+	}
+	builder := core.NewRequestBuilder(core.DELETE).WithContext(ctx)
+	builder.EnableGzipCompression = s.sdk.GetEnableGzipCompression()
+	if _, err := builder.ResolveRequestURL(s.sdk.Service.GetServiceURL(), "/v1/clusters/{idOrName}",
+		map[string]string{"idOrName": clusterID}); err != nil {
+		return fmt.Errorf("DeleteCluster: building the request: %w", err)
+	}
+	for name, value := range common.GetSdkHeaders("kubernetes_service_api", "V1", "RemoveCluster") {
+		builder.AddHeader(name, value)
 	}
 	if s.resourceGroupID != "" {
-		options.XAuthResourceGroup = core.StringPtr(s.resourceGroupID)
+		builder.AddHeader("X-Auth-Resource-Group", s.resourceGroupID)
 	}
-	response, err := s.sdk.RemoveClusterWithContext(ctx, options)
+	builder.AddQuery("deleteResources", deleteResources)
+	if sendBucket {
+		builder.AddQuery("deleteOpenShiftRegistryCOSBucket", deleteBucket)
+	}
+	request, err := builder.Build()
+	if err != nil {
+		return fmt.Errorf("DeleteCluster: building the request: %w", err)
+	}
+	response, err := s.sdk.Service.Request(request, nil)
 	if err != nil {
 		return newAPIError("DeleteCluster", response, err)
 	}
