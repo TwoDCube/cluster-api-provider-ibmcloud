@@ -42,6 +42,7 @@ const (
 	clusterNamePresenceMessage = "ibmCloudClusterName cannot be added or removed after creation"
 	clusterNameRuleMessage     = "ibmCloudClusterName must start with a letter (a-z or A-Z) and contain only letters, digits, '-', '_' and '.'"
 	publicEndpointMessage      = "endpoints.publicServiceEndpoint is immutable"
+	managementEndpointMessage  = "endpoints.management is immutable"
 	endpointRemovalMessage     = "controlPlaneEndpoint cannot be removed once set"
 	registryBucketIKSMessage   = "deletion.registryBucket is only valid with distribution OpenShift: IKS clusters have no registry bucket"
 	endpointHostPortMessage    = "controlPlaneEndpoint needs both host and port"
@@ -103,8 +104,9 @@ func openShiftWithCOS(crn string) controlplanev1.OpenShiftSpec {
 // TestIBMCloudManagedControlPlaneCreateValidation covers the create-time CEL and OpenAPI rules: the distribution and
 // version pairing with openShift presence, the MAJOR.MINOR grammar, the required COS instance for
 // OpenShift, the IBM name rules, the controlPlaneEndpoint shape (allowed at create for move), the enums of
-// deletion.persistentStorage and deletion.registryBucket, that deletion.registryBucket is OpenShift only, the enum of
-// outboundTrafficProtection, and the networkPlugin enum with its OpenShift 4.20 floor for OVNKubernetes.
+// endpoints.management, deletion.persistentStorage and deletion.registryBucket, that deletion.registryBucket is
+// OpenShift only, the enum of outboundTrafficProtection, and the networkPlugin enum with its OpenShift 4.20 floor for
+// OVNKubernetes.
 func TestIBMCloudManagedControlPlaneCreateValidation(t *testing.T) {
 	namespace := newTestNamespace(t, "ibmcmcp-create")
 
@@ -387,6 +389,53 @@ func TestIBMCloudManagedControlPlaneCreateValidation(t *testing.T) {
 			wantErr: "Unsupported value: \"Private\"",
 		},
 		{
+			name: "management_endpoint_default_valid",
+			object: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newIKSControlPlane(namespace)
+				cp.Spec.Endpoints.Management = controlplanev1.ManagementEndpointDefault
+				return cp
+			},
+		},
+		{
+			// Private is offered on a public and private cluster too: the management cluster may reach IBM's private
+			// service network (IBM Cloud, Transit Gateway, VPN, Direct Link) while the cluster keeps its public endpoint.
+			name: "management_endpoint_private_on_public_cluster_valid",
+			object: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newROKSControlPlane(namespace)
+				cp.Spec.Endpoints.Management = controlplanev1.ManagementEndpointPrivate
+				return cp
+			},
+		},
+		{
+			name: "management_endpoint_vpe_on_private_only_cluster_valid",
+			object: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newIKSControlPlane(namespace)
+				cp.Spec.Endpoints.PublicServiceEndpoint = controlplanev1.PublicServiceEndpointDisabled
+				cp.Spec.Endpoints.Management = controlplanev1.ManagementEndpointVirtualPrivateEndpoint
+				return cp
+			},
+		},
+		{
+			// IBM's getKubeconfig also documents "link" (Satellite) and "vpc"; CAPIBM manages VPC Gen2 clusters only and
+			// offers neither.
+			name: "management_endpoint_link_rejected",
+			object: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newIKSControlPlane(namespace)
+				cp.Spec.Endpoints.Management = "Link"
+				return cp
+			},
+			wantErr: "Unsupported value: \"Link\"",
+		},
+		{
+			name: "management_endpoint_ibm_spelling_rejected",
+			object: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newIKSControlPlane(namespace)
+				cp.Spec.Endpoints.Management = "vpe"
+				return cp
+			},
+			wantErr: "Unsupported value: \"vpe\"",
+		},
+		{
 			// The endpoint rule is a transition rule, so clusterctl move and restores can create with an endpoint.
 			name: "control_plane_endpoint_at_create_allowed",
 			object: func() *controlplanev1.IBMCloudManagedControlPlane {
@@ -560,12 +609,12 @@ func TestIBMCloudManagedControlPlaneVersionGrammar(t *testing.T) {
 
 // TestIBMCloudManagedControlPlaneUpdateValidation covers the transition rules: immutability of distribution,
 // ibmCloudClusterName and imageRegistry; presence symmetry of ibmCloudClusterName; effective-value immutability of
-// endpoints.publicServiceEndpoint; that controlPlaneEndpoint cannot be removed once set but can change (IBM can change a
-// control plane URL and the controller follows it); that deletion.persistentStorage and deletion.registryBucket stay
-// mutable within their enums; and that an IKS control plane cannot gain deletion.registryBucket. The minor step rule
-// (+1 only, never down) needs the old and new values together with the gate and is the validating webhook's job, so
-// here a raise and a lowering both pass CEL. outboundTrafficProtection is mutable in every direction;
-// openShift.networkPlugin can be neither changed, added nor removed.
+// endpoints.publicServiceEndpoint and endpoints.management; that controlPlaneEndpoint cannot be removed once set but
+// can change (IBM can change a control plane URL and the controller follows it); that deletion.persistentStorage and
+// deletion.registryBucket stay mutable within their enums; and that an IKS control plane cannot gain
+// deletion.registryBucket. The minor step rule (+1 only, never down) needs the old and new values together with the
+// gate and is the validating webhook's job, so here a raise and a lowering both pass CEL. outboundTrafficProtection is
+// mutable in every direction; openShift.networkPlugin can be neither changed, added nor removed.
 func TestIBMCloudManagedControlPlaneUpdateValidation(t *testing.T) {
 	namespace := newTestNamespace(t, "ibmcmcp-update")
 	endpoint := controlplanev1.APIEndpoint{Host: "c111.us-south.containers.cloud.ibm.com", Port: 30101}
@@ -804,6 +853,71 @@ func TestIBMCloudManagedControlPlaneUpdateValidation(t *testing.T) {
 				cp.Spec.Endpoints.PublicServiceEndpoint = controlplanev1.PublicServiceEndpointEnabled
 			},
 			wantErr: publicEndpointMessage,
+		},
+		{
+			// Omitted means Default, so writing the effective value explicitly is not a change.
+			name:    "management_endpoint_omitted_to_default_allowed",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane { return newIKSControlPlane(namespace) },
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.Endpoints.Management = controlplanev1.ManagementEndpointDefault
+			},
+		},
+		{
+			name: "management_endpoint_default_to_omitted_allowed",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newIKSControlPlane(namespace)
+				cp.Spec.Endpoints.Management = controlplanev1.ManagementEndpointDefault
+				return cp
+			},
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.Endpoints = controlplanev1.EndpointsSpec{}
+			},
+		},
+		{
+			name:    "management_endpoint_omitted_to_vpe_rejected",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane { return newIKSControlPlane(namespace) },
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.Endpoints.Management = controlplanev1.ManagementEndpointVirtualPrivateEndpoint
+			},
+			wantErr: managementEndpointMessage,
+		},
+		{
+			name: "management_endpoint_private_to_vpe_rejected",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newROKSControlPlane(namespace)
+				cp.Spec.Endpoints.Management = controlplanev1.ManagementEndpointPrivate
+				return cp
+			},
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.Endpoints.Management = controlplanev1.ManagementEndpointVirtualPrivateEndpoint
+			},
+			wantErr: managementEndpointMessage,
+		},
+		{
+			// Removing the whole endpoints struct removes the field: the effective value goes back to Default.
+			name: "management_endpoint_vpe_to_omitted_rejected",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newIKSControlPlane(namespace)
+				cp.Spec.Endpoints.Management = controlplanev1.ManagementEndpointVirtualPrivateEndpoint
+				return cp
+			},
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.Endpoints = controlplanev1.EndpointsSpec{}
+			},
+			wantErr: managementEndpointMessage,
+		},
+		{
+			// The rule compares only the management endpoint: another change of the spec passes it.
+			name: "management_endpoint_kept_while_spec_changes_allowed",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newIKSControlPlane(namespace)
+				cp.Spec.Endpoints.PublicServiceEndpoint = controlplanev1.PublicServiceEndpointDisabled
+				cp.Spec.Endpoints.Management = controlplanev1.ManagementEndpointPrivate
+				return cp
+			},
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.Deletion.PersistentStorage = controlplanev1.PersistentStorageDelete
+			},
 		},
 		{
 			name:    "control_plane_endpoint_set_once_allowed",

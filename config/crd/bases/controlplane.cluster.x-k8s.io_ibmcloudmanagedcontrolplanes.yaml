@@ -125,13 +125,13 @@ spec:
                 type: object
               controlPlaneEndpoint:
                 description: |-
-                  controlPlaneEndpoint is the CAPI contract field: the host and port of the IBM control plane URL. The controller
-                  sets it when the control plane is first ready and keeps it equal to IBM's control plane URL, which IBM can change
-                  during the cluster's life (for example to port 443 when an OpenShift control plane goes from 4.21 to 4.22 in some
-                  regions); any other value is overwritten, so do not set it. Once set it cannot be removed, and CAPIBM treats the
-                  IBM cluster as existing and never creates one. Cluster API copies it into the Cluster only once, so after IBM
-                  changes the URL the Cluster's spec.controlPlaneEndpoint keeps the first value (the KubeconfigReady condition says
-                  so).
+                  controlPlaneEndpoint is the CAPI contract field: the host and port of the IBM control plane URL that
+                  endpoints.management selects (IBM's control plane URL when it is omitted). The controller sets it when that URL
+                  is first usable and keeps it equal to it, and IBM can change it during the cluster's life (for example to port
+                  443 when an OpenShift control plane goes from 4.21 to 4.22 in some regions); any other value is overwritten, so
+                  do not set it. Once set it cannot be removed, and CAPIBM treats the IBM cluster as existing and never creates
+                  one. Cluster API copies it into the Cluster only once, so after IBM changes the URL the Cluster's
+                  spec.controlPlaneEndpoint keeps the first value (the KubeconfigReady condition says so).
                 minProperties: 1
                 properties:
                   host:
@@ -216,10 +216,37 @@ spec:
                 - message: distribution is immutable
                   rule: self == oldSelf
               endpoints:
-                description: endpoints configures the control plane service endpoints
-                  at creation.
+                description: |-
+                  endpoints configures the control plane service endpoints at creation and the one CAPIBM manages the cluster
+                  through.
                 minProperties: 1
                 properties:
+                  management:
+                    description: |-
+                      management selects the IBM control plane endpoint through which CAPIBM manages the cluster: the server of the
+                      <cluster>-kubeconfig Secret, spec.controlPlaneEndpoint and the address CAPIBM probes. The management cluster must
+                      reach it; CAPIBM never falls back to another endpoint, and KubeconfigReady says what it cannot reach.
+                      Default (also when omitted) uses IBM's control plane URL: the public service endpoint, or on a private-only
+                      cluster the private control plane URL.
+                      Private uses IBM's private service endpoint URL. The management cluster must reach IBM's private service network:
+                      it runs in IBM Cloud, or connects through a Transit Gateway, a VPN or Direct Link. Offered on public and private
+                      and on private-only clusters. On a private-only Kubernetes cluster IBM's control plane URL is the private service
+                      endpoint URL, so Private and Default are the same address; on a private-only OpenShift cluster they are two hosts
+                      that serve different certificates (CAPIBM trusts each with what verifies it).
+                      VirtualPrivateEndpoint uses the URL of the cluster's virtual private endpoint (VPE) gateway in its VPC. The
+                      management cluster must run in the cluster's VPC or in a network connected to it, and the VPE gateway's security
+                      group (kube-vpegw-<clusterID>, which IBM manages) must admit it. IBM reports this URL only once the control plane
+                      is deployed; CAPIBM waits for it.
+                      Not yet verified end to end against IBM Cloud: CAPIBM managing a cluster through Private or
+                      VirtualPrivateEndpoint (the URLs and certificates were observed from inside a cluster's VPC; the kubeconfig and
+                      probe flow through them was not run yet).
+                      Immutable (spec-level rule compares effective values): Cluster API copies spec.controlPlaneEndpoint into the
+                      Cluster only once.
+                    enum:
+                    - Default
+                    - Private
+                    - VirtualPrivateEndpoint
+                    type: string
                   publicServiceEndpoint:
                     description: |-
                       publicServiceEndpoint enables (when omitted) or disables the public control plane endpoint. With Disabled the
@@ -374,6 +401,12 @@ spec:
                 ? self.endpoints.publicServiceEndpoint : ''Enabled'') == (has(oldSelf.endpoints)
                 && has(oldSelf.endpoints.publicServiceEndpoint) ? oldSelf.endpoints.publicServiceEndpoint
                 : ''Enabled'')'
+            - message: 'endpoints.management is immutable: Cluster API copies spec.controlPlaneEndpoint
+                into the Cluster only once, so the endpoint CAPIBM manages the cluster
+                through is chosen at creation'
+              rule: '(has(self.endpoints) && has(self.endpoints.management) ? self.endpoints.management
+                : ''Default'') == (has(oldSelf.endpoints) && has(oldSelf.endpoints.management)
+                ? oldSelf.endpoints.management : ''Default'')'
             - message: 'controlPlaneEndpoint cannot be removed once set: it marks
                 the IBM cluster as existing'
               rule: '!has(oldSelf.controlPlaneEndpoint) || has(self.controlPlaneEndpoint)'
