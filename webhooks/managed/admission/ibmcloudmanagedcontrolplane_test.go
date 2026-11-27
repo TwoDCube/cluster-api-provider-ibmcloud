@@ -851,8 +851,9 @@ func TestIBMCloudManagedControlPlaneWebhookUpdate(t *testing.T) {
 			cp.Spec.Version = tc.oldSpec
 			if tc.roks {
 				cp.Spec.Distribution = controlplanev1.DistributionOpenShift
-				cp.Spec.OpenShift.ImageRegistry.COS.InstanceCRN = "crn:v1:bluemix:public:cloud-object-storage:global:" +
-					"a/00000000000000000000000000000000:00000000-0000-0000-0000-000000000000::"
+				cp.Spec.OpenShift.ImageRegistry.COS = controlplanev1.COSInstanceSource{Type: controlplanev1.SourceTypeReference,
+					Reference: controlplanev1.COSInstanceIdentifier{CRN: "crn:v1:bluemix:public:cloud-object-storage:global:" +
+						"a/00000000000000000000000000000000:00000000-0000-0000-0000-000000000000::"}}
 			}
 			var status *controlplanev1.IBMCloudManagedControlPlaneStatus
 			if tc.observed != "" {
