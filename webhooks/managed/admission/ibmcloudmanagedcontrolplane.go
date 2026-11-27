@@ -40,8 +40,9 @@ var _ admission.Validator[*controlplanev1.IBMCloudManagedControlPlane] = &IBMClo
 //+kubebuilder:webhook:verbs=create;update;delete,path=/validate-controlplane-cluster-x-k8s-io-v1alpha1-ibmcloudmanagedcontrolplane,mutating=false,failurePolicy=fail,groups=controlplane.cluster.x-k8s.io,resources=ibmcloudmanagedcontrolplanes,versions=v1alpha1,name=vibmcloudmanagedcontrolplane.kb.io,sideEffects=None,admissionReviewVersions=v1;v1beta1
 
 // IBMCloudManagedControlPlane validates IBMCloudManagedControlPlane objects: on create the feature gate and the IBM
-// cluster name (IBM's rule, and a warning when the name defaults to the Cluster's), on update the master minor step,
-// and on delete the delete guard, whatever the feature gate value. It never calls IBM Cloud.
+// cluster name (IBM's rule, and a warning when the name defaults to the Cluster's), on update the master minor step
+// and a warning when spec.outboundTrafficProtection changes, and on delete the delete guard, whatever the feature gate
+// value. It never calls IBM Cloud.
 type IBMCloudManagedControlPlane struct {
 	// ManagedKubernetesEnabled is the value of the ManagedKubernetes feature gate. When false, CREATE is rejected and
 	// updates are allowed unchecked, because no controller reconciles the object and the controller repeats the
@@ -136,7 +137,9 @@ func validateDefaultedClusterName(clusterName string) *field.Error {
 
 // ValidateUpdate checks the master minor step, and only when spec.version changed: an unrelated
 // update must never be blocked because status moved after the version was admitted, for example while IBM applied
-// the previous update. With the feature gate off every update is allowed.
+// the previous update. An update of spec.outboundTrafficProtection after which CAPIBM changes the IBM cluster is allowed
+// with a warning that says what it does to the running workers (outboundTrafficProtectionWarning). With the feature gate
+// off every update is allowed without a warning.
 //
 // ctx is unused; oldCP is the stored object, whose status.distributionVersion is the observed master version; newCP is
 // the object as the request would store it.
@@ -144,13 +147,53 @@ func (r *IBMCloudManagedControlPlane) ValidateUpdate(_ context.Context, oldCP, n
 	if !r.ManagedKubernetesEnabled {
 		return nil, nil
 	}
+	var warnings admission.Warnings
+	if warning := outboundTrafficProtectionWarning(oldCP, newCP); warning != "" {
+		warnings = append(warnings, warning)
+	}
 	if oldCP.Spec.Version == newCP.Spec.Version {
-		return nil, nil
+		return warnings, nil
 	}
 	if err := validateMinorStep(oldCP.Status.DistributionVersion, newCP.Spec.Version); err != nil {
-		return nil, apierrors.NewInvalid(controlPlaneGroupKind, newCP.Name, field.ErrorList{err})
+		return warnings, apierrors.NewInvalid(controlPlaneGroupKind, newCP.Name, field.ErrorList{err})
 	}
-	return nil, nil
+	return warnings, nil
+}
+
+// outboundTrafficProtectionValueBefore returns the outbound traffic protection an update of spec.outboundTrafficProtection
+// starts from: the stored spec value, or, when the stored spec omits it, the value IBM last reported
+// (status.outboundTrafficProtection), because CAPIBM leaves an omitted value as IBM reports it; "" when neither is known.
+//
+// oldCP is the stored object.
+func outboundTrafficProtectionValueBefore(oldCP *controlplanev1.IBMCloudManagedControlPlane) controlplanev1.OutboundTrafficProtectionPolicy {
+	if oldCP.Spec.OutboundTrafficProtection != "" {
+		return oldCP.Spec.OutboundTrafficProtection
+	}
+	return oldCP.Status.OutboundTrafficProtection
+}
+
+// outboundTrafficProtectionWarning returns the admission warning of an update after which CAPIBM changes the outbound
+// traffic protection of the IBM cluster, or "" when it changes nothing: an update that removes the value (CAPIBM then
+// stops managing it and changes nothing), and one that sets the value the cluster has already (the stored spec value,
+// or IBM's reported value when the stored spec omits it). A value set while IBM has reported none yet warns, because
+// CAPIBM changes the cluster if IBM reports the other value. The change is allowed: the field is mutable, and CAPIBM
+// applies it to the IBM cluster. The warning says what the change does to the running workers, because enabling the
+// protection cuts the public traffic of workloads at once.
+//
+// oldCP is the stored object; newCP is the object as the request would store it.
+func outboundTrafficProtectionWarning(oldCP, newCP *controlplanev1.IBMCloudManagedControlPlane) string {
+	after := newCP.Spec.OutboundTrafficProtection
+	switch {
+	case after == "", after == outboundTrafficProtectionValueBefore(oldCP):
+		return ""
+	case after == controlplanev1.OutboundTrafficProtectionEnabled:
+		return "spec.outboundTrafficProtection changes to Enabled: CAPIBM asks IBM to block the public outbound traffic of " +
+			"every worker of the cluster, so workloads that pull images from public registries or call public services " +
+			"(on OpenShift also OperatorHub) stop reaching them; IBM's own services stay reachable"
+	default:
+		return "spec.outboundTrafficProtection changes to Disabled: CAPIBM asks IBM to let every worker of the cluster reach " +
+			"public destinations through the public gateways of its subnets"
+	}
 }
 
 // ValidateDelete is the delete guard of IBMCloudManagedControlPlane: deleting the control plane deletes the IBM
