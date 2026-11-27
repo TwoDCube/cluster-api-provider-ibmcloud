@@ -42,6 +42,10 @@ const (
 	// OpDeleteCluster is KubernetesService.DeleteCluster. It has no operation-specific rows: the delete flow never
 	// treats an answer as terminal and maps the generic classes itself.
 	OpDeleteCluster Operation = "DeleteCluster"
+	// OpCreateCA is KubernetesService.CreateCA.
+	OpCreateCA Operation = "CreateCA"
+	// OpRotateCACertificate is KubernetesService.RotateCACertificate.
+	OpRotateCACertificate Operation = "RotateCACertificate"
 	// OpGetAdminKubeconfig is KubernetesService.GetAdminKubeconfig.
 	OpGetAdminKubeconfig Operation = "GetAdminKubeconfig"
 	// OpGetCACertificate is KubernetesService.GetCACertificate.
@@ -100,6 +104,12 @@ const (
 	// the context, or IAM being unavailable. A create attempt with this outcome may or may not have created
 	// something.
 	ClassTransient ErrorClass = "Transient"
+	// ClassWorkersNotReplaced is code Effc1 on RotateCACertificate (400, "Before you can start this operation, ...
+	// replace the VPC cluster worker nodes."): IBM refuses the rotate to the new CA until every worker of the cluster has
+	// been replaced after the new CA was created (observed on IBM Cloud 2026-11-26, IKS 1.36 in eu-de: refused with none
+	// and with one of two workers replaced, accepted once both were). IBM took nothing and changed nothing. It is never
+	// terminal: the caller replaces the workers, or waits for workers it does not manage, and asks again later.
+	ClassWorkersNotReplaced ErrorClass = "WorkersNotReplaced"
 	// ClassUnknown is any other error; callers treat it like ClassTransient.
 	ClassUnknown ErrorClass = "Unknown"
 	// ClassPoolNameExists is code E0d39 on CreateWorkerPool: a pool with that name exists, also right after a pool
@@ -153,6 +163,9 @@ const (
 	codeSubnetNotFound = "P4102"
 	// codeCOSInstanceRequired is IBM's "ROKS on VPC needs a COS instance CRN" code (400, observed on IBM Cloud).
 	codeCOSInstanceRequired = "E7278"
+	// codeWorkersNotReplaced is IBM's "replace the VPC cluster worker nodes first" code on rotateCACert (400, observed on
+	// IBM Cloud 2026-11-26 until every worker of the cluster had been replaced after the new CA was created).
+	codeWorkersNotReplaced = "Effc1"
 	// codeInternalError is IBM's generic internal-error code; it comes with a 5xx.
 	codeInternalError = "E0004"
 	// codePoolNameExists is IBM's "worker pool name already exists" code on createWorkerPool (409).
@@ -294,6 +307,12 @@ func Classify(op Operation, err error) ErrorClass {
 // matches. op is the operation, apiErr its answer.
 func classifyOperation(op Operation, apiErr *APIError) ErrorClass {
 	switch op {
+	case OpRotateCACertificate:
+		// CreateCA has no row of its own: a 404 G0004 for a cluster IBM does not know (observed on IBM Cloud 2026-11-26)
+		// is ClassNotFound like every 404, which the control plane's next GetCluster reports. IBM's answer to a createCA
+		// while a rotation runs is not yet verified against IBM Cloud; CAPIBM sends createCA only for a cluster without
+		// a rotation or after rotation_complete, and classifies any refusal by its status.
+		return classifyRotateCACertificate(apiErr)
 	case OpCreateCluster:
 		return classifyCreateCluster(apiErr)
 	case OpRemoveWorker:
@@ -396,6 +415,16 @@ func classifyCreateCluster(apiErr *APIError) ErrorClass {
 	default:
 		return ClassUnknown
 	}
+}
+
+// classifyRotateCACertificate applies the RotateCACertificate rows to apiErr: code Effc1, whatever the status (IBM
+// answered 400), is ClassWorkersNotReplaced, never the terminal ClassBadRequest a 400 would otherwise be. Every other
+// answer is left to the status rows.
+func classifyRotateCACertificate(apiErr *APIError) ErrorClass {
+	if apiErr.Code == codeWorkersNotReplaced {
+		return ClassWorkersNotReplaced
+	}
+	return ClassUnknown
 }
 
 // classifyStatus applies the status-code rows that hold for every operation to apiErr.

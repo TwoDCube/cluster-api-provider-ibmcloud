@@ -1,0 +1,5 @@
+{
+  "code": "G0004",
+  "description": "The specified cluster could not be found. If applicable, make sure that you target the correct account and resource group.",
+  "incidentID": "00000000-0000-4000-8000-0000000000f7"
+}

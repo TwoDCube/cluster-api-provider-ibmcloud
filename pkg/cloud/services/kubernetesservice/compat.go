@@ -210,6 +210,74 @@ func (s *Service) GetCACertificate(ctx context.Context, clusterID string) (*CACe
 	return &CACertificate{PEM: certificatePEM, RotatedAt: rawText(answer.RotatedAt)}, nil
 }
 
+// caRotationBody is the body of POST /v2/createCA and POST /v2/rotateCACert: the cluster ID only, as IBM's CLI plugin
+// sends it (container-service plugin 1.0.905, requests.CreateCACert and requests.RotateCACerts) and as IBM accepted it
+// (observed on IBM Cloud 2026-11-26).
+type caRotationBody struct {
+	Cluster string `json:"cluster"`
+}
+
+// CreateCA implements KubernetesService.
+//
+// COMPAT(container-services-go-sdk@61af133): the SDK (and IBM's published API specification) has no createCA
+// operation; IBM's CLI runs it for `ibmcloud ks cluster ca create`. Delete when the SDK adds it; callers do not change.
+//
+// POST /v2/createCA {"cluster": "<ID>"}. Observed on IBM Cloud 2026-11-26 (IKS 1.36 and ROKS 4.22 in eu-de): 201 with an
+// empty body, and getCluster's caCertRotationStatus showed create_in_progress two seconds later; 404 G0004 for a
+// cluster ID IBM does not know. The answer holds no credential, so the request goes through BaseService.Request like
+// every SDK call, without retries (NewService disables them): a resent create is what the control plane's request
+// record controls itself.
+func (s *Service) CreateCA(ctx context.Context, clusterID string) error {
+	return s.postCARotation(ctx, OpCreateCA, "/v2/createCA", clusterID)
+}
+
+// RotateCACertificate implements KubernetesService.
+//
+// COMPAT(container-services-go-sdk@61af133): the SDK (and IBM's published API specification) has no rotateCACert
+// operation; IBM's CLI runs it for `ibmcloud ks cluster ca rotate`. Delete when the SDK adds it; callers do not change.
+//
+// POST /v2/rotateCACert {"cluster": "<ID>"}. Observed on IBM Cloud 2026-11-26 (IKS 1.36 and ROKS 4.22 in eu-de): 204 with
+// an empty body once every worker of the cluster had been replaced after the new CA was created, and getCluster showed
+// rotating two seconds later; before that 400 Effc1 (ClassWorkersNotReplaced), which changed nothing. Sent through
+// BaseService.Request without retries, as CreateCA.
+func (s *Service) RotateCACertificate(ctx context.Context, clusterID string) error {
+	return s.postCARotation(ctx, OpRotateCACertificate, "/v2/rotateCACert", clusterID)
+}
+
+// postCARotation sends one CA rotation request, a POST of {"cluster": clusterID} to path, through the SDK client's
+// BaseService.Request, and returns nil for any 2xx answer (IBM answers createCA with 201 and rotateCACert with 204, both
+// with an empty body, which is not decoded).
+//
+// Parameters:
+//   - ctx carries the deadline.
+//   - op is the operation, for errors and Classify.
+//   - path is the request path below the service URL.
+//   - clusterID is the IBM cluster ID; an empty one is refused without a request.
+func (s *Service) postCARotation(ctx context.Context, op Operation, path, clusterID string) error {
+	if clusterID == "" {
+		return invalidRequest(op, "the cluster ID is empty; pass status.clusterID of the IBMCloudManagedControlPlane")
+	}
+	ctx, tracker := trackCall(ctx)
+	builder := core.NewRequestBuilder(core.POST).WithContext(ctx)
+	if _, err := builder.ResolveRequestURL(s.sdk.Service.GetServiceURL(), path, nil); err != nil {
+		return fmt.Errorf("kubernetesservice: %s: building the request: %w", op, err)
+	}
+	builder.AddHeader("Accept", "application/json")
+	builder.AddHeader("Content-Type", "application/json")
+	if _, err := builder.SetBodyContentJSON(caRotationBody{Cluster: clusterID}); err != nil {
+		return fmt.Errorf("kubernetesservice: %s: encoding the body: %w", op, err)
+	}
+	request, err := builder.Build()
+	if err != nil {
+		return fmt.Errorf("kubernetesservice: %s: building the request: %w", op, err)
+	}
+	response, err := s.sdk.Service.Request(request, nil)
+	if err != nil {
+		return callError(op, tracker, response, err)
+	}
+	return nil
+}
+
 // decodeCACert decodes getCACert's caCert field: base64 of a PEM bundle whose first block is a certificate.
 // encoded is the field's value.
 func decodeCACert(encoded string) ([]byte, error) {

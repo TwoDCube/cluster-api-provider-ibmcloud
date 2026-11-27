@@ -555,6 +555,107 @@ func TestGetCACertificate(t *testing.T) {
 	})
 }
 
+// TestCARotationRequests covers the two compat calls of a CA rotation, CreateCA and RotateCACertificate, against the
+// answers observed on IBM Cloud 2026-11-26 (IKS 1.36 and ROKS 4.22 in eu-de): POST /v2/createCA and POST
+// /v2/rotateCACert with the body {"cluster": "<ID>"}, as IBM's CLI plugin sends them; 201 and 204 with an empty body;
+// 400 Effc1 to a rotate before every worker was replaced; 404 G0004 for a cluster IBM does not know. The error bodies are
+// the scrubbed live answers (testdata/error-Effc1-*, testdata/error-G0004-*).
+func TestCARotationRequests(t *testing.T) {
+	calls := []struct {
+		name   string
+		op     Operation
+		path   string
+		status int
+		send   func(*Service, string) error
+	}{
+		{name: "CreateCA", op: OpCreateCA, path: "/global/v2/createCA", status: http.StatusCreated,
+			send: func(s *Service, id string) error { return s.CreateCA(context.Background(), id) }},
+		{name: "RotateCACertificate", op: OpRotateCACertificate, path: "/global/v2/rotateCACert", status: http.StatusNoContent,
+			send: func(s *Service, id string) error { return s.RotateCACertificate(context.Background(), id) }},
+	}
+	for _, call := range calls {
+		t.Run(call.name+" posts the cluster ID and accepts IBM's empty answer", func(t *testing.T) {
+			g := NewWithT(t)
+			// IBM answers with no body and no Content-Type; nothing is decoded.
+			fake := newFakeIKS(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(call.status) })
+			service, limiter := newTestService(t, fake)
+			g.Expect(call.send(service, testIKSClusterID)).To(Succeed())
+			request := fake.last(t)
+			g.Expect(request.Method).To(Equal(http.MethodPost))
+			g.Expect(request.Path).To(Equal(call.path))
+			g.Expect(request.RawQuery).To(BeEmpty())
+			g.Expect(string(request.Body)).To(MatchJSON(fmt.Sprintf(`{"cluster": %q}`, testIKSClusterID)))
+			g.Expect(request.Header.Get("Content-Type")).To(Equal("application/json"))
+			g.Expect(request.Header.Get("Authorization")).To(Equal("Bearer " + testToken))
+			g.Expect(request.Header.Get("User-Agent")).To(Equal(testUserAgent))
+			g.Expect(limiter.count()).To(Equal(1))
+		})
+
+		t.Run(call.name+" sends a POST answered 500 exactly once", func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, reply(http.StatusInternalServerError, []byte(`{"code":"E0004","description":"synthesized"}`)))
+			service, _ := newTestService(t, fake)
+			err := call.send(service, testIKSClusterID)
+			g.Expect(Classify(call.op, err)).To(Equal(ClassTransient))
+			g.Expect(fake.received()).To(HaveLen(1))
+		})
+
+		t.Run(call.name+" refuses an empty cluster ID before sending", func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, reply(call.status, nil))
+			service, limiter := newTestService(t, fake)
+			err := call.send(service, "")
+			g.Expect(err).To(MatchError(ErrInvalidRequest))
+			g.Expect(err.Error()).To(ContainSubstring(string(call.op) + ": the cluster ID is empty"))
+			g.Expect(Classify(call.op, err)).To(Equal(ClassBadRequest))
+			g.Expect(fake.received()).To(BeEmpty())
+			g.Expect(limiter.count()).To(BeZero())
+		})
+
+		t.Run(call.name+" of a cluster IBM does not know is NotFound (live G0004)", func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, reply(http.StatusNotFound, fixture(t, "error-G0004-createCA-unknown-cluster.json")))
+			service, _ := newTestService(t, fake)
+			err := call.send(service, testIKSClusterID)
+			g.Expect(Classify(call.op, err)).To(Equal(ClassNotFound))
+			var apiErr *APIError
+			g.Expect(errors.As(err, &apiErr)).To(BeTrue())
+			g.Expect(apiErr.Operation).To(Equal(call.op))
+			g.Expect(apiErr.Code).To(Equal("G0004"))
+		})
+
+		t.Run(call.name+" refused with 403 is PermissionDenied", func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, reply(http.StatusForbidden, []byte(`{"code":"E0033","description":"synthesized: not authorized"}`)))
+			service, _ := newTestService(t, fake)
+			g.Expect(Classify(call.op, call.send(service, testIKSClusterID))).To(Equal(ClassPermissionDenied))
+		})
+	}
+
+	t.Run("RotateCACertificate before every worker was replaced is WorkersNotReplaced (live Effc1)", func(t *testing.T) {
+		g := NewWithT(t)
+		fake := newFakeIKS(t, reply(http.StatusBadRequest, fixture(t, "error-Effc1-rotateCACert-workers-not-replaced.json")))
+		service, _ := newTestService(t, fake)
+		err := service.RotateCACertificate(context.Background(), testIKSClusterID)
+		g.Expect(Classify(OpRotateCACertificate, err)).To(Equal(ClassWorkersNotReplaced))
+		var apiErr *APIError
+		g.Expect(errors.As(err, &apiErr)).To(BeTrue())
+		g.Expect(apiErr.StatusCode).To(Equal(http.StatusBadRequest))
+		g.Expect(apiErr.Code).To(Equal("Effc1"))
+		g.Expect(apiErr.Description).To(HavePrefix("Before you can start this operation"))
+		g.Expect(apiErr.IncidentID).To(Equal("00000000-0000-4000-8000-0000000000f1"))
+		g.Expect(fake.received()).To(HaveLen(1))
+	})
+
+	t.Run("Effc1 means WorkersNotReplaced only for the rotate", func(t *testing.T) {
+		g := NewWithT(t)
+		// The code was observed on rotateCACert only; on any other operation the 400 stays a BadRequest.
+		fake := newFakeIKS(t, reply(http.StatusBadRequest, fixture(t, "error-Effc1-rotateCACert-workers-not-replaced.json")))
+		service, _ := newTestService(t, fake)
+		g.Expect(Classify(OpCreateCA, service.CreateCA(context.Background(), testIKSClusterID))).To(Equal(ClassBadRequest))
+	})
+}
+
 // syncBuffer is a bytes.Buffer safe for the logger's writes.
 type syncBuffer struct {
 	mu  sync.Mutex
