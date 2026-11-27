@@ -145,6 +145,12 @@ type ObservedCluster struct {
 	DistributionVersionEndOfSupport string
 	// ClusterCRN is the cluster CRN, for status.clusterCRN; its account segment builds worker provider IDs.
 	ClusterCRN string
+	// OutboundTrafficProtection is IBM's outboundTrafficProtection as the API's value, for
+	// status.outboundTrafficProtection: Enabled for "enabled", Disabled for "disabled", "" when IBM reports nothing or a
+	// value CAPIBM does not know (ObserveOutboundTrafficProtection).
+	OutboundTrafficProtection controlplanev1.OutboundTrafficProtectionPolicy
+	// NetworkPlugin is IBM's networkPlugin as IBM reports it, for status.networkPlugin.
+	NetworkPlugin string
 }
 
 // ObserveCluster derives the control plane's status tokens from one GetCluster answer. Every value taken from
@@ -192,13 +198,42 @@ func ObserveCluster(c *kubernetesservice.Cluster) (ObservedCluster, error) {
 		DistributionVersionEndOfSupport: keep("versionEOS", c.VersionEOS, observedEndOfSupportMaxLength),
 		ClusterCRN:                      keep("crn", c.CRN, observedCRNMaxLength),
 	}
+	if c.OutboundTrafficProtection != "" {
+		value, known := ObserveOutboundTrafficProtection(c.OutboundTrafficProtection)
+		if !known {
+			errs = append(errs, fmt.Errorf("IBM reports outboundTrafficProtection %q, which is neither %q nor %q; it is not "+
+				"recorded", c.OutboundTrafficProtection, kubernetesservice.OutboundTrafficProtectionEnabled,
+				kubernetesservice.OutboundTrafficProtectionDisabled))
+		}
+		observed.OutboundTrafficProtection = value
+	}
+	observed.NetworkPlugin = keep("networkPlugin", c.NetworkPlugin, observedTokenMaxLength)
 	return observed, errors.Join(errs...)
 }
 
+// ObserveOutboundTrafficProtection maps IBM's outboundTrafficProtection to the API's value: "enabled" to Enabled and
+// "disabled" to Disabled, the two values observed on IBM Cloud (kubernetesservice.OutboundTrafficProtectionEnabled and
+// OutboundTrafficProtectionDisabled). known is false for "" (IBM does not report it) and for any other value, which
+// gives "": CAPIBM can neither confirm nor change a protection it cannot read.
+//
+// Parameters:
+//   - value: kubernetesservice.Cluster.OutboundTrafficProtection.
+func ObserveOutboundTrafficProtection(value string) (controlplanev1.OutboundTrafficProtectionPolicy, bool) {
+	switch value {
+	case kubernetesservice.OutboundTrafficProtectionEnabled:
+		return controlplanev1.OutboundTrafficProtectionEnabled, true
+	case kubernetesservice.OutboundTrafficProtectionDisabled:
+		return controlplanev1.OutboundTrafficProtectionDisabled, true
+	default:
+		return "", false
+	}
+}
+
 // ApplyTo writes o into a control plane status. The tokens that IBM may legitimately clear (state, master state and
-// health, end of support) follow IBM, and an empty one is omitted. The master versions and the CRN are only written
-// when o has a value: IBM never takes a master version or a CRN back, so an empty value comes from a failed parse or a
-// cluster that is still being requested, and a failed read never clears a status field.
+// health, end of support, outbound traffic protection) follow IBM, and an empty one is omitted. The master versions, the
+// CRN and the network plugin are only written when o has a value: IBM never takes a master version, a CRN or a network
+// plugin back, so an empty value comes from a failed parse or a cluster that is still being requested, and a failed
+// read never clears a status field.
 //
 // Parameters:
 //   - status: the status to update; nil is ignored.
@@ -217,5 +252,9 @@ func (o ObservedCluster) ApplyTo(status *controlplanev1.IBMCloudManagedControlPl
 	}
 	if o.ClusterCRN != "" {
 		status.ClusterCRN = o.ClusterCRN
+	}
+	status.OutboundTrafficProtection = o.OutboundTrafficProtection
+	if o.NetworkPlugin != "" {
+		status.NetworkPlugin = o.NetworkPlugin
 	}
 }
