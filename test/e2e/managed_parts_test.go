@@ -32,12 +32,12 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-// The opt-in split mode of the IKS lane, for a fast local feedback loop. The IKS lane (managed_test.go) runs its ten
-// specs on one cluster, one after the other, for about 3 h 20 min. E2E_MANAGED_LANE_PART=<part> instead runs one of
-// its independent parts (managedtools.IKSLaneParts: core, pools, upgrade), each an Ordered container of its own that
+// The opt-in split mode of the IKS lane, for a fast local feedback loop. The IKS lane (managed_test.go) runs its eleven
+// specs on one cluster, one after the other, for about 3 h. E2E_MANAGED_LANE_PART=<part> instead runs one of its
+// independent parts (managedtools.IKSLaneParts: core, pools, upgrade), each an Ordered container of its own that
 // creates its own cluster, runs only its specs and deletes the cluster, so that several suite processes, each with its
 // own kind management cluster, can run the parts side by side: the wall time is then that of the longest part (the
-// upgrade, about 2 h 10 min).
+// pool changes with the move, about 2 h).
 //
 // The parts are their own Describe, "Managed IKS lane parts", labelled "managed" and "lane-part", each part
 // "lane-part-<part>"; they carry neither "iks" nor "roks". So neither the focus of the managed CI jobs ("Managed
@@ -185,13 +185,18 @@ var iksLaneSpecs = map[managedtools.LaneStep]iksLaneSpec{
 		run:  (*managedLane).startSpreadProbe,
 	},
 	managedtools.StepUpgrade: {
-		text: fixedText("upgrades the control plane by one minor and the workers of both pools follow, each drained through " +
-			"the Eviction API without a PodDisruptionBudget violation"),
+		text: fixedText("upgrades the control plane by one minor and the workers of the Automatic pool follow, each drained " +
+			"through the Eviction API without a PodDisruptionBudget violation"),
 		run: (*managedLane).upgrade,
+	},
+	managedtools.StepManualHold: {
+		text: fixedText("keeps every worker of the Manual pool on its minor after the control plane minor upgrade and reports " +
+			"MinorUpdateAvailable"),
+		run: (*managedLane).expectManualPoolHeld,
 	},
 	managedtools.StepRolloutAfter: {
 		text: fixedText("holds a worker replacement while a PodDisruptionBudget blocks the drain, then recycles every " +
-			"worker of the added pool after rollout.after, each drained through the Eviction API"),
+			"worker of the Manual pool after rollout.after onto the control plane's minor, each drained through the Eviction API"),
 		run: (*managedLane).rolloutAfterWithBlockedDrain,
 	},
 	managedtools.StepDeleteInitialPool: {

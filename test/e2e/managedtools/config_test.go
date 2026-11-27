@@ -133,25 +133,26 @@ func TestManagedClusterWaitCoversIBMProvisioning(t *testing.T) {
 	}
 }
 
-// TestIKSWorkerRolloutWaitCoversEveryReplacement guards the interval that the IKS lane's worker rollouts wait with. The
-// longest of them is the worker follow of the control plane upgrade: it runs while the lane has both of its pools, so
-// that every zone keeps a second worker during each drain, and it replaces all their workers (the initial pool scaled
-// down to 1 per zone plus the added pool's 1 per zone, scaledDownReplicas + extraPoolReplicas in managed_test.go), one
-// at a time per Cluster. A replacement takes about 8 to 10 minutes (the arithmetic is in the e2e config), so each gets
-// twice the upper estimate; a shorter wait would fail a rollout that is merely slow.
+// TestIKSWorkerRolloutWaitCoversEveryReplacement guards the interval that the IKS lane's worker rollouts wait with. Both
+// run while the lane has both of its pools, so that every zone keeps a second worker during each drain, and each
+// replaces the 3 workers of one pool, one at a time per Cluster: the worker follow of the control plane upgrade
+// replaces the initial pool's (scaled down to 1 per zone, scaledDownReplicas in managed_test.go), which the lane sets
+// to the Automatic policy, and the rollout.after recycle replaces the added pool's (1 per zone, extraPoolReplicas),
+// which the Manual policy kept on the old minor. A replacement takes about 8 to 10 minutes (the arithmetic is in the
+// e2e config), so each gets twice the upper estimate; a shorter wait would fail a rollout that is merely slow.
 func TestIKSWorkerRolloutWaitCoversEveryReplacement(t *testing.T) {
 	const (
-		// upgradeReplacements is the number of workers the IKS lane's upgrade replaces: 3 zones x 2 pools.
-		upgradeReplacements = 6
+		// rolloutReplacements is the number of workers the IKS lane's longest rollout replaces: 3 zones x 1 pool.
+		rolloutReplacements = 3
 		// replacementBudget is the share of the wait each replacement gets: twice the upper estimate of 10 minutes.
 		replacementBudget = 20 * time.Minute
 	)
 	g := NewWithT(t)
 	cfg := loadManagedE2EConfig(t)
 	rollout := cfg.timeout(t, "managed-iks", "wait-worker-rollout")
-	g.Expect(rollout).To(BeNumerically(">=", upgradeReplacements*replacementBudget),
-		"managed-iks/wait-worker-rollout (%s) must cover %d worker replacements of %s each: the upgrade replaces every "+
-			"worker of both pools, one at a time", rollout, upgradeReplacements, replacementBudget)
+	g.Expect(rollout).To(BeNumerically(">=", rolloutReplacements*replacementBudget),
+		"managed-iks/wait-worker-rollout (%s) must cover %d worker replacements of %s each: each rollout replaces every "+
+			"worker of one pool, one at a time", rollout, rolloutReplacements, replacementBudget)
 }
 
 // TestCARotationWaitCoversTheRotation guards the interval with which the opt-in CA rotation lane waits for each step

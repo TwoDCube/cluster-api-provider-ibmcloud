@@ -46,7 +46,7 @@ func TestIKSLanePartsSplitTheLane(t *testing.T) {
 func TestIKSLaneStepsAreTodaysLane(t *testing.T) {
 	g := NewWithT(t)
 	g.Expect(IKSLaneSteps()).To(Equal([]LaneStep{StepCreate, StepHATopology, StepContract, StepScaleDown, StepAddPool,
-		StepUpgrade, StepRolloutAfter, StepDeleteInitialPool, StepMove, StepDelete}))
+		StepUpgrade, StepManualHold, StepRolloutAfter, StepDeleteInitialPool, StepMove, StepDelete}))
 	g.Expect(StepsEstimate(IKSLaneSteps())).To(BeNumerically("<=", iksLaneTimeout-minimumPartSlack),
 		"the whole lane's estimate must leave the slack in its 4 h")
 }
@@ -441,6 +441,20 @@ func TestValidateLaneSteps(t *testing.T) {
 			steps: []LaneStep{StepCreate, StepScaleDown, StepAddPool, StepMove, StepRolloutAfter, StepDeleteInitialPool,
 				StepDelete},
 			workersPerZone: 2, wantErr: "step move needs the extra pool's fulfilled spec.rollout.after (rollout-after)"},
+		// The Manual pool's hold checks the workers that the upgrade step recorded before it raised spec.version
+		// (managedLane.manualPoolBefore), so it needs the upgrade before it.
+		{name: "the upgrade part with the Manual pool's hold after the upgrade",
+			steps:          []LaneStep{StepCreate, StepAddPool, StepSpreadProbe, StepUpgrade, StepManualHold, StepDelete},
+			workersPerZone: 1, allowPartOnly: true},
+		{name: "the Manual pool's hold without the upgrade",
+			steps:          []LaneStep{StepCreate, StepAddPool, StepManualHold, StepDelete},
+			workersPerZone: 1,
+			wantErr: "step manual-hold needs the control plane minor upgrade with the Manual extra pool's workers recorded " +
+				"(upgrade) from an earlier step"},
+		{name: "the Manual pool's hold before the upgrade",
+			steps:          []LaneStep{StepCreate, StepAddPool, StepSpreadProbe, StepManualHold, StepUpgrade, StepDelete},
+			workersPerZone: 1, allowPartOnly: true,
+			wantErr: "step manual-hold needs the control plane minor upgrade with the Manual extra pool's workers recorded"},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -518,6 +532,18 @@ func TestValidateLanePartsRefuses(t *testing.T) {
 			wantErr: "the IKS lane part upgrade: step upgrade needs the PodDisruptionBudget spread probe",
 		},
 		{
+			name: "the Manual pool's hold in a part without the upgrade",
+			parts: edit(func(parts []LanePart) []LanePart {
+				byName(parts, PartUpgrade).Steps = []LaneStep{StepCreate, StepAddPool, StepSpreadProbe, StepUpgrade,
+					StepDelete}
+				byName(parts, PartPools).Steps = []LaneStep{StepCreate, StepScaleDown, StepAddPool, StepManualHold,
+					StepRolloutAfter, StepDeleteInitialPool, StepMove, StepDelete}
+				return parts
+			}),
+			wantErr: "the IKS lane part pools: step manual-hold needs the control plane minor upgrade with the Manual extra " +
+				"pool's workers recorded (upgrade) from an earlier step",
+		},
+		{
 			name: "a repeated name",
 			parts: edit(func(parts []LanePart) []LanePart {
 				byName(parts, PartUpgrade).Name = PartCore
@@ -573,7 +599,7 @@ func TestValidateLanePartsRefuses(t *testing.T) {
 		{
 			name: "a part's step that the whole lane does not have",
 			lane: []LaneStep{StepCreate, StepHATopology, StepContract, StepScaleDown, StepAddPool, StepUpgrade,
-				StepRolloutAfter, StepDeleteInitialPool, StepDelete},
+				StepManualHold, StepRolloutAfter, StepDeleteInitialPool, StepDelete},
 			parts:   IKSLaneParts(),
 			wantErr: "the IKS lane part pools: step move is not a step of the whole lane",
 		},

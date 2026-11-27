@@ -214,9 +214,10 @@ intervals:
   # worker's Node is Ready (about 5.7 minutes, measured on IKS 1.36), IBM reporting the new worker normal (up to a
   # minute later), and up to 2 minutes until the other pool, waiting for the disruption token, looks again. That is an
   # estimate: no replacement that CAPIBM drained has been timed end to end yet. Each replacement gets twice the upper
-  # estimate, 20 minutes. The longest rollout is the worker follow of the upgrade, which replaces all 6 workers of the
-  # two pools one at a time per Cluster: 6 x 20 = 120 minutes (TestIKSWorkerRolloutWaitCoversEveryReplacement).
-  managed-iks/wait-worker-rollout: ["120m", "30s"]
+  # estimate, 20 minutes. The longest rollouts replace 3 workers one at a time per Cluster: the worker follow of the
+  # upgrade (the initial pool, under the Automatic policy) and the rollout.after recycle (the added pool, which the
+  # Manual policy kept on the old minor): 3 x 20 = 60 minutes (TestIKSWorkerRolloutWaitCoversEveryReplacement).
+  managed-iks/wait-worker-rollout: ["60m", "30s"]
   managed-iks/wait-drain-blocked: ["30m", "15s"]
   # The opt-in CA rotation lane (managed_carotation_test.go, E2E_FLAVOR=managed-iks-single-zone): one zone, so the
   # create is about as fast as the IKS lane's. wait-ca-rotation covers each of the rotation's waits: IBM's create step

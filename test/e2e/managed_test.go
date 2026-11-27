@@ -85,17 +85,18 @@ const (
 	// run for up to its hard timeout plus 145 m (IKS) or 190 m (ROKS). Ginkgo's --timeout (ci-e2e.sh) does not cut that
 	// short where it matters: Ginkgo v2 gives a cleanup node that starts after the suite timeout its full NodeTimeout,
 	// so the IBM backstop, the registry bucket check and the inventory diff still run.
-	// The IKS lane's steps take about 183 to 201 m: set-up 1, create 23 (measured 20 to 23), the HA topology and
+	// The IKS lane's steps take about 166 to 178 m: set-up 1, create 23 (measured 20 to 23), the HA topology and
 	// contract checks 1 each, scale-down 6 (the drain, the removal by name in about 1 m, and the final resize no
 	// earlier than DisruptionSettleDelay after it), pool add 5, control plane upgrade 19 (measured 18.5 from 1.35 to
-	// 1.36) and 2 more until the pools see it, the blocked-drain check and hold 6, pool deletion 3, move 10 (not
-	// measured yet), its hold of moveHold (7) and about 5 for the move target's kind cluster and providers, and cluster
-	// deletion 18 (measured on ROKS), plus 9 worker replacements (6 when the workers of both pools follow the upgrade,
-	// 3 for rollout.after) of 8 to 10 m each (the estimate in test/e2e/config/ibmcloud-e2e-managed.yaml), plus about 1
-	// m in each of the 4 drain steps for pinning a probe pod to every worker of the lane's pools and deleting the pods
-	// left afterwards (start-up, and up to 20 s of SIGTERM handling; not measured yet). At the upper end, which the
-	// step table managedtools.laneStepRules uses as its estimates (201 m; TestIKSLaneStepsAreTodaysLane checks it
-	// against this timeout), 4 h still leaves about 39 minutes for a slower IBM. It must not exceed
+	// 1.36) and 2 more until the pools see it, the Manual pool's hold of manualHold (7), the blocked-drain check and
+	// hold 6, pool deletion 3, move 10 (not measured yet), its hold of moveHold (7) and about 5 for the move target's
+	// kind cluster and providers, and cluster deletion 18 (measured on ROKS), plus 6 worker replacements (3 when the
+	// Automatic initial pool follows the upgrade, 3 when rollout.after brings the Manual pool onto the control plane's
+	// minor) of 8 to 10 m each (the estimate in test/e2e/config/ibmcloud-e2e-managed.yaml), plus about 1 m in each of
+	// the 4 drain steps for pinning a probe pod to every worker of the lane's pools and deleting the pods left
+	// afterwards (start-up, and up to 20 s of SIGTERM handling; not measured yet). At the upper end, which the step
+	// table managedtools.laneStepRules uses as its estimates (178 m; TestIKSLaneStepsAreTodaysLane checks it against
+	// this timeout), 4 h still leaves about 62 minutes for a slower IBM. It must not exceed
 	// managedtools.JanitorMinimumAge, which assumes that no lane's steps last longer. The parts of the IKS lane
 	// (E2E_MANAGED_LANE_PART) have hard timeouts of their own, from the same step estimates
 	// (managedtools.IKSLaneParts); TestIKSLanePartsSplitTheLane repeats iksLaneTimeout, so change both together, and
@@ -119,8 +120,9 @@ const (
 	// is covered by the unit and controller tests and documented as not yet verified against IBM Cloud.
 	extraPoolOperatingSystem = "UBUNTU_24_64"
 	// scaledDownReplicas is the initial pool's size after the scale-down: 1 worker in each of the 3 zones.
-	// TestIKSWorkerRolloutWaitCoversEveryReplacement (managedtools/config_test.go) counts on the upgrade replacing
-	// scaledDownReplicas + extraPoolReplicas workers; change it with them.
+	// TestIKSWorkerRolloutWaitCoversEveryReplacement (managedtools/config_test.go) counts on the longest rollout of the
+	// lane replacing scaledDownReplicas (the Automatic pool's follow of the upgrade) or extraPoolReplicas (the Manual
+	// pool's rollout.after) workers; change it with them.
 	scaledDownReplicas int32 = 3
 	// probeReplicas is the size of the spread probe Deployment, as many pods as the 6 workers it starts on. Its
 	// topologySpreadConstraint is only a preference (whenUnsatisfiable: ScheduleAnyway), and the scheduler does place
@@ -132,6 +134,10 @@ const (
 	// blockedDrainHold is how long the IKS lane checks that no worker is replaced while a PodDisruptionBudget blocks
 	// the drain: longer than CAPIBM's DisruptionSettleDelay (3 m), so that a replace sent despite the block shows.
 	blockedDrainHold = 4 * time.Minute
+	// manualHold is how long the IKS lane checks, after the control plane minor upgrade, that the pool under the Manual
+	// policy keeps its workers: the settle delay, after which a pool would start its next removal, plus two pool polls
+	// (2 m each while a pool is gated), so that a replacement CAPIBM decided on after the upgrade shows.
+	manualHold = managed.DisruptionSettleDelay + 4*time.Minute
 	// moveHold is how long the move step keeps checking, once the target has re-adopted the cluster, that CAPIBM there
 	// starts no worker disruption and that IBM's facts stay as they were. clusterctl move drops status, so the target
 	// sets lastDisruptionTime to the time of its first reconcile and starts no worker removal within
@@ -303,6 +309,9 @@ type managedLane struct {
 	mgmt framework.ClusterProxy
 	// moved is true once the cluster lives on the move target.
 	moved bool
+	// manualPoolBefore is the spec.providerIDList of the added pool (Manual policy) when the upgrade step began; the
+	// upgrade and expectManualPoolHeld check that the control plane minor upgrade replaced none of these workers.
+	manualPoolBefore []string
 	// moveTargetProvider is the kind cluster of the move target, disposed at the end of the lane.
 	moveTargetProvider bootstrap.ClusterProvider
 	moveTargetProxy    framework.ClusterProxy
@@ -1193,11 +1202,17 @@ func (l *managedLane) deleteInitialPool(specCtx SpecContext) {
 	waitForPoolSettled(ctx, c, l.poolKey(extraPoolName), int(extraPoolReplicas), l.intervals("wait-contract")...)
 }
 
-// upgrade raises spec.version by one minor and waits for the control plane, then for the workers of both pools,
-// which follow the control plane's minor on their own, while the spread probe runs. CAPIBM replaces one worker at a
-// time per Cluster (its disruption token), so the follow replaces all 6 workers in turn, and while one is replaced, the
-// other pool's worker in its zone keeps the zone's ALB replica running. Each of the 6 workers holds a pinned probe pod,
-// so every replacement must show its drain as an eviction through the Eviction API.
+// upgrade sets the initial pool's spec.workerUpdates.policy to Automatic, leaves the added pool on Manual, raises
+// spec.version by one minor and waits for the control plane, then for the workers of the Automatic pool, which follow
+// the control plane's minor on their own, while the spread probe runs. CAPIBM replaces one worker at a time per Cluster
+// (its disruption token), so the follow replaces the initial pool's 3 workers in turn, and while one is replaced, the
+// added pool's worker in its zone keeps the zone's ALB replica running. Each of the 6 workers holds a pinned probe pod,
+// so every replacement must show its drain as an eviction through the Eviction API, and the 3 workers of the Manual
+// pool must keep theirs: the Manual policy holds the control plane's minor (expectManualPoolHeld checks that it keeps
+// holding it).
+// Once the follow is proven, the step sets the initial pool back to Manual (setPoolPolicy): every later step counts on
+// the initial pool replacing nothing on its own, and under Automatic a worker fix pack IBM publishes during the lane
+// would replace its workers in the middle of the rollout.after and pool deletion steps, which pin and count them.
 func (l *managedLane) upgrade(specCtx SpecContext) {
 	ctx := l.stepContext(specCtx)
 	c := managedClient(l.mgmt)
@@ -1206,6 +1221,13 @@ func (l *managedLane) upgrade(specCtx SpecContext) {
 	waitForDrainableZones(ctx, workload, l.intervals("wait-contract")...)
 	waitForProbeHealthy(ctx, workload, "spread", probeReplicas, l.intervals("wait-probe")...)
 	pins := l.pinProbePods(ctx, workloadProxy, workload, iksRollingPools...)
+
+	l.setPoolPolicy(ctx, c, initialPoolName, infrav1.WorkerUpdatePolicyAutomatic)
+	held, err := getPool(ctx, c, l.poolKey(extraPoolName))
+	Expect(err).NotTo(HaveOccurred())
+	Expect(held.Spec.WorkerUpdates.Policy).To(Equal(infrav1.WorkerUpdatePolicyManual), "pool %s keeps the Manual policy", extraPoolName)
+	l.manualPoolBefore = slices.Clone(held.Spec.ProviderIDList)
+	Expect(l.manualPoolBefore).To(HaveLen(int(extraPoolReplicas)))
 
 	probe := startDisruptionProbe(ctx, workload)
 	cp, err := getControlPlane(ctx, c, l.cluster())
@@ -1224,16 +1246,89 @@ func (l *managedLane) upgrade(specCtx SpecContext) {
 		g.Expect(minor).To(Equal(target), "status.controlPlaneVersion.current %s", current.Status.ControlPlaneVersion.Current)
 	}, l.intervals("wait-control-plane-upgrade")).Should(Succeed())
 
-	Byf("Waiting for the workers of pools %s and %s to follow the control plane to %s", initialPoolName, extraPoolName, target)
+	Byf("Waiting for the workers of the Automatic pool %s to follow the control plane to %s", initialPoolName, target)
 	eventually(ctx, func(g Gomega) {
-		for _, pool := range iksRollingPools {
-			expectWorkersOnMinor(ctx, g, c, workload, l.poolKey(pool.name), int(pool.replicas), target)
-		}
+		expectWorkersOnMinor(ctx, g, c, workload, l.poolKey(initialPoolName), int(scaledDownReplicas), target)
+		expectManualPoolHolds(ctx, g, c, l.poolKey(extraPoolName), l.manualPoolBefore)
 	}, l.intervals("wait-worker-rollout")).Should(Succeed())
-	// The follow replaces every worker of both pools, so every pinned worker goes.
-	probe.stopAndExpectDrained(ctx, workload, "control plane upgrade and worker follow", pins, len(pins))
+	// The follow replaces every worker of the Automatic pool and none of the Manual pool, so exactly the initial pool's
+	// pinned workers go.
+	probe.stopAndExpectDrained(ctx, workload, "control plane upgrade and worker follow of the Automatic pool", pins, int(scaledDownReplicas))
 	deletePinnedPods(ctx, workload, l.intervals("wait-probe")...)
+	l.setPoolPolicy(ctx, c, initialPoolName, infrav1.WorkerUpdatePolicyManual)
 	l.expectContract(specCtx)
+}
+
+// setPoolPolicy sets spec.workerUpdates.policy of one of the lane's pools with a merge patch of that field only.
+//
+// Parameters:
+//   - ctx bounds the requests.
+//   - c is a management cluster client with managedScheme.
+//   - poolName is the pool's IBM name (spec.poolName), for example initialPoolName.
+//   - policy is the policy to set.
+func (l *managedLane) setPoolPolicy(ctx context.Context, c client.Client, poolName string, policy infrav1.WorkerUpdatePolicy) {
+	pool, err := getPool(ctx, c, l.poolKey(poolName))
+	Expect(err).NotTo(HaveOccurred())
+	Byf("Setting spec.workerUpdates.policy of pool %s to %s", poolName, policy)
+	patch := client.MergeFrom(pool.DeepCopy())
+	pool.Spec.WorkerUpdates.Policy = policy
+	Expect(c.Patch(ctx, pool, patch)).To(Succeed())
+}
+
+// expectManualPoolHeld checks, for manualHold after the control plane minor upgrade, that CAPIBM replaces no worker of
+// the added pool, whose spec.workerUpdates.policy is Manual: its providerIDList stays the one the upgrade step started
+// with, no worker disruption starts, no Node is cordoned, WorkersUpToDate is False with reason MinorUpdateAvailable, all
+// its workers count as having an update, and its Nodes keep the previous minor's kubelet. The pool's Ready stays True.
+// The hold is longer than DisruptionSettleDelay plus a requeue, so that a replacement CAPIBM decided on after the
+// control plane update shows.
+func (l *managedLane) expectManualPoolHeld(specCtx SpecContext) {
+	ctx := l.stepContext(specCtx)
+	c := managedClient(l.mgmt)
+	_, workload := l.workload(ctx)
+	Expect(l.manualPoolBefore).To(HaveLen(int(extraPoolReplicas)), "the upgrade step recorded the Manual pool's workers")
+	target := e2eConfig.GetVariableOrEmpty(varIKSUpgradeTo)
+	held := func(g Gomega) {
+		expectManualPoolHolds(ctx, g, c, l.poolKey(extraPoolName), l.manualPoolBefore)
+		pool, err := getPool(ctx, c, l.poolKey(extraPoolName))
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(conditions.IsTrue(pool, infrav1.IBMCloudManagedMachinePoolReadyCondition)).To(BeTrue(),
+			"a held minor does not make pool %s look broken", pool.Name)
+		g.Expect(pool.Status.WorkersWithUpdateAvailable).To(Equal(ptr.To(extraPoolReplicas)), "pool %s status.workersWithUpdateAvailable", pool.Name)
+		nodes, err := poolNodes(ctx, workload, extraPoolName)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(nodes).To(HaveLen(int(extraPoolReplicas)))
+		for i := range nodes {
+			g.Expect(nodes[i].Spec.Unschedulable).To(BeFalse(), "Node %s of the Manual pool is cordoned", nodes[i].Name)
+			minor, err := managedtools.KubeletMinor(nodes[i].Status.NodeInfo.KubeletVersion)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(minor).NotTo(Equal(target), "kubelet of Node %s of the Manual pool", nodes[i].Name)
+		}
+	}
+	Byf("Checking for %s that the Manual pool %s keeps its workers on their minor", manualHold, extraPoolName)
+	eventually(ctx, held, l.intervals("wait-contract")).Should(Succeed())
+	Consistently(ctx, held, manualHold, 20*time.Second).Should(Succeed())
+}
+
+// expectManualPoolHolds checks that the Manual pool still has exactly the workers it had before the control plane minor
+// upgrade, starts no worker disruption and reports them as MinorUpdateAvailable.
+//
+// Parameters:
+//   - ctx bounds the requests.
+//   - g is the Gomega of the enclosing Eventually or Consistently.
+//   - c is a management cluster client with managedScheme.
+//   - key names the IBMCloudManagedMachinePool.
+//   - before is its spec.providerIDList before the upgrade.
+func expectManualPoolHolds(ctx context.Context, g Gomega, c client.Client, key client.ObjectKey, before []string) {
+	pool, err := getPool(ctx, c, key)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(pool.Spec.ProviderIDList).To(ConsistOf(before), "pool %s (Manual) replaced a worker after the control plane minor upgrade", pool.Name)
+	g.Expect(pool.Status.Disruption.Operation).To(BeEmpty(), "pool %s (Manual) status.disruption", pool.Name)
+	upToDate := currentCondition(pool, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCondition)
+	g.Expect(upToDate).NotTo(BeNil(), "pool %s condition %s for generation %d", pool.Name,
+		infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCondition, pool.Generation)
+	g.Expect(upToDate.Status).To(Equal(metav1.ConditionFalse), "pool %s %s: %s", pool.Name, upToDate.Reason, upToDate.Message)
+	g.Expect(upToDate.Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason),
+		"pool %s: %s", pool.Name, upToDate.Message)
 }
 
 // expectWorkersOnMinor checks that one pool has followed the control plane: WorkersUpToDate is True for the pool's
@@ -1269,9 +1364,11 @@ func expectWorkersOnMinor(ctx context.Context, g Gomega, c, workload client.Clie
 	}
 }
 
-// rolloutAfterWithBlockedDrain sets spec.rollout.after on the added pool while a PodDisruptionBudget allows no
-// disruption on any worker: CAPIBM must report DrainBlocked and replace nothing; once the budget is relaxed, every
-// worker of the added pool whose Node is older than rollout.after is replaced, one at a time, drained. The initial
+// rolloutAfterWithBlockedDrain sets spec.rollout.after on the added pool, which the Manual policy has kept a minor behind
+// the control plane since the upgrade, while a PodDisruptionBudget allows no disruption on any worker: CAPIBM must
+// report DrainBlocked and replace nothing; once the budget is relaxed, every worker of the added pool whose Node is
+// older than rollout.after is replaced, one at a time, drained, onto the control plane's minor (update=true): the
+// Manual policy's way to take a minor. The initial
 // pool's worker in each zone keeps the zone's ALB replica running meanwhile. Each of the added pool's 3 workers holds a
 // pinned probe pod, so every replacement must show its drain as an eviction through the Eviction API. The pinned pod of
 // the first worker goes while the blocker still holds that drain: a drain evicts every pod no budget protects at once
@@ -1336,6 +1433,10 @@ func (l *managedLane) rolloutAfterWithBlockedDrain(specCtx SpecContext) {
 		g.Expect(err).NotTo(HaveOccurred())
 		for i := range replaced {
 			g.Expect(replaced[i].CreationTimestamp.Before(&after)).To(BeFalse(), "Node %s predates rollout.after", replaced[i].Name)
+			minor, err := managedtools.KubeletMinor(replaced[i].Status.NodeInfo.KubeletVersion)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(minor).To(Equal(e2eConfig.GetVariableOrEmpty(varIKSUpgradeTo)),
+				"kubelet of Node %s: rollout.after brings the Manual pool onto the control plane's minor", replaced[i].Name)
 		}
 	}, l.intervals("wait-worker-rollout")).Should(Succeed())
 	probe.stopAndExpectDrained(ctx, workload, "rollout.after recycle with a blocking PodDisruptionBudget", pins,
