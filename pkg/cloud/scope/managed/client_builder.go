@@ -27,6 +27,7 @@ import (
 
 	"github.com/IBM-Cloud/container-services-go-sdk/kubernetesserviceapiv1"
 	"github.com/IBM/go-sdk-core/v5/core"
+	"github.com/IBM/platform-services-go-sdk/resourcecontrollerv2"
 	"github.com/IBM/platform-services-go-sdk/resourcemanagerv2"
 
 	"k8s.io/utils/clock"
@@ -34,6 +35,7 @@ import (
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/credentials"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/endpoints"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
+	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/resourcecontroller"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/resourcemanager"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/vpc"
 )
@@ -44,8 +46,8 @@ import (
 // so a rebuilt authenticator (after an hour, a new Version or an IBM 401) reaches clients that already exist. Every IKS
 // client waits on the one process-wide limiter, because IBM limits the request rate per source IP, not per identity,
 // and every request of every client is bounded by HTTPTimeout, so that an IBM response that never arrives cannot stall
-// a controller. The VPC and Resource Manager clients also turn an IAM refusal of the credentials into
-// errIAMRejectedCredentials (iamRejectionAuthenticator), so that it never reads as the answer of those services.
+// a controller. The VPC, Resource Manager and Resource Controller clients also turn an IAM refusal of the credentials
+// into errIAMRejectedCredentials (iamRejectionAuthenticator), so that it never reads as the answer of those services.
 
 // ClientBuilder builds IBM Cloud clients for the managed controllers, always for one resolved identity. Adding a
 // second identity later adds a value of credentials.Identity, never a parameter. Tests inject a stub that returns
@@ -62,6 +64,12 @@ type ClientBuilder interface {
 	// with resourcemanager.NewServiceWithAuthenticatorAndTimeout: explicit authenticator, every request bounded by the
 	// request timeout.
 	ResourceManager(ctx context.Context, id credentials.Identity) (resourcemanager.ResourceManager, error)
+	// ResourceController returns the Resource Controller client of identity id, built with
+	// resourcecontroller.NewServiceWithAuthenticatorAndTimeout: explicit authenticator, every request bounded by the
+	// request timeout. The control plane uses it only to look up the Cloud Object Storage instance of an OpenShift
+	// cluster (GetResourceInstance, ListResourceInstances). Resource Controller is a global service: the "rc" entry of
+	// --service-endpoint when present, else resourcecontrollerv2.DefaultServiceURL.
+	ResourceController(ctx context.Context, id credentials.Identity) (resourcecontroller.ResourceController, error)
 	// InvalidateAuthenticator drops the cached authenticator of one identity after an IBM 401 for that identity. The
 	// next request of any of its clients builds a new one; other identities are untouched.
 	InvalidateAuthenticator(key credentials.IdentityKey)
@@ -80,17 +88,17 @@ const (
 // NewProdClientBuilder names each missing or invalid one.
 type ProdClientBuilderOptions struct {
 	// ServiceEndpoints is the --service-endpoint flag, parsed once in cmd/main.go (may be empty). The builder uses
-	// the "containers" entry of a cluster's region, the "vpc" entry of a cluster's region and the "rm" entry, and hands
-	// each URL to the IBM SDK as it is.
+	// the "containers" entry of a cluster's region, the "vpc" entry of a cluster's region, the "rm" entry and the
+	// "rc" entry, and hands each URL to the IBM SDK as it is.
 	ServiceEndpoints []endpoints.ServiceEndpoint
 	// Limiter is the one process-wide limiter of IKS requests (--containers-api-qps, --containers-api-burst).
 	Limiter kubernetesservice.RequestLimiter
 	// HTTPTimeout bounds each request of every client the builder returns; > 0. For IKS clients it includes the limiter
-	// wait (kubernetesservice.ServiceOptions.HTTPTimeout); VPC and Resource Manager clients get it as their
-	// http.Client.Timeout. Without it one IBM response that never arrives would block the caller for good:
-	// go-sdk-core's default client has neither an overall nor a response-header timeout, and the VPC and Resource
-	// Manager methods take no context, so the IBMCloudManagedCluster controller, which runs a single worker, would
-	// stall for every IBMCloudManagedCluster of the manager.
+	// wait (kubernetesservice.ServiceOptions.HTTPTimeout); VPC, Resource Manager and Resource Controller clients get it
+	// as their http.Client.Timeout. Without it one IBM response that never arrives would block the caller for good:
+	// go-sdk-core's default client has neither an overall nor a response-header timeout, and the VPC, Resource Manager
+	// and Resource Controller methods take no context, so the IBMCloudManagedCluster controller, which runs a single
+	// worker, would stall for every IBMCloudManagedCluster of the manager.
 	HTTPTimeout time.Duration
 	// UserAgent is sent on every IKS request, for example "cluster-api-provider-ibmcloud/<version>"; one line.
 	UserAgent string
@@ -111,12 +119,15 @@ type ProdClientBuilder struct {
 	// resourceManagerURL is computed once from opts.ServiceEndpoints: Resource Manager is a global service. It is a
 	// field rather than a function result so that the seam tests can point it at a plain-HTTP httptest server.
 	resourceManagerURL string
+	// resourceControllerURL is computed once from opts.ServiceEndpoints, for the same reasons: Resource Controller is a
+	// global service, and the seam tests point it at an httptest server.
+	resourceControllerURL string
 
 	// mu guards auths and clients. It is never held while a client constructor runs, because constructors validate
 	// the client's identityAuthenticator, which takes mu itself.
 	mu      sync.Mutex
 	auths   map[credentials.IdentityKey]*authEntry
-	clients map[clientKey]any // kubernetesservice.KubernetesService, vpc.Vpc or resourcemanager.ResourceManager
+	clients map[clientKey]any // kubernetesservice.KubernetesService, vpc.Vpc, resourcemanager.ResourceManager or resourcecontroller.ResourceController
 }
 
 var _ ClientBuilder = &ProdClientBuilder{}
@@ -156,11 +167,16 @@ func NewProdClientBuilder(opts ProdClientBuilderOptions) (*ProdClientBuilder, er
 	if rmURL == "" {
 		rmURL = resourcemanagerv2.DefaultServiceURL
 	}
+	rcURL := endpoints.FetchEndpoints(string(endpoints.RC), opts.ServiceEndpoints)
+	if rcURL == "" {
+		rcURL = resourcecontrollerv2.DefaultServiceURL
+	}
 	return &ProdClientBuilder{
-		opts:               opts,
-		resourceManagerURL: rmURL,
-		auths:              map[credentials.IdentityKey]*authEntry{},
-		clients:            map[clientKey]any{},
+		opts:                  opts,
+		resourceManagerURL:    rmURL,
+		resourceControllerURL: rcURL,
+		auths:                 map[credentials.IdentityKey]*authEntry{},
+		clients:               map[clientKey]any{},
 	}, nil
 }
 
@@ -264,6 +280,31 @@ func (b *ProdClientBuilder) ResourceManager(_ context.Context, id credentials.Id
 	client, ok := built.(resourcemanager.ResourceManager)
 	if !ok {
 		return nil, fmt.Errorf("managed client builder: the cached client %s is a %T, not a Resource Manager client (programming error)", key.service, built)
+	}
+	return client, nil
+}
+
+// ResourceController implements ClientBuilder. A request that the IAM token service refuses to authorize fails with
+// errIAMRejectedCredentials and no response (iamRejectionAuthenticator).
+//
+// Parameters:
+//   - ctx is unused today; a later CredentialSource may need it.
+//   - id is the identity the client acts as; it must pass Identity.Validate.
+func (b *ProdClientBuilder) ResourceController(_ context.Context, id credentials.Identity) (resourcecontroller.ResourceController, error) {
+	if err := validateClientRequest(id, "", false); err != nil {
+		return nil, err
+	}
+	serviceURL := b.resourceControllerURL
+	key := clientKey{identity: id.Key, service: string(endpoints.RC), url: serviceURL}
+	built, err := b.cachedClient(id, key, func(auth core.Authenticator) (any, error) {
+		return newResourceController(withIAMRejection(auth), serviceURL, b.opts.HTTPTimeout)
+	})
+	if err != nil {
+		return nil, err
+	}
+	client, ok := built.(resourcecontroller.ResourceController)
+	if !ok {
+		return nil, fmt.Errorf("managed client builder: the cached client %s is a %T, not a Resource Controller client (programming error)", key.service, built)
 	}
 	return client, nil
 }
@@ -474,9 +515,10 @@ func (b *ProdClientBuilder) evictIdleLocked(now time.Time) {
 	}
 }
 
-// identityAuthenticator is installed in every client the builder returns (KubernetesService, VPC, ResourceManager).
-// Authenticate asks the builder for the identity's current authenticator on every request, rebuilding it when it is
-// older than authenticatorMaxAge or was invalidated, so a rebuild never leaves a client holding a stale authenticator.
+// identityAuthenticator is installed in every client the builder returns (KubernetesService, VPC, ResourceManager,
+// ResourceController). Authenticate asks the builder for the identity's current authenticator on every request,
+// rebuilding it when it is older than authenticatorMaxAge or was invalidated, so a rebuild never leaves a client holding
+// a stale authenticator.
 // AuthenticationType and Validate delegate to the current authenticator.
 type identityAuthenticator struct {
 	key credentials.IdentityKey
@@ -515,21 +557,22 @@ func (a *identityAuthenticator) Validate() error {
 	return auth.Validate()
 }
 
-// errIAMRejectedCredentials marks a VPC or Resource Manager request that was never sent because the IAM token service
-// refused the credentials of its identity (iamRejection). ClusterScope.callProblem reports it as a credential failure.
+// errIAMRejectedCredentials marks a VPC, Resource Manager or Resource Controller request that was never sent because
+// the IAM token service refused the credentials of its identity (iamRejection). ClusterScope.callProblem, and the control
+// plane's lookup of its registry instance, report it as a credential failure.
 var errIAMRejectedCredentials = errors.New("the IAM token service rejected the credentials, so the request was not sent")
 
 // iamRejectionComponent names CAPIBM as the component of the problem iamRejection builds; it must not be go-sdk-core's
 // own module name, which go-sdk-core treats as one of its internal problems.
 var iamRejectionComponent = core.NewProblemComponent("cluster-api-provider-ibmcloud", "")
 
-// iamRejectionAuthenticator wraps the authenticator of the VPC and Resource Manager clients, so that an IAM refusal of
-// the credentials cannot pass for the answer of those services. When an authenticator fails with a
+// iamRejectionAuthenticator wraps the authenticator of the VPC, Resource Manager and Resource Controller clients, so
+// that an IAM refusal of the credentials cannot pass for the answer of those services. When an authenticator fails with a
 // *core.AuthenticationError, go-sdk-core v5.25.3 returns the IAM token service's response as the DetailedResponse of
 // the VPC or Resource Manager call (base_service.go:389-395): a deleted or unknown API key (IAM 400) would read as a
 // VPC 400 and be retried for ever, and an IAM 403 as a missing Viewer role, and no 401 handling would rebuild the
 // authenticator. kubernetesservice tells the two apart by whether the request reached its transport, which needs a
-// request context; the VPC and Resource Manager methods take none, so this wrapper changes the authenticator's error
+// request context; the VPC, Resource Manager and Resource Controller methods take none, so this wrapper changes the authenticator's error
 // instead (iamRejection). The IKS clients keep the plain identityAuthenticator, because kubernetesservice reads IAM's
 // status from that response (kubernetesservice.ErrCredentialsRejected).
 type iamRejectionAuthenticator struct {
@@ -601,4 +644,24 @@ func newResourceManager(auth core.Authenticator, serviceURL string, timeout time
 			"(a managed client never builds credentials from IBMCLOUD_* variables or a credentials file)")
 	}
 	return resourcemanager.NewServiceWithAuthenticatorAndTimeout(serviceURL, auth, timeout)
+}
+
+// newResourceController builds every Resource Controller client of the managed path with
+// resourcecontroller.NewServiceWithAuthenticatorAndTimeout, which bounds each request by timeout and never falls back to
+// the environment. The managed path never calls resourcecontroller.NewService, which silently builds an authenticator
+// from the environment when it gets none (a forbidigo rule of .golangci.yml bans it here).
+//
+// The nil check stays first, although the constructor rejects nil as well, for the reason newResourceManager gives: the
+// managed path's guard against an environment credential must not depend on the service package.
+//
+// Parameters:
+//   - auth authenticates every request; nil (also a typed nil) is rejected.
+//   - serviceURL is the Resource Controller API URL.
+//   - timeout bounds each request; the builder passes ProdClientBuilderOptions.HTTPTimeout.
+func newResourceController(auth core.Authenticator, serviceURL string, timeout time.Duration) (resourcecontroller.ResourceController, error) {
+	if core.IsNil(auth) {
+		return nil, errors.New("resource controller client: the authenticator is nil; refusing the environment fallback " +
+			"(a managed client never builds credentials from IBMCLOUD_* variables or a credentials file)")
+	}
+	return resourcecontroller.NewServiceWithAuthenticatorAndTimeout(serviceURL, auth, timeout)
 }

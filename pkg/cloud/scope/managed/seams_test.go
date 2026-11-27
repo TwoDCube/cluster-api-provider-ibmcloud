@@ -294,6 +294,9 @@ func TestClientBuilderSeams(t *testing.T) {
 		vpcClient, err := builder.VPC(ctx, controllerIdentity(), testRegion)
 		g.Expect(err).To(HaveOccurred())
 		g.Expect(vpcClient).To(BeNil())
+		rc, err := builder.ResourceController(ctx, controllerIdentity())
+		g.Expect(err).To(MatchError(ContainSubstring("returned no authenticator")))
+		g.Expect(rc).To(BeNil())
 
 		// newResourceManager refuses nil itself, before any constructor runs; resourcemanager.NewService would build an
 		// authenticator from the environment above and succeed.
@@ -303,6 +306,10 @@ func TestClientBuilderSeams(t *testing.T) {
 		rm, err = newResourceManager((*core.BearerTokenAuthenticator)(nil), "https://resource-controller.cloud.ibm.com", time.Second)
 		g.Expect(err).To(MatchError(ContainSubstring("refusing the environment fallback")))
 		g.Expect(rm).To(BeNil())
+		// So does newResourceController; resourcecontroller.NewService would build an authenticator from the environment.
+		rc, err = newResourceController(nil, "https://resource-controller.cloud.ibm.com", time.Second)
+		g.Expect(err).To(MatchError(ContainSubstring("refusing the environment fallback")))
+		g.Expect(rc).To(BeNil())
 
 		// The other two managed constructors reject nil as well; the tests of their own packages cover them fully.
 		_, err = vpc.NewServiceWithAuthenticator("https://us-south.iaas.cloud.ibm.com/v1", nil)

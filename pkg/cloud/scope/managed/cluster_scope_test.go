@@ -44,6 +44,7 @@ import (
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/credentials"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/endpoints"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
+	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/resourcecontroller"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/resourcemanager"
 	rmmock "sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/resourcemanager/mock"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/vpc"
@@ -91,6 +92,11 @@ func (b *stubBuilder) ResourceManager(context.Context, credentials.Identity) (re
 		return nil, b.resourceManagerErr
 	}
 	return b.resourceManager, nil
+}
+
+// ResourceController implements ClientBuilder; the InfraCluster scope never asks for it.
+func (b *stubBuilder) ResourceController(context.Context, credentials.Identity) (resourcecontroller.ResourceController, error) {
+	return nil, errors.New("stubBuilder: the InfraCluster scope must not build a Resource Controller client")
 }
 
 // InvalidateAuthenticator implements ClientBuilder.
@@ -145,6 +151,12 @@ func (b failingBuilder) VPC(context.Context, credentials.Identity, string) (vpc.
 func (b failingBuilder) ResourceManager(context.Context, credentials.Identity) (resourcemanager.ResourceManager, error) {
 	b.t.Errorf("ClientBuilder.ResourceManager called, but this path must not build a client")
 	return nil, errors.New("unexpected ResourceManager")
+}
+
+// ResourceController implements ClientBuilder.
+func (b failingBuilder) ResourceController(context.Context, credentials.Identity) (resourcecontroller.ResourceController, error) {
+	b.t.Errorf("ClientBuilder.ResourceController called, but this path must not build a client")
+	return nil, errors.New("unexpected ResourceController")
 }
 
 // InvalidateAuthenticator implements ClientBuilder.

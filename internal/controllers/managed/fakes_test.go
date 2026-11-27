@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/credentials"
 	managedscope "sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/scope/managed"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
+	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/resourcecontroller"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/resourcemanager"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/vpc"
 )
@@ -104,6 +105,12 @@ func (b failIfCalledBuilder) ResourceManager(context.Context, credentials.Identi
 	return nil, errors.New("failIfCalledBuilder: unexpected ResourceManager")
 }
 
+// ResourceController implements managedscope.ClientBuilder; it fails the test.
+func (b failIfCalledBuilder) ResourceController(context.Context, credentials.Identity) (resourcecontroller.ResourceController, error) {
+	b.t.Errorf("ClientBuilder.ResourceController called, but this path must make no IBM call")
+	return nil, errors.New("failIfCalledBuilder: unexpected ResourceController")
+}
+
 // InvalidateAuthenticator implements managedscope.ClientBuilder; it fails the test.
 func (b failIfCalledBuilder) InvalidateAuthenticator(credentials.IdentityKey) {
 	b.t.Errorf("ClientBuilder.InvalidateAuthenticator called, but this path must make no IBM call")
@@ -113,9 +120,10 @@ func (b failIfCalledBuilder) InvalidateAuthenticator(credentials.IdentityKey) {
 // identity it builds for and every invalidation. A nil client field makes the method fail, as a broken credential
 // would.
 type stubClientBuilder struct {
-	kubernetes      kubernetesservice.KubernetesService
-	vpc             vpc.Vpc
-	resourceManager resourcemanager.ResourceManager
+	kubernetes         kubernetesservice.KubernetesService
+	vpc                vpc.Vpc
+	resourceManager    resourcemanager.ResourceManager
+	resourceController resourcecontroller.ResourceController
 
 	mu          sync.Mutex
 	identities  []credentials.Identity
@@ -149,6 +157,15 @@ func (b *stubClientBuilder) ResourceManager(_ context.Context, id credentials.Id
 		return nil, errors.New("stubClientBuilder: no Resource Manager client configured")
 	}
 	return b.resourceManager, nil
+}
+
+// ResourceController implements managedscope.ClientBuilder.
+func (b *stubClientBuilder) ResourceController(_ context.Context, id credentials.Identity) (resourcecontroller.ResourceController, error) {
+	b.record(id)
+	if b.resourceController == nil {
+		return nil, errors.New("stubClientBuilder: no Resource Controller client configured")
+	}
+	return b.resourceController, nil
 }
 
 // InvalidateAuthenticator implements managedscope.ClientBuilder.

@@ -30,6 +30,7 @@ import (
 
 	"github.com/IBM-Cloud/container-services-go-sdk/kubernetesserviceapiv1"
 	"github.com/IBM/go-sdk-core/v5/core"
+	"github.com/IBM/platform-services-go-sdk/resourcecontrollerv2"
 	"github.com/IBM/platform-services-go-sdk/resourcemanagerv2"
 	"github.com/IBM/vpc-go-sdk/vpcv1"
 
@@ -50,6 +51,10 @@ import (
 
 // testRegion is the region of the builder tests.
 const testRegion = "us-south"
+
+// testResourceInstanceGUID is a synthetic resource instance GUID for the Resource Controller requests of the builder
+// tests.
+const testResourceInstanceGUID = "00000000-0000-4000-8000-000000000c05"
 
 // countingSource is a credentials.CredentialSource, and with its NewAuthenticator method the controller-identity
 // factory, that counts its calls. Each successful call returns a bearer-token authenticator whose token names the
@@ -253,10 +258,14 @@ func TestProdClientBuilderEndpointSelection(t *testing.T) {
 	const privateEUDE = "https://private.eu-de.containers.cloud.ibm.com/global"
 	const privateVPC = "https://eu-de.private.iaas.cloud.ibm.com/v1"
 	const privateRM = "https://private.resource-controller.cloud.ibm.com"
+	// Resource Manager and Resource Controller share the host resource-controller.cloud.ibm.com; a different test URL for
+	// the rc entry proves that each client takes its own entry.
+	const privateRC = "https://private.rc.resource-controller.cloud.ibm.com"
 	serviceEndpoints := []endpoints.ServiceEndpoint{
 		{ID: string(endpoints.Containers), Region: "eu-de", URL: privateEUDE},
 		{ID: string(endpoints.VPC), Region: "eu-de", URL: privateVPC},
 		{ID: string(endpoints.RM), Region: "eu-de", URL: privateRM},
+		{ID: string(endpoints.RC), Region: "eu-de", URL: privateRC},
 	}
 
 	testCases := []struct {
@@ -266,13 +275,15 @@ func TestProdClientBuilderEndpointSelection(t *testing.T) {
 		wantContainers string
 		wantVPC        string
 		wantRM         string
+		wantRC         string
 	}{
 		{
-			name:           "no service endpoints: global IKS, regional VPC, global Resource Manager",
+			name:           "no service endpoints: global IKS, regional VPC, global Resource Manager and Resource Controller",
 			region:         testRegion,
 			wantContainers: kubernetesserviceapiv1.DefaultServiceURL,
 			wantVPC:        "https://us-south.iaas.cloud.ibm.com/v1",
 			wantRM:         resourcemanagerv2.DefaultServiceURL,
+			wantRC:         resourcecontrollerv2.DefaultServiceURL,
 		},
 		{
 			name:           "the region's entries win",
@@ -281,14 +292,16 @@ func TestProdClientBuilderEndpointSelection(t *testing.T) {
 			wantContainers: privateEUDE,
 			wantVPC:        privateVPC,
 			wantRM:         privateRM,
+			wantRC:         privateRC,
 		},
 		{
-			name:           "another region's IKS and VPC entries are never used; Resource Manager is global",
+			name:           "another region's IKS and VPC entries are never used; Resource Manager and Resource Controller are global",
 			endpoints:      serviceEndpoints,
 			region:         testRegion,
 			wantContainers: kubernetesserviceapiv1.DefaultServiceURL,
 			wantVPC:        "https://us-south.iaas.cloud.ibm.com/v1",
 			wantRM:         privateRM,
+			wantRC:         privateRC,
 		},
 	}
 	for _, tc := range testCases {
@@ -302,6 +315,7 @@ func TestProdClientBuilderEndpointSelection(t *testing.T) {
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(builder.containersURL(tc.region)).To(Equal(tc.wantContainers))
 			g.Expect(builder.resourceManagerURL).To(Equal(tc.wantRM))
+			g.Expect(builder.resourceControllerURL).To(Equal(tc.wantRC))
 
 			// The clients are cached per URL: building them records the URLs the builder chose.
 			ctx := context.Background()
@@ -311,9 +325,12 @@ func TestProdClientBuilderEndpointSelection(t *testing.T) {
 			g.Expect(err).NotTo(HaveOccurred())
 			_, err = builder.ResourceManager(ctx, controllerIdentity())
 			g.Expect(err).NotTo(HaveOccurred())
+			_, err = builder.ResourceController(ctx, controllerIdentity())
+			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(builder.clients).To(HaveKey(clientKey{identity: credentials.ControllerKey(), service: "containers", url: tc.wantContainers}))
 			g.Expect(builder.clients).To(HaveKey(clientKey{identity: credentials.ControllerKey(), service: "vpc", url: tc.wantVPC}))
 			g.Expect(builder.clients).To(HaveKey(clientKey{identity: credentials.ControllerKey(), service: "rm", url: tc.wantRM}))
+			g.Expect(builder.clients).To(HaveKey(clientKey{identity: credentials.ControllerKey(), service: "rc", url: tc.wantRC}))
 			g.Expect(limiter.Waits()).To(BeZero(), "building a client sends no request")
 		})
 	}
@@ -356,6 +373,14 @@ func TestProdClientBuilderRejectsInvalidRequests(t *testing.T) {
 			name: "Resource Manager client for an identity without key",
 			call: func() error {
 				_, err := builder.ResourceManager(ctx, credentials.Identity{Description: "nobody"})
+				return err
+			},
+			wantErr: "no Key.Kind",
+		},
+		{
+			name: "Resource Controller client for an identity without key",
+			call: func() error {
+				_, err := builder.ResourceController(ctx, credentials.Identity{Description: "nobody"})
 				return err
 			},
 			wantErr: "no Key.Kind",
@@ -503,7 +528,7 @@ func TestProdClientBuilderConcurrentUse(t *testing.T) {
 			errs = append(errs, fmt.Errorf("%s: the builder returned a second client", name))
 		}
 	}
-	// use builds the three clients of id, sends one Resource Manager request and authenticates one request the way
+	// use builds the four clients of id, sends one Resource Manager request and authenticates one request the way
 	// the IKS and VPC clients do.
 	use := func(id credentials.Identity) error {
 		iks, err := builder.KubernetesService(ctx, id, testRegion)
@@ -521,6 +546,11 @@ func TestProdClientBuilderConcurrentUse(t *testing.T) {
 			return err
 		}
 		sameClient(id, string(endpoints.RM), rm)
+		rc, err := builder.ResourceController(ctx, id)
+		if err != nil {
+			return err
+		}
+		sameClient(id, string(endpoints.RC), rc)
 		if err := getResourceGroup(rm); err != nil {
 			return err
 		}
@@ -569,8 +599,8 @@ func TestProdClientBuilderConcurrentUse(t *testing.T) {
 	wg.Wait()
 
 	g.Expect(errs).To(BeEmpty())
-	// Two identities times three services, each the one instance every caller got; idle's client is gone.
-	g.Expect(builder.clients).To(HaveLen(6))
+	// Two identities times four services, each the one instance every caller got; idle's client is gone.
+	g.Expect(builder.clients).To(HaveLen(8))
 	for key, client := range builder.clients {
 		g.Expect(client).To(BeIdenticalTo(first[key.identity.String()+"/"+key.service]))
 	}
@@ -652,9 +682,11 @@ func TestProdClientBuilderHTTPTimeoutBoundsEveryClient(t *testing.T) {
 	}
 	builder, err := NewProdClientBuilder(opts)
 	g.Expect(err).NotTo(HaveOccurred())
-	// Resource Manager goes over plain HTTP, so its request is sent and only the response is missing, the hang the
-	// timeout exists for; the IKS and VPC requests wait in the TLS handshake that the endpoint never answers.
+	// Resource Manager and Resource Controller go over plain HTTP, so their requests are sent and only the response is
+	// missing, the hang the timeout exists for; the IKS and VPC requests wait in the TLS handshake that the endpoint never
+	// answers.
 	builder.resourceManagerURL = "http://" + address
+	builder.resourceControllerURL = "http://" + address
 	ctx := context.Background()
 	id := controllerIdentity()
 
@@ -696,6 +728,18 @@ func TestProdClientBuilderHTTPTimeoutBoundsEveryClient(t *testing.T) {
 					return fmt.Errorf("building the client: %w", err)
 				}
 				return getResourceGroup(client)
+			},
+			wantErr: "Client.Timeout exceeded",
+		},
+		{
+			name: "Resource Controller client",
+			call: func() error {
+				client, err := builder.ResourceController(ctx, id)
+				if err != nil {
+					return fmt.Errorf("building the client: %w", err)
+				}
+				_, _, err = client.GetResourceInstance(&resourcecontrollerv2.GetResourceInstanceOptions{ID: core.StringPtr(testResourceInstanceGUID)})
+				return err
 			},
 			wantErr: "Client.Timeout exceeded",
 		},
@@ -810,6 +854,7 @@ func TestProdClientBuilderSeparatesIAMRejections(t *testing.T) {
 			builder, err := NewProdClientBuilder(opts)
 			g.Expect(err).NotTo(HaveOccurred())
 			builder.resourceManagerURL = serviceServer.URL
+			builder.resourceControllerURL = serviceServer.URL
 			ctx := context.Background()
 			id := sourcedIdentity("iam", "1", iamSource{url: iamServer.URL})
 			refused := iamStatus != http.StatusServiceUnavailable
@@ -820,11 +865,14 @@ func TestProdClientBuilderSeparatesIAMRejections(t *testing.T) {
 			rmClient, err := builder.ResourceManager(ctx, id)
 			g.Expect(err).NotTo(HaveOccurred())
 			_, rmResponse, rmErr := rmClient.GetResourceGroup(&resourcemanagerv2.GetResourceGroupOptions{ID: core.StringPtr(testResourceGroupID)})
+			rcClient, err := builder.ResourceController(ctx, id)
+			g.Expect(err).NotTo(HaveOccurred())
+			_, rcResponse, rcErr := rcClient.GetResourceInstance(&resourcecontrollerv2.GetResourceInstanceOptions{ID: core.StringPtr(testResourceInstanceGUID)})
 
 			for name, call := range map[string]struct {
 				response *core.DetailedResponse
 				err      error
-			}{"VPC": {vpcResponse, vpcErr}, "Resource Manager": {rmResponse, rmErr}} {
+			}{"VPC": {vpcResponse, vpcErr}, "Resource Manager": {rmResponse, rmErr}, "Resource Controller": {rcResponse, rcErr}} {
 				g.Expect(call.err).To(HaveOccurred(), name)
 				g.Expect(errors.Is(call.err, errIAMRejectedCredentials)).To(Equal(refused), name)
 				if refused {
@@ -843,7 +891,7 @@ func TestProdClientBuilderSeparatesIAMRejections(t *testing.T) {
 			g.Expect(errors.Is(ksErr, kubernetesservice.ErrCredentialsRejected)).To(Equal(refused), "the IKS client keeps its own handling")
 
 			g.Expect(service.requests.Load()).To(BeZero(), "no request reaches a service without a token")
-			g.Expect(iam.requests.Load()).To(BeNumerically(">=", 3))
+			g.Expect(iam.requests.Load()).To(BeNumerically(">=", 4))
 		})
 	}
 }
@@ -918,4 +966,37 @@ func TestWithIAMRejection(t *testing.T) {
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(wrapped.Authenticate(request)).To(Succeed())
 	g.Expect(request.Header.Get("Authorization")).To(Equal("Bearer controller-1"))
+}
+
+// TestNewResourceController covers the managed path's own guard in front of the Resource Controller constructor: nil is
+// refused here, whatever the constructor does, and the constructor's own validation still applies.
+func TestNewResourceController(t *testing.T) {
+	validAuth := &core.BearerTokenAuthenticator{BearerToken: "test-token"}
+
+	testCases := []struct {
+		name       string
+		auth       core.Authenticator
+		serviceURL string
+		timeout    time.Duration
+		wantErr    string // "" means success
+	}{
+		{name: "valid arguments", auth: validAuth, serviceURL: resourcecontrollerv2.DefaultServiceURL, timeout: 30 * time.Second},
+		{name: "nil authenticator is refused first", auth: nil, serviceURL: resourcecontrollerv2.DefaultServiceURL, timeout: 0, wantErr: "refusing the environment fallback"},
+		{name: "typed nil authenticator is refused", auth: (*core.IamAuthenticator)(nil), serviceURL: resourcecontrollerv2.DefaultServiceURL, timeout: time.Second, wantErr: "refusing the environment fallback"},
+		{name: "the constructor rejects a zero timeout", auth: validAuth, serviceURL: resourcecontrollerv2.DefaultServiceURL, timeout: 0, wantErr: "resource controller client request timeout is 0s"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			client, err := newResourceController(tc.auth, tc.serviceURL, tc.timeout)
+			if tc.wantErr != "" {
+				g.Expect(err).To(MatchError(ContainSubstring(tc.wantErr)))
+				g.Expect(client).To(BeNil())
+				return
+			}
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(client).NotTo(BeNil())
+			g.Expect(client.GetServiceURL()).To(Equal(tc.serviceURL))
+		})
+	}
 }
