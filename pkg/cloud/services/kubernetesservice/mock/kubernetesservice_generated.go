@@ -115,18 +115,18 @@ func (mr *MockKubernetesServiceMockRecorder) DeleteCluster(ctx, clusterID, resou
 }
 
 // GetAdminKubeconfig mocks base method.
-func (m *MockKubernetesService) GetAdminKubeconfig(ctx context.Context, clusterID string) (*kubernetesservice.AdminKubeconfig, error) {
+func (m *MockKubernetesService) GetAdminKubeconfig(ctx context.Context, clusterID string, endpoint kubernetesservice.KubeconfigEndpoint) (*kubernetesservice.AdminKubeconfig, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetAdminKubeconfig", ctx, clusterID)
+	ret := m.ctrl.Call(m, "GetAdminKubeconfig", ctx, clusterID, endpoint)
 	ret0, _ := ret[0].(*kubernetesservice.AdminKubeconfig)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // GetAdminKubeconfig indicates an expected call of GetAdminKubeconfig.
-func (mr *MockKubernetesServiceMockRecorder) GetAdminKubeconfig(ctx, clusterID any) *gomock.Call {
+func (mr *MockKubernetesServiceMockRecorder) GetAdminKubeconfig(ctx, clusterID, endpoint any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAdminKubeconfig", reflect.TypeOf((*MockKubernetesService)(nil).GetAdminKubeconfig), ctx, clusterID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAdminKubeconfig", reflect.TypeOf((*MockKubernetesService)(nil).GetAdminKubeconfig), ctx, clusterID, endpoint)
 }
 
 // GetCACertificate mocks base method.
