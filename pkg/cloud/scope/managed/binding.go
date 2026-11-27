@@ -103,6 +103,11 @@ const (
 	// OwnershipProofFailed means the proof ran and did not pass (TLS, 401, access review denied, or a Secret without an
 	// inline client certificate, such as one that holds a bearer token).
 	OwnershipProofFailed OwnershipProof = "Failed"
+	// OwnershipProofWaiting means the proof could not run yet because IBM does not report the candidate's URL that
+	// spec.endpoints.management selects (IBM sets the private service endpoint and VPE URLs once the control plane is
+	// deployed, and they may come after masterURL). The credential is sent to no other URL, so nothing failed: rows 2
+	// and 5 wait (BindingWait) and the proof runs again on the next reconcile. ProofFailure says what it waits for.
+	OwnershipProofWaiting OwnershipProof = "Waiting"
 )
 
 // BindingInput is everything DecideBinding decides on. Only status fields and IBM's answer are trusted (see the file
@@ -132,6 +137,11 @@ type BindingInput struct {
 	// ResourceGroupID is spec.resourceGroup.id of the Cluster's IBMCloudManagedCluster. Required.
 	ResourceGroupID string
 
+	// VPCID is status.vpc.id of the Cluster's IBMCloudManagedCluster: the VPC every create request of this control
+	// plane names (spec.vpc is immutable). Row 6 binds a same-named cluster only when IBM reports this VPC among its
+	// vpcs. "" (the VPC is not resolved) never matches, so row 6 cannot bind then.
+	VPCID string
+
 	// Distribution is spec.distribution; it selects the IBM cluster type the candidate must have. Required.
 	Distribution controlplanev1.Distribution
 
@@ -144,8 +154,9 @@ type BindingInput struct {
 	Proof OwnershipProof
 
 	// ProofFailure names the failing check when Proof is OwnershipProofFailed, for the condition message (for example
-	// "the SelfSubjectAccessReview for */*/* was denied"). It must carry no API server text or user name;
-	// workloadprobe.ProbeError.Error() carries neither. Optional.
+	// "the SelfSubjectAccessReview for */*/* was denied"), and what the proof waits for when Proof is
+	// OwnershipProofWaiting. It must carry no API server text or user name; workloadprobe.ProbeError.Error() carries
+	// neither. Optional.
 	ProofFailure string
 
 	// Now is the caller's clock reading. Required.
@@ -191,8 +202,9 @@ const (
 	// BindingKnown binds the control plane to BindingDecision.ClusterID (rows 1, 2, 5, 6). The caller writes
 	// status.clusterID and goes on to observe the cluster; in delete mode it deletes that cluster.
 	BindingKnown BindingAction = "Known"
-	// BindingWait waits for IBM to list a cluster CAPIBM may have created (rows 3 and 9); no mutation. The condition
-	// reason is Creating (normal mode) or the delete flow's own wait.
+	// BindingWait waits for IBM to list a cluster CAPIBM may have created (rows 3 and 9), or for IBM to report the URL
+	// the proof of possession needs (rows 2w and 5w); no mutation. The condition reason is Creating (rows 3 and 9) or
+	// OwnershipNotProven (rows 2w and 5w); the delete flow maps them onto its own reasons.
 	BindingWait BindingAction = "Wait"
 	// BindingCreate creates the cluster (row 10, normal mode only).
 	BindingCreate BindingAction = "Create"
@@ -215,7 +227,7 @@ type BindingDecision struct {
 	ClusterID string
 
 	// Cluster is the IBM cluster the decision is about: the bound cluster (BindingKnown) or the candidate a terminal
-	// decision refers to (rows 1b, 2b, 7). nil otherwise.
+	// decision or a wait for the proof refers to (rows 1b, 2b, 2w, 5w, 7). nil otherwise.
 	Cluster *kubernetesservice.Cluster
 
 	// Reason is the condition reason of a BindingTerminal or BindingWait decision: BindingMismatch,
@@ -233,7 +245,8 @@ type BindingDecision struct {
 	// Cluster and decide again; a caller that does not run it keeps the terminal decision.
 	ProofNeeded bool
 
-	// WaitUntil is when the read-after-create window of a BindingWait ends; the caller requeues no later than this.
+	// WaitUntil is when the read-after-create window of a BindingWait of rows 3 and 9 ends; the caller requeues no later
+	// than this. Zero for rows 2w and 5w: IBM documents no time by which it reports the URL the proof waits for.
 	WaitUntil time.Time
 }
 
@@ -243,25 +256,32 @@ type BindingDecision struct {
 //   - 1b: as row 1, but a candidate check fails: Terminal(BindingMismatch).
 //   - 2: status is empty (for example after clusterctl move), the Secret's cluster-id is set, GetCluster(that id)
 //     finds the cluster, and the candidate checks and the proof of possession pass: Known.
+//   - 2w: as row 2, but the proof could not run yet because IBM does not report the candidate's URL that
+//     spec.endpoints.management selects (OwnershipProofWaiting): Wait(OwnershipNotProven); nothing is bound or changed.
 //   - 2b: as row 2, but a candidate check or the proof fails: Terminal(OwnershipNotProven).
 //   - 3: row 1 or 2 got a 404 within CreateGracePeriod (DeleteLookupGracePeriod in delete mode) of the latest create
 //     attempt: Wait (read-after-create lag).
 //   - 4: row 1 or 2 got a 404 otherwise: Terminal(IBMClusterNotFound); a cluster that existed is never recreated.
 //   - 5: no ID; the same-named cluster passes the candidate checks, spec.controlPlaneEndpoint is set and matches it
 //     (EndpointMatches, while AdoptByEndpointMatch is on), and the proof passes: Known.
-//   - 6: no ID; the same-named cluster passes the candidate checks, the endpoint is not set, and IBM created it within
-//     the window of CAPIBM's create attempts of unknown outcome: Known (CAPIBM's own create whose response was lost).
+//   - 5w: as row 5, but the proof waits for the URL as in row 2w: Wait(OwnershipNotProven).
+//   - 6: no ID; the same-named cluster passes the candidate checks, the endpoint is not set, IBM created it within the
+//     window of CAPIBM's create attempts of unknown outcome, and its vpcs contain the IBMCloudManagedCluster's VPC (the
+//     VPC every create request of this control plane names): Known (CAPIBM's own create whose response was lost).
 //   - 7: no ID; a same-named cluster in any other case: Terminal(ClusterNameConflict); in delete mode, with an attempt
 //     of unknown outcome recorded, PossibleOwnClusterFound. When the endpoint is set but matches none of the cluster's
-//     URLs, the message says that IBM can change a control plane URL, so the cluster may still be the recorded one.
+//     URLs, the message says that IBM can change a control plane URL, so the cluster may still be the recorded one;
+//     when only the VPC kept row 6 from binding, the message names the cluster's VPCs and the expected one
+//     (VPCMismatchNote).
 //   - 8: no ID; the lookup by name gets a 404, and the endpoint is set: Terminal(IBMClusterNotFound).
 //   - 9: no ID; 404; a create attempt of unknown outcome within CreateGracePeriod (DeleteLookupGracePeriod in delete
 //     mode): Wait.
 //   - 10: no ID; 404 otherwise: Create (in delete mode: nothing to delete).
 //
 // It never binds a cluster without a trusted record (status.clusterID), a proof of possession (rows 2 and 5), or a
-// matching record of CAPIBM's own create attempt (row 6), and it never asks for a create while a create of unknown
-// outcome may still show up (rows 3 and 9).
+// matching record of CAPIBM's own create attempt (row 6), it never asks for a create while a create of unknown outcome
+// may still show up (rows 3 and 9), and it never reports a proof that could not run as one that failed (rows 2w and
+// 5w).
 //
 // Parameters:
 //   - in: the observation; see BindingInput. in.Found must be the answer to the call in.Lookup() names.
@@ -295,11 +315,11 @@ func (in BindingInput) validate() error {
 		return errors.New("BindingInput.Now is not set; pass the controller clock's current time")
 	}
 	switch in.Proof {
-	case "", OwnershipProofNotAttempted, OwnershipProofProven, OwnershipProofFailed:
+	case "", OwnershipProofNotAttempted, OwnershipProofProven, OwnershipProofFailed, OwnershipProofWaiting:
 		return nil
 	default:
-		return fmt.Errorf("BindingInput.Proof is %q; want %q, %q or %q", in.Proof, OwnershipProofNotAttempted,
-			OwnershipProofProven, OwnershipProofFailed)
+		return fmt.Errorf("BindingInput.Proof is %q; want %q, %q, %q or %q", in.Proof, OwnershipProofNotAttempted,
+			OwnershipProofProven, OwnershipProofFailed, OwnershipProofWaiting)
 	}
 }
 
@@ -362,6 +382,11 @@ func (in BindingInput) decideByID(id string, fromStatus bool) BindingDecision {
 	if len(problems) == 0 && in.Proof == OwnershipProofProven {
 		return BindingDecision{Action: BindingKnown, Row: "2", ClusterID: id, Cluster: in.Found}
 	}
+	if len(problems) == 0 && in.Proof == OwnershipProofWaiting {
+		// Row 2w: the proof could not run yet. No review ran, so it is not reported as failed, and a new Secret is not
+		// what it needs.
+		return in.proofWait("2w", fmt.Sprintf("%s names IBM cluster %s, which passes the candidate checks", source, id))
+	}
 	// Row 2b: the Secret points at a cluster that fails a candidate check or the proof.
 	decision := BindingDecision{Action: BindingTerminal, Row: "2b", Cluster: in.Found,
 		Reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedOwnershipNotProvenReason}
@@ -385,6 +410,34 @@ func (in BindingInput) proofFailure() (string, bool) {
 		return "the Secret's credential did not pass the cluster-admin access review on it", false
 	}
 	return "the cluster-admin access review with the Secret's credential has not run", true
+}
+
+// proofWait returns rows 2w and 5w: the candidate passed the candidate checks, but the proof of possession could not
+// run because IBM does not report the candidate's URL that spec.endpoints.management selects (OwnershipProofWaiting;
+// IBM sets the private service endpoint and VPE URLs once the control plane is deployed). No review ran and nothing
+// failed, so the decision is a wait with the reason OwnershipNotProven (the cluster is not proven yet), and its message
+// names what the proof waits for and asks nothing of the user: a new Secret would not help. The proof runs again on the
+// next reconcile; in delete mode nothing is deleted and the finalizer stays until it passes.
+//
+// Parameters:
+//   - row: "2w" or "5w".
+//   - candidate: the message's first clause, which names the candidate, why it is one, and that it passed the
+//     candidate checks.
+func (in BindingInput) proofWait(row, candidate string) BindingDecision {
+	waitsFor := in.ProofFailure
+	if waitsFor == "" {
+		waitsFor = "IBM does not report that URL of the cluster yet"
+	}
+	next := " and binds this control plane to the cluster once it passes"
+	if in.Deleting {
+		next = ", deletes the cluster only once it passes, and keeps the finalizer until then"
+	}
+	return BindingDecision{Action: BindingWait, Row: row, Cluster: in.Found,
+		Reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedOwnershipNotProvenReason,
+		Message: fmt.Sprintf("%s; CAPIBM proves that this control plane owns it with the kubeconfig Secret's credential "+
+			"through the URL spec.endpoints.management selects, but %s, so the proof has not run. CAPIBM changes nothing on "+
+			"the cluster and writes no kubeconfig Secret; it runs the proof once IBM reports the URL%s", candidate, waitsFor,
+			next)}
 }
 
 // decideByName applies rows 5 to 10: no cluster ID is known, so the cluster was looked up by name in the resource
@@ -425,11 +478,28 @@ func (in BindingInput) decideByName(adoptByEndpointMatch bool) BindingDecision {
 			return BindingDecision{Action: BindingCreate, Row: "10"}
 		}
 	}
+	return in.decideFoundByName(adoptByEndpointMatch, endpointSet, unknown, first, last)
+}
+
+// decideFoundByName applies rows 5 to 7 to the same-named cluster the lookup by name found (in.Found is not nil).
+//
+// Parameters:
+//   - adoptByEndpointMatch: enables row 5 (see decideByName).
+//   - endpointSet: whether spec.controlPlaneEndpoint is set.
+//   - unknown: whether the intent records an attempt of unknown outcome.
+//   - first, last: the bounds of those attempts.
+func (in BindingInput) decideFoundByName(adoptByEndpointMatch, endpointSet, unknown bool, first, last time.Time) BindingDecision {
 	problems := in.candidateProblems(in.Found, "")
 	if len(problems) == 0 && endpointSet && adoptByEndpointMatch && EndpointMatches(in.Found, in.Endpoint, in.SecretServer) {
 		// Row 5: a user-provided Secret without the cluster-id annotation; the endpoint alone is never proof.
 		if in.Proof == OwnershipProofProven {
 			return BindingDecision{Action: BindingKnown, Row: "5", ClusterID: in.Found.ID, Cluster: in.Found}
+		}
+		if in.Proof == OwnershipProofWaiting {
+			// Row 5w: the proof could not run yet (see row 2w). In delete mode, row 7 without an attempt of unknown outcome
+			// would remove the finalizer of a cluster the proof may still bind.
+			return in.proofWait("5w", fmt.Sprintf("IBM cluster %s (ID %s), whose control plane URL matches spec.controlPlaneEndpoint, "+
+				"passes the candidate checks", in.Found.Name, in.Found.ID))
 		}
 		decision := in.nameConflict(unknown, first, last)
 		failing, needed := in.proofFailure()
@@ -437,11 +507,19 @@ func (in BindingInput) decideByName(adoptByEndpointMatch bool) BindingDecision {
 		decision.Message += " (the control plane URL matches spec.controlPlaneEndpoint, but " + failing + ")"
 		return decision
 	}
-	if len(problems) == 0 && !endpointSet && unknown && in.createdInWindow(first, last) {
+	rowSixCandidate := len(problems) == 0 && !endpointSet && unknown && in.createdInWindow(first, last)
+	if rowSixCandidate && in.inOwnVPC() {
 		// Row 6: our own create whose response was lost.
 		return BindingDecision{Action: BindingKnown, Row: "6", ClusterID: in.Found.ID, Cluster: in.Found}
 	}
 	decision := in.nameConflict(unknown, first, last)
+	if rowSixCandidate {
+		// Row 6 missed only because of the VPC: every create request of this control plane names the
+		// IBMCloudManagedCluster's VPC, and IBM does not report it for the cluster. It is reported like any same-named
+		// cluster CAPIBM cannot prove it created (row 7), never adopted, deleted or changed; the note states IBM's report,
+		// not a verdict, because CAPIBM does not act on IBM's vpcs alone.
+		decision.Message += " " + VPCMismatchNote(in.VPCID, in.Found, in.Deleting)
+	}
 	if len(problems) == 0 && endpointSet && adoptByEndpointMatch {
 		// Row 5 missed only because the recorded endpoint matches none of the cluster's URLs. IBM never gives a control
 		// plane URL to another cluster but can change a cluster's own, so a stale endpoint (an object restored from
@@ -467,6 +545,61 @@ func StaleEndpointNote(endpoint controlplanev1.APIEndpoint, c *kubernetesservice
 	return fmt.Sprintf("(spec.controlPlaneEndpoint %s does not match %s; IBM never gives a control plane URL to another "+
 		"cluster, but it can move a cluster's control plane, for example to port 443 when an OpenShift control plane goes from 4.21 to "+
 		"4.22, so it may still be the cluster this control plane recorded)", bindingEndpoint(endpoint), current)
+}
+
+// inOwnVPC reports whether IBM lists the IBMCloudManagedCluster's VPC among the found cluster's vpcs (row 6). Every
+// create request of this control plane names that VPC, and IBM reported the VPC of the create request in vpcs from
+// its first getCluster answer on (observed on IBM Cloud for every captured VPC cluster, IKS and ROKS), so a cluster
+// whose vpcs lack it is not adopted as the answer to one of those requests. An empty VPCID or empty vpcs (also vpcs
+// that kubernetesservice could not read) never match: without both CAPIBM cannot tell, and row 6 is the one row that
+// binds without a trusted record or a proof, so it fails safe to row 7, which reports the cluster and changes nothing.
+func (in BindingInput) inOwnVPC() bool {
+	if in.Found == nil || in.VPCID == "" {
+		return false
+	}
+	for _, id := range in.Found.VPCIDs {
+		if id == in.VPCID {
+			return true
+		}
+	}
+	return false
+}
+
+// VPCMismatchNote explains why row 6 did not bind a same-named cluster that IBM created while a create request of
+// this control plane had an unknown outcome: IBM does not report the IBMCloudManagedCluster's VPC among the cluster's
+// vpcs. CAPIBM's create requests always name that VPC, so the cluster is most likely another owner's. The note states
+// IBM's report as evidence, never as a verdict: vpcs is in neither IBM's SDK nor its swagger (the COMPAT decode of
+// kubernetesservice.GetCluster), so CAPIBM acts on it only by not adopting the cluster, and the row 7 message the note
+// is appended to stays the one to follow. In delete mode that message is PossibleOwnClusterFound, which keeps the
+// finalizer: a note on another VPC then also says that CAPIBM does not remove the finalizer on IBM's VPC report alone
+// and asks for a check in IBM Cloud before anyone does, because removing it on a wrong report would leave a billed
+// cluster running with no owner. IBM reporting no VPC at all, or CAPIBM not knowing its own VPC yet, is named as such,
+// because then CAPIBM cannot tell.
+//
+// Parameters:
+//   - vpcID: status.vpc.id of the IBMCloudManagedCluster; "" when it is not resolved.
+//   - c: the same-named cluster IBM returned.
+//   - deleting: whether the binding runs in delete mode.
+func VPCMismatchNote(vpcID string, c *kubernetesservice.Cluster, deleting bool) string {
+	var note string
+	switch {
+	case vpcID == "":
+		note = "(CAPIBM cannot compare the cluster's VPC with this Cluster's: the IBMCloudManagedCluster reports no " +
+			"status.vpc.id, so CAPIBM does not adopt the cluster as the answer to its own create request"
+	case c == nil || len(c.VPCIDs) == 0:
+		note = fmt.Sprintf("(IBM's answer names no VPC of the cluster that CAPIBM can read, so CAPIBM cannot tell whether "+
+			"it is in VPC %s, the VPC of every create request of this Cluster, and does not adopt it as the answer to its "+
+			"own create request", vpcID)
+	default:
+		note = fmt.Sprintf("(IBM reports the cluster in VPC %s, not in VPC %s of the IBMCloudManagedCluster, which every "+
+			"create request of this Cluster names; if IBM's report is right, the cluster is not the answer to CAPIBM's own "+
+			"create request, so CAPIBM does not adopt it", strings.Join(c.VPCIDs, ", "), vpcID)
+		if deleting {
+			note += ". CAPIBM does not remove the finalizer on IBM's VPC report alone: check the cluster in IBM Cloud before " +
+				"the finalizer is removed by hand"
+		}
+	}
+	return note + ")"
 }
 
 // nameConflict returns row 7: a same-named cluster that CAPIBM cannot prove it created. In delete mode, while an

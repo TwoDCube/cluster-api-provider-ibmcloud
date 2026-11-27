@@ -37,7 +37,7 @@ import (
 // on the captures of a ROKS cluster in ca-mon before and after IBM moved its control plane to port 443 (2026-11-26).
 
 // bindingFixtureExtra holds the getCluster fields that loadCluster (assumptions_test.go) does not copy but the
-// candidate checks and EndpointMatches read.
+// candidate checks, EndpointMatches and row 6's VPC check read.
 type bindingFixtureExtra struct {
 	Name             string `json:"name"`
 	Type             string `json:"type"`
@@ -47,7 +47,8 @@ type bindingFixtureExtra struct {
 		Public  string `json:"publicServiceEndpointURL"`
 		Private string `json:"privateServiceEndpointURL"`
 	} `json:"serviceEndpoints"`
-	VirtualPrivateEndpointURL string `json:"virtualPrivateEndpointURL"`
+	VirtualPrivateEndpointURL string   `json:"virtualPrivateEndpointURL"`
+	VPCs                      []string `json:"vpcs"`
 }
 
 // bindingCluster decodes a getCluster capture with every field the binding reads.
@@ -64,19 +65,24 @@ func bindingCluster(t *testing.T, name string) *kubernetesservice.Cluster {
 	}
 	c.Name, c.Type, c.Provider, c.ResourceGroupID = extra.Name, extra.Type, extra.Provider, extra.ResourceGroup
 	c.PublicServiceEndpointURL, c.PrivateServiceEndpointURL = extra.ServiceEndpoints.Public, extra.ServiceEndpoints.Private
-	c.VirtualPrivateEndpointURL = extra.VirtualPrivateEndpointURL
+	c.VirtualPrivateEndpointURL, c.VPCIDs = extra.VirtualPrivateEndpointURL, extra.VPCs
 	return &c
 }
 
 // bindingCreated is the createdDate of the IKS capture, 2026-11-16T03:05:33+0000.
 var bindingCreated = time.Date(2026, 11, 16, 3, 5, 33, 0, time.UTC)
 
-// bindingIKSInput returns the input of a control plane whose name, resource group and distribution match the IKS
+// bindingVPCID is the scrubbed VPC ID of every getCluster capture's vpcs: the VPC of the IBMCloudManagedCluster whose
+// create request made the cluster.
+const bindingVPCID = "r010-00000000-0000-4000-8000-000000000011"
+
+// bindingIKSInput returns the input of a control plane whose name, resource group, VPC and distribution match the IKS
 // capture, with the clock 20 minutes after its creation and nothing else set.
 func bindingIKSInput(found *kubernetesservice.Cluster) BindingInput {
 	return BindingInput{
 		Name:            "example-test-cluster-probe-iks",
 		ResourceGroupID: "0123456789abcdef0123456789abcdef",
+		VPCID:           bindingVPCID,
 		Distribution:    controlplanev1.DistributionKubernetes,
 		Found:           found,
 		Now:             bindingCreated.Add(20 * time.Minute),
@@ -189,6 +195,38 @@ func TestDecideBinding(t *testing.T) {
 			in: func() BindingInput {
 				in := bindingIKSInput(iks)
 				in.SecretClusterID, in.Proof = iksID, OwnershipProofFailed
+				return in
+			}},
+		// Row 2w: the proof could not run because IBM does not report the URL spec.endpoints.management selects. No review
+		// ran, so the decision waits; it neither claims a failed review nor asks for a new Secret.
+		{name: "row2w_proof_waiting_for_the_selected_url_waits", action: BindingWait, row: "2w",
+			reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedOwnershipNotProvenReason,
+			message: []string{"the cluster-id annotation of the kubeconfig Secret names IBM cluster iksclusterid00000001, which " +
+				"passes the candidate checks; CAPIBM proves that this control plane owns it with the kubeconfig Secret's " +
+				"credential through the URL spec.endpoints.management selects, but IBM does not report the cluster's " +
+				"virtualPrivateEndpointURL yet, so the proof has not run. CAPIBM changes nothing on the cluster and writes no " +
+				"kubeconfig Secret; it runs the proof once IBM reports the URL and binds this control plane to the cluster once " +
+				"it passes"},
+			in: func() BindingInput {
+				in := bindingIKSInput(iks)
+				in.SecretClusterID, in.Proof = iksID, OwnershipProofWaiting
+				in.ProofFailure = "IBM does not report the cluster's virtualPrivateEndpointURL yet"
+				return in
+			}},
+		{name: "row2w_deleting_keeps_the_finalizer_until_the_proof_passes", action: BindingWait, row: "2w",
+			reason:  controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedOwnershipNotProvenReason,
+			message: []string{"IBM does not report that URL of the cluster yet", "deletes the cluster only once it passes, and keeps the finalizer until then"},
+			in: func() BindingInput {
+				in := bindingIKSInput(iks)
+				in.SecretClusterID, in.Proof, in.Deleting = iksID, OwnershipProofWaiting, true
+				return in
+			}},
+		{name: "row2b_wrong_resource_group_while_the_proof_waits", action: BindingTerminal, row: "2b",
+			reason:  controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedOwnershipNotProvenReason,
+			message: []string{"resource group fedcba9876543210fedcba9876543210"},
+			in: func() BindingInput {
+				in := bindingIKSInput(otherRG)
+				in.SecretClusterID, in.Proof = iksID, OwnershipProofWaiting
 				return in
 			}},
 		{name: "row2b_proof_not_attempted_asks_for_it", action: BindingTerminal, row: "2b", proofNeeded: true,
@@ -410,6 +448,70 @@ func TestDecideBinding(t *testing.T) {
 				in.Intent, in.Deleting = bindingUnknownIntent(first, last), true
 				return in
 			}},
+		// Row 6 also needs the IBMCloudManagedCluster's VPC among the cluster's vpcs: every create request names it.
+		{name: "row6_vpc_among_several_binds", action: BindingKnown, row: "6", clusterID: iksID,
+			in: func() BindingInput {
+				in := bindingIKSInput(bindingWith(iks, func(c *kubernetesservice.Cluster) {
+					c.VPCIDs = []string{"r010-00000000-0000-4000-8000-0000000000ff", bindingVPCID}
+				}))
+				in.Intent = bindingUnknownIntent(first, last)
+				return in
+			}},
+		{name: "row6_other_vpc_is_row7", action: BindingTerminal, row: "7",
+			reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedClusterNameConflictReason,
+			message: []string{"already exists", "(IBM reports the cluster in VPC r010-00000000-0000-4000-8000-0000000000ff, not in VPC " +
+				bindingVPCID + " of the IBMCloudManagedCluster", "if IBM's report is right, the cluster is not the answer to " +
+				"CAPIBM's own create request, so CAPIBM does not adopt it)"},
+			in: func() BindingInput {
+				in := bindingIKSInput(bindingWith(iks, func(c *kubernetesservice.Cluster) {
+					c.VPCIDs = []string{"r010-00000000-0000-4000-8000-0000000000ff"}
+				}))
+				in.Intent = bindingUnknownIntent(first, last)
+				return in
+			}},
+		// Fail safe: IBM reported vpcs in every captured answer of a VPC cluster, so empty vpcs cannot prove the VPC.
+		{name: "row6_empty_vpcs_is_row7", action: BindingTerminal, row: "7",
+			reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedClusterNameConflictReason,
+			message: []string{"(IBM's answer names no VPC of the cluster that CAPIBM can read, so CAPIBM cannot tell whether " +
+				"it is in VPC " + bindingVPCID},
+			in: func() BindingInput {
+				in := bindingIKSInput(bindingWith(iks, func(c *kubernetesservice.Cluster) { c.VPCIDs = nil }))
+				in.Intent = bindingUnknownIntent(first, last)
+				return in
+			}},
+		{name: "row6_unresolved_own_vpc_is_row7", action: BindingTerminal, row: "7",
+			reason:  controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedClusterNameConflictReason,
+			message: []string{"the IBMCloudManagedCluster reports no status.vpc.id"},
+			in: func() BindingInput {
+				in := bindingIKSInput(iks)
+				in.Intent, in.VPCID = bindingUnknownIntent(first, last), ""
+				return in
+			}},
+		// In delete mode a cluster in another VPC is reported like any same-named cluster that may be the answer to an
+		// attempt of unknown outcome: the finalizer stays and CAPIBM deletes nothing. The note states IBM's report as
+		// evidence, never as a verdict that would contradict "may have been created by this control plane", and asks for a
+		// check in IBM Cloud before the finalizer is removed by hand.
+		{name: "row6_deleting_other_vpc_is_possible_own_cluster", action: BindingTerminal, row: "7",
+			reason: controlplanev1.IBMCloudManagedControlPlaneDeletingPossibleOwnClusterFoundReason,
+			message: []string{"may have been created by this control plane's create requests", "does not delete it",
+				"(IBM reports the cluster in VPC r010-00000000-0000-4000-8000-0000000000ff, not in VPC " + bindingVPCID,
+				"if IBM's report is right", "CAPIBM does not remove the finalizer on IBM's VPC report alone: check the cluster " +
+					"in IBM Cloud before the finalizer is removed by hand)"},
+			in: func() BindingInput {
+				in := bindingIKSInput(bindingWith(iks, func(c *kubernetesservice.Cluster) {
+					c.VPCIDs = []string{"r010-00000000-0000-4000-8000-0000000000ff"}
+				}))
+				in.Intent, in.Deleting = bindingUnknownIntent(first, last), true
+				return in
+			}},
+		// The VPC check is row 6's only: a cluster found by status.clusterID (row 1) is bound whatever its vpcs, and a
+		// row 7 outside row 6's window carries no VPC note.
+		{name: "row1_ignores_vpcs", action: BindingKnown, row: "1", clusterID: iksID,
+			in: func() BindingInput {
+				in := bindingIKSInput(bindingWith(iks, func(c *kubernetesservice.Cluster) { c.VPCIDs = nil }))
+				in.StatusClusterID = iksID
+				return in
+			}},
 		{name: "row7_deleting_without_unknown_attempt_is_a_conflict", action: BindingTerminal, row: "7",
 			reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedClusterNameConflictReason,
 			in:     func() BindingInput { in := bindingIKSInput(iks); in.Deleting = true; return in }},
@@ -481,7 +583,16 @@ func TestDecideBinding(t *testing.T) {
 				g.Expect(got.Cluster).To(Equal(in.Found))
 				g.Expect(in.StatusClusterID != "" || in.Proof == OwnershipProofProven || got.Row == "6").To(BeTrue())
 			case BindingWait:
-				g.Expect(got.WaitUntil.After(in.Now)).To(BeTrue())
+				if got.Row == "2w" || got.Row == "5w" {
+					// A wait for the proof has no known end, and it neither reports a failed review nor asks for a new
+					// Secret: no review ran.
+					g.Expect(got.WaitUntil).To(BeZero())
+					g.Expect(got.Cluster).To(Equal(in.Found))
+					g.Expect(got.Message).NotTo(ContainSubstring("did not pass"))
+					g.Expect(got.Message).NotTo(ContainSubstring("ibmcloud ks cluster config"))
+				} else {
+					g.Expect(got.WaitUntil.After(in.Now)).To(BeTrue())
+				}
 				g.Expect(got.Message).NotTo(BeEmpty())
 			case BindingTerminal:
 				g.Expect(got.Message).NotTo(BeEmpty())
@@ -615,6 +726,54 @@ func TestStaleEndpointNote(t *testing.T) {
 	g.Expect(StaleEndpointNote(bindingCaMonNodePort, nil)).To(ContainSubstring("does not match the control plane URL IBM reports for it;"))
 }
 
+// TestVPCMismatchNote pins the texts of row 6's VPC check: another VPC (in normal and in delete mode), no VPC that
+// CAPIBM can read in IBM's answer, and no VPC resolved on the IBMCloudManagedCluster. IBM's vpcs is evidence, not a
+// verdict: no note says that the cluster is not CAPIBM's, and none suggests deleting or changing the other cluster.
+func TestVPCMismatchNote(t *testing.T) {
+	g := NewWithT(t)
+	other := bindingWith(bindingCluster(t, "iks-getCluster-normal.json"), func(c *kubernetesservice.Cluster) {
+		c.VPCIDs = []string{"r010-a", "r010-b"}
+	})
+	const mismatch = "(IBM reports the cluster in VPC r010-a, r010-b, not in VPC " + bindingVPCID + " of the " +
+		"IBMCloudManagedCluster, which every create request of this Cluster names; if IBM's report is right, the cluster is " +
+		"not the answer to CAPIBM's own create request, so CAPIBM does not adopt it"
+	g.Expect(VPCMismatchNote(bindingVPCID, other, false)).To(Equal(mismatch + ")"))
+	g.Expect(VPCMismatchNote(bindingVPCID, other, true)).To(Equal(mismatch + ". CAPIBM does not remove the finalizer on " +
+		"IBM's VPC report alone: check the cluster in IBM Cloud before the finalizer is removed by hand)"))
+	noVPC := "(IBM's answer names no VPC of the cluster that CAPIBM can read, so CAPIBM cannot tell whether it is in VPC " +
+		bindingVPCID + ", the VPC of every create request of this Cluster, and does not adopt it as the answer to its own " +
+		"create request)"
+	for _, deleting := range []bool{false, true} {
+		g.Expect(VPCMismatchNote(bindingVPCID, nil, deleting)).To(Equal(noVPC))
+		g.Expect(VPCMismatchNote(bindingVPCID, bindingWith(other, func(c *kubernetesservice.Cluster) { c.VPCIDs = []string{} }), deleting)).
+			To(Equal(noVPC))
+		g.Expect(VPCMismatchNote("", other, deleting)).To(Equal("(CAPIBM cannot compare the cluster's VPC with this Cluster's: " +
+			"the IBMCloudManagedCluster reports no status.vpc.id, so CAPIBM does not adopt the cluster as the answer to its own " +
+			"create request)"))
+	}
+	for _, deleting := range []bool{false, true} {
+		for _, note := range []string{VPCMismatchNote(bindingVPCID, other, deleting), VPCMismatchNote(bindingVPCID, nil, deleting),
+			VPCMismatchNote("", other, deleting)} {
+			g.Expect(strings.ToLower(note)).NotTo(ContainSubstring("delete"))
+			g.Expect(note).NotTo(ContainSubstring("the cluster is in VPC"), "IBM's report, not a fact CAPIBM asserts")
+			g.Expect(note).NotTo(ContainSubstring("so it is not the answer"), "a condition, not a verdict")
+		}
+	}
+}
+
+// TestDecideBindingVPCNoteOnlyForRowSix checks that a row 7 that row 6's window did not reach carries no VPC note: the
+// note explains only why a cluster that IBM created during an attempt of unknown outcome was not adopted.
+func TestDecideBindingVPCNoteOnlyForRowSix(t *testing.T) {
+	g := NewWithT(t)
+	elsewhere := bindingWith(bindingCluster(t, "iks-getCluster-normal.json"), func(c *kubernetesservice.Cluster) {
+		c.VPCIDs = []string{"r010-00000000-0000-4000-8000-0000000000ff"}
+	})
+	got, err := DecideBinding(bindingIKSInput(elsewhere))
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(got.Row).To(Equal("7"))
+	g.Expect(got.Message).NotTo(ContainSubstring("VPC"))
+}
+
 // TestDecideBindingRow5 covers row 5 through decideByName with the endpoint-match switch on (AdoptByEndpointMatch, true
 // since the IKS API team confirmed that a control plane URL is never reused by another cluster) and off, so that
 // turning the switch off again stays a one-line change.
@@ -646,6 +805,29 @@ func TestDecideBindingRow5(t *testing.T) {
 			reason:  controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedClusterNameConflictReason,
 			message: "did not pass the cluster-admin access review on it (TLS verification failed)",
 			mutate:  func(in *BindingInput) { in.Proof, in.ProofFailure = OwnershipProofFailed, "TLS verification failed" }},
+		// Row 5w: the proof could not run because IBM does not report the URL spec.endpoints.management selects; a
+		// wait, not a name conflict.
+		{name: "row5w_proof_waiting_for_the_selected_url_waits", action: BindingWait, row: "5w",
+			reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedOwnershipNotProvenReason,
+			message: "IBM cluster example-test-cluster-probe-iks (ID iksclusterid00000001), whose control plane URL matches " +
+				"spec.controlPlaneEndpoint, passes the candidate checks; CAPIBM proves that this control plane owns it with the " +
+				"kubeconfig Secret's credential through the URL spec.endpoints.management selects, but IBM does not report the " +
+				"cluster's privateServiceEndpointURL yet, so the proof has not run",
+			mutate: func(in *BindingInput) {
+				in.Proof, in.ProofFailure = OwnershipProofWaiting, "IBM does not report the cluster's privateServiceEndpointURL yet"
+			}},
+		// In delete mode without an attempt of unknown outcome, row 7 would remove the finalizer of a cluster the proof
+		// may still bind: the wait keeps it.
+		{name: "row5w_deleting_keeps_the_finalizer", action: BindingWait, row: "5w",
+			reason:  controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedOwnershipNotProvenReason,
+			message: "deletes the cluster only once it passes, and keeps the finalizer until then",
+			mutate:  func(in *BindingInput) { in.Proof, in.Deleting = OwnershipProofWaiting, true }},
+		{name: "row5w_endpoint_mismatch_is_a_conflict", action: BindingTerminal, row: "7",
+			reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedClusterNameConflictReason,
+			mutate: func(in *BindingInput) {
+				in.Endpoint = controlplanev1.APIEndpoint{Host: "c999.eu-de.containers.cloud.ibm.com", Port: 30101}
+				in.Proof = OwnershipProofWaiting
+			}},
 		{name: "row5_endpoint_mismatch_is_a_conflict", action: BindingTerminal, row: "7",
 			reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedClusterNameConflictReason,
 			mutate: func(in *BindingInput) {

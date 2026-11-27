@@ -278,7 +278,9 @@ func (p failIfCalledProber) Probe(context.Context, []byte) (workloadprobe.Result
 }
 
 // cpCluster returns the IBM cluster of the test control plane in state, shaped like the scrubbed IKS getCluster
-// answers recorded on IBM Cloud during a create: masterState, masterStatus and masterURL follow the state.
+// answers recorded on IBM Cloud during a create: masterState, masterStatus and masterURL follow the state, and vpcs
+// names the IBMCloudManagedCluster's VPC in every state, as IBM reported the VPC of the create request from its first
+// answer on.
 func cpCluster(state string) *kubernetesservice.Cluster {
 	c := &kubernetesservice.Cluster{
 		ID:                      cpIKSClusterID,
@@ -294,6 +296,7 @@ func cpCluster(state string) *kubernetesservice.Cluster {
 		ControlPlaneKubeVersion: "1.36.5_1537",
 		TargetVersion:           "1.36.5_1537",
 		ControlPlaneURL:         "https://c111.us-south.containers.cloud.ibm.com:30101",
+		VPCIDs:                  []string{testVPCID},
 	}
 	if state == "deploying" || state == "requested" {
 		c.ControlPlaneState, c.ControlPlaneStatus, c.ControlPlaneURL = "deploying", "Deploy in progress.", ""
