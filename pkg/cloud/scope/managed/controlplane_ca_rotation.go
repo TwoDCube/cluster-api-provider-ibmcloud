@@ -219,9 +219,10 @@ type CARotationAction struct {
 //     while a rotation runs, so this is the only row that starts one. In this order: a cluster or control plane IBM
 //     takes no CA request in (CARotationRequestAllowed) is WaitingForIBM; IBM's refusal of the last request is kept
 //     until caRefusalRetry after it (RotationRefused, written for this generation); a createCA sent less than
-//     caCreateGrace ago that IBM does not show yet waits (CreatingCertificateAuthority); a control plane update in
-//     flight goes first (WaitingForVersionUpdate; IBM holds control plane updates during a rotation,
-//     DecideControlPlaneAction row 4); otherwise CreateCA, recording the request.
+//     caCreateGrace ago that IBM does not show yet waits (CreatingCertificateAuthority, or WaitingForIBM while IBM's
+//     busy answer to it is the current condition); a control plane update in flight goes first
+//     (WaitingForVersionUpdate; IBM holds control plane updates during a rotation, DecideControlPlaneAction row 4);
+//     otherwise CreateCA, recording the request.
 //   - Rows 5 to 7 drive only a rotation that serves the request (drives): one CAPIBM already drives, or one that began
 //     while R was not satisfied yet. A rotation that began after R was already satisfied (by the cluster's creation, or
 //     by the completed rotation on record), for example one started with the CLI, is not CAPIBM's: True
@@ -236,10 +237,11 @@ type CARotationAction struct {
 //     counting what is left per pool, and naming a control plane update IBM shows: the pools wait for one IBM applies
 //     now, not for one it only shows queued, which IBM holds until the rotation has completed
 //     (VersionUpdateHoldsWorkers). Once all are: IBM's refusal is kept as in row 4; a rotateCACert sent less than
-//     caRotateRetry ago waits (IBM may answer Effc1, or show rotating at the next look); a cluster IBM takes no CA
-//     request in is WaitingForIBM; otherwise RotateCA, recording the request. IBM pools no IBMCloudManagedMachinePool
-//     manages (Unmanaged) do not stop CAPIBM, because a CA rotation can be urgent: they are named in every message of
-//     the step, the caller warns once, and IBM's Effc1 tells whether their workers still need replacing.
+//     caRotateRetry ago waits (IBM may answer Effc1 or a busy answer, whose condition stays until then, or show
+//     rotating at the next look); a cluster IBM takes no CA request in is WaitingForIBM; otherwise RotateCA, recording
+//     the request. IBM pools no IBMCloudManagedMachinePool manages (Unmanaged) do not stop CAPIBM, because a CA
+//     rotation can be urgent: they are named in every message of the step, the caller warns once, and IBM's Effc1 tells
+//     whether their workers still need replacing.
 //   - Row 7. rotating: RotatingCertificateAuthority, polled every minute.
 //
 // A rotation CAPIBM drives is driven to its end whatever its start, because IBM takes no createCA during a rotation.
@@ -472,9 +474,16 @@ func (in CARotationInput) decideStart(record controlplanev1.CertificateAuthority
 	}
 	if sent := record.CreateRequestTime.Time; !sent.IsZero() && in.Now.Before(sent.Add(caCreateGrace)) {
 		again := sent.Add(caCreateGrace)
-		return CARotationAction{Record: record, Poll: IntervalCARotation, RecheckAt: again, Condition: caCondition(metav1.ConditionFalse,
+		action := CARotationAction{Record: record, Poll: IntervalCARotation, RecheckAt: again, Condition: caCondition(metav1.ConditionFalse,
 			creating, fmt.Sprintf("CAPIBM asked IBM for a new CA of cluster %s at %s; IBM does not show the create step yet, "+
 				"and CAPIBM asks again at %s if it still does not", c.ID, bindingTime(sent), bindingTime(again)))}
+		if in.Current != nil && in.Current.Status == metav1.ConditionFalse &&
+			in.Current.Reason == controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForIBMReason {
+			// IBM answered that request as busy (CARotationCallOutcome): its answer is the better report until the next
+			// request, as for the rotate (decideReady).
+			action.Poll, action.Condition = IntervalSteadyState, caCondition(metav1.ConditionFalse, in.Current.Reason, in.Current.Message)
+		}
+		return action
 	}
 	if in.VersionUpdateRequest != "" {
 		return CARotationAction{Record: record, Poll: IntervalSteadyState, Condition: caCondition(metav1.ConditionFalse,
@@ -890,6 +899,13 @@ type CARotationCallResult struct {
 //   - 400 Effc1 to the rotate (ClassWorkersNotReplaced): IBM wants more workers replaced. WaitingForUnmanagedWorkers when
 //     the cluster has IBM pools no IBMCloudManagedMachinePool manages, else WaitingForIBM, quoting IBM's description;
 //     the rotate is sent again caRotateRetry after this request. Never terminal.
+//   - IBM's busy answers (ClassControlPlaneNotDeployed: Ef9cc; ClassCARotationInProgress: E27fd;
+//     ClassOperationInProgress: any other 409): IBM took nothing. WaitingForIBM with IBM's status and code and what
+//     they mean, never terminal; the request is sent again when its hold ends, caCreateGrace after a createCA and
+//     caRotateRetry after a rotateCACert, for which its record already holds it. A busy control plane is no refusal:
+//     CAPIBM's other day-2 requests (a control plane update, an outbound traffic protection change) and IBM's own
+//     control plane patches refresh the control plane, and a CA request that meets such a refresh waits for it, not for
+//     an hour.
 //   - 403, 400 and a request kubernetesservice refused to send (ClassPermissionDenied, ClassBadRequest):
 //     RotationRefused, Terminal, sent again caRefusalRetry after this request or after a spec change. The message names
 //     IBM's code, never its incident ID, so a repeated refusal writes the same condition.
@@ -911,11 +927,14 @@ func CARotationCallOutcome(op kubernetesservice.Operation, err error, action CAR
 	resourceGroupID string) (CARotationCallResult, error) {
 	var sent time.Time
 	var what string
+	// hold is how long the record keeps the request from being sent again, which a busy answer waits out.
+	var hold time.Duration
 	switch op {
 	case kubernetesservice.OpCreateCA:
-		sent, what = action.Record.CreateRequestTime.Time, "asking for a new CA of IBM cluster "+clusterID
+		sent, what, hold = action.Record.CreateRequestTime.Time, "asking for a new CA of IBM cluster "+clusterID, caCreateGrace
 	case kubernetesservice.OpRotateCACertificate:
-		sent, what = action.Record.RotateRequestTime.Time, "asking to rotate IBM cluster "+clusterID+" to its new CA"
+		sent, what, hold = action.Record.RotateRequestTime.Time, "asking to rotate IBM cluster "+clusterID+" to its new CA",
+			caRotateRetry
 	default:
 		return CARotationCallResult{}, fmt.Errorf("CARotationCallOutcome handles %s and %s, not %s", kubernetesservice.OpCreateCA,
 			kubernetesservice.OpRotateCACertificate, op)
@@ -939,6 +958,12 @@ func CARotationCallOutcome(op kubernetesservice.Operation, err error, action CAR
 			message += unmanagedNote(action.Unmanaged)
 		}
 		return CARotationCallResult{Handled: true, RecheckAt: again, Condition: caCondition(metav1.ConditionFalse, reason, message)}, nil
+	case kubernetesservice.ClassControlPlaneNotDeployed, kubernetesservice.ClassCARotationInProgress, kubernetesservice.ClassOperationInProgress:
+		again := sent.Add(hold)
+		message := fmt.Sprintf("IBM Cloud answered CAPIBM's request %s with HTTP %d%s: %s, so IBM took nothing; CAPIBM asks "+
+			"again at %s", what, cpIBMStatus(err), reference, busyAnswerMeaning(class), bindingTime(again))
+		return CARotationCallResult{Handled: true, RecheckAt: again, Condition: caCondition(metav1.ConditionFalse,
+			controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForIBMReason, message)}, nil
 	case kubernetesservice.ClassPermissionDenied:
 		again := sent.Add(caRefusalRetry)
 		message := cpPermissionDeniedMessage(identityDescription, what, reference, resourceGroupID) +

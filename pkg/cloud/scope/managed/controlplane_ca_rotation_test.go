@@ -268,6 +268,17 @@ func TestDecideCARotation(t *testing.T) {
 		}, wantStatus: falseStatus, wantReason: reason("CreatingCertificateAuthority"), wantPoll: IntervalCARotation,
 			wantRecheck: caNow.Add(6 * time.Minute),
 			wantMessage: []string{"IBM does not show the create step yet, and CAPIBM asks again at 2026-11-26T03:06:00Z"}},
+		{name: "row 4: IBM's busy answer to that request stays within the grace", in: func() CARotationInput {
+			record := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caNow.Add(-time.Hour)),
+				CreateRequestTime: metav1.NewTime(caNow.Add(-4 * time.Minute)), CreateAttempts: 1}
+			busy := metav1.Condition{Type: controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition,
+				Status: metav1.ConditionFalse, Reason: reason("WaitingForIBM"), Message: "IBM Cloud answered CAPIBM's request asking " +
+					"for a new CA of IBM cluster iksclusterid00000001 with HTTP 400 (IBM code Ef9cc): the control plane is not in the " +
+					"deployed state, for example while IBM refreshes it, so IBM took nothing; CAPIBM asks again at 2026-11-26T03:06:00Z"}
+			return CARotationInput{RotateAfter: caNow.Add(-time.Hour), Record: record, Cluster: caCapture(t, "none"), Current: &busy,
+				Now: caNow}
+		}, wantStatus: falseStatus, wantReason: reason("WaitingForIBM"), wantPoll: IntervalSteadyState,
+			wantRecheck: caNow.Add(6 * time.Minute), wantMessage: []string{"(IBM code Ef9cc)", "so IBM took nothing"}},
 		{name: "row 4: after the grace the request is sent again as the next attempt", in: func() CARotationInput {
 			record := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caNow.Add(-time.Hour)),
 				CreateRequestTime: metav1.NewTime(caNow.Add(-caCreateGrace)), CreateAttempts: 1}
@@ -811,6 +822,23 @@ func TestCARotationCallOutcome(t *testing.T) {
 			err: apiErr(kubernetesservice.OpRotateCACertificate, http.StatusBadRequest, "E1234"), action: rotate, wantHandled: true,
 			wantTerminal: true, wantReason: "RotationRefused", wantRecheck: sent.Add(caRefusalRetry),
 			wantMessage: []string{"with HTTP 400 (IBM code E1234)"}},
+		// IBM's busy answers (the codes observed on updateMaster, and any other 409): IBM took nothing, so they wait for
+		// the request's own hold, never an hour.
+		{name: "400 Ef9cc to createCA waits for the create grace", op: kubernetesservice.OpCreateCA,
+			err: apiErr(kubernetesservice.OpCreateCA, http.StatusBadRequest, "Ef9cc"), action: create, wantHandled: true,
+			wantReason: "WaitingForIBM", wantRecheck: sent.Add(caCreateGrace),
+			wantMessage: []string{"IBM Cloud answered CAPIBM's request asking for a new CA of IBM cluster iksclusterid00000001 with " +
+				"HTTP 400 (IBM code Ef9cc): the control plane is not in the deployed state, for example while IBM refreshes it, so IBM took " +
+				"nothing; CAPIBM asks again at 2026-11-26T03:10:00Z"}},
+		{name: "409 E27fd to createCA waits for the create grace", op: kubernetesservice.OpCreateCA,
+			err: apiErr(kubernetesservice.OpCreateCA, http.StatusConflict, "E27fd"), action: create, wantHandled: true,
+			wantReason: "WaitingForIBM", wantRecheck: sent.Add(caCreateGrace),
+			wantMessage: []string{"HTTP 409 (IBM code E27fd): a step of a CA rotation of the cluster is in progress"}},
+		{name: "another 409 to the rotate waits for the rotate retry", op: kubernetesservice.OpRotateCACertificate,
+			err: apiErr(kubernetesservice.OpRotateCACertificate, http.StatusConflict, ""), action: rotate, wantHandled: true,
+			wantReason: "WaitingForIBM", wantRecheck: sent.Add(caRotateRetry),
+			wantMessage: []string{"asking to rotate IBM cluster iksclusterid00000001 to its new CA with HTTP 409: another operation " +
+				"on the cluster is in progress, so IBM took nothing; CAPIBM asks again at 2026-11-26T03:05:00Z"}},
 		{name: "500 is left to the common handling", op: kubernetesservice.OpCreateCA,
 			err: apiErr(kubernetesservice.OpCreateCA, http.StatusInternalServerError, ""), action: create},
 		{name: "a lost answer is left to the common handling", op: kubernetesservice.OpCreateCA, err: errors.New("timeout"), action: create},

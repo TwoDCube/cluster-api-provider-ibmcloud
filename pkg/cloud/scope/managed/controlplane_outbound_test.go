@@ -214,6 +214,21 @@ func TestDecideOutboundTrafficProtection(t *testing.T) {
 			Cluster: otpCluster("enabled"), VersionUpdateRequested: otpNow.Add(-2 * time.Minute)},
 			wantStatus: metav1.ConditionFalse, wantReason: waiting, wantRecheckAt: otpNow.Add(3 * time.Minute),
 			wantMessage: []string{"IBM shows the control plane update CAPIBM requested at 2026-11-27T09:58:00Z, or 5m0s after it"}},
+		// A CA step CAPIBM asked for in this reconcile (or earlier) that IBM's answer does not show yet, or works on.
+		{name: "row 6: CAPIBM's createCA is in flight", in: OutboundTrafficProtectionInput{Desired: disabled,
+			Cluster:             otpCluster("enabled"),
+			CARotationRequested: controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCreatingCertificateAuthorityReason},
+			wantStatus: metav1.ConditionFalse, wantReason: waiting,
+			wantMessage: []string{"CAPIBM changes it once IBM has finished the step of the CA rotation that CAPIBM asked for " +
+				"(CertificateAuthorityUpToDate is CreatingCertificateAuthority)"}},
+		{name: "row 6: CAPIBM's rotateCACert is in flight", in: OutboundTrafficProtectionInput{Desired: disabled,
+			Cluster:             otpCluster("enabled"),
+			CARotationRequested: controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotatingCertificateAuthorityReason},
+			wantStatus: metav1.ConditionFalse, wantReason: waiting, wantMessage: []string{"(CertificateAuthorityUpToDate is RotatingCertificateAuthority)"}},
+		{name: "row 6: IBM's own CA step is named before CAPIBM's request", in: OutboundTrafficProtectionInput{Desired: disabled,
+			Cluster:             otpWith("enabled", func(c *kubernetesservice.Cluster) { c.CARotationStatus = CARotationStatusCreateInProgress }),
+			CARotationRequested: controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCreatingCertificateAuthorityReason},
+			wantStatus: metav1.ConditionFalse, wantReason: waiting, wantMessage: []string{"the CA rotation it works on (create_in_progress)"}},
 		{name: "row 6: an expired request stays on record while the change is blocked", in: OutboundTrafficProtectionInput{Desired: disabled,
 			Cluster: otpWith("enabled", func(c *kubernetesservice.Cluster) { c.State = "critical" }),
 			Change:  otpRecord(disabled, -time.Hour, 2, true)},
@@ -586,4 +601,42 @@ func TestOutboundTrafficProtectionStepRequests(t *testing.T) {
 		g.Expect(f.scope.OutboundTrafficProtectionOutcome().Kind).To(BeEmpty())
 		g.Expect(f.condition()).To(BeNil())
 	})
+}
+
+// TestCAStepInFlight pins which CertificateAuthorityUpToDate conditions hold the outbound traffic protection change: only
+// a CA step CAPIBM asked for that IBM works on or does not show yet (False CreatingCertificateAuthority or
+// RotatingCertificateAuthority); IBM's refusal, busy answer or Effc1 and every True condition do not.
+func TestCAStepInFlight(t *testing.T) {
+	const caType = controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition
+	testCases := []struct {
+		name      string
+		condition *metav1.Condition
+		want      string
+	}{
+		{name: "no condition"},
+		{name: "a create step in flight", condition: &metav1.Condition{Type: caType, Status: metav1.ConditionFalse,
+			Reason: controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCreatingCertificateAuthorityReason},
+			want: controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCreatingCertificateAuthorityReason},
+		{name: "a rotate step in flight", condition: &metav1.Condition{Type: caType, Status: metav1.ConditionFalse,
+			Reason: controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotatingCertificateAuthorityReason},
+			want: controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotatingCertificateAuthorityReason},
+		{name: "IBM's busy answer or Effc1", condition: &metav1.Condition{Type: caType, Status: metav1.ConditionFalse,
+			Reason: controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForIBMReason}},
+		{name: "a refusal", condition: &metav1.Condition{Type: caType, Status: metav1.ConditionFalse,
+			Reason: controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotationRefusedReason}},
+		{name: "workers being replaced", condition: &metav1.Condition{Type: caType, Status: metav1.ConditionFalse,
+			Reason: controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateReplacingWorkersReason}},
+		{name: "a rotation complete", condition: &metav1.Condition{Type: caType, Status: metav1.ConditionTrue,
+			Reason: controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotationCompleteReason}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			cp := &controlplanev1.IBMCloudManagedControlPlane{}
+			if tc.condition != nil {
+				conditions.Set(cp, *tc.condition)
+			}
+			g.Expect(caStepInFlight(cp)).To(Equal(tc.want))
+		})
+	}
 }

@@ -674,3 +674,106 @@ func TestMergeDayTwoStepsControlPlaneAndCA(t *testing.T) {
 	_, _, err := mergeDayTwoSteps(ctx, dayTwoStep{outcome: steady}, dayTwoStep{outcome: managedscope.NotDone("Bogus", "")})
 	NewWithT(t).Expect(err).To(MatchError(ContainSubstring("unknown requeue interval")))
 }
+
+// otpCAFixture is the CA rotation fixture with spec.outboundTrafficProtection Disabled, so that the outbound traffic
+// protection step wants to change a cluster IBM reports enabled in the same reconciles as the CA rotation step.
+func otpCAFixture(t *testing.T) *cpFixture {
+	t.Helper()
+	return newCARotationFixture(t, withProtection(controlplanev1.OutboundTrafficProtectionDisabled))
+}
+
+// otpEnabled returns c with IBM's outbound traffic protection reported enabled.
+func otpEnabled(c *kubernetesservice.Cluster) *kubernetesservice.Cluster {
+	c.OutboundTrafficProtection = kubernetesservice.OutboundTrafficProtectionEnabled
+	return c
+}
+
+// TestControlPlaneDayTwoStepsShareTheControlPlane checks how the CA rotation step and the outbound traffic protection
+// step of one reconcile interact: a CA request CAPIBM has just sent, or one whose step IBM does not show
+// yet, holds the protection change, because IBM's getCluster answer of the reconcile predates it and IBM refreshes the
+// control plane for the step; a 429 to the CA request holds it for IBM's Retry-After; IBM's busy answer to a CA request
+// is no refusal; and while the pools replace workers (ready_for_rotation, a state IBM does not refresh the control
+// plane in) the change goes out.
+func TestControlPlaneDayTwoStepsShareTheControlPlane(t *testing.T) {
+	t.Run("a_createCA_sent_in_this_reconcile_holds_the_protection_change_until_IBM_shows_its_step_done", func(t *testing.T) {
+		g := NewWithT(t)
+		f := otpCAFixture(t)
+		start := caTestRotateAfter.Add(time.Minute)
+		cutoff := start.Add(33 * time.Minute)
+		f.clock.SetTime(start)
+		gomock.InOrder(f.expectObserve(otpEnabled(cpCluster("normal"))),
+			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID).Return(nil)) // no SetOutboundTrafficProtection
+		_, err := f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		f.caCondition(g, metav1.ConditionFalse, "CreatingCertificateAuthority")
+		condition := f.otpCondition()
+		g.Expect(condition.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateWaitingForClusterReason))
+		g.Expect(condition.Message).To(ContainSubstring("CAPIBM changes it once IBM has finished the step of the CA rotation that " +
+			"CAPIBM asked for (CertificateAuthorityUpToDate is CreatingCertificateAuthority)"))
+		g.Expect(f.controlPlane().Status.OutboundTrafficProtectionChange).To(BeZero(), "nothing was requested")
+
+		// IBM works on the create step: still held, now by IBM's own state.
+		f.clock.SetTime(start.Add(time.Minute))
+		f.expectObserve(otpEnabled(caStep("create_in_progress", start, time.Time{})))
+		_, err = f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(f.otpCondition().Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateWaitingForClusterReason))
+
+		// IBM waits for the workers: the pools replace them, IBM's control plane is deployed, and the change goes out.
+		f.clock.SetTime(cutoff.Add(3 * time.Minute))
+		gomock.InOrder(f.expectObserve(otpEnabled(caStep("ready_for_rotation", start, cutoff))), f.expectPools(caIBMPools()),
+			f.expectProtectionChange(kubernetesservice.OutboundTrafficProtectionDisabled, nil))
+		_, err = f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		f.caCondition(g, metav1.ConditionFalse, "ReplacingWorkers")
+		g.Expect(f.otpCondition().Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateChangingReason))
+	})
+
+	t.Run("a_429_to_createCA_holds_the_protection_change_for_IBM_s_Retry-After", func(t *testing.T) {
+		g := NewWithT(t)
+		f := otpCAFixture(t)
+		f.clock.SetTime(caTestRotateAfter.Add(time.Minute))
+		gomock.InOrder(f.expectObserve(otpEnabled(cpCluster("normal"))),
+			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.APIError{
+				Operation: kubernetesservice.OpCreateCA, StatusCode: http.StatusTooManyRequests, RetryAfter: 3 * time.Minute}))
+		result, err := f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(result.RequeueAfter).To(BeNumerically(">=", 3*time.Minute), "never before Retry-After")
+		g.Expect(f.otpCondition()).To(BeNil(), "the step did not run")
+		g.Expect(f.controlPlane().Status.OutboundTrafficProtectionChange).To(BeZero())
+	})
+
+	t.Run("a_400_Ef9cc_to_createCA_is_WaitingForIBM_kept_through_the_grace_and_asked_again_after_it", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newCARotationFixture(t, nil)
+		at := caTestRotateAfter.Add(time.Minute)
+		f.clock.SetTime(at)
+		gomock.InOrder(f.expectObserve(cpCluster("normal")),
+			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID).Return(ibmError(kubernetesservice.OpCreateCA, http.StatusBadRequest, "Ef9cc")))
+		result, err := f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		expectRequeueWithin(g, result, 5*time.Minute+31*time.Second)
+		condition := f.caCondition(g, metav1.ConditionFalse, "WaitingForIBM")
+		g.Expect(condition.Message).To(ContainSubstring("with HTTP 400 (IBM code Ef9cc): the control plane is not in the deployed state"))
+		g.Expect(condition.Message).To(ContainSubstring("so IBM took nothing; CAPIBM asks again at " + bindingTimeForTest(at.Add(10*time.Minute))))
+		g.Expect(f.caEvents()).To(BeEmpty(), "IBM took nothing")
+
+		f.clock.SetTime(at.Add(5 * time.Minute))
+		f.expectObserve(cpCluster("normal")) // no CreateCA within the grace, and IBM's answer stays
+		_, err = f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(f.caCondition(g, metav1.ConditionFalse, "WaitingForIBM").Message).To(Equal(condition.Message))
+
+		f.clock.SetTime(at.Add(10 * time.Minute))
+		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID).Return(nil))
+		_, err = f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(f.controlPlane().Status.CertificateAuthority.Rotation.CreateAttempts).To(Equal(int32(2)))
+		f.caCondition(g, metav1.ConditionFalse, "CreatingCertificateAuthority")
+	})
+}
+
+// bindingTimeForTest formats t as the controller's messages do (RFC 3339, UTC).
+func bindingTimeForTest(t time.Time) string {
+	return t.UTC().Format(time.RFC3339)
+}

@@ -1635,10 +1635,11 @@ const OutboundTrafficProtectionRefusalHold = time.Hour
 // OutboundTrafficProtectionLostAnswerBackoff returns how long after a request whose answer was lost (no answer, 429 or
 // 5xx) CAPIBM waits, reading the cluster at every poll meanwhile, before it asks again: 1 minute after the first such
 // request, doubling with every further one, at most OutboundTrafficProtectionConfirmWindow. IBM may have taken a request
-// whose answer was lost (observed on IBM Cloud for another IBM API, live finding F27), and IBM showed an accepted change
-// within about 25 seconds (see OutboundTrafficProtectionConfirmPoll), so the first read after a minute usually settles
-// whether the request arrived, and a request is never sent twice in a row without a look at the cluster between. Not yet
-// verified against IBM Cloud: a lost answer of this operation; default as described; fallback: a longer first wait.
+// whose answer was lost (observed on IBM Cloud 2026-11-17 for another IBM API: a Cloud Object Storage DELETE answered
+// 504 was carried out), and IBM showed an accepted change within about 25 seconds (see
+// OutboundTrafficProtectionConfirmPoll), so the first read after a minute usually settles whether the request arrived,
+// and a request is never sent twice in a row without a look at the cluster between. Not yet verified against IBM Cloud:
+// a lost answer of this operation; default as described; fallback: a longer first wait.
 // The same wait paces a request IBM answered as busy (HTTP 409, or the codes E27fd and Ef9cc, which IBM gave updateMaster
 // during a CA rotation step and while it refreshed the control plane, observed on IBM Cloud 2026-11-26): IBM took
 // nothing then.
