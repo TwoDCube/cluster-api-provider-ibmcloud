@@ -208,13 +208,33 @@ const (
 	// zone, so IBM does not add the missing workers (a worker removed by name, for example with `ibmcloud ks worker rm`,
 	// turns it off). `ibmcloud ks worker-pool rebalance` adds them and turns auto-rebalance back on.
 	IBMCloudManagedMachinePoolWorkerPoolReadyAutoRebalanceDisabledReason = "AutoRebalanceDisabled"
+
+	// IBMCloudManagedMachinePoolWorkerPoolReadyInvalidConfigurationReason surfaces when IBM refused a change of
+	// spec.operatingSystem with HTTP 400 (setWorkerPoolOperatingSystem): the message carries IBM's explanation, for
+	// example an operating system IBM does not offer for the cluster's version. CAPIBM makes no new IBM mutation of the
+	// pool (no growth, scale-down or worker replacement; one in flight runs to its end) and sends the change again an
+	// hour after the refused request, or at once when spec.operatingSystem changes: correct it, or remove it to keep the
+	// pool's current operating system. IBM's refusal of a value at create is reported as any refusal of the create
+	// (IBMAPIError here, or the control plane's IBMClusterProvisioned for the spec.creation WithCluster pool).
+	IBMCloudManagedMachinePoolWorkerPoolReadyInvalidConfigurationReason = "InvalidConfiguration"
+
+	// IBMCloudManagedMachinePoolWorkerPoolReadyOperatingSystemChangeRefusedReason surfaces when IBM refused a change of
+	// spec.operatingSystem with HTTP 403 (setWorkerPoolOperatingSystem). IBM documents that answer for a pool whose
+	// operating system it does not change this way (for example RHEL to RHCOS on OpenShift, for which IBM's procedure is
+	// a new pool); the same status also means a missing Operator role on Kubernetes Service. The message carries IBM's
+	// explanation. CAPIBM makes no new IBM mutation of the pool and sends the change again an hour after the refused
+	// request, or at once when spec.operatingSystem changes.
+	IBMCloudManagedMachinePoolWorkerPoolReadyOperatingSystemChangeRefusedReason = "OperatingSystemChangeRefused"
 )
 
-// WorkersUpToDate reports whether the pool's workers run the newest fix pack of the control plane minor. It is not
-// part of the Ready summary.
+// WorkersUpToDate reports whether the pool's workers run the newest fix pack of the control plane minor and the pool's
+// operating system. It is not part of the Ready summary.
 const (
-	// IBMCloudManagedMachinePoolWorkersUpToDateCondition is True when no worker is due for replacement and none has an
-	// update available.
+	// IBMCloudManagedMachinePoolWorkersUpToDateCondition is True when no worker is due for replacement, none has an
+	// update available, and every worker runs the operating system IBM records for the pool. It is also False (reason
+	// RollingOut) while a change of the pool's operating system that CAPIBM requested is not yet in IBM's pool listing,
+	// was not taken by IBM yet, or waits for a cluster state that allows it: the replacements follow once IBM's pool
+	// shows the new operating system.
 	IBMCloudManagedMachinePoolWorkersUpToDateCondition = "WorkersUpToDate"
 
 	// IBMCloudManagedMachinePoolWorkersUpToDateReason surfaces when every worker is up to date.
@@ -224,7 +244,23 @@ const (
 	// can move to a newer fix pack and no due spec.rollout.after asks for it.
 	IBMCloudManagedMachinePoolWorkersUpToDatePatchUpdateAvailableReason = "PatchUpdateAvailable"
 
-	// IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason surfaces while a rollout is in progress between workers.
+	// IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemUpdateAvailableReason surfaces while workers of the pool
+	// run another operating system than IBM records for the pool and spec.operatingSystem does not name the pool's (it is
+	// omitted, which is no opinion, or IBM's pool does not show the requested one): CAPIBM replaces workers for their
+	// operating system only for the one spec.operatingSystem names. The message names the operating systems and the fix.
+	IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemUpdateAvailableReason = "OperatingSystemUpdateAvailable"
+
+	// IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemNotAppliedReason surfaces while a worker whose Node joined
+	// after IBM's pool showed its operating system (status.operatingSystemObservedTime) runs another one: IBM did not give
+	// the pool's operating system to a worker it created since, so a replacement would not change the operating system of
+	// the others either. CAPIBM replaces no worker for its operating system while such a worker remains; replacements for
+	// other reasons go on. The message names the workers and what to check.
+	IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemNotAppliedReason = "OperatingSystemNotApplied"
+
+	// IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason surfaces while a rollout is in progress between workers,
+	// and while a change of the pool's operating system that CAPIBM requested is not yet in IBM's pool listing, was not
+	// taken by IBM yet, or waits for a cluster state that allows it, also when no worker is due yet. Its message names
+	// the progress, or the requested change and when CAPIBM asks IBM again.
 	IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason = clusterv1.RollingOutReason
 
 	// IBMCloudManagedMachinePoolWorkersUpToDateDrainingNodeReason surfaces while the worker to replace is drained.

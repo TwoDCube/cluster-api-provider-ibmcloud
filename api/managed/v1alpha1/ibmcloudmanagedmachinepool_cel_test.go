@@ -80,6 +80,7 @@ func TestIBMCloudManagedMachinePoolCreateValidation(t *testing.T) {
 				p.Spec.Flavor = "gx3.16x80.l4"
 				p.Spec.Zones = poolZones("us-south-1", "us-south-2", "us-south-3")
 				p.Spec.Entitlement = infrav1.EntitlementOCPEntitled
+				p.Spec.OperatingSystem = "RHCOS"
 				p.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
 				p.Spec.Rollout.After = metav1.NewTime(time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC))
 				p.Spec.ProviderIDList = []string{"ibm://<account>///<clusterID>/<workerID>"}
@@ -141,6 +142,30 @@ func TestIBMCloudManagedMachinePoolCreateValidation(t *testing.T) {
 			name:    "worker_update_policy_not_in_enum_rejected",
 			mutate:  func(p *infrav1.IBMCloudManagedMachinePool) { p.Spec.WorkerUpdates.Policy = "Sometimes" },
 			wantErr: "Unsupported value: \"Sometimes\"",
+		},
+		{
+			name:   "operating_system_ibm_names_accepted",
+			mutate: func(p *infrav1.IBMCloudManagedMachinePool) { p.Spec.OperatingSystem = "UBUNTU_24_64" },
+		},
+		{
+			name:    "operating_system_lowercase_rejected",
+			mutate:  func(p *infrav1.IBMCloudManagedMachinePool) { p.Spec.OperatingSystem = "ubuntu_24_64" },
+			wantErr: "spec.operatingSystem",
+		},
+		{
+			name:    "operating_system_leading_digit_rejected",
+			mutate:  func(p *infrav1.IBMCloudManagedMachinePool) { p.Spec.OperatingSystem = "24_UBUNTU" },
+			wantErr: "spec.operatingSystem",
+		},
+		{
+			name:    "operating_system_with_a_space_rejected",
+			mutate:  func(p *infrav1.IBMCloudManagedMachinePool) { p.Spec.OperatingSystem = "RH COS" },
+			wantErr: "spec.operatingSystem",
+		},
+		{
+			name:    "operating_system_longer_than_32_rejected",
+			mutate:  func(p *infrav1.IBMCloudManagedMachinePool) { p.Spec.OperatingSystem = strings.Repeat("A", 33) },
+			wantErr: "spec.operatingSystem: Too long",
 		},
 		{
 			name: "provider_id_too_long_rejected",
@@ -213,6 +238,26 @@ func TestIBMCloudManagedMachinePoolUpdateValidation(t *testing.T) {
 			initial: func(p *infrav1.IBMCloudManagedMachinePool) { p.Spec.Entitlement = infrav1.EntitlementOCPEntitled },
 			update:  func(p *infrav1.IBMCloudManagedMachinePool) { p.Spec.Entitlement = "" },
 			wantErr: entitlementPresenceMessage,
+		},
+		{
+			name:   "operating_system_set_after_creation_allowed",
+			update: func(p *infrav1.IBMCloudManagedMachinePool) { p.Spec.OperatingSystem = "UBUNTU_24_64" },
+		},
+		{
+			name:    "operating_system_changed_allowed",
+			initial: func(p *infrav1.IBMCloudManagedMachinePool) { p.Spec.OperatingSystem = "UBUNTU_20_64" },
+			update:  func(p *infrav1.IBMCloudManagedMachinePool) { p.Spec.OperatingSystem = "UBUNTU_24_64" },
+		},
+		{
+			name:    "operating_system_removed_allowed",
+			initial: func(p *infrav1.IBMCloudManagedMachinePool) { p.Spec.OperatingSystem = "UBUNTU_24_64" },
+			update:  func(p *infrav1.IBMCloudManagedMachinePool) { p.Spec.OperatingSystem = "" },
+		},
+		{
+			name:    "operating_system_changed_to_another_form_rejected",
+			initial: func(p *infrav1.IBMCloudManagedMachinePool) { p.Spec.OperatingSystem = "UBUNTU_24_64" },
+			update:  func(p *infrav1.IBMCloudManagedMachinePool) { p.Spec.OperatingSystem = "ubuntu" },
+			wantErr: "spec.operatingSystem",
 		},
 		{
 			name: "user_owned_fields_writable",
@@ -396,6 +441,52 @@ func TestIBMCloudManagedMachinePoolStatusValidation(t *testing.T) {
 				WorkerVersions: []infrav1.WorkerVersionCount{{Version: "1.36.5_1540"}},
 			},
 			wantErr: "status.workerVersions[0].count: Required value",
+		},
+		{
+			name: "operating_system_status_accepted",
+			status: infrav1.IBMCloudManagedMachinePoolStatus{
+				OperatingSystem: "UBUNTU_24_64",
+				WorkerOperatingSystems: []infrav1.WorkerOperatingSystemCount{
+					{OperatingSystem: "UBUNTU_20_64", Count: 1},
+					{OperatingSystem: "UBUNTU_24_64", Count: 2},
+				},
+				OperatingSystemUpdate: infrav1.OperatingSystemUpdateRequest{OperatingSystem: "UBUNTU_24_64", LastRequestTime: now, Attempts: 1},
+			},
+			stored: func(g *WithT, stored infrav1.IBMCloudManagedMachinePoolStatus) {
+				// A field missing from the CRD schema would be pruned without an error, and the request would then be sent
+				// on every reconcile.
+				g.Expect(stored.OperatingSystemUpdate.OperatingSystem).To(Equal("UBUNTU_24_64"))
+				g.Expect(stored.OperatingSystemUpdate.Attempts).To(Equal(int32(1)))
+				g.Expect(stored.WorkerOperatingSystems).To(HaveLen(2))
+			},
+		},
+		{
+			name: "worker_operating_system_without_count_rejected",
+			status: infrav1.IBMCloudManagedMachinePoolStatus{
+				WorkerOperatingSystems: []infrav1.WorkerOperatingSystemCount{{OperatingSystem: "RHCOS"}},
+			},
+			wantErr: "status.workerOperatingSystems[0].count: Required value",
+		},
+		{
+			name: "worker_operating_system_listed_twice_rejected",
+			status: infrav1.IBMCloudManagedMachinePoolStatus{
+				WorkerOperatingSystems: []infrav1.WorkerOperatingSystemCount{{OperatingSystem: "RHCOS", Count: 1}, {OperatingSystem: "RHCOS", Count: 2}},
+			},
+			wantErr: "Duplicate value",
+		},
+		{
+			name: "operating_system_update_without_attempts_rejected",
+			status: infrav1.IBMCloudManagedMachinePoolStatus{
+				OperatingSystemUpdate: infrav1.OperatingSystemUpdateRequest{OperatingSystem: "RHCOS", LastRequestTime: now},
+			},
+			wantErr: "status.operatingSystemUpdate.attempts: Required value",
+		},
+		{
+			name: "status_operating_system_longer_than_64_rejected",
+			status: infrav1.IBMCloudManagedMachinePoolStatus{
+				OperatingSystem: strings.Repeat("A", 65),
+			},
+			wantErr: "status.operatingSystem: Too long",
 		},
 		{
 			name: "negative_replicas_rejected",

@@ -133,6 +133,31 @@ type IBMCloudManagedMachinePoolSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="entitlement is immutable"
 	Entitlement Entitlement `json:"entitlement,omitempty"`
 
+	// operatingSystem is IBM's operating system for the pool's workers, for example UBUNTU_24_64 (IKS) or RHCOS
+	// (OpenShift). The values are IBM's and are not listed here, because IBM's list changes with its releases: the API
+	// checks only the form, and IBM validates the value. Omitted means no opinion: IBM applies its default for the
+	// cluster version when it creates the pool (UBUNTU_24_64 on IKS 1.36, RHCOS on OpenShift 4.21, as observed on IBM
+	// Cloud), and CAPIBM neither changes the operating system of an existing pool nor replaces a worker for its operating
+	// system, so a later change of IBM's default, or a change of the pool's operating system made outside CAPIBM,
+	// replaces no worker (workers that run another operating system than the pool's are only reported: WorkersUpToDate,
+	// OperatingSystemUpdateAvailable). At create the value goes into IBM's create request, and IBM's refusal is reported
+	// as any refusal of that create: on WorkerPoolReady (IBMAPIError, naming spec.operatingSystem among the fields to
+	// check) for a pool CAPIBM adds to the cluster, on the control plane's IBMClusterProvisioned (InvalidConfiguration,
+	// with the IBMCreateRefused event) for the spec.creation WithCluster pool. Mutable: a new value makes CAPIBM set the
+	// pool's operating system at IBM, then replace every worker whose Node is older than that change and that runs
+	// another operating system, one at a time and drained, as for a minor update (spec.workerUpdates.policy does not
+	// apply); IBM's refusal of the change is reported on WorkerPoolReady (InvalidConfiguration or
+	// OperatingSystemChangeRefused) with IBM's explanation. A worker whose Node joined after the change and that still
+	// runs another operating system stops these replacements (WorkersUpToDate, OperatingSystemNotApplied), so CAPIBM
+	// never replaces workers for an operating system IBM's replacements do not give. OpenShift: IBM deprecated RHEL
+	// workers (RHEL_9_64) on VPC, OpenShift 4.22 is the last version that supports them, and IBM's way from RHEL to RHCOS
+	// is a new pool, not a change of this field.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32
+	// +kubebuilder:validation:Pattern=`^[A-Z][A-Z0-9_]*$`
+	OperatingSystem string `json:"operatingSystem,omitempty"`
+
 	// workerUpdates configures how the pool takes newer IBM fix packs (patch updates) for its workers. Minor updates
 	// are not configurable: every worker follows the control plane minor automatically.
 	// +optional
@@ -274,6 +299,38 @@ type IBMCloudManagedMachinePoolStatus struct {
 	// +kubebuilder:validation:Minimum=0
 	WorkersWithUpdateAvailable *int32 `json:"workersWithUpdateAvailable,omitempty"`
 
+	// operatingSystem is the operating system IBM records for the pool (getWorkerPools operatingSystem): the one IBM
+	// gives the pool's new and replaced workers, for example UBUNTU_24_64 or RHCOS.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	OperatingSystem string `json:"operatingSystem,omitempty"`
+
+	// operatingSystemObservedTime is when CAPIBM first observed IBM's pool with status.operatingSystem: IBM gives a
+	// worker it creates from then on that operating system. Only a worker whose Node is older is replaced for its
+	// operating system, and a worker whose Node joined since then and that runs another operating system stops those
+	// replacements (WorkersUpToDate, OperatingSystemNotApplied), so a replacement that IBM did not give the pool's
+	// operating system is never replaced again for it. Absent while IBM reports no operating system for the pool. Lost on
+	// move, which only makes the workers that exist then count as older.
+	// +optional
+	OperatingSystemObservedTime metav1.Time `json:"operatingSystemObservedTime,omitempty,omitzero"`
+
+	// workerOperatingSystems counts the pool's workers per operating system they run (IBM's
+	// lifecycle.actualOperatingSystem), for example {operatingSystem: UBUNTU_24_64, count: 3}, sorted by operating
+	// system. Deleted workers and workers that report no operating system yet (still provisioning) are not counted.
+	// +optional
+	// +listType=map
+	// +listMapKey=operatingSystem
+	// +kubebuilder:validation:MaxItems=8
+	WorkerOperatingSystems []WorkerOperatingSystemCount `json:"workerOperatingSystems,omitempty"`
+
+	// operatingSystemUpdate records the latest change of the pool's operating system that CAPIBM requested from IBM
+	// (setWorkerPoolOperatingSystem) for spec.operatingSystem. It is written before the request is sent, so that a
+	// request whose answer was lost is sent again only after a grace period, never on every reconcile; IBM's pool
+	// listing (status.operatingSystem) confirms the change. Lost on move, which only sends the request once more.
+	// +optional
+	OperatingSystemUpdate OperatingSystemUpdateRequest `json:"operatingSystemUpdate,omitempty,omitzero"`
+
 	// disruption describes the worker removal in flight for this pool; absent when idle. It is an observation cache:
 	// the controller rebuilds it from the Node annotations and IBM worker states after a restart or a clusterctl move.
 	// +optional
@@ -323,6 +380,41 @@ type WorkerVersionCount struct {
 	// +required
 	// +kubebuilder:validation:Minimum=1
 	Count int32 `json:"count,omitempty"`
+}
+
+// WorkerOperatingSystemCount is the number of workers that run one operating system.
+type WorkerOperatingSystemCount struct {
+	// operatingSystem is IBM's operating system of the workers, for example UBUNTU_24_64 or RHCOS.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	OperatingSystem string `json:"operatingSystem,omitempty"`
+
+	// count is the number of workers that run it.
+	// +required
+	// +kubebuilder:validation:Minimum=1
+	Count int32 `json:"count,omitempty"`
+}
+
+// OperatingSystemUpdateRequest is the latest change of a pool's operating system that CAPIBM sent to IBM.
+// +kubebuilder:validation:MinProperties=1
+type OperatingSystemUpdateRequest struct {
+	// operatingSystem is the operating system the request asked for (spec.operatingSystem when it was sent).
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32
+	OperatingSystem string `json:"operatingSystem,omitempty"`
+
+	// lastRequestTime is when the latest request for this operating system was sent.
+	// +required
+	LastRequestTime metav1.Time `json:"lastRequestTime,omitempty,omitzero"`
+
+	// attempts counts the requests sent for this operating system. A request is sent again when IBM's pool still
+	// reports another operating system a grace period after it, or an hour after IBM refused it (HTTP 400 or 403); a new
+	// spec.operatingSystem is sent at once and counts from 1.
+	// +required
+	// +kubebuilder:validation:Minimum=1
+	Attempts int32 `json:"attempts,omitempty"`
 }
 
 // WorkerDisruptionOperation is what removes the workers.
@@ -444,6 +536,7 @@ type IBMCloudManagedMachinePoolInitializationStatus struct {
 // +kubebuilder:printcolumn:name="Ready",type="boolean",JSONPath=".status.ready",description="The IBM pool exists"
 // +kubebuilder:printcolumn:name="Updates",type="integer",JSONPath=".status.workersWithUpdateAvailable",description="Workers with a newer minor or fix pack available"
 // +kubebuilder:printcolumn:name="Policy",type="string",priority=1,JSONPath=".spec.workerUpdates.policy",description="Fix-pack update policy (omitted means Manual)"
+// +kubebuilder:printcolumn:name="OS",type="string",priority=1,JSONPath=".status.operatingSystem",description="IBM's operating system of the pool"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp",description="Time duration since creation of IBMCloudManagedMachinePool"
 
 // IBMCloudManagedMachinePool is the InfraMachinePool of an IBM Cloud managed (IKS or ROKS) cluster: one IBM worker pool.

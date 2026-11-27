@@ -48,6 +48,11 @@ spec:
       name: Policy
       priority: 1
       type: string
+    - description: IBM's operating system of the pool
+      jsonPath: .status.operatingSystem
+      name: OS
+      priority: 1
+      type: string
     - description: Time duration since creation of IBMCloudManagedMachinePool
       jsonPath: .metadata.creationTimestamp
       name: Age
@@ -113,6 +118,31 @@ spec:
                 x-kubernetes-validations:
                 - message: flavor is immutable; create a new pool
                   rule: self == oldSelf
+              operatingSystem:
+                description: |-
+                  operatingSystem is IBM's operating system for the pool's workers, for example UBUNTU_24_64 (IKS) or RHCOS
+                  (OpenShift). The values are IBM's and are not listed here, because IBM's list changes with its releases: the API
+                  checks only the form, and IBM validates the value. Omitted means no opinion: IBM applies its default for the
+                  cluster version when it creates the pool (UBUNTU_24_64 on IKS 1.36, RHCOS on OpenShift 4.21, as observed on IBM
+                  Cloud), and CAPIBM neither changes the operating system of an existing pool nor replaces a worker for its operating
+                  system, so a later change of IBM's default, or a change of the pool's operating system made outside CAPIBM,
+                  replaces no worker (workers that run another operating system than the pool's are only reported: WorkersUpToDate,
+                  OperatingSystemUpdateAvailable). At create the value goes into IBM's create request, and IBM's refusal is reported
+                  as any refusal of that create: on WorkerPoolReady (IBMAPIError, naming spec.operatingSystem among the fields to
+                  check) for a pool CAPIBM adds to the cluster, on the control plane's IBMClusterProvisioned (InvalidConfiguration,
+                  with the IBMCreateRefused event) for the spec.creation WithCluster pool. Mutable: a new value makes CAPIBM set the
+                  pool's operating system at IBM, then replace every worker whose Node is older than that change and that runs
+                  another operating system, one at a time and drained, as for a minor update (spec.workerUpdates.policy does not
+                  apply); IBM's refusal of the change is reported on WorkerPoolReady (InvalidConfiguration or
+                  OperatingSystemChangeRefused) with IBM's explanation. A worker whose Node joined after the change and that still
+                  runs another operating system stops these replacements (WorkersUpToDate, OperatingSystemNotApplied), so CAPIBM
+                  never replaces workers for an operating system IBM's replacements do not give. OpenShift: IBM deprecated RHEL
+                  workers (RHEL_9_64) on VPC, OpenShift 4.22 is the last version that supports them, and IBM's way from RHEL to RHCOS
+                  is a new pool, not a change of this field.
+                maxLength: 32
+                minLength: 1
+                pattern: ^[A-Z][A-Z0-9_]*$
+                type: string
               poolName:
                 description: |-
                   poolName is the IBM worker pool name, unique within the Cluster. CAPIBM finds, sizes and removes the IBM pool by
@@ -410,6 +440,55 @@ spec:
                 x-kubernetes-list-map-keys:
                 - workerID
                 x-kubernetes-list-type: map
+              operatingSystem:
+                description: |-
+                  operatingSystem is the operating system IBM records for the pool (getWorkerPools operatingSystem): the one IBM
+                  gives the pool's new and replaced workers, for example UBUNTU_24_64 or RHCOS.
+                maxLength: 64
+                minLength: 1
+                type: string
+              operatingSystemObservedTime:
+                description: |-
+                  operatingSystemObservedTime is when CAPIBM first observed IBM's pool with status.operatingSystem: IBM gives a
+                  worker it creates from then on that operating system. Only a worker whose Node is older is replaced for its
+                  operating system, and a worker whose Node joined since then and that runs another operating system stops those
+                  replacements (WorkersUpToDate, OperatingSystemNotApplied), so a replacement that IBM did not give the pool's
+                  operating system is never replaced again for it. Absent while IBM reports no operating system for the pool. Lost on
+                  move, which only makes the workers that exist then count as older.
+                format: date-time
+                type: string
+              operatingSystemUpdate:
+                description: |-
+                  operatingSystemUpdate records the latest change of the pool's operating system that CAPIBM requested from IBM
+                  (setWorkerPoolOperatingSystem) for spec.operatingSystem. It is written before the request is sent, so that a
+                  request whose answer was lost is sent again only after a grace period, never on every reconcile; IBM's pool
+                  listing (status.operatingSystem) confirms the change. Lost on move, which only sends the request once more.
+                minProperties: 1
+                properties:
+                  attempts:
+                    description: |-
+                      attempts counts the requests sent for this operating system. A request is sent again when IBM's pool still
+                      reports another operating system a grace period after it, or an hour after IBM refused it (HTTP 400 or 403); a new
+                      spec.operatingSystem is sent at once and counts from 1.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  lastRequestTime:
+                    description: lastRequestTime is when the latest request for this
+                      operating system was sent.
+                    format: date-time
+                    type: string
+                  operatingSystem:
+                    description: operatingSystem is the operating system the request
+                      asked for (spec.operatingSystem when it was sent).
+                    maxLength: 32
+                    minLength: 1
+                    type: string
+                required:
+                - attempts
+                - lastRequestTime
+                - operatingSystem
+                type: object
               poolID:
                 description: poolID is the IBM worker pool ID, "<clusterID>-<7 hex>"
                   as observed on IBM Cloud (cache; rediscovered by poolName).
@@ -445,6 +524,35 @@ spec:
                 maxLength: 64
                 minLength: 1
                 type: string
+              workerOperatingSystems:
+                description: |-
+                  workerOperatingSystems counts the pool's workers per operating system they run (IBM's
+                  lifecycle.actualOperatingSystem), for example {operatingSystem: UBUNTU_24_64, count: 3}, sorted by operating
+                  system. Deleted workers and workers that report no operating system yet (still provisioning) are not counted.
+                items:
+                  description: WorkerOperatingSystemCount is the number of workers
+                    that run one operating system.
+                  properties:
+                    count:
+                      description: count is the number of workers that run it.
+                      format: int32
+                      minimum: 1
+                      type: integer
+                    operatingSystem:
+                      description: operatingSystem is IBM's operating system of the
+                        workers, for example UBUNTU_24_64 or RHCOS.
+                      maxLength: 64
+                      minLength: 1
+                      type: string
+                  required:
+                  - count
+                  - operatingSystem
+                  type: object
+                maxItems: 8
+                type: array
+                x-kubernetes-list-map-keys:
+                - operatingSystem
+                x-kubernetes-list-type: map
               workerVersions:
                 description: |-
                   workerVersions counts the pool's workers (deleted ones excluded) per IBM version (kubeVersion.actual), for
