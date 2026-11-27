@@ -19,6 +19,7 @@ package managed
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
@@ -58,15 +59,19 @@ func (e *ConfigurationError) Error() string {
 // which IBM requires for a ROKS cluster on VPC, and ocp_entitled when the initial pool is entitled; and the initial
 // worker pool, named by the pool's own spec.poolName (IBM honours a custom pool name, observed on IBM Cloud), with its
 // flavor, the VPC, the workers per zone (replicas / zones: IBM's workerCount is per zone) and each zone's subnet from
-// the InfraCluster status. Taints, labels and the worker operating system are never sent: IBM picks its default OS
-// (observed on IBM Cloud; ROKSWorkerOperatingSystem).
+// the InfraCluster status; disableOutboundTrafficProtection from spec.outboundTrafficProtection, always sent (true only
+// for Disabled); the IDs of the security groups the InfraCluster resolved (status.securityGroups), only when
+// spec.securityGroups names some; and spec.openShift.networkPlugin, only when set. Taints, labels and the worker
+// operating system are never sent: IBM picks its default OS (observed on IBM Cloud; ROKSWorkerOperatingSystem).
 //
 // Guards: the pool has a name; the replicas must divide by the zones; each zone gets at least MinWorkersPerZoneAtCreate
 // workers, and the pool at least MinWorkersAtCreate in total (2 on OpenShift, in total and not per zone, as the IKS API
 // team confirmed); the pool's zones must be InfraCluster zones; an entitlement only for OpenShift;
-// the COS CRN exactly for OpenShift. Which pool is the initial one is the caller's choice (withClusterPools: the pool
-// marked spec.creation WithCluster); as a programming-error guard, a pool without spec.creation WithCluster is refused
-// (createRequestInputs), so that no caller can send a pool the user did not mark as the cluster's initial pool.
+// the COS CRN exactly for OpenShift; a network plugin only for OpenShift, OVNKubernetes from 4.20 on and with no zone
+// subnet in the ranges OVN-Kubernetes uses (createRequestNetworkPlugin). Which pool is the initial one is the caller's
+// choice (withClusterPools: the pool marked spec.creation WithCluster); as a programming-error guard, a pool without
+// spec.creation WithCluster is refused (createRequestInputs), so that no caller can send a pool the user did not mark
+// as the cluster's initial pool.
 //
 // Parameters:
 //   - cp: the IBMCloudManagedControlPlane.
@@ -77,7 +82,7 @@ func (e *ConfigurationError) Error() string {
 //   - mp: the MachinePool that owns pool; its spec.replicas is the pool's total size.
 //
 // It returns a *ConfigurationError listing every problem the user must fix, or another error when an input is missing
-// or the InfraCluster has not resolved the VPC or a zone of the pool yet.
+// or the InfraCluster has not resolved the VPC, a zone of the pool or its security groups yet.
 func BuildCreateClusterRequest(cp *controlplanev1.IBMCloudManagedControlPlane, cluster *clusterv1.Cluster,
 	infra *infrav1.IBMCloudManagedCluster, pool *infrav1.IBMCloudManagedMachinePool, mp *clusterv1.MachinePool,
 ) (kubernetesservice.CreateClusterRequest, error) {
@@ -99,6 +104,12 @@ func BuildCreateClusterRequest(cp *controlplanev1.IBMCloudManagedControlPlane, c
 	problems = append(problems, cosProblems...)
 	entitlement, entitlementProblems := createRequestEntitlement(d, pool)
 	problems = append(problems, entitlementProblems...)
+	networkPlugin, pluginProblems := createRequestNetworkPlugin(cp, infra)
+	problems = append(problems, pluginProblems...)
+	securityGroupIDs, err := createRequestSecurityGroups(infra)
+	if err != nil {
+		return kubernetesservice.CreateClusterRequest{}, err
+	}
 	perZone, sizeProblems := createRequestWorkersPerZone(d, pool, mp)
 	problems = append(problems, sizeProblems...)
 	if pool.Spec.PoolName == "" {
@@ -141,6 +152,10 @@ func BuildCreateClusterRequest(cp *controlplanev1.IBMCloudManagedControlPlane, c
 		ServiceSubnet:                subnets.ServiceSubnet,
 		COSInstanceCRN:               cos,
 		DefaultWorkerPoolEntitlement: entitlement,
+		// Always sent, true or false (CreateClusterRequest.OutboundTrafficProtectionDisabled); omitted means Enabled.
+		OutboundTrafficProtectionDisabled: DisableOutboundTrafficProtectionAtCreate(cp.Spec.OutboundTrafficProtection),
+		SecurityGroupIDs:                  securityGroupIDs,
+		NetworkPlugin:                     networkPlugin,
 		WorkerPool: kubernetesservice.InitialWorkerPool{
 			Name:               pool.Spec.PoolName,
 			Flavor:             pool.Spec.Flavor,
@@ -301,6 +316,127 @@ func createRequestEntitlement(d controlplanev1.Distribution, pool *infrav1.IBMCl
 		return "", []string{fmt.Sprintf("IBMCloudManagedMachinePool %s has spec.entitlement %q; the only entitlement is %s",
 			pool.Name, pool.Spec.Entitlement, infrav1.EntitlementOCPEntitled)}
 	}
+}
+
+// ovnReservedRanges returns the ranges OVN-Kubernetes uses on IBM Cloud, which no subnet of the cluster's VPC may
+// overlap, or pod to pod networking fails: the join subnet 100.64.0.0/16, the transit subnet 100.88.0.0/16 and the
+// masquerade subnet 169.254.64.0/18 (IBM docs openshift cni.md "Comparing Calico and OVN", last updated 2026-11-10;
+// the masquerade subnet differs from OpenShift's default 169.254.0.0/17). It is a function so that no caller can change
+// the list for the whole process.
+func ovnReservedRanges() []netip.Prefix {
+	return []netip.Prefix{
+		netip.MustParsePrefix("100.64.0.0/16"),
+		netip.MustParsePrefix("100.88.0.0/16"),
+		netip.MustParsePrefix("169.254.64.0/18"),
+	}
+}
+
+// createRequestNetworkPlugin returns the networkPlugin of the request: spec.openShift.networkPlugin, "" when it is
+// omitted (IBM picks its default, Calico). CEL allows it for OpenShift only and OVNKubernetes from 4.20 on; the guards
+// below keep a request IBM would refuse from being sent. For OVNKubernetes, no zone subnet of the InfraCluster may
+// overlap the ranges OVN-Kubernetes uses on IBM Cloud (ovnReservedRanges): IBM does not refuse such a create, but pod
+// to pod networking then fails, which no later spec change can repair (the plugin is set only at creation).
+//
+// Parameters:
+//   - cp: the control plane.
+//   - infra: the IBMCloudManagedCluster, whose status.zones give the worker subnets.
+func createRequestNetworkPlugin(cp *controlplanev1.IBMCloudManagedControlPlane, infra *infrav1.IBMCloudManagedCluster) (string, []string) {
+	plugin := cp.Spec.OpenShift.NetworkPlugin
+	switch plugin {
+	case "":
+		return "", nil
+	case controlplanev1.NetworkPluginCalico, controlplanev1.NetworkPluginOVNKubernetes:
+	default:
+		return "", []string{fmt.Sprintf("IBMCloudManagedControlPlane %s has spec.openShift.networkPlugin %q; set %s or %s, or "+
+			"omit it", cp.Name, plugin, controlplanev1.NetworkPluginCalico, controlplanev1.NetworkPluginOVNKubernetes)}
+	}
+	if cp.Spec.Distribution != controlplanev1.DistributionOpenShift {
+		return "", []string{fmt.Sprintf("IBMCloudManagedControlPlane %s sets spec.openShift.networkPlugin, which only "+
+			"distribution %s accepts", cp.Name, controlplanev1.DistributionOpenShift)}
+	}
+	if plugin != controlplanev1.NetworkPluginOVNKubernetes {
+		return string(plugin), nil
+	}
+	var problems []string
+	if minor, err := ibmversion.ParseMinor(cp.Spec.Version); err == nil && minor.Compare(OVNKubernetesMinimumMinor()) < 0 {
+		problems = append(problems, fmt.Sprintf("IBMCloudManagedControlPlane %s sets spec.openShift.networkPlugin %s, which IBM "+
+			"offers from OpenShift %s on; spec.version is %s", cp.Name, plugin, OVNKubernetesMinimumMinor(), cp.Spec.Version))
+	}
+	for _, zone := range infra.Status.Zones {
+		for _, overlap := range ovnSubnetOverlaps(zone, infra.Name) {
+			problems = append(problems, overlap+"; use subnets outside 100.64.0.0/16, 100.88.0.0/16 and 169.254.64.0/18, or "+
+				"spec.openShift.networkPlugin "+string(controlplanev1.NetworkPluginCalico))
+		}
+	}
+	if len(problems) > 0 {
+		return "", problems
+	}
+	return string(plugin), nil
+}
+
+// ovnSubnetOverlaps describes every range of ovnReservedRanges that the subnet of a resolved zone overlaps, one entry
+// per range ("subnet 100.64.8.0/24 (zone eu-de-2 of IBMCloudManagedCluster dev) overlaps 100.64.0.0/16, which
+// OVN-Kubernetes uses on IBM Cloud, so pod networking would fail"); nil when it overlaps none or its CIDR does not parse
+// (the InfraCluster reports its own subnets). The create guard (createRequestNetworkPlugin) checks every zone with it,
+// and the pool create path (MachinePoolScope.ovnSubnetProblem) every zone of a pool created later, because a zone
+// added to the InfraCluster after the create was never checked.
+//
+// Parameters:
+//   - zone: a zone of IBMCloudManagedCluster status.zones.
+//   - infraName: the IBMCloudManagedCluster's name, for the text.
+func ovnSubnetOverlaps(zone infrav1.ResolvedZone, infraName string) []string {
+	subnet, err := netip.ParsePrefix(zone.IPv4CIDRBlock)
+	if err != nil {
+		return nil
+	}
+	var overlaps []string
+	for _, reserved := range ovnReservedRanges() {
+		if subnet.Overlaps(reserved) {
+			overlaps = append(overlaps, fmt.Sprintf("subnet %s (zone %s of IBMCloudManagedCluster %s) overlaps %s, which "+
+				"OVN-Kubernetes uses on IBM Cloud, so pod networking would fail", subnet, zone.Name, infraName, reserved))
+		}
+	}
+	return overlaps
+}
+
+// usesOVNKubernetes reports whether the cluster of cp runs, or is created with, the OVN-Kubernetes network plugin:
+// spec.openShift.networkPlugin OVNKubernetes, or IBM reporting it (status.networkPlugin), which also covers a cluster
+// whose spec omits the plugin when IBM's default changes. cp is the control plane.
+func usesOVNKubernetes(cp *controlplanev1.IBMCloudManagedControlPlane) bool {
+	return cp.Spec.OpenShift.NetworkPlugin == controlplanev1.NetworkPluginOVNKubernetes ||
+		cp.Status.NetworkPlugin == kubernetesservice.NetworkPluginOVNKubernetes
+}
+
+// createRequestSecurityGroups returns the securityGroupIDs of the request: the IDs the InfraCluster resolved for
+// spec.securityGroups (status.securityGroups, in spec order), nil when it names none. It returns an error, which the
+// caller waits on, while the InfraCluster has not resolved them: a create without the groups the user asked for would
+// get workers without them for good, because IBM applies cluster security groups only at creation.
+//
+// Parameters:
+//   - infra: the IBMCloudManagedCluster.
+func createRequestSecurityGroups(infra *infrav1.IBMCloudManagedCluster) ([]string, error) {
+	if len(infra.Spec.SecurityGroups) == 0 {
+		return nil, nil
+	}
+	if len(infra.Spec.SecurityGroups) > ClusterSecurityGroupLimit {
+		// The CRD allows no more; the guard keeps the mapping safe on its own.
+		return nil, &ConfigurationError{Problems: []string{fmt.Sprintf("IBMCloudManagedCluster %s lists %d security groups in "+
+			"spec.securityGroups; IBM applies at most %d besides its own kube-<clusterID> group", infra.Name,
+			len(infra.Spec.SecurityGroups), ClusterSecurityGroupLimit)}}
+	}
+	if len(infra.Status.SecurityGroups) != len(infra.Spec.SecurityGroups) {
+		return nil, fmt.Errorf("IBMCloudManagedCluster %s has resolved %d of the %d security groups of spec.securityGroups "+
+			"(status.securityGroups); its NetworkReady condition says why", infra.Name, len(infra.Status.SecurityGroups),
+			len(infra.Spec.SecurityGroups))
+	}
+	ids := make([]string, 0, len(infra.Status.SecurityGroups))
+	for i, group := range infra.Status.SecurityGroups {
+		if group.ID == "" {
+			return nil, fmt.Errorf("IBMCloudManagedCluster %s has no ID for status.securityGroups[%d] yet", infra.Name, i)
+		}
+		ids = append(ids, group.ID)
+	}
+	return ids, nil
 }
 
 // createRequestWorkersPerZone returns IBM's workerCount of the initial pool: the MachinePool's replicas divided by the

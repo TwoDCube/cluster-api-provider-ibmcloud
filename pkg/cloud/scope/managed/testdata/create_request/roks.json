@@ -7,6 +7,9 @@
   "ServiceSubnet": "172.21.0.0/16",
   "COSInstanceCRN": "crn:v1:bluemix:public:cloud-object-storage:global:a/a1b2c3d4e5f60718293a4b5c6d7e8f90:00000000-0000-0000-0000-000000000c05::",
   "DefaultWorkerPoolEntitlement": "",
+  "OutboundTrafficProtectionDisabled": false,
+  "SecurityGroupIDs": null,
+  "NetworkPlugin": "",
   "WorkerPool": {
     "Name": "default",
     "Flavor": "bx2.4x16",
@@ -25,6 +28,7 @@
         "Zone": "eu-de-3",
         "SubnetID": "02b7-00000000-0000-0000-0000-000000000003"
       }
-    ]
+    ],
+    "OperatingSystem": ""
   }
 }

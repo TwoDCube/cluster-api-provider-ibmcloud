@@ -928,6 +928,10 @@ const (
 	// answers 201 with non_critical_errors, observed on IBM Cloud for IKS and ROKS). It carries IBM's description and
 	// recovery text, which never go into status.
 	EventReasonIBMCreateWarnings = "IBMCreateWarnings"
+	// EventReasonIBMCreateRefused is the Warning event of a create request IBM refused as invalid (HTTP 400 or 422). It
+	// carries IBM's code and description, the text that says what to fix, which never goes into status; the
+	// IBMClusterProvisioned condition (InvalidConfiguration) names the code and the settings to check.
+	EventReasonIBMCreateRefused = "IBMCreateRefused"
 )
 
 // The IBM error codes whose create refusal gets a specific message (both observed on IBM Cloud). kubernetesservice
@@ -1158,6 +1162,7 @@ func (s *ControlPlaneScope) createFailed(ctx context.Context, clients *controlPl
 	case kubernetesservice.ClassInfrastructureKeyDenied:
 		return s.notProvisioned(permissionDenied, cpInfrastructureKeyDeniedMessage(name, region, rg, clients.identity.Description, reference))
 	case kubernetesservice.ClassBadRequest:
+		s.createRefusedEvent(name, err)
 		return s.notProvisioned(controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedInvalidConfigurationReason,
 			s.createRefusedMessage(name, err))
 	default:
@@ -1242,7 +1247,8 @@ func cpNameHeldMessage(name, resourceGroupID string, first, last time.Time) stri
 
 // createRefusedMessage is the InvalidConfiguration message of a create request that IBM refused with 400 or 422, or
 // that CAPIBM refused to send. It names what to fix for the codes observed on IBM Cloud (P4102, E7278) and IBM's code
-// (cpIBMCode), never IBM's description, which the controller log has.
+// (cpIBMCode), never IBM's description, which the IBMCreateRefused event (createRefusedEvent) and the controller
+// log have.
 //
 // Parameters:
 //   - name is the effective IBM cluster name.
@@ -1265,9 +1271,53 @@ func (s *ControlPlaneScope) createRefusedMessage(name string, err error) string 
 		return fmt.Sprintf("IBM Cloud refused to create cluster %s because an OpenShift cluster on VPC needs a standard Cloud "+
 			"Object Storage instance for its registry%s; set spec.openShift.imageRegistry.cos.instanceCRN", name, reference)
 	default:
-		return fmt.Sprintf("IBM Cloud refused to create cluster %s with HTTP %d%s; the controller log has IBM's description of "+
-			"the configuration to fix", name, apiErr.StatusCode, reference)
+		return fmt.Sprintf("IBM Cloud refused to create cluster %s with HTTP %d%s; the %s event and the controller log have IBM's "+
+			"description of the configuration to fix%s", name, apiErr.StatusCode, reference, EventReasonIBMCreateRefused,
+			s.createOnlySettingsNote())
 	}
+}
+
+// createOnlySettingsNote names, for the message of a create IBM refused as invalid, the create-only settings of this
+// cluster that IBM checks only when it creates the cluster, so that the user knows where to look: OVN-Kubernetes, which
+// IBM accepts only with RHCOS workers on OpenShift 4.20 and later (IBM docs openshift cni.md), and the security groups,
+// which must be groups of the cluster's VPC that IBM can apply next to its own. It is "" when the request carried
+// neither.
+func (s *ControlPlaneScope) createOnlySettingsNote() string {
+	var settings []string
+	if s.ControlPlane != nil && s.ControlPlane.Spec.OpenShift.NetworkPlugin == controlplanev1.NetworkPluginOVNKubernetes {
+		settings = append(settings, "spec.openShift.networkPlugin OVNKubernetes, which IBM accepts only with RHCOS workers "+
+			"(check the operating system of the initial pool)")
+	}
+	if s.InfraCluster != nil && len(s.InfraCluster.Spec.SecurityGroups) > 0 {
+		settings = append(settings, fmt.Sprintf("the security groups of IBMCloudManagedCluster %s (status.securityGroups)",
+			s.InfraCluster.Name))
+	}
+	if len(settings) == 0 {
+		return ""
+	}
+	return "; the request also carried settings IBM checks only at create: " + strings.Join(settings, " and ")
+}
+
+// createRefusedEvent records IBM's answer to a create request it refused as invalid in an IBMCreateRefused Warning
+// event: IBM's status, code and description, which say what to fix and which status never carries. A refusal that
+// CAPIBM made itself (ErrInvalidRequest) or that did not come from IBM has no IBM text and records nothing; the
+// condition carries CAPIBM's own text then. Refused creates are held (holdCreates), so the event repeats at most about
+// every 15 minutes.
+//
+// Parameters:
+//   - name is the effective IBM cluster name.
+//   - err is CreateCluster's error.
+func (s *ControlPlaneScope) createRefusedEvent(name string, err error) {
+	var apiErr *kubernetesservice.APIError
+	if errors.Is(err, kubernetesservice.ErrInvalidRequest) || !errors.As(err, &apiErr) {
+		return
+	}
+	description := apiErr.Description
+	if description == "" {
+		description = "IBM sent no description"
+	}
+	s.params.Recorder.Eventf(s.ControlPlane, corev1.EventTypeWarning, EventReasonIBMCreateRefused,
+		"IBM Cloud refused to create cluster %s with HTTP %d%s: %s", name, apiErr.StatusCode, cpIBMCode(err), description)
 }
 
 // InfrastructureKeyNotCreatableMessage is the PermissionDenied message of a create that IBM answered with A0656: IBM
