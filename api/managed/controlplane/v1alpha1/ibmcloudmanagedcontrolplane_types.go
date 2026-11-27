@@ -93,6 +93,35 @@ const (
 	PersistentStorageDelete PersistentStoragePolicy = "Delete"
 )
 
+// OutboundTrafficProtectionPolicy turns IBM's outbound traffic protection of the cluster's workers on or off. It sets
+// disableOutboundTrafficProtection of IBM's cluster create, and IBM's outbound traffic protection operation (the API form
+// of "ibmcloud ks vpc outbound-traffic-protection enable|disable") afterwards.
+// +kubebuilder:validation:Enum=Enabled;Disabled
+type OutboundTrafficProtectionPolicy string
+
+const (
+	// OutboundTrafficProtectionEnabled lets IBM block the public outbound traffic of the workers: they reach IBM's own
+	// services (such as IBM Cloud Container Registry and Cloud Object Storage) through private endpoints, and nothing on
+	// the public internet, whatever public gateway their subnets have. It is IBM's default for VPC clusters created at IKS
+	// 1.30 and later and ROKS 4.15 and later, and what a cluster created with an omitted spec.outboundTrafficProtection
+	// gets.
+	OutboundTrafficProtectionEnabled OutboundTrafficProtectionPolicy = "Enabled"
+	// OutboundTrafficProtectionDisabled lets the workers reach public destinations, through a public gateway of their
+	// subnets, for example to pull images from public registries.
+	OutboundTrafficProtectionDisabled OutboundTrafficProtectionPolicy = "Disabled"
+)
+
+// NetworkPlugin selects the container network plugin (CNI) of a Red Hat OpenShift on IBM Cloud cluster.
+// +kubebuilder:validation:Enum=Calico;OVNKubernetes
+type NetworkPlugin string
+
+const (
+	// NetworkPluginCalico is Calico, IBM's default.
+	NetworkPluginCalico NetworkPlugin = "Calico"
+	// NetworkPluginOVNKubernetes is OVN-Kubernetes. IBM offers it for OpenShift 4.20 and later, on RHCOS workers only.
+	NetworkPluginOVNKubernetes NetworkPlugin = "OVNKubernetes"
+)
+
 // TODO: the distribution rule below admits only OpenShift 4.x, and the spec.version documentation says to raise
 // it by exactly one minor. IBM's OpenShift line forks after 4.22 into 4.23 and 5.0, so the next version is no longer
 // the next minor in IBM's /versions list but a node of an upgrade graph. IBM's per-cluster upgrade-path endpoint
@@ -119,6 +148,7 @@ const (
 // +kubebuilder:validation:XValidation:rule="has(self.ibmCloudClusterName) == has(oldSelf.ibmCloudClusterName)",message="ibmCloudClusterName cannot be added or removed after creation"
 // +kubebuilder:validation:XValidation:rule="(has(self.endpoints) && has(self.endpoints.publicServiceEndpoint) ? self.endpoints.publicServiceEndpoint : 'Enabled') == (has(oldSelf.endpoints) && has(oldSelf.endpoints.publicServiceEndpoint) ? oldSelf.endpoints.publicServiceEndpoint : 'Enabled')",message="endpoints.publicServiceEndpoint is immutable: IBM cannot switch a cluster between public and private-only"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.controlPlaneEndpoint) || has(self.controlPlaneEndpoint)",message="controlPlaneEndpoint cannot be removed once set: it marks the IBM cluster as existing"
+// +kubebuilder:validation:XValidation:rule="!has(self.openShift) || !has(self.openShift.networkPlugin) || self.openShift.networkPlugin != 'OVNKubernetes' || self.version.matches('^4[.]([2-9][0-9]|[1-9][0-9]{2,})$') || self.version.matches('^([5-9]|[1-9][0-9]+)[.]')",message="openShift.networkPlugin OVNKubernetes needs OpenShift 4.20 or later in version: IBM offers OVN-Kubernetes from 4.20 on, with RHCOS workers only"
 type IBMCloudManagedControlPlaneSpec struct {
 	// distribution selects IKS (Kubernetes) or ROKS (OpenShift). Immutable.
 	// +required
@@ -166,6 +196,23 @@ type IBMCloudManagedControlPlaneSpec struct {
 	// +optional
 	Endpoints EndpointsSpec `json:"endpoints,omitempty,omitzero"`
 
+	// outboundTrafficProtection is Enabled or Disabled: whether IBM blocks the public outbound traffic of the cluster's
+	// workers. Enabled is IBM's default for VPC clusters (IKS 1.30 and later, ROKS 4.15 and later): the workers reach
+	// IBM's own services through private endpoints, but no public registry or other public destination, whatever public
+	// gateway their subnets have. Disabled lets them reach public destinations through the public gateways of their
+	// subnets; without a public gateway they still reach none. When set, CAPIBM keeps the cluster at this value: it sends
+	// it with the create, and changes the cluster to it with IBM's outbound traffic protection operation whenever IBM
+	// reports the other value (a new spec value, a change made outside CAPIBM such as "ibmcloud ks vpc
+	// outbound-traffic-protection", or an existing cluster this control plane binds), once IBM reports the cluster normal
+	// (or warning) with its master deployed, no master update pending and no step of a CA rotation running. When omitted,
+	// CAPIBM creates the cluster with IBM's default (Enabled) and afterwards never changes the protection, it only reports
+	// it: a control plane without the field never cuts or opens the egress of a running cluster, whether it binds an
+	// existing cluster or was written before the field existed. status.outboundTrafficProtection and the
+	// OutboundTrafficProtectionUpToDate condition report what IBM applied. Enabling it blocks the public traffic of
+	// running workloads at once (for example image pulls from public registries and, on OpenShift, OperatorHub).
+	// +optional
+	OutboundTrafficProtection OutboundTrafficProtectionPolicy `json:"outboundTrafficProtection,omitempty"`
+
 	// deletion configures what CAPIBM asks IBM to delete together with the IBM cluster when CAPIBM deletes it. Mutable:
 	// CAPIBM reads it each time it sends IBM's cluster DELETE.
 	// +optional
@@ -187,7 +234,9 @@ type IBMCloudManagedControlPlaneSpec struct {
 	ControlPlaneEndpoint APIEndpoint `json:"controlPlaneEndpoint,omitempty,omitzero"`
 }
 
-// OpenShiftSpec holds ROKS-only settings.
+// OpenShiftSpec holds ROKS-only settings. The networkPlugin rule compares effective values on the struct, because a
+// field-level transition rule does not run when the field is added or removed.
+// +kubebuilder:validation:XValidation:rule="has(self.networkPlugin) == has(oldSelf.networkPlugin) && (!has(self.networkPlugin) || self.networkPlugin == oldSelf.networkPlugin)",message="openShift.networkPlugin is immutable and cannot be added or removed after creation: IBM sets the network plugin only when it creates the cluster"
 type OpenShiftSpec struct {
 	// imageRegistry configures the storage of the OpenShift internal image registry. Required: IBM rejects a ROKS
 	// create on VPC without a Cloud Object Storage instance (HTTP 400, E7278). Immutable: IBM attaches it only at
@@ -195,6 +244,17 @@ type OpenShiftSpec struct {
 	// +required
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="imageRegistry is immutable: IBM attaches registry storage only at creation"
 	ImageRegistry ImageRegistrySpec `json:"imageRegistry,omitempty,omitzero"`
+
+	// networkPlugin is the container network plugin (CNI) of the cluster: Calico or OVNKubernetes. Omitted means IBM's
+	// default, Calico today, and CAPIBM sends no value, so IBM chooses. OVNKubernetes needs version 4.20 or later and
+	// RHCOS workers (IBM's default operating system on ROKS); IBM refuses it with other workers when it creates the
+	// cluster, and the IBMClusterProvisioned condition reports that refusal as InvalidConfiguration. With OVNKubernetes,
+	// no subnet of the VPC may overlap the ranges OVN-Kubernetes uses on IBM Cloud (100.64.0.0/16, 100.88.0.0/16 and
+	// 169.254.64.0/18), or pod networking fails; CAPIBM checks the zone subnets of the IBMCloudManagedCluster before it
+	// creates the cluster. Immutable, and it cannot be added or removed after creation: IBM sets the plugin only when it
+	// creates the cluster. status.networkPlugin reports the plugin IBM runs.
+	// +optional
+	NetworkPlugin NetworkPlugin `json:"networkPlugin,omitempty"`
 }
 
 // ImageRegistrySpec configures the internal registry. A struct (not a bare CRN) so that later registry options are
@@ -306,7 +366,7 @@ type APIEndpoint struct {
 // +kubebuilder:validation:MinProperties=1
 type IBMCloudManagedControlPlaneStatus struct {
 	// conditions are Ready, Available, IBMClusterProvisioned, KubeconfigReady, MasterVersionUpToDate,
-	// CertificateAuthorityUpToDate, RollingOut, Deleting and Paused.
+	// CertificateAuthorityUpToDate, RollingOut, OutboundTrafficProtectionUpToDate, Deleting and Paused.
 	// +optional
 	// +listType=map
 	// +listMapKey=type
@@ -426,6 +486,49 @@ type IBMCloudManagedControlPlaneStatus struct {
 	// +kubebuilder:validation:items:MinLength=3
 	// +kubebuilder:validation:items:MaxLength=8
 	AvailableDistributionVersions []string `json:"availableDistributionVersions,omitempty"`
+
+	// outboundTrafficProtection is the outbound traffic protection IBM last reported for the cluster: Enabled or
+	// Disabled. It is omitted while IBM reports none (the OutboundTrafficProtectionUpToDate condition is Unknown then).
+	// +optional
+	OutboundTrafficProtection OutboundTrafficProtectionPolicy `json:"outboundTrafficProtection,omitempty"`
+
+	// outboundTrafficProtectionChange records the latest change of the outbound traffic protection that CAPIBM asked IBM
+	// for. It is written BEFORE the request is sent, so that a request whose answer was lost is never sent again blindly:
+	// CAPIBM first watches IBM's value, and asks again only after a wait that grows with every unanswered request. It is
+	// cleared once IBM reports the value spec.outboundTrafficProtection asks for, and when that field is omitted.
+	// +optional
+	OutboundTrafficProtectionChange OutboundTrafficProtectionChange `json:"outboundTrafficProtectionChange,omitempty,omitzero"`
+
+	// networkPlugin is the container network plugin of the cluster as IBM reports it, for example Calico or
+	// OVNKubernetes (informational; spec.openShift.networkPlugin chooses it for an OpenShift cluster at creation).
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32
+	NetworkPlugin string `json:"networkPlugin,omitempty"`
+}
+
+// OutboundTrafficProtectionChange is the latest change of the outbound traffic protection CAPIBM sent to IBM.
+// +kubebuilder:validation:MinProperties=1
+type OutboundTrafficProtectionChange struct {
+	// value is the protection CAPIBM asked IBM for.
+	// +required
+	Value OutboundTrafficProtectionPolicy `json:"value,omitempty"`
+
+	// lastRequestTime is when the latest request for value was sent.
+	// +required
+	LastRequestTime metav1.Time `json:"lastRequestTime,omitempty,omitzero"`
+
+	// attempts counts the requests sent for value. A request IBM accepted is sent again when IBM still reports the old
+	// value 15 minutes later; one whose answer was lost, or that IBM answered as busy, after a wait of 1, 2, 4, 8 and then
+	// 15 minutes; one IBM refused an hour after it was sent.
+	// +required
+	// +kubebuilder:validation:Minimum=1
+	Attempts int32 `json:"attempts,omitempty"`
+
+	// acceptedTime is when IBM accepted the latest request for value (HTTP 202). Empty while CAPIBM does not know that
+	// IBM took it.
+	// +optional
+	AcceptedTime metav1.Time `json:"acceptedTime,omitempty,omitzero"`
 }
 
 // IBMCloudManagedControlPlaneInitializationStatus is the CAPI v1beta2 contract block.
@@ -593,6 +696,7 @@ type MasterStatus struct {
 // +kubebuilder:printcolumn:name="ID",type="string",priority=1,JSONPath=".status.clusterID",description="IBM cluster ID"
 // +kubebuilder:printcolumn:name="Endpoint",type="string",priority=1,JSONPath=".spec.controlPlaneEndpoint.host",description="Control plane endpoint host"
 // +kubebuilder:printcolumn:name="Upgrades",type="string",priority=1,JSONPath=".status.availableDistributionVersions",description="Newer minors IBM offers for the master (informational)"
+// +kubebuilder:printcolumn:name="Outbound",type="string",priority=1,JSONPath=".status.outboundTrafficProtection",description="Outbound traffic protection IBM reports (Enabled blocks public egress of the workers)"
 
 // IBMCloudManagedControlPlane is an IBM Cloud Kubernetes Service or Red Hat OpenShift on IBM Cloud cluster (VPC Gen2).
 type IBMCloudManagedControlPlane struct {

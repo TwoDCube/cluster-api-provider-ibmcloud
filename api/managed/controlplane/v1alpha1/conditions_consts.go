@@ -333,6 +333,54 @@ const (
 	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateUnknownRotationStatusReason = "UnknownRotationStatus"
 )
 
+// OutboundTrafficProtectionUpToDate reports whether IBM applies the outbound traffic protection that
+// spec.outboundTrafficProtection asks for. It is set from the first reconcile that finds the IBM cluster existing and
+// not provisioning any more.
+const (
+	// IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateCondition is True when IBM reports the outbound traffic
+	// protection that spec.outboundTrafficProtection asks for, or when that field is omitted (CAPIBM then only reports
+	// IBM's value), False while CAPIBM changes it or cannot, and Unknown while IBM does not report it for the cluster.
+	IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateCondition = "OutboundTrafficProtectionUpToDate"
+
+	// IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateReason surfaces when IBM reports the requested value.
+	IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateReason = clusterv1.UpToDateReason
+
+	// IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateNotManagedReason surfaces, with status True, while
+	// spec.outboundTrafficProtection is omitted: CAPIBM created the cluster with IBM's default (or bound an existing one)
+	// and changes nothing on day 2; the message names the value IBM reports. Set the field to have CAPIBM keep the
+	// cluster at a value.
+	IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateNotManagedReason = "NotManaged"
+
+	// IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateChangingReason surfaces while CAPIBM has asked IBM for
+	// the requested value and IBM does not report it yet, including while the answer to that request was lost; the
+	// message says when CAPIBM asked and when it asks again.
+	IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateChangingReason = "Changing"
+
+	// IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateWaitingForClusterReason surfaces while the value differs
+	// and IBM's cluster is not in a state in which CAPIBM changes it: CAPIBM sends the change only when IBM reports the
+	// cluster normal or warning, its master deployed, no master update pending and no step of a CA rotation running. It
+	// also surfaces when IBM answered a request as busy (HTTP 409, or IBM's codes for a CA rotation step or a master that
+	// is not deployed): IBM took nothing, and CAPIBM asks again after a wait of 1, 2, 4, 8 and then 15 minutes. The
+	// message names what it waits for, and IBM's status and code for a busy answer.
+	IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateWaitingForClusterReason = "WaitingForCluster"
+
+	// IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateChangeRefusedReason surfaces when IBM refused the change
+	// with an HTTP 4xx answer other than 401, 403, 409 and 429 and other than IBM's busy codes; the message names IBM's
+	// status and code (a Warning event carries IBM's description), and CAPIBM asks again an hour after the refused
+	// request.
+	IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateChangeRefusedReason = "ChangeRefused"
+
+	// IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDatePermissionDeniedReason surfaces when IBM refused the
+	// change with HTTP 401 or 403, or the IAM token service refused the credentials: the message names the credentials
+	// and what to fix, and CAPIBM asks again an hour after the refused request.
+	IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDatePermissionDeniedReason = "PermissionDenied"
+
+	// IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateNotReportedReason surfaces, with status Unknown, while
+	// IBM does not report the cluster's outbound traffic protection (or reports a value CAPIBM does not know): CAPIBM can
+	// neither confirm nor change it then, and sends no request.
+	IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateNotReportedReason = "NotReported"
+)
+
 // RollingOut is the CAPI contract condition that CAPI aggregates into the Cluster's RollingOut.
 const (
 	// IBMCloudManagedControlPlaneRollingOutCondition is True while IBM updates the master, for a requested minor or for a

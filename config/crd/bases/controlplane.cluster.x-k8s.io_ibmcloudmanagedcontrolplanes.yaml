@@ -62,6 +62,12 @@ spec:
       name: Upgrades
       priority: 1
       type: string
+    - description: Outbound traffic protection IBM reports (Enabled blocks public
+        egress of the workers)
+      jsonPath: .status.outboundTrafficProtection
+      name: Outbound
+      priority: 1
+      type: string
     name: v1alpha1
     schema:
       openAPIV3Schema:
@@ -261,9 +267,49 @@ spec:
                     - message: 'imageRegistry is immutable: IBM attaches registry
                         storage only at creation'
                       rule: self == oldSelf
+                  networkPlugin:
+                    description: |-
+                      networkPlugin is the container network plugin (CNI) of the cluster: Calico or OVNKubernetes. Omitted means IBM's
+                      default, Calico today, and CAPIBM sends no value, so IBM chooses. OVNKubernetes needs version 4.20 or later and
+                      RHCOS workers (IBM's default operating system on ROKS); IBM refuses it with other workers when it creates the
+                      cluster, and the IBMClusterProvisioned condition reports that refusal as InvalidConfiguration. With OVNKubernetes,
+                      no subnet of the VPC may overlap the ranges OVN-Kubernetes uses on IBM Cloud (100.64.0.0/16, 100.88.0.0/16 and
+                      169.254.64.0/18), or pod networking fails; CAPIBM checks the zone subnets of the IBMCloudManagedCluster before it
+                      creates the cluster. Immutable, and it cannot be added or removed after creation: IBM sets the plugin only when it
+                      creates the cluster. status.networkPlugin reports the plugin IBM runs.
+                    enum:
+                    - Calico
+                    - OVNKubernetes
+                    type: string
                 required:
                 - imageRegistry
                 type: object
+                x-kubernetes-validations:
+                - message: 'openShift.networkPlugin is immutable and cannot be added
+                    or removed after creation: IBM sets the network plugin only when
+                    it creates the cluster'
+                  rule: has(self.networkPlugin) == has(oldSelf.networkPlugin) && (!has(self.networkPlugin)
+                    || self.networkPlugin == oldSelf.networkPlugin)
+              outboundTrafficProtection:
+                description: |-
+                  outboundTrafficProtection is Enabled or Disabled: whether IBM blocks the public outbound traffic of the cluster's
+                  workers. Enabled is IBM's default for VPC clusters (IKS 1.30 and later, ROKS 4.15 and later): the workers reach
+                  IBM's own services through private endpoints, but no public registry or other public destination, whatever public
+                  gateway their subnets have. Disabled lets them reach public destinations through the public gateways of their
+                  subnets; without a public gateway they still reach none. When set, CAPIBM keeps the cluster at this value: it sends
+                  it with the create, and changes the cluster to it with IBM's outbound traffic protection operation whenever IBM
+                  reports the other value (a new spec value, a change made outside CAPIBM such as "ibmcloud ks vpc
+                  outbound-traffic-protection", or an existing cluster this control plane binds), once IBM reports the cluster normal
+                  (or warning) with its master deployed, no master update pending and no step of a CA rotation running. When omitted,
+                  CAPIBM creates the cluster with IBM's default (Enabled) and afterwards never changes the protection, it only reports
+                  it: a control plane without the field never cuts or opens the egress of a running cluster, whether it binds an
+                  existing cluster or was written before the field existed. status.outboundTrafficProtection and the
+                  OutboundTrafficProtectionUpToDate condition report what IBM applied. Enabling it blocks the public traffic of
+                  running workloads at once (for example image pulls from public registries and, on OpenShift, OperatorHub).
+                enum:
+                - Enabled
+                - Disabled
+                type: string
               version:
                 description: |-
                   version is the IBM product minor, MAJOR.MINOR without a "v" prefix: "1.36" for Kubernetes, "4.21" for
@@ -304,6 +350,12 @@ spec:
             - message: 'controlPlaneEndpoint cannot be removed once set: it marks
                 the IBM cluster as existing'
               rule: '!has(oldSelf.controlPlaneEndpoint) || has(self.controlPlaneEndpoint)'
+            - message: 'openShift.networkPlugin OVNKubernetes needs OpenShift 4.20
+                or later in version: IBM offers OVN-Kubernetes from 4.20 on, with
+                RHCOS workers only'
+              rule: '!has(self.openShift) || !has(self.openShift.networkPlugin) ||
+                self.openShift.networkPlugin != ''OVNKubernetes'' || self.version.matches(''^4[.]([2-9][0-9]|[1-9][0-9]{2,})$'')
+                || self.version.matches(''^([5-9]|[1-9][0-9]+)[.]'')'
           status:
             description: status is the observed state.
             minProperties: 1
@@ -408,7 +460,7 @@ spec:
               conditions:
                 description: |-
                   conditions are Ready, Available, IBMClusterProvisioned, KubeconfigReady, MasterVersionUpToDate,
-                  CertificateAuthorityUpToDate, RollingOut, Deleting and Paused.
+                  CertificateAuthorityUpToDate, RollingOut, OutboundTrafficProtectionUpToDate, Deleting and Paused.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -598,6 +650,13 @@ spec:
                 - lastRequestTime
                 - version
                 type: object
+              networkPlugin:
+                description: |-
+                  networkPlugin is the container network plugin of the cluster as IBM reports it, for example Calico or
+                  OVNKubernetes (informational; spec.openShift.networkPlugin chooses it for an OpenShift cluster at creation).
+                maxLength: 32
+                minLength: 1
+                type: string
               nonCriticalCreateErrorCodes:
                 description: |-
                   nonCriticalCreateErrorCodes are the IBM codes of the non_critical_errors a successful (201) createCluster
@@ -608,6 +667,52 @@ spec:
                 maxItems: 16
                 type: array
                 x-kubernetes-list-type: set
+              outboundTrafficProtection:
+                description: |-
+                  outboundTrafficProtection is the outbound traffic protection IBM last reported for the cluster: Enabled or
+                  Disabled. It is omitted while IBM reports none (the OutboundTrafficProtectionUpToDate condition is Unknown then).
+                enum:
+                - Enabled
+                - Disabled
+                type: string
+              outboundTrafficProtectionChange:
+                description: |-
+                  outboundTrafficProtectionChange records the latest change of the outbound traffic protection that CAPIBM asked IBM
+                  for. It is written BEFORE the request is sent, so that a request whose answer was lost is never sent again blindly:
+                  CAPIBM first watches IBM's value, and asks again only after a wait that grows with every unanswered request. It is
+                  cleared once IBM reports the value spec.outboundTrafficProtection asks for, and when that field is omitted.
+                minProperties: 1
+                properties:
+                  acceptedTime:
+                    description: |-
+                      acceptedTime is when IBM accepted the latest request for value (HTTP 202). Empty while CAPIBM does not know that
+                      IBM took it.
+                    format: date-time
+                    type: string
+                  attempts:
+                    description: |-
+                      attempts counts the requests sent for value. A request IBM accepted is sent again when IBM still reports the old
+                      value 15 minutes later; one whose answer was lost, or that IBM answered as busy, after a wait of 1, 2, 4, 8 and then
+                      15 minutes; one IBM refused an hour after it was sent.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  lastRequestTime:
+                    description: lastRequestTime is when the latest request for value
+                      was sent.
+                    format: date-time
+                    type: string
+                  value:
+                    description: value is the protection CAPIBM asked IBM for.
+                    enum:
+                    - Enabled
+                    - Disabled
+                    type: string
+                required:
+                - attempts
+                - lastRequestTime
+                - value
+                type: object
               state:
                 description: state is IBM's cluster state token (deploying, deployed,
                   pending, normal, warning, updating, ...).
