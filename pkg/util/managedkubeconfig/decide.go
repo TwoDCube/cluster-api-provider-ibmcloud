@@ -101,7 +101,7 @@ func (p Policy) Validate() error {
 // Desired is what IBM reports for the cluster now. It deliberately has no credential-identity field: no refresh
 // decision may depend on which IAM identity fetched the certificate.
 type Desired struct {
-	// Server is the API server URL CAPIBM selected from IBM's masterURL. Required.
+	// Server is the API server URL CAPIBM selected from IBM's master endpoint URLs (masterURL by default). Required.
 	Server string
 	// CARotationMarker is CARotationMarker(status, actionTriggerDate, actionCompletedDate) of the cluster's
 	// caCertRotationStatus, as the caller settled it (it keeps the recorded marker when IBM answers the empty struct of
@@ -370,7 +370,7 @@ func validateDecideInput(now time.Time, desired Desired, current Current, policy
 		return nil
 	}
 	if desired.Server == "" {
-		return errors.New("managedkubeconfig: Desired.Server is empty; pass the API server URL selected from IBM's masterURL")
+		return errors.New("managedkubeconfig: Desired.Server is empty; pass the API server URL selected from IBM's master endpoint URLs")
 	}
 	if current.LastProbe.Unauthorized && current.LastProbe.UnauthorizedSince.IsZero() {
 		return errors.New("managedkubeconfig: Current.LastProbe.UnauthorizedSince is zero although Unauthorized is true; pass when the caller first observed the current run of 401 answers")

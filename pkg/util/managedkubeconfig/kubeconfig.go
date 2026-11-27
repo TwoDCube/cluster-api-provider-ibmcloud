@@ -47,8 +47,9 @@ var ErrUnsupportedCredential = errors.New("managedkubeconfig: the kubeconfig's u
 type CATrust string
 
 const (
-	// ClusterCA trusts only the cluster CA embedded as certificate-authority-data. IBM serves IKS masters with a
-	// certificate issued by the cluster's own CA, which the system roots do not contain (observed on IBM Cloud).
+	// ClusterCA trusts only the cluster CA embedded as certificate-authority-data. IBM serves IKS masters, and a ROKS
+	// cluster's private service endpoint on IBM's shared c<NNN>.private host, with a certificate issued by the cluster's
+	// own CA, which the system roots do not contain (observed on IBM Cloud).
 	ClusterCA CATrust = "ClusterCA"
 	// SystemRoots embeds no CA data, so the client trusts the system roots. ROKS "-e" masters present a publicly
 	// trusted certificate that IBM's getCACert CA does not validate (observed on IBM Cloud), and CA data would replace
@@ -66,10 +67,11 @@ func (t CATrust) Validate() error {
 	}
 }
 
-// Other returns the other trust mode, or "" when t is not a valid mode. The caller probes with the flavor's mode first
-// and falls back to the other one, because the certificate an IBM master serves depends on the host name it is reached
-// under (a ROKS cluster's "-e" hosts serve a publicly trusted certificate, its private service endpoint host the
-// cluster's own), and IBM's master URL can change, so the flavor's mode is a default, not a guarantee.
+// Other returns the other trust mode, or "" when t is not a valid mode. The caller probes with the mode of the flavor,
+// the management endpoint and the host first and falls back to the other one, because the certificate an IBM master
+// serves depends on the host name it is reached under (a ROKS cluster's "-e" and VPE hosts serve a publicly trusted
+// certificate, its private service endpoint on IBM's shared c<NNN>.private host the cluster's own), and IBM's URLs
+// can change, so that mode is a default, not a guarantee.
 func (t CATrust) Other() CATrust {
 	switch t {
 	case ClusterCA:
