@@ -115,6 +115,10 @@ spec:
   omit the field or say `AfterCluster` (the same thing); they are created once the control plane is initialized.
 * Its `poolName` becomes the IBM pool name (IBM honours custom names), and its `MachinePool.spec.replicas` divided by
   its zone count becomes IBM's per-zone worker count.
+* Its `operatingSystem`, when set, goes into IBM's create request too, so the cluster's first workers already run it;
+  omitted, IBM picks its default for the version ([Worker pools](./worker-pools.md#the-worker-operating-system)). When
+  IBM refuses the create, the `IBMClusterProvisioned` message names the pool's `spec.operatingSystem` among the settings
+  IBM checks only at create.
 * **None marked**: `IBMClusterProvisioned=False`, reason `WaitingForInitialWorkerPool`, message "No
   IBMCloudManagedMachinePool of Cluster \<name\> has spec.creation: WithCluster; mark exactly one pool, it is created
   together with the IBM cluster". Fix: set `creation: WithCluster` on one pool; the control plane reacts at once.
@@ -277,7 +281,9 @@ create the cluster when a zone subnet of the `IBMCloudManagedCluster` overlaps t
 refuses to create a worker pool in a zone added later whose subnet overlaps them (`WorkerPoolReady` `False` with
 `SubnetOverlapsNetworkPlugin`), so choose the subnet of every zone you add with that in mind. IBM
 refuses OVN-Kubernetes for workers that are not RHCOS: `IBMClusterProvisioned` is `False` with `InvalidConfiguration`
-and IBM's code, and the `IBMCreateRefused` event carries IBM's description. `status.networkPlugin` shows the plugin IBM
+and IBM's code, its message names the initial pool's `spec.operatingSystem` as the field to omit or set to `RHCOS`, and
+the `IBMCreateRefused` event carries IBM's description. So with OVN-Kubernetes, omit `spec.operatingSystem` of the
+initial pool (IBM's default on ROKS is RHCOS) or set it to `RHCOS`. `status.networkPlugin` shows the plugin IBM
 reports. See IBM's
 [Selecting a container network interface](https://cloud.ibm.com/docs/openshift?topic=openshift-cni).
 
@@ -314,7 +320,9 @@ verified** yet.
   public gateway, IBM reports the ingress as `critical`, which CAPIBM ignores.
 * The container network plugin is Calico unless `spec.openShift.networkPlugin` asks for OVN-Kubernetes (OpenShift 4.20
   and later; [Container network plugin](#container-network-plugin-openshift)).
-* IBM's default worker operating system is used (RHCOS on ROKS 4.21, Ubuntu 24 on IKS 1.36).
+* A pool without `spec.operatingSystem` gets IBM's default worker operating system (RHCOS on ROKS 4.21, Ubuntu 24 on IKS
+  1.36); [Worker pools](./worker-pools.md#the-worker-operating-system) explains how to choose or change it, and why RHEL
+  is not the way forward on OpenShift.
 * OpenShift 4.22 serves the master on port 443 through `<cluster>.api.<region-domain>` and related host names. A new
   4.22 cluster in eu-de still had a NodePort `masterURL` (November 2026), but in the regions IBM names for the change
   (Montreal, Chennai and Mumbai in November 2026) the master URL moves to 443 when a 4.21 master is updated. CAPIBM

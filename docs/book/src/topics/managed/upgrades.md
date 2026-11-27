@@ -239,18 +239,23 @@ is replaced when any of them makes it due:
 | Class | When | Replaced |
 |---|---|---|
 | `MinorBehind` | the worker's minor is below the master minor | always |
+| `OperatingSystemChanged` | the worker runs another operating system than IBM records for its pool, after a [change of the pool's operating system](./worker-pools.md#changing-the-operating-system-of-a-pool) | when `spec.operatingSystem` names the pool's operating system and the worker's Node joined before IBM's pool showed it, whatever the policy; never while a worker created since runs another one ([`OperatingSystemNotApplied`](./worker-pools.md#when-a-replacement-does-not-get-the-operating-system)) |
 | `PatchAvailable` | same minor, and IBM offers a newer fix pack for it | under `Automatic` |
 | `CARotationRequested` | the control plane rotates the cluster's CA ([`spec.certificateAuthority.rotateAfter`](./kubeconfig-and-security.md#ca-rotation)) and the worker's Node was created before the end of IBM's create step | always |
 | `RolloutRequested` | `spec.rollout.after` has passed and the worker's Node was created before it | always |
 | `UpToDate` | none of the above | never |
 
-When several workers are due, the next one is picked in IBM's own order: unhealthy workers first, then `MinorBehind`
-before the others, then the oldest version, then by zone and worker ID.
+When several workers are due, the next one is picked in IBM's own order: unhealthy workers first, then by the class
+that makes them due, `MinorBehind`, then `OperatingSystemChanged`, before the others, then the oldest version, then by
+zone and worker ID. A worker that reports no operating system yet (still provisioning) is never due for one. With
+`spec.operatingSystem` omitted, workers on another operating system than the pool's are only reported
+(`OperatingSystemUpdateAvailable`).
 
 Whatever the policy, `status.workersWithUpdateAvailable` (the `Updates` column) counts the workers that are behind the
 master minor or have a newer fix pack, `status.workerVersions` counts the workers per IBM version, and
-`status.targetWorkerVersion` is the newest fix pack IBM offers. Cluster API's `MachinePool.status` shows only kubelet
-versions, never IBM fix packs.
+`status.targetWorkerVersion` is the newest fix pack IBM offers; `status.workerOperatingSystems` counts the workers per
+operating system they run, next to the pool's `status.operatingSystem`. Cluster API's `MachinePool.status` shows only
+kubelet versions, never IBM fix packs.
 
 ## Rolling workers on request: `spec.rollout.after`
 
@@ -307,7 +312,9 @@ add a second pool with a worker in each of its zones.
 ## Progress and blockers
 
 While a rollout runs, `WorkersUpToDate` carries the step (`DrainingNode`, `ReplacingWorker`, `WaitingForReplacement`)
-or `RollingOut` between workers, with a message such as "replaced 2 of 6; ...". It waits with the reasons of the
+or `RollingOut` between workers, with a message such as "replaced 2 of 6; ...". During a change of the pool's
+operating system the message also counts the workers left: "replaced 2 of 6 (4 workers still run another operating
+system than the pool's UBUNTU_24_64); ...". It waits with the reasons of the
 [disruption checks](./worker-pools.md#one-disruption-at-a-time) (`WaitingForSettledCluster`,
 `WaitingForDisruptionToken`, `WaitingForClusterState`, `WaitingForWorkloadCluster`), and reports `AutoRebalanceDisabled`
 (IBM auto-rebalance is off in the worker's zone, so IBM would create no replacement; fix: `ibmcloud ks worker-pool
