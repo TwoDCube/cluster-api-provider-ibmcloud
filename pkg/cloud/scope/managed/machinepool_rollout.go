@@ -40,12 +40,17 @@ import (
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/util/ibmversion"
 )
 
-// This file is the worker rollout of an IBMCloudManagedMachinePool: workers follow the control plane minor, move to the
-// pool's operating system after a change of it (machinepool_os.go), take IBM's newer fix packs under the Automatic
-// policy, and are recycled once spec.rollout.after has passed (CAPI MachineDeployment semantics). IBM's only way to update a VPC worker is to replace it (IBM deletes the old worker
-// before it creates the new one, as observed on IBM Cloud), so each due worker is one Replace removal of the state
-// machine that DecideDisruptionStep drives: the gates, the drain of its Node, the pre-call gate, ReplaceWorker with
-// update=true, the wait for IBM's removal and for the replacement, one worker per Cluster at a time.
+// This file is the worker rollout of an IBMCloudManagedMachinePool: under the Automatic policy workers follow the
+// control plane minor and take IBM's newer fix packs, under Manual (the default) both are only reported
+// (MinorUpdateAvailable, PatchUpdateAvailable) until spec.rollout.after recycles the workers (CAPI MachineDeployment
+// semantics); whatever the policy, workers move to the pool's operating system after a change of it
+// (machinepool_os.go) and are replaced for a CA rotation the control plane drives. IBM's only way to update a VPC
+// worker is to replace it (IBM deletes the old worker before it creates the new one, as observed on IBM Cloud), so each
+// due worker is one Replace removal of the state machine that DecideDisruptionStep drives: the gates, the drain of its
+// Node, the pre-call gate, ReplaceWorker (update=true, or update=false for a CA rotation's replace on a pool that is not
+// Automatic: WorkerUpdateDecision.WithoutUpdate), the wait for IBM's removal and for the replacement, one worker per
+// Cluster at a time. Workers IBM adds to a lagging pool (a scale-up) come on the control plane's minor
+// (ResizeAddsWorkersOnControlPlaneMinor); the rollout reports such a mixed pool and changes nothing about it.
 // ClassifyWorkerUpdate and PickReplacement decide which worker is due and which goes next; the shared removal runner
 // (removal_runner.go) carries out the steps every removal shares. This file only gathers the inputs those pure
 // functions read and reports the rollout on WorkersUpToDate. A worker's Node is found by its provider ID through
@@ -119,6 +124,19 @@ type RolloutSummary struct {
 	// CARotationCutoff, whatever else makes them due: the workers IBM still wants replaced before it rotates the CA.
 	// Empty without a cutoff. Sorted.
 	CARotationWorkers []string
+
+	// MinorBehind counts the workers of the pool, IBM is not removing, that run a minor below the control plane's
+	// (UpdateAvailability MinorBehind), due or not.
+	MinorBehind int
+
+	// BehindMinors are the minors those workers run, for example ["1.36"], sorted from the oldest; empty when there are
+	// none.
+	BehindMinors []string
+
+	// MixedMinors is true when the pool runs several minors: workers a minor behind (MinorBehind) next to workers, IBM
+	// is not removing, on the control plane's minor or a newer one, as a Manual pool that lags the control plane runs
+	// after it grew (ResizeAddsWorkersOnControlPlaneMinor).
+	MixedMinors bool
 
 	// PatchAvailable counts the workers of the pool IBM offers a newer fix pack of their minor (UpdateAvailability
 	// PatchAvailable), due or not.
@@ -200,8 +218,48 @@ func SummarizeRollout(in RolloutInput) (RolloutSummary, error) {
 		}
 	}
 	slices.Sort(summary.CARotationWorkers)
+	summary.MinorBehind, summary.BehindMinors, summary.MixedMinors = summarizeMinors(in)
 	summary.Workers = max(listed, int(in.SizePerZone)*in.Zones)
 	return summary, nil
+}
+
+// summarizeMinors returns RolloutSummary.MinorBehind, BehindMinors and MixedMinors: over the workers of the pool that IBM
+// is not removing, how many run a minor below the control plane's (UpdateAvailability MinorBehind, due or not), those
+// minors from the oldest, and whether others run the control plane's minor or a newer one next to them. It is pure.
+//
+// Parameters:
+//   - in: the workers and the control plane's minor; see RolloutInput.
+func summarizeMinors(in RolloutInput) (int, []string, bool) {
+	count, onControlPlaneMinor := 0, false
+	var behind []ibmversion.Minor
+	for _, w := range in.Workers {
+		if w.PoolID != in.PoolID || WorkerBeingRemoved(w) {
+			continue
+		}
+		actual, err := ibmversion.Parse(w.KubeVersionActual)
+		if err != nil {
+			// UpdateAvailability finds no version CAPIBM cannot read MinorBehind either.
+			continue
+		}
+		switch minor := actual.MinorVersion(); {
+		case UpdateAvailability(w, in.ControlPlaneMinor) != WorkerUpdateMinorBehind:
+			onControlPlaneMinor = true
+		case !slices.Contains(behind, minor):
+			count++
+			behind = append(behind, minor)
+		default:
+			count++
+		}
+	}
+	if count == 0 {
+		return 0, nil, false
+	}
+	slices.SortFunc(behind, ibmversion.Minor.Compare)
+	minors := make([]string, 0, len(behind))
+	for _, minor := range behind {
+		minors = append(minors, minor.String())
+	}
+	return count, minors, onControlPlaneMinor
 }
 
 // ReplaceProgressInput is the input of ReplaceProgress: the latest IBM listing, the Nodes, and the worker being
@@ -475,6 +533,11 @@ type workerRollout struct {
 	victim string
 	// victimClass is why the victim is replaced (WorkerUpdateDecision.DueBecause), or its class when it is no longer due.
 	victimClass WorkerUpdateClass
+	// victimWithoutUpdate is the victim's WorkerUpdateDecision.WithoutUpdate in this reconcile: its ReplaceWorker sends
+	// update=false. It is decided afresh on every reconcile from the same triggers that keep the replace going, so the
+	// call carries the answer of the reconcile that sends it; while the workload cluster is not connected, without
+	// spec.rollout.after (disconnectedWithoutUpdate).
+	victimWithoutUpdate bool
 	// triggerActive is DisruptionObservation.TriggerActive: the victim is listed and still due.
 	triggerActive bool
 	// resumed is true when the replace resumes from the victim's drain-owner marker because status.disruption was lost.
@@ -743,6 +806,7 @@ func (ro *workerRollout) chooseVictim(in scaleDownInput, created map[string]time
 		ro.victim, ro.resumed = in.marked[0], true
 	case ro.summary.HasNext:
 		ro.victim, ro.victimClass, ro.triggerActive = ro.summary.Next.Worker.ID, ro.summary.Next.Decision.DueBecause, true
+		ro.victimWithoutUpdate = ro.summary.Next.Decision.WithoutUpdate
 		return
 	default:
 		return
@@ -760,7 +824,8 @@ func (ro *workerRollout) chooseVictim(in scaleDownInput, created map[string]time
 // that classification for as long as a trigger stays (earliestTrigger): spec.rollout.after set and passed, the CA
 // rotation's cutoff in force, or the operating system replaced (OperatingSystemRollout.Replace). A rollout.after removed
 // meanwhile, a CA rotation that moved on or whose rotateAfter was removed, a policy set back to Manual, or a
-// spec.operatingSystem removed still ends the trigger.
+// spec.operatingSystem removed still ends the trigger. That made-up Node time keeps the replace going, but it does not
+// decide the update flag (disconnectedWithoutUpdate).
 //
 // Parameters:
 //   - created are the creation times of the workers' Nodes.
@@ -771,7 +836,8 @@ func (ro *workerRollout) classifyVictim(created map[string]time.Time) {
 	}
 	in := ro.rolloutInput(created)
 	nodeCreated := created[ro.victim]
-	if trigger := earliestTrigger(in); ro.workload.client == nil && !trigger.IsZero() {
+	disconnected := ro.workload.client == nil
+	if trigger := earliestTrigger(in); disconnected && !trigger.IsZero() {
 		nodeCreated = trigger.Add(-time.Nanosecond)
 	}
 	decision, err := ClassifyWorkerUpdate(w, in.ControlPlaneMinor, ro.summary.OperatingSystem, in.Policy, in.RolloutAfter,
@@ -780,10 +846,39 @@ func (ro *workerRollout) classifyVictim(created map[string]time.Time) {
 		// The policy and the clock were validated by SummarizeRollout; an error here leaves the trigger inactive.
 		return
 	}
-	ro.victimClass, ro.triggerActive = decision.DueBecause, decision.Due
+	ro.victimClass, ro.triggerActive, ro.victimWithoutUpdate = decision.DueBecause, decision.Due, decision.WithoutUpdate
 	if !decision.Due {
 		ro.victimClass = decision.Class
 	}
+	if disconnected && decision.Due {
+		ro.victimWithoutUpdate = disconnectedWithoutUpdate(w, in, ro.summary.OperatingSystem, nodeCreated)
+	}
+}
+
+// disconnectedWithoutUpdate is the victim's WithoutUpdate while the workload cluster is not connected. classifyVictim
+// then dates the victim's Node just before the earliest time trigger in force, which keeps the replace going but also
+// makes the Node look older than a spec.rollout.after that has passed, whether or not the real Node is. CAPIBM never
+// clears spec.rollout.after, and it is how a Manual pool takes a minor, so a passed one that asks for no worker any
+// more is the normal state of such a pool: the made-up time must not decide the update flag. The flag is therefore
+// decided without spec.rollout.after: a CA rotation's replace on a pool that is not Automatic keeps the worker's minor
+// (update=false), and every other replace keeps update=true. The cost lies on the side that can be undone: should the
+// passed spec.rollout.after really ask for the victim too, its replacement keeps the minor, and a later
+// spec.rollout.after takes it (the MinorUpdateAvailable message says so), while an update=true that IBM has carried out
+// cannot be taken back. A change of the operating system still takes the update, because the made-up time keeps the
+// victim due for it and IBM moves the operating system only with update=true.
+//
+// Parameters:
+//   - w is the victim as IBM lists it.
+//   - in is the rollout input of this reconcile.
+//   - operatingSystem is the pool's OperatingSystemRollout of this reconcile.
+//   - nodeCreated is the made-up creation time of the victim's Node.
+func disconnectedWithoutUpdate(w kubernetesservice.Worker, in RolloutInput, operatingSystem OperatingSystemRollout,
+	nodeCreated time.Time) bool {
+	decision, err := ClassifyWorkerUpdate(w, in.ControlPlaneMinor, operatingSystem, in.Policy, time.Time{}, in.CARotationCutoff,
+		nodeCreated, in.Now)
+	// classifyVictim passed the same policy and clock to ClassifyWorkerUpdate already, so err is nil; should it not be,
+	// the replace takes the update, as every replace that no CA rotation alone asks for does.
+	return err == nil && decision.WithoutUpdate
 }
 
 // observeReplace computes IBM's progress with the victim's replace (ReplaceProgress) from this reconcile's listing, the
@@ -827,8 +922,11 @@ func (ro *workerRollout) recordRecheck(soakEnds time.Time) {
 	ro.s.rolloutRecheckAt = at
 }
 
-// newRunner builds the replace's runner (removal_runner.go): the victim and its Node, ReplaceWorker with update=true,
-// reports on WorkersUpToDate in the rollout's words (reportUpToDate), IBM's refusal recorded there with
+// newRunner builds the replace's runner (removal_runner.go): the victim and its Node, ReplaceWorker with update=true
+// (IBM's newest fix pack of the control plane's minor), or update=false when the victim's decision says so
+// (victimWithoutUpdate:
+// a CA rotation's replace on a pool that is not Automatic, which keeps the worker's minor), reports on WorkersUpToDate
+// in the rollout's words (reportUpToDate), IBM's refusal recorded there with
 // replaceRefusalMessage, which only a refusal writes (lastCallRefused tells it apart from the pre-call gate's holds
 // that way), and the cluster state the control plane observed. IBM's answers that the common error handling
 // classifies (a 403 for a missing Kubernetes Service role, a 401, a 400) are reported on WorkersUpToDate too, with the
@@ -845,11 +943,14 @@ func (ro *workerRollout) newRunner() (*removalRunner, error) {
 		call: removalCall{op: kubernetesservice.OpReplaceWorker,
 			action: fmt.Sprintf("replacing worker %s of IBM cluster %s", victim, clusterID),
 			send: func(ctx context.Context) error {
-				// update=true always: the worker comes back on IBM's newest fix pack of the control plane minor.
-				err := kubernetes.ReplaceWorker(ctx, clusterID, victim, true)
+				// update=true lands on the control plane's minor (ReplaceWithUpdateLandsOnControlPlaneMinor);
+				// update=false keeps the worker's minor (ReplaceWithoutUpdateKeepsMinor), for the replace that must not
+				// upgrade it. Read at the call, so that it is this reconcile's decision.
+				update := !ro.victimWithoutUpdate
+				err := kubernetes.ReplaceWorker(ctx, clusterID, victim, update)
 				if err == nil {
 					s.params.Recorder.Eventf(s.Pool, corev1.EventTypeNormal, EventWorkerReplaceRequested,
-						"asked IBM to replace worker %s of pool %s with update=true (%s)", victim, s.Pool.Spec.PoolName, ro.victimClass)
+						"asked IBM to replace worker %s of pool %s with update=%t (%s)", victim, s.Pool.Spec.PoolName, update, ro.victimClass)
 				}
 				return err
 			}},
@@ -1240,8 +1341,8 @@ func (ro *workerRollout) apply(ctx context.Context, d DisruptionDecision) Outcom
 		runner.record(d.Phase)
 		return runner.wait(d, IntervalGuarded)
 	case StepCallIBM:
-		// ReplaceWorker(update=true); IBM's E1437 holds as WaitingForClusterMinimum with the Node cordoned, and the call
-		// is repeated at most once per DisruptionSettleDelay (DisruptionCallOutcome).
+		// ReplaceWorker (update=true, or update=false as newRunner says); IBM's E1437 holds as WaitingForClusterMinimum
+		// with the Node cordoned, and the call is repeated at most once per DisruptionSettleDelay (DisruptionCallOutcome).
 		ro.calledIBM = true
 		return runner.callIBM(ctx, d)
 	case StepWaitForIBM:
@@ -1397,8 +1498,14 @@ func (ro *workerRollout) operatingSystemNeedsNodes() bool {
 //   - OperatingSystemUpdateAvailable while workers run another operating system than the pool's that
 //     spec.operatingSystem does not name (omitted, or not yet shown by IBM's pool);
 //   - RollingOut while the only workers on another operating system have not joined yet, so their turn is not decided;
-//   - PatchUpdateAvailable under the Manual policy while IBM offers workers a newer fix pack;
+//   - MinorUpdateAvailable under the Manual policy while workers run a minor below the control plane's (a newer fix
+//     pack of other workers is named in the same message), and the pool is mixed when others run the control plane's
+//     minor already;
+//   - PatchUpdateAvailable under the Manual policy while IBM offers workers a newer fix pack and none is a minor behind;
 //   - else UpToDate.
+//
+// Under Automatic no worker a minor behind or with a newer fix pack is ever idle (each is due), so the two update
+// reasons only report what the Manual policy holds.
 func (ro *workerRollout) reportIdle() {
 	poolName := ro.s.Pool.Spec.PoolName
 	after := ro.s.Pool.Spec.Rollout.After
@@ -1436,14 +1543,12 @@ func (ro *workerRollout) reportIdle() {
 			fmt.Sprintf("%s of pool %s %s another operating system than the pool's %s and %s not joined the cluster yet; "+
 				"CAPIBM looks at %s again once %s joined", countWorkers(other), poolName, verbFor(other, "runs", "run"),
 				plan.Pool, verbFor(other, "has", "have"), verbFor(other, "it", "them"), verbFor(other, "its Node has", "their Nodes have")))
+	case ro.summary.MinorBehind > 0:
+		ro.setUpToDate(metav1.ConditionFalse, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason,
+			ro.updateAvailableMessage())
 	case ro.summary.PatchAvailable > 0:
-		message := fmt.Sprintf("%d of %d workers can move to IBM fix pack %s; set spec.rollout.after to roll them, or set "+
-			"spec.workerUpdates.policy: Automatic", ro.summary.PatchAvailable, ro.summary.Workers, ro.summary.FixPack)
-		if after.After(ro.s.params.Clock.Now()) {
-			message = fmt.Sprintf("%d of %d workers can move to IBM fix pack %s; spec.rollout.after rolls them at %s, or set "+
-				"spec.workerUpdates.policy: Automatic", ro.summary.PatchAvailable, ro.summary.Workers, ro.summary.FixPack, rfc3339(after.Time))
-		}
-		ro.setUpToDate(metav1.ConditionFalse, infrav1.IBMCloudManagedMachinePoolWorkersUpToDatePatchUpdateAvailableReason, message)
+		ro.setUpToDate(metav1.ConditionFalse, infrav1.IBMCloudManagedMachinePoolWorkersUpToDatePatchUpdateAvailableReason,
+			ro.updateAvailableMessage())
 	default:
 		message := fmt.Sprintf("no worker of pool %s is due for replacement, and IBM offers none of them a newer fix pack or minor", poolName)
 		if after.After(ro.s.params.Clock.Now()) {
@@ -1469,6 +1574,82 @@ func (ro *workerRollout) operatingSystemUpdateAvailable(other int) string {
 	}
 	return fmt.Sprintf("%s, which is not spec.operatingSystem %s; CAPIBM replaces workers for their operating system once "+
 		"IBM's pool shows %s", head, desired, desired)
+}
+
+// updateAvailableMessage is the message of MinorUpdateAvailable and PatchUpdateAvailable: what the Manual policy
+// holds, then what rolls it. It names the workers a minor behind and the minors they run, the workers IBM offers a newer
+// fix pack and the newest such fix pack, and how spec.rollout.after stands: unset ("set spec.rollout.after to roll
+// them"), ahead ("spec.rollout.after rolls them at <t>"), or passed, when it rolls only workers whose Node is older and
+// these are not ("set a later spec.rollout.after"); in each case the alternative is the Automatic policy. When workers
+// are a minor behind it adds that the pool runs several minors, when some run the control plane's minor already (IBM
+// creates the workers it adds on the control plane's minor, ResizeAddsWorkersOnControlPlaneMinor: CAPIBM reports that
+// and leaves it), and that the next control plane minor upgrade waits for them when they would lag its target by more
+// than IBM allows (controlPlaneMaxWorkerSkew, BlockedByWorkerSkew). It is deterministic, so a repeated reconcile writes
+// no status.
+func (ro *workerRollout) updateAvailableMessage() string {
+	summary := ro.summary
+	var held []string
+	if summary.MinorBehind > 0 {
+		held = append(held, fmt.Sprintf("%d of %d workers run %s, below the control plane's minor %s", summary.MinorBehind,
+			summary.Workers, joinWords(summary.BehindMinors), ro.s.controlPlaneMinor()))
+	}
+	if summary.PatchAvailable > 0 {
+		held = append(held, fmt.Sprintf("%d of %d workers can move to IBM fix pack %s", summary.PatchAvailable, summary.Workers,
+			summary.FixPack))
+	}
+	message := strings.Join(held, ", and ")
+	switch after := ro.s.Pool.Spec.Rollout.After; {
+	case after.IsZero():
+		message += "; set spec.rollout.after to roll them, or set spec.workerUpdates.policy: Automatic"
+	case after.After(ro.s.params.Clock.Now()):
+		message += fmt.Sprintf("; spec.rollout.after rolls them at %s, or set spec.workerUpdates.policy: Automatic", rfc3339(after.Time))
+	default:
+		message += fmt.Sprintf("; spec.rollout.after %s has passed and rolls only workers whose Node is older: set a later "+
+			"time to roll them, or set spec.workerUpdates.policy: Automatic", rfc3339(after.Time))
+	}
+	if summary.MinorBehind == 0 {
+		return message
+	}
+	if summary.MixedMinors {
+		message += "; the pool runs several minors"
+		if ResizeAddsWorkersOnControlPlaneMinor {
+			message += " (IBM creates the workers it adds, a scale-up's too, on the control plane's minor; the Manual policy holds " +
+				"only the workers the pool has, and CAPIBM leaves the pool so)"
+		}
+	}
+	if ro.nextControlPlaneMinorBlocked() {
+		message += "; the next control plane minor upgrade waits until they are replaced (BlockedByWorkerSkew)"
+	}
+	return message
+}
+
+// nextControlPlaneMinorBlocked reports whether the oldest minor the pool's workers run would block the control plane's
+// next minor upgrade: it lies more than controlPlaneMaxWorkerSkew minors below the minor after the control plane's, the
+// check of DecideControlPlaneAction's BlockedByWorkerSkew row. False while the control plane's minor or the workers'
+// minors are not known.
+func (ro *workerRollout) nextControlPlaneMinorBlocked() bool {
+	controlPlane := ro.s.controlPlaneMinor()
+	if controlPlane == (ibmversion.Minor{}) || len(ro.summary.BehindMinors) == 0 {
+		return false
+	}
+	oldest, err := ibmversion.ParseMinor(ro.summary.BehindMinors[0])
+	if err != nil {
+		return false
+	}
+	next := controlPlane.Next()
+	lowest := ibmversion.Minor{Major: next.Major, Minor: next.Minor - controlPlaneMaxWorkerSkew(ro.s.ControlPlane.Spec.Distribution)}
+	return oldest.Compare(lowest) < 0
+}
+
+// joinWords joins words as a sentence lists them: "a", "a and b", "a, b and c".
+//
+// Parameters:
+//   - words are the words, in order; at least one.
+func joinWords(words []string) string {
+	if len(words) < 2 {
+		return strings.Join(words, "")
+	}
+	return strings.Join(words[:len(words)-1], ", ") + " and " + words[len(words)-1]
 }
 
 // countWorkers is "1 worker" or "<n> workers".

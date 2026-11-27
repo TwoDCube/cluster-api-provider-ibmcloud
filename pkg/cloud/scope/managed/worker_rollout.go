@@ -29,15 +29,20 @@ import (
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/util/ibmversion"
 )
 
-// This file decides which worker a rollout replaces next. Five triggers make a worker due: its minor is behind the
-// control plane's (always: workers follow the control plane minor), it runs another operating system than the one IBM
-// records for its pool and spec.operatingSystem names, and its Node joined before IBM's pool showed that one (always,
-// while IBM's replacements are seen to give it: OperatingSystemRollout), IBM offers it a newer fix pack (only under the
-// Automatic policy), the control plane rotates the cluster's CA and its Node is older than the rotation's cutoff
-// (always: IBM refuses the rotate until every worker is replaced), or spec.rollout.after has passed and its Node is
-// older (always:
-// CAPI MachineDeployment semantics). The functions are pure; the pool controller runs the replace through
-// DecideDisruptionStep, one worker at a time.
+// This file decides which worker a rollout replaces next, and whether its replace takes IBM's update. Five triggers
+// make a worker due: its minor is behind the control plane's (only under the Automatic policy), it runs another
+// operating system than the one IBM records for its pool and spec.operatingSystem names, and its Node joined before
+// IBM's pool showed that one (whatever the policy, while IBM's replacements are seen to give it:
+// OperatingSystemRollout), IBM offers it a newer fix pack (only under the Automatic policy), the control plane rotates
+// the cluster's CA and its Node is older than the rotation's cutoff (whatever the policy: IBM refuses the rotate until
+// every worker is replaced), or spec.rollout.after has passed and its Node is older (whatever the policy: CAPI
+// MachineDeployment semantics). The policy decides both kinds of update alike: under Manual, the default, a newer minor
+// and a newer fix pack are only reported, and spec.rollout.after is the owner's way to take them; under Automatic
+// CAPIBM takes both. Every replace sends update=true, which lands on the control plane's minor
+// (ReplaceWithUpdateLandsOnControlPlaneMinor), except the one replace that must not change the worker's version: a
+// worker of a pool that is not Automatic, due only for a CA rotation, is replaced with update=false, which keeps its
+// minor (ReplaceWithoutUpdateKeepsMinor), so that a CA rotation never upgrades a Manual pool. The functions are pure;
+// the pool controller runs the replace through DecideDisruptionStep, one worker at a time.
 
 // WorkerUpdateRolloutRequested is a worker whose Node was created before spec.rollout.after, once that time has
 // passed. Such a worker is always replaced, whatever the policy and whether or not it has an update: rollout.after
@@ -48,16 +53,21 @@ const WorkerUpdateRolloutRequested WorkerUpdateClass = "RolloutRequested"
 // plane drives (status.certificateAuthority.rotation.replaceWorkersCreatedBefore, while IBM waits for the workers in
 // ready_for_rotation): its certificates may come from the old CA, and IBM refuses the rotate to the new CA until every
 // such worker is replaced (observed on IBM Cloud 2026-11-26, 400 Effc1). Such a worker is always replaced, whatever the
-// policy, like a RolloutRequested one; a worker without a Node never is.
+// policy, like a RolloutRequested one; a worker without a Node never is. The rotation asks for new certificates, not for
+// a new version: when nothing else makes the worker due and its pool is not Automatic, the replace sends update=false
+// (WorkerUpdateDecision.WithoutUpdate), so a Manual pool keeps its minor through the rotation.
 const WorkerUpdateCARotationRequested WorkerUpdateClass = "CARotationRequested"
 
 // WorkerUpdateOperatingSystemChanged is a worker that runs another operating system than IBM records for its pool
 // (WorkerRunsOtherOperatingSystem): the pool's operating system was changed, and IBM moves a running worker to it only
-// when it is replaced with update=true. Such a worker is due, whatever the policy, like a worker a minor behind, when
-// OperatingSystemRollout.Replace holds and its Node joined before OperatingSystemRollout.Since: spec.operatingSystem
-// names the pool's operating system (the change is the request; an omitted field is no opinion, and such a worker is
-// only reported), and no worker IBM created since runs another one. A worker that reports no operating system yet
-// (still provisioning) is never in this class.
+// when it is replaced with update=true. Such a worker is due, whatever the policy, when OperatingSystemRollout.Replace
+// holds and its Node joined before OperatingSystemRollout.Since: spec.operatingSystem names the pool's operating system
+// (the change is the request; an omitted field is no opinion, and such a worker is only reported), and no worker IBM
+// created since runs another one. A worker that reports no operating system yet (still provisioning) is never in this
+// class. Because only update=true moves the operating system, and update=true lands on the control plane's minor
+// (ReplaceWithUpdateLandsOnControlPlaneMinor), a worker of a Manual pool that is also a minor behind takes the control
+// plane's minor with its new operating system: the change of spec.operatingSystem is the owner's request to replace the
+// workers.
 const WorkerUpdateOperatingSystemChanged WorkerUpdateClass = "OperatingSystemChanged"
 
 // OperatingSystemRollout is what decides, for one pool, whether a worker is replaced for its operating system
@@ -145,16 +155,31 @@ type WorkerUpdateDecision struct {
 	// OperatingSystemChanged, PatchAvailable, CARotationRequested, RolloutRequested, else UpToDate.
 	Class WorkerUpdateClass
 
-	// Due is true when any class of the worker makes it due: MinorBehind, OperatingSystemChanged while
-	// OperatingSystemRollout replaces it, PatchAvailable under the Automatic policy, CARotationRequested or
-	// RolloutRequested.
+	// Due is true when any class of the worker makes it due: MinorBehind and PatchAvailable under the Automatic policy,
+	// OperatingSystemChanged while OperatingSystemRollout replaces it, CARotationRequested or RolloutRequested.
 	Due bool
 
 	// DueBecause is the first class, in the same order, that makes the worker due: the reason its replace reports.
-	// "" when the worker is not due. It differs from Class for a worker with a newer fix pack under the Manual policy
-	// whose Node is older than a passed spec.rollout.after (Class PatchAvailable, DueBecause RolloutRequested), and for a
-	// worker on another operating system that OperatingSystemRollout does not replace but another class makes due.
+	// "" when the worker is not due. It differs from Class for a worker a minor behind or with a newer fix pack under the
+	// Manual policy that another trigger makes due (Class MinorBehind or PatchAvailable, DueBecause for example
+	// RolloutRequested or CARotationRequested), and for a worker on another operating system that OperatingSystemRollout
+	// does not replace but another class makes due.
 	DueBecause WorkerUpdateClass
+
+	// WithoutUpdate is true when the worker's replace sends update=false: the worker is due only because of a CA rotation
+	// (no other trigger makes it due) and its pool's policy is not Automatic, and IBM keeps a worker's minor on such a
+	// replace (ReplaceWithoutUpdateKeepsMinor). Every other replace sends update=true, which lands on the control
+	// plane's minor (ReplaceWithUpdateLandsOnControlPlaneMinor): under Automatic the pool takes IBM's updates anyway,
+	// and spec.rollout.after, a change of spec.operatingSystem and the update triggers themselves ask for them. Always
+	// false when the worker is not due.
+	WithoutUpdate bool
+}
+
+// MovesToControlPlaneMinor reports whether the worker's replace brings it onto the control plane's minor: it is due, a
+// minor behind the control plane (Class MinorBehind), and its replace takes IBM's update (not WithoutUpdate), which
+// lands on the control plane's minor (ReplaceWithUpdateLandsOnControlPlaneMinor).
+func (d WorkerUpdateDecision) MovesToControlPlaneMinor() bool {
+	return ReplaceWithUpdateLandsOnControlPlaneMinor && d.Due && d.Class == WorkerUpdateMinorBehind && !d.WithoutUpdate
 }
 
 // ClassifyWorkerUpdate classifies one worker for a rollout. It is pure.
@@ -165,11 +190,12 @@ type WorkerUpdateDecision struct {
 // Node was created before rolloutAfter. With both time triggers, a worker is due when its Node is older than either,
 // that is older than the later of the two. The reported class is the first match in the order MinorBehind,
 // OperatingSystemChanged, PatchAvailable, CARotationRequested, RolloutRequested; the worker is due when any class makes
-// it due: MinorBehind always, OperatingSystemChanged when operatingSystem.Replace holds and its Node was created before
-// operatingSystem.Since (whatever the policy), PatchAvailable only under Automatic, CARotationRequested and
-// RolloutRequested always. So Manual plus a newer fix pack plus a passed rollout.after on an older Node is due, with
-// DueBecause RolloutRequested, as CAPI MachineDeployment semantics require. A worker IBM lists as deleted is UpToDate
-// and never due.
+// it due: MinorBehind and PatchAvailable only under Automatic, OperatingSystemChanged when operatingSystem.Replace holds
+// and its Node was created before operatingSystem.Since (whatever the policy), CARotationRequested and RolloutRequested
+// always. So under Manual a worker a minor behind or with a newer fix pack is only reported, and with a passed
+// rollout.after on an older Node it is due, with DueBecause RolloutRequested, as CAPI MachineDeployment semantics
+// require. The replace of a worker that only the CA rotation makes due under a policy other than Automatic sends
+// update=false (WithoutUpdate). A worker IBM lists as deleted is UpToDate and never due.
 //
 // Parameters:
 //   - w: the worker as ListWorkers returned it.
@@ -203,6 +229,7 @@ func ClassifyWorkerUpdate(w kubernetesservice.Worker, controlPlaneMinor ibmversi
 		nodeCreated.Before(operatingSystem.Since)
 	decision := WorkerUpdateDecision{Class: t.class(), DueBecause: t.dueBecause()}
 	decision.Due = decision.DueBecause != ""
+	decision.WithoutUpdate = decision.Due && t.keepsVersion()
 	return decision, nil
 }
 
@@ -215,7 +242,7 @@ type workerTriggers struct {
 	otherOperatingSystem bool
 	// operatingSystemDue is true when the pool's OperatingSystemRollout replaces the worker for its operating system.
 	operatingSystemDue bool
-	// automatic is true under the Automatic policy, which makes PatchAvailable due.
+	// automatic is true under the Automatic policy, which makes MinorBehind and PatchAvailable due.
 	automatic bool
 	// caRotationRequested is true when the worker's Node is older than the CA rotation's cutoff.
 	caRotationRequested bool
@@ -242,10 +269,21 @@ func (t workerTriggers) class() WorkerUpdateClass {
 	}
 }
 
+// keepsVersion reports whether the worker's replace must keep its version (update=false): the CA rotation is the only
+// trigger that makes it due, and the policy is not Automatic. Under Automatic the pool takes IBM's updates anyway, so
+// the rotation's replace takes them too (one disruption instead of a second one for the update); every other trigger
+// asks for the update itself (under any other policy a newer minor or fix pack is no trigger). Should IBM's replace
+// without update not keep the minor (ReplaceWithoutUpdateKeepsMinor false), update=false would gain nothing, and every
+// replace takes the update. It is meaningful only for a due worker.
+func (t workerTriggers) keepsVersion() bool {
+	return ReplaceWithoutUpdateKeepsMinor && t.caRotationRequested && !t.automatic && !t.operatingSystemDue &&
+		!t.rolloutRequested
+}
+
 // dueBecause returns the first class, in the same order, that makes the worker due, "" when none does.
 func (t workerTriggers) dueBecause() WorkerUpdateClass {
 	switch {
-	case t.availability == WorkerUpdateMinorBehind:
+	case t.availability == WorkerUpdateMinorBehind && t.automatic:
 		return WorkerUpdateMinorBehind
 	case t.operatingSystemDue:
 		return WorkerUpdateOperatingSystemChanged
@@ -322,14 +360,16 @@ type ReplacementPick struct {
 
 // PickReplacement returns the next due worker of the pool. It is pure. A candidate is a worker of the pool that
 // ClassifyWorkerUpdate finds due and that IBM is not already removing or changing (WorkerBeingRemoved: deleting,
-// deleted or a pending operation); among the candidates it picks in an order that mirrors the one IBM documents for
-// the workers a pool resize removes (unhealthy first, older versions first):
+// deleted or a pending operation); among the candidates it picks in CAPIBM's own order, modelled on the one IBM
+// documents for the workers a pool resize removes (unhealthy first, older versions first) but not the same (IBM ranks
+// states, then health; the class rule and the zone tie-break are CAPIBM's):
 //
 //  1. an unhealthy worker (not IsWorkerReady) first: replacing it restores capacity instead of taking it away;
-//  2. by the class that makes it due (DueBecause): MinorBehind before every other class, because the control plane
+//  2. a worker whose replace moves it onto the control plane's minor (WorkerUpdateDecision.MovesToControlPlaneMinor: a
+//     minor behind, replaced with update=true, for whichever reason) before every other, because the control plane
 //     minor moves on and a worker more than the allowed skew behind blocks the next control plane upgrade
-//     (BlockedByWorkerSkew); then OperatingSystemChanged, because the change of the pool's operating system was asked
-//     for, and its replacement takes IBM's newest fix pack too;
+//     (BlockedByWorkerSkew); then one due for OperatingSystemChanged, because the change of the pool's operating system
+//     was asked for, and its replacement takes IBM's newest fix pack too;
 //  3. the oldest kubeVersion.actual, a version that does not parse first;
 //  4. the zone, then the worker ID, ascending, so that the choice is deterministic.
 //
@@ -372,29 +412,32 @@ func PickReplacement(in ReplacementCandidates) (ReplacementPick, bool, error) {
 //   - a, b: the candidates to compare.
 func compareReplacementOrder(a, b ReplacementPick) int {
 	// compareBool orders false before true: an unhealthy worker (ready false) sorts first; then the class rank puts a
-	// MinorBehind worker first and an OperatingSystemChanged worker second.
+	// worker that moves onto the control plane's minor first and an OperatingSystemChanged worker second.
 	return cmp.Or(
 		compareBool(IsWorkerReady(a.Worker), IsWorkerReady(b.Worker)),
-		cmp.Compare(replacementClassRank(a.Decision.DueBecause), replacementClassRank(b.Decision.DueBecause)),
+		cmp.Compare(replacementClassRank(a.Decision), replacementClassRank(b.Decision)),
 		compareWorkerVersions(a.Worker, b.Worker),
 		strings.Compare(a.Worker.Zone, b.Worker.Zone),
 		strings.Compare(a.Worker.ID, b.Worker.ID),
 	)
 }
 
-// replacementClassRank orders the classes of due workers for PickReplacement by the class that makes them due:
-// MinorBehind (0), then OperatingSystemChanged (1), then every other class (2: PatchAvailable, CARotationRequested,
-// RolloutRequested), among which the worker version decides; a CA rotation needs every worker older than its cutoff
-// replaced, so the order among those does not delay it. A worker that runs another operating system but is due for
-// another reason (its operating system is not replaced, see OperatingSystemRollout) ranks by that reason.
+// replacementClassRank orders due workers for PickReplacement: a worker whose replace moves it onto the control plane's
+// minor (MovesToControlPlaneMinor: under Automatic one due for MinorBehind, under Manual a worker a minor behind that
+// spec.rollout.after or a change of the operating system replaces) first (0), then one due for OperatingSystemChanged
+// (1), then every other (2: PatchAvailable, CARotationRequested, RolloutRequested, and a worker a minor behind that the
+// CA rotation replaces with update=false, which keeps its minor), among which the worker version decides; a CA rotation
+// needs every worker older than its cutoff replaced, so the order among those does not delay it. A worker that runs
+// another operating system but is due for another reason (its operating system is not replaced, see
+// OperatingSystemRollout) ranks by that reason.
 //
 // Parameters:
-//   - class is the worker's WorkerUpdateDecision.DueBecause.
-func replacementClassRank(class WorkerUpdateClass) int {
-	switch class {
-	case WorkerUpdateMinorBehind:
+//   - d is the worker's WorkerUpdateDecision.
+func replacementClassRank(d WorkerUpdateDecision) int {
+	switch {
+	case d.MovesToControlPlaneMinor():
 		return 0
-	case WorkerUpdateOperatingSystemChanged:
+	case d.DueBecause == WorkerUpdateOperatingSystemChanged:
 		return 1
 	default:
 		return 2

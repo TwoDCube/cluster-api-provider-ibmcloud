@@ -1222,10 +1222,12 @@ func (w *flowWorkload) cordoned(t *testing.T) map[string]string {
 // flowIBM is a stateful IBM Cloud Kubernetes Service for one cluster, behind a gomock mock: every method of the mock
 // answers from the state and records the call, and the mutations change the state the way IBM was observed to change
 // it: CreateCluster starts a deploying cluster with its initial pool, ResizeWorkerPool and CreateWorkerPool provision
-// workers, UpdateControlPlaneVersion sets the control plane's target version, ReplaceWorker (always with update=true)
-// deletes the worker and, once it is deleted, provisions its successor on the newest fix pack of the control plane
-// minor, CreateCA and RotateCACertificate run IBM's two CA rotation steps (Effc1 while a worker created before the new
-// CA is left), DeleteCluster deletes the cluster. progress moves each of those one step. It is safe for concurrent use.
+// workers, UpdateControlPlaneVersion sets the control plane's target version, ReplaceWorker deletes the worker and,
+// once it is deleted, provisions its successor, with update=true on the newest fix pack of the control plane minor
+// (confirmed by the IKS API team, 2026-11-27) and with update=false on the version the worker ran (observed on IBM
+// Cloud 2026-11-27), CreateCA and RotateCACertificate run IBM's two CA rotation steps (Effc1 while a worker created
+// before the new CA is left), DeleteCluster deletes the cluster. progress moves each of those one step. It is safe for
+// concurrent use.
 type flowIBM struct {
 	t        *testing.T
 	clock    clock.PassiveClock
@@ -1248,6 +1250,9 @@ type flowIBM struct {
 	workers                []kubernetesservice.Worker
 	// replaced are the workers ReplaceWorker deletes; each gets a successor once it is deleted.
 	replaced map[string]bool
+	// keptVersions are the versions of the workers ReplaceWorker replaced with update=false, by worker ID: their
+	// successors get the same version.
+	keptVersions map[string]string
 	// workerFixPacks are the fix packs IBM installs on a new worker, per minor.
 	workerFixPacks map[string]string
 	nextWorker     int
@@ -1300,7 +1305,8 @@ func (ibm *flowIBM) nextCARefusal(op kubernetesservice.Operation) error {
 func newFlowIBM(t *testing.T, mock *ksmock.MockKubernetesService, clk clock.PassiveClock, workload *flowWorkload) *flowIBM {
 	t.Helper()
 	ibm := &flowIBM{t: t, clock: clk, workload: workload, creds: newKubeconfigCredentials(t, time.Hour),
-		replaced: map[string]bool{}, workerFixPacks: map[string]string{}, workerCreated: map[string]time.Time{}}
+		replaced: map[string]bool{}, keptVersions: map[string]string{}, workerFixPacks: map[string]string{},
+		workerCreated: map[string]time.Time{}}
 	for minor, version := range flowWorkerFixPacks {
 		ibm.workerFixPacks[minor] = version
 	}
@@ -1440,8 +1446,12 @@ func (ibm *flowIBM) addPool(name, flavor string, perZone int64, zones []kubernet
 //   - poolID is the IBM pool.
 //   - zone is the zone.
 func (ibm *flowIBM) addWorker(poolID, zone string) {
+	ibm.addWorkerOn(poolID, zone, ibm.workerFixPacks[ibm.controlPlaneMinor()])
+}
+
+// addWorkerOn provisions a new worker of the pool in zone on version; the caller holds mu.
+func (ibm *flowIBM) addWorkerOn(poolID, zone, version string) {
 	ibm.nextWorker++
-	version := ibm.workerFixPacks[ibm.controlPlaneMinor()]
 	ibm.workers = append(ibm.workers, kubernetesservice.Worker{ID: fmt.Sprintf("flow-w%02d", ibm.nextWorker), PoolID: poolID,
 		Zone: zone, ActualState: "provisioning", HealthState: "normal", KubeVersionActual: version, KubeVersionTarget: version})
 	ibm.workerCreated[ibm.workers[len(ibm.workers)-1].ID] = ibm.clock.Now()
@@ -1586,18 +1596,23 @@ func (ibm *flowIBM) listWorkers(_ context.Context, clusterID string) ([]kubernet
 	return slices.Clone(ibm.workers), nil
 }
 
-// replaceWorker deletes a worker; once it is deleted, progress provisions its successor.
+// replaceWorker deletes a worker; once it is deleted, progress provisions its successor: with update=false on the
+// version the worker ran, so that it keeps its minor, otherwise on the newest fix pack of the control plane minor. The
+// call is recorded as "ReplaceWorker <id>", and a replace without the update also as "ReplaceWorkerWithoutUpdate <id>".
 func (ibm *flowIBM) replaceWorker(_ context.Context, _, workerID string, update bool) error {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
 	ibm.record("ReplaceWorker " + workerID)
 	if !update {
-		ibm.t.Errorf("ReplaceWorker %s with update=false; CAPIBM always sends update=true", workerID)
+		ibm.record("ReplaceWorkerWithoutUpdate " + workerID)
 	}
 	for i := range ibm.workers {
 		if ibm.workers[i].ID == workerID {
 			ibm.workers[i].ActualState = managedscope.WorkerStateDeleting
 			ibm.replaced[workerID] = true
+			if !update {
+				ibm.keptVersions[workerID] = ibm.workers[i].KubeVersionActual
+			}
 			return nil
 		}
 	}
@@ -1772,7 +1787,11 @@ func (ibm *flowIBM) progress() {
 			NewWithT(ibm.t).Expect(ibm.workload.removeNode(w.ID)).To(Succeed())
 			if ibm.replaced[w.ID] {
 				poolID, zone := w.PoolID, w.Zone
-				ibm.addWorker(poolID, zone)
+				if kept, without := ibm.keptVersions[w.ID]; without {
+					ibm.addWorkerOn(poolID, zone, kept)
+				} else {
+					ibm.addWorker(poolID, zone)
+				}
 			}
 		}
 	}

@@ -775,9 +775,11 @@ func (s *MachinePoolScope) controlPlaneMinor() ibmversion.Minor {
 // state forbids never holds the replace, its cordon and the Cluster's disruption token, and a growth IBM refused is not
 // sent again at the replace's cadence (growthRetryDelay), while a new replace waits until the pool has grown. A smaller
 // MachinePool starts the scale-down unless a replace is in flight. Otherwise the rollout runs, after WorkerPoolReady
-// reports the pool's readiness. WorkersUpToDate is reported in every case: the rollout's step, or why it waits. A pool
-// that grows without a replace in flight, like an idle rollout, releases a disruption token it kept from a removal that
-// never recorded itself (releaseIdleToken).
+// reports the pool's readiness. WorkersUpToDate is reported in every case but one, the rollout's step or why it waits:
+// a reconcile that only asks IBM to grow the pool (no replace in flight) leaves it as the reconcile before wrote it, and
+// the reconciles that follow the growth report it afresh, the new workers included (a Manual pool that lags the control
+// plane then reports that it runs several minors). A pool that grows without a replace in flight, like an idle rollout,
+// releases a disruption token it kept from a removal that never recorded itself (releaseIdleToken).
 //
 // Parameters:
 //   - ctx is the reconcile context.

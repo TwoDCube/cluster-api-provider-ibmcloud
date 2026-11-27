@@ -1517,11 +1517,14 @@ func TestIsVersionUpdateCanceled(t *testing.T) {
 	}
 }
 
-// TestRolloutDecisionPoints pins the rollout decision points: how long IBM's own replace drain honours budgets, and
-// SurgeSupported.
+// TestRolloutDecisionPoints pins the rollout decision points: how long IBM's own replace drain honours budgets, what
+// IBM's replace and resize give a worker below the control plane's minor, and SurgeSupported.
 func TestRolloutDecisionPoints(t *testing.T) {
 	g := NewWithT(t)
 	g.Expect(IBMReplaceDrainForcesAfter).To(Equal(60 * time.Second))
+	g.Expect(ReplaceWithUpdateLandsOnControlPlaneMinor).To(BeTrue(), "confirmed by the IKS API team, 2026-11-27")
+	g.Expect(ReplaceWithoutUpdateKeepsMinor).To(BeTrue(), "observed on IBM Cloud, 2026-11-27")
+	g.Expect(ResizeAddsWorkersOnControlPlaneMinor).To(BeTrue(), "observed on IBM Cloud, 2026-11-27")
 	g.Expect(SurgeSupported).To(BeFalse())
 }
 

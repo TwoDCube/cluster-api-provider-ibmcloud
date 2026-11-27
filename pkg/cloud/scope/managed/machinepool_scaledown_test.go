@@ -787,10 +787,11 @@ func TestMachinePoolScopeScaleDownResumes(t *testing.T) {
 		g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0", "w1"}))
 	})
 	t.Run("a replace in flight comes first", func(t *testing.T) {
-		// A removal in flight goes before a scale-down. w3 is a minor behind the control plane, so its replace runs on
-		// (machinepool_rollout.go) while the MachinePool asks for fewer workers.
+		// A removal in flight goes before a scale-down. w3 is a minor behind the control plane and the pool is
+		// Automatic, so its replace runs on (machinepool_rollout.go) while the MachinePool asks for fewer workers.
 		g := NewWithT(t)
 		f := newScaleDownFixture(t, nil)
+		f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
 		f.workers[3].KubeVersionActual = "1.35.9_1530"
 		f.pool.Status.Disruption = infrav1.WorkerDisruptionStatus{Operation: infrav1.WorkerDisruptionOperationReplace,
 			Phase: infrav1.WorkerDisruptionPhaseDraining, WorkerIDs: []string{"w3"}}
