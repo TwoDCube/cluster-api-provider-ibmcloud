@@ -44,6 +44,7 @@ import (
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/credentials"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
 	ksmock "sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice/mock"
+	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/resourcecontroller"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/resourcemanager"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/vpc"
 
@@ -54,10 +55,12 @@ import (
 // NoIBMClusterCanExist, the order guard of ibm, and the mapping of every IBM error class to a condition and an
 // outcome. The flows themselves are tested through the controller (internal/controllers/managed).
 
-// cpScopeBuilder is a ClientBuilder that returns one IKS client and records invalidations.
+// cpScopeBuilder is a ClientBuilder that returns one IKS client and one Resource Controller client and records
+// invalidations. A nil resourceController makes ResourceController fail, as a client that cannot be built would.
 type cpScopeBuilder struct {
-	kubernetes  kubernetesservice.KubernetesService
-	invalidated []credentials.IdentityKey
+	kubernetes         kubernetesservice.KubernetesService
+	resourceController resourcecontroller.ResourceController
+	invalidated        []credentials.IdentityKey
 }
 
 // KubernetesService implements ClientBuilder.
@@ -73,6 +76,14 @@ func (b *cpScopeBuilder) VPC(context.Context, credentials.Identity, string) (vpc
 // ResourceManager implements ClientBuilder; the control plane never asks for it.
 func (b *cpScopeBuilder) ResourceManager(context.Context, credentials.Identity) (resourcemanager.ResourceManager, error) {
 	return nil, errors.New("cpScopeBuilder: the control plane needs no Resource Manager client")
+}
+
+// ResourceController implements ClientBuilder.
+func (b *cpScopeBuilder) ResourceController(context.Context, credentials.Identity) (resourcecontroller.ResourceController, error) {
+	if b.resourceController == nil {
+		return nil, errors.New("cpScopeBuilder: no Resource Controller client configured")
+	}
+	return b.resourceController, nil
 }
 
 // InvalidateAuthenticator implements ClientBuilder.

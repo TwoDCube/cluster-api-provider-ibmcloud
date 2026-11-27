@@ -1574,8 +1574,16 @@ func newNamespacedTestManager(t *testing.T, namespace string) manager.Manager {
 // test ends, before the cleanups registered earlier run.
 func startControlPlaneManager(t *testing.T, namespace string, kube kubernetesservice.KubernetesService) *stubClientBuilder {
 	t.Helper()
+	return startControlPlaneManagerWith(t, namespace, &stubClientBuilder{kubernetes: kube})
+}
+
+// startControlPlaneManagerWith starts the control plane controller for namespace as startControlPlaneManager does, with
+// builder as its ClientBuilder, for a test that needs more than the IKS client (an OpenShift create also looks up its
+// registry instance through the Resource Controller). builder is returned for the test's assertions; it must be
+// complete before the call, because the manager starts reconciling at once.
+func startControlPlaneManagerWith(t *testing.T, namespace string, builder *stubClientBuilder) *stubClientBuilder {
+	t.Helper()
 	mgr := newNamespacedTestManager(t, namespace)
-	builder := &stubClientBuilder{kubernetes: kube}
 	r := newEnvtestControlPlaneReconciler(t)
 	r.Client, r.APIReader = mgr.GetClient(), mgr.GetAPIReader()
 	r.Resolver, r.ClientBuilder = &recordingResolver{}, builder
