@@ -19,6 +19,7 @@ package v1alpha1_test
 import (
 	"strings"
 	"testing"
+	"time"
 
 	. "github.com/onsi/gomega"
 
@@ -112,6 +113,15 @@ func TestIBMCloudManagedControlPlaneCreateValidation(t *testing.T) {
 				cp.Spec.IBMCloudClusterName = "ns-1.my-cluster"
 				cp.Spec.Endpoints.PublicServiceEndpoint = controlplanev1.PublicServiceEndpointDisabled
 				cp.Spec.Deletion.PersistentStorage = controlplanev1.PersistentStorageDelete
+				return cp
+			},
+		},
+		{
+			// A template may carry rotateAfter: a cluster IBM creates after it is not rotated (CertificateAuthorityUpToDate).
+			name: "certificate_authority_rotate_after_valid",
+			object: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newROKSControlPlane(namespace)
+				cp.Spec.CertificateAuthority.RotateAfter = metav1.NewTime(time.Date(2026, 11, 27, 9, 0, 0, 0, time.UTC))
 				return cp
 			},
 		},
@@ -352,6 +362,26 @@ func TestIBMCloudManagedControlPlaneEmptyDeletionRejected(t *testing.T) {
 	expectAPIResult(g, testEnv.Create(ctx, cp), "spec.deletion: Invalid value")
 }
 
+// TestIBMCloudManagedControlPlaneEmptyCertificateAuthorityRejected checks that spec.certificateAuthority is either
+// omitted or names an option: "certificateAuthority: {}" asks for nothing and is refused, like an empty deletion. A Go
+// client never sends it (omitzero), so the object is sent unstructured, as kubectl apply of a manifest would send it.
+func TestIBMCloudManagedControlPlaneEmptyCertificateAuthorityRejected(t *testing.T) {
+	g := NewWithT(t)
+	namespace := newTestNamespace(t, "ibmcmcp-ca")
+	content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(newIKSControlPlane(namespace))
+	g.Expect(err).NotTo(HaveOccurred())
+	cp := &unstructured.Unstructured{Object: content}
+	cp.SetAPIVersion(controlplanev1.GroupVersion.String())
+	cp.SetKind("IBMCloudManagedControlPlane")
+	g.Expect(unstructured.SetNestedMap(cp.Object, map[string]any{}, "spec", "certificateAuthority")).To(Succeed())
+
+	expectAPIResult(g, testEnv.Create(ctx, cp), "spec.certificateAuthority: Invalid value")
+
+	// rotateAfter is an RFC 3339 time; anything else is refused by the schema before CAPIBM sees it.
+	g.Expect(unstructured.SetNestedMap(cp.Object, map[string]any{"rotateAfter": "tomorrow"}, "spec", "certificateAuthority")).To(Succeed())
+	expectAPIResult(g, testEnv.Create(ctx, cp), "spec.certificateAuthority.rotateAfter")
+}
+
 // TestIBMCloudManagedControlPlaneVersionGrammar checks the MAJOR.MINOR rule of spec.version: only
 // an IBM product minor is accepted; patch versions, a v prefix, the IBM _openshift suffix and leading zeros are not.
 func TestIBMCloudManagedControlPlaneVersionGrammar(t *testing.T) {
@@ -415,6 +445,37 @@ func TestIBMCloudManagedControlPlaneUpdateValidation(t *testing.T) {
 			name:    "distribution_version_raise_passes_cel",
 			initial: func() *controlplanev1.IBMCloudManagedControlPlane { return newIKSControlPlane(namespace) },
 			update:  func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "1.37" },
+		},
+		{
+			// certificateAuthority.rotateAfter is mutable and removable: setting it requests a rotation, a later time asks
+			// for another one, and removing it stops CAPIBM at the next step boundary.
+			name:    "certificate_authority_rotate_after_set_allowed",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane { return newIKSControlPlane(namespace) },
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.CertificateAuthority.RotateAfter = metav1.NewTime(time.Date(2026, 11, 27, 9, 0, 0, 0, time.UTC))
+			},
+		},
+		{
+			name: "certificate_authority_rotate_after_changed_allowed",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newIKSControlPlane(namespace)
+				cp.Spec.CertificateAuthority.RotateAfter = metav1.NewTime(time.Date(2026, 11, 27, 9, 0, 0, 0, time.UTC))
+				return cp
+			},
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.CertificateAuthority.RotateAfter = metav1.NewTime(time.Date(2027, 5, 27, 9, 0, 0, 0, time.UTC))
+			},
+		},
+		{
+			name: "certificate_authority_rotate_after_removed_allowed",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newIKSControlPlane(namespace)
+				cp.Spec.CertificateAuthority.RotateAfter = metav1.NewTime(time.Date(2026, 11, 27, 9, 0, 0, 0, time.UTC))
+				return cp
+			},
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.CertificateAuthority = controlplanev1.CertificateAuthoritySpec{}
+			},
 		},
 		{
 			// deletion.persistentStorage is mutable: CAPIBM reads it only when it sends IBM's DELETE, so it can be set
@@ -651,7 +712,43 @@ func TestIBMCloudManagedControlPlaneStatusValidation(t *testing.T) {
 				TargetDistributionVersion:       "1.36.5_1537",
 				DistributionVersionEndOfSupport: "2027-06-30",
 				AvailableDistributionVersions:   []string{"1.37", "1.38"},
+				CertificateAuthority: controlplanev1.CertificateAuthorityStatus{Rotation: controlplanev1.CertificateAuthorityRotation{
+					RequestedAfter:              now,
+					StartTime:                   now,
+					CreateRequestTime:           now,
+					CreateAttempts:              1,
+					ReplaceWorkersCreatedBefore: now,
+					RotateRequestTime:           now,
+					CompletionTime:              now,
+					Step:                        "rotation_complete",
+				}},
 			},
+		},
+		{
+			// A record always names the rotateAfter it serves.
+			name: "ca_rotation_without_requested_after_rejected",
+			status: controlplanev1.IBMCloudManagedControlPlaneStatus{
+				CertificateAuthority: controlplanev1.CertificateAuthorityStatus{Rotation: controlplanev1.CertificateAuthorityRotation{
+					StartTime: now, Step: "create_in_progress"}},
+			},
+			wantErr: "status.certificateAuthority.rotation.requestedAfter: Required value",
+		},
+		{
+			name: "ca_rotation_negative_create_attempts_rejected",
+			status: controlplanev1.IBMCloudManagedControlPlaneStatus{
+				CertificateAuthority: controlplanev1.CertificateAuthorityStatus{Rotation: controlplanev1.CertificateAuthorityRotation{
+					RequestedAfter: now, CreateAttempts: -1}},
+			},
+			wantErr: "status.certificateAuthority.rotation.createAttempts: Invalid value",
+		},
+		{
+			// IBM's status values are short codes; a longer value is not one CAPIBM records.
+			name: "ca_rotation_step_longer_than_an_ibm_code_rejected",
+			status: controlplanev1.IBMCloudManagedControlPlaneStatus{
+				CertificateAuthority: controlplanev1.CertificateAuthorityStatus{Rotation: controlplanev1.CertificateAuthorityRotation{
+					RequestedAfter: now, Step: "CA certificate rotation complete."}},
+			},
+			wantErr: "status.certificateAuthority.rotation.step: Too long",
 		},
 		{
 			// IBM Cloud was observed to report masterHealth "" right after the master reports Ready; the empty value is simply
