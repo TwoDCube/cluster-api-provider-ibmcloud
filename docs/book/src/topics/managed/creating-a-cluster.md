@@ -301,11 +301,19 @@ and the management cluster reached it without any security group rule added for 
 Observed on IBM Cloud for a private-only ROKS 4.22 cluster, from a pod of another cluster in the same VPC: IBM's
 `masterURL` is a private host of its own (`c<NNN>-e.private.<region>.containers.cloud.ibm.com`, with the port of the
 private service endpoint), not the private service endpoint, and it serves a publicly trusted certificate, as the
-public ROKS master does; IBM's admin certificate passed CAPIBM's cluster-admin access review there. CAPIBM uses that
-URL and that trust for every ROKS cluster, so a private-only ROKS cluster needs no setting beyond
-`publicServiceEndpoint: Disabled`, and CAPIBM's trust defaults apply unchanged. CAPIBM managing a private-only
-OpenShift cluster end to end, and management clusters that reach the private URL from outside the VPC, are **not
-verified** yet.
+public ROKS master does; IBM's admin certificate passed CAPIBM's cluster-admin access review there. With the default
+management endpoint CAPIBM uses that URL and that trust for every ROKS cluster, so a private-only ROKS cluster needs no
+setting beyond `publicServiceEndpoint: Disabled`, and CAPIBM's trust defaults apply unchanged. CAPIBM managing a
+private-only OpenShift cluster end to end, and management clusters that reach the private URL from outside the VPC,
+are **not verified** yet.
+
+By default CAPIBM manages the cluster through IBM's master URL. To manage it through the private service endpoint or
+the cluster's virtual private endpoint (VPE) instead, for example from a management cluster in the same VPC that
+should not depend on the private master URL, set `spec.endpoints.management` to `Private` or `VirtualPrivateEndpoint`
+at creation; it is immutable. Both can be set on clusters with and without a public endpoint, but CAPIBM managing a
+cluster through them is **not verified** yet. See
+[The management endpoint](./kubeconfig-and-security.md#the-management-endpoint) for what each needs from the
+management cluster's network, which certificate it serves, and what is verified.
 
 ## ROKS specifics
 
