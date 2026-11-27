@@ -25,15 +25,18 @@ import (
 	managedscope "sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/scope/managed"
 )
 
-// This file is the control plane controller's part of the master minor update: the scope decides and calls IBM
-// (ControlPlaneScope.reconcileMasterVersion); the controller owns the cadence, so it merges the step's outcome into
-// the requeue of the reconcile and requeues no later than the time the decision may change on its own
-// (MasterAction.RecheckAt): the end of the pending grace, or the resend time a held request's message names. Without
-// that deadline, a request refused with 403 or canceled by IBM would be sent again only at the first poll after its
-// resend time: the earlier of the flow's requeue (usually the 5 m steady poll) and the step's terminalRecheck, so up
-// to one poll interval later than the time the condition promises. With it, a role granted after a 403, or a webhook
-// fixed after a canceled update, takes effect at the resend time the message names (an hour after the request), with
-// no spec change and no manual trigger. A failed update has no resend time: it is never requested again.
+// This file is the control plane controller's part of the day-2 steps, the master minor update, the CA rotation and the
+// outbound traffic protection change: the scope decides and calls IBM (ControlPlaneScope.reconcileMasterVersion,
+// reconcileCARotation, reconcileOutboundTrafficProtection); mergeDayTwoSteps merges the three into one step, and the
+// controller owns the cadence, so it merges the step's outcome into the requeue of the reconcile and requeues no later
+// than the time the decision may change on its own (MasterAction.RecheckAt, CARotationAction.RecheckAt,
+// OutboundTrafficProtectionAction.RecheckAt): the end of the pending grace, a scheduled rotateAfter, the next look at a
+// protection change, or the resend time a held request's message names. Without that deadline, a request refused with
+// 403 or canceled by IBM would be sent again only at the first poll after its resend time: the earlier of the flow's
+// requeue (usually the 5 m steady poll) and the step's terminalRecheck, so up to one poll interval later than the time
+// the condition promises. With it, a role granted after a 403, or a webhook fixed after a canceled update, takes effect
+// at the resend time the message names (an hour after the request), with no spec change and no manual trigger. A
+// failed update has no resend time: it is never requested again.
 
 // resultWithMasterVersion maps the outcome of ReconcileNormal to a ctrl.Result (resultFor), merges the master version
 // step into it and requeues no later than the kubeconfig deadline. It is the one place that composes the requeue of
@@ -84,89 +87,108 @@ func resultWithMasterVersion(ctx context.Context, outcome, master managedscope.O
 	return requeueAtKubeconfigDeadline(result, nil, deadline)
 }
 
-// mergeSteps merges the outcomes of the two steps that run after the access steps of one reconcile, the master version
-// step and the CA rotation step (ControlPlaneScope.CARotationOutcome), into the one step outcome and recheck time that
-// resultWithMasterVersion merges with the flow's. The rules:
+// dayTwoStep is the outcome and recheck time of one day-2 step of a reconcile: the master version step, the CA rotation
+// step or the outbound traffic protection step.
+type dayTwoStep struct {
+	// outcome is the step's outcome; Kind "" when the step did not run.
+	outcome managedscope.Outcome
+	// recheck is how long from now the step's decision may change without a watched change; 0 when there is no such
+	// time.
+	recheck time.Duration
+}
+
+// mergeDayTwoSteps merges the day-2 steps of one reconcile into the one step outcome and recheck time that
+// resultWithMasterVersion composes with the flow, so that the rules of resultWithMasterVersion hold for every step:
 //
-//   - a step that did not run (Kind "") leaves the other one's;
-//   - an error (Transient) wins, so that controller-runtime retries with backoff; then a rate limit, the longer
-//     Retry-After of the two, which no other requeue may shorten;
-//   - a Done step leaves the other one's, because Done asks for nothing sooner than the flow's own requeue;
-//   - otherwise the step that requeues earlier (Terminal counts as terminalRecheck), so a CA step IBM works on (one
-//     minute) is not slowed down by a master update that waits, and the other way round;
-//   - the recheck time is the earlier of the two that are set. resultWithMasterVersion applies it only for a step that
-//     is not Done, so two Done steps with a recheck time (a rotation scheduled for later) become NotDone at the steady
-//     interval, which the recheck time then brings forward.
+//   - an error (Transient) of a step wins, the first one, so that controller-runtime retries with backoff;
+//   - otherwise a rate limit wins, the longest Retry-After, because IBM's Retry-After holds every call;
+//   - otherwise the step whose requeue comes first (NotDone after its interval, Terminal after the terminal recheck);
+//     a step that is Done, or did not run, never shortens the requeue;
+//   - the recheck time is the earliest one any step names. resultWithMasterVersion applies it only for a step that is
+//     not Done, so a Done result with a recheck time (a rotation scheduled for later, RotationScheduled) becomes NotDone
+//     at the steady interval, which the recheck time then brings forward; without a recheck time Done stays Done.
 //
-// A Terminal outcome of the step that is not returned is logged here, because resultWithMasterVersion logs only the
-// one it gets.
+// A Terminal outcome of a step that does not win is logged here, because resultWithMasterVersion logs only the step it
+// is given.
 //
 // Parameters:
 //   - ctx carries the reconcile's logger.
-//   - master and masterRecheck are ControlPlaneScope.MasterVersionOutcome and MasterVersionRequeueAfter.
-//   - ca and caRecheck are ControlPlaneScope.CARotationOutcome and CARotationRequeueAfter.
+//   - steps are the day-2 steps, in the order the scope ran them.
 //
-// It returns an error only for an interval no scope step may name (a programming error).
-func mergeSteps(ctx context.Context, master managedscope.Outcome, masterRecheck time.Duration, ca managedscope.Outcome,
-	caRecheck time.Duration) (managedscope.Outcome, time.Duration, error) {
-	recheck := masterRecheck
-	if caRecheck > 0 && (recheck <= 0 || caRecheck < recheck) {
-		recheck = caRecheck
+// It returns an error only for an outcome with an unknown interval (a programming error in a scope step).
+func mergeDayTwoSteps(ctx context.Context, steps ...dayTwoStep) (managedscope.Outcome, time.Duration, error) {
+	winner := -1
+	var best managedscope.Outcome
+	var bestRequeue time.Duration
+	var recheck time.Duration
+	for i, step := range steps {
+		if step.recheck > 0 && (recheck == 0 || step.recheck < recheck) {
+			recheck = step.recheck
+		}
+		if step.outcome.Kind == "" {
+			continue
+		}
+		requeue, err := dayTwoRequeue(step.outcome)
+		if err != nil {
+			return managedscope.Outcome{}, 0, err
+		}
+		if winner < 0 || dayTwoWins(step.outcome, requeue, best, bestRequeue) {
+			winner, best, bestRequeue = i, step.outcome, requeue
+		}
 	}
-	chosen, other, err := chooseStep(master, ca)
-	if err != nil {
-		return managedscope.Outcome{}, 0, err
+	for i, step := range steps {
+		if i != winner {
+			logControlPlaneTerminal(ctx, step.outcome)
+		}
 	}
-	logControlPlaneTerminal(ctx, other)
-	if chosen.Kind == managedscope.OutcomeDone && recheck > 0 {
-		chosen = managedscope.NotDone(managedscope.IntervalSteadyState, chosen.Reason)
+	if best.Kind == managedscope.OutcomeDone && recheck > 0 {
+		best = managedscope.NotDone(managedscope.IntervalSteadyState, best.Reason)
 	}
-	return chosen, recheck, nil
+	return best, recheck, nil
 }
 
-// chooseStep returns the step outcome mergeSteps keeps and the one it drops, by the rules of mergeSteps.
+// dayTwoRank orders the outcome kinds of mergeDayTwoSteps: a lower rank wins. kind is the outcome's kind.
+func dayTwoRank(kind managedscope.OutcomeKind) int {
+	switch kind {
+	case managedscope.OutcomeTransient:
+		return 0
+	case managedscope.OutcomeRateLimited:
+		return 1
+	case managedscope.OutcomeNotDone, managedscope.OutcomeTerminal:
+		return 2
+	default:
+		return 3
+	}
+}
+
+// dayTwoWins reports whether candidate replaces current as the merged step outcome (the rules of mergeDayTwoSteps).
 //
 // Parameters:
-//   - master is the master version step's outcome.
-//   - ca is the CA rotation step's outcome.
-func chooseStep(master, ca managedscope.Outcome) (chosen, other managedscope.Outcome, err error) {
+//   - candidate and candidateRequeue are a later step's outcome and its requeue (dayTwoRequeue).
+//   - current and currentRequeue are the outcome merged so far and its requeue.
+func dayTwoWins(candidate managedscope.Outcome, candidateRequeue time.Duration, current managedscope.Outcome, currentRequeue time.Duration) bool {
+	candidateRank, currentRank := dayTwoRank(candidate.Kind), dayTwoRank(current.Kind)
 	switch {
-	case ca.Kind == "":
-		return master, ca, nil
-	case master.Kind == "":
-		return ca, master, nil
-	case master.Kind == managedscope.OutcomeTransient:
-		return master, ca, nil
-	case ca.Kind == managedscope.OutcomeTransient:
-		return ca, master, nil
-	case master.Kind == managedscope.OutcomeRateLimited && (ca.Kind != managedscope.OutcomeRateLimited || master.RetryAfter >= ca.RetryAfter):
-		return master, ca, nil
-	case ca.Kind == managedscope.OutcomeRateLimited:
-		return ca, master, nil
-	case ca.Kind == managedscope.OutcomeDone:
-		return master, ca, nil
-	case master.Kind == managedscope.OutcomeDone:
-		return ca, master, nil
+	case candidateRank != currentRank:
+		return candidateRank < currentRank
+	case candidate.Kind == managedscope.OutcomeRateLimited:
+		return candidate.RetryAfter > current.RetryAfter
+	case candidateRank == 2:
+		return candidateRequeue < currentRequeue
+	default:
+		return false
 	}
-	masterWait, err := stepWait(master)
-	if err != nil {
-		return managedscope.Outcome{}, managedscope.Outcome{}, err
-	}
-	caWait, err := stepWait(ca)
-	if err != nil {
-		return managedscope.Outcome{}, managedscope.Outcome{}, err
-	}
-	if caWait < masterWait {
-		return ca, master, nil
-	}
-	return master, ca, nil
 }
 
-// stepWait returns how long the controller waits after a NotDone or Terminal step outcome, before jitter:
-// terminalRecheck for Terminal and the named interval for NotDone. outcome is NotDone or Terminal.
-func stepWait(outcome managedscope.Outcome) (time.Duration, error) {
-	if outcome.Kind == managedscope.OutcomeTerminal {
+// dayTwoRequeue returns the requeue interval, before jitter, of a NotDone or Terminal outcome, and 0 for any other kind.
+// outcome is a step's outcome.
+func dayTwoRequeue(outcome managedscope.Outcome) (time.Duration, error) {
+	switch outcome.Kind {
+	case managedscope.OutcomeNotDone:
+		return requeueInterval(outcome.Interval)
+	case managedscope.OutcomeTerminal:
 		return requeueInterval(managedscope.IntervalTerminalRecheck)
+	default:
+		return 0, nil
 	}
-	return requeueInterval(outcome.Interval)
 }

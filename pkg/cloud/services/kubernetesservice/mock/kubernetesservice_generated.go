@@ -274,6 +274,20 @@ func (mr *MockKubernetesServiceMockRecorder) RotateCACertificate(ctx, clusterID 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RotateCACertificate", reflect.TypeOf((*MockKubernetesService)(nil).RotateCACertificate), ctx, clusterID)
 }
 
+// SetOutboundTrafficProtection mocks base method.
+func (m *MockKubernetesService) SetOutboundTrafficProtection(ctx context.Context, clusterID, resourceGroupID, protection string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetOutboundTrafficProtection", ctx, clusterID, resourceGroupID, protection)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetOutboundTrafficProtection indicates an expected call of SetOutboundTrafficProtection.
+func (mr *MockKubernetesServiceMockRecorder) SetOutboundTrafficProtection(ctx, clusterID, resourceGroupID, protection any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetOutboundTrafficProtection", reflect.TypeOf((*MockKubernetesService)(nil).SetOutboundTrafficProtection), ctx, clusterID, resourceGroupID, protection)
+}
+
 // UpdateMaster mocks base method.
 func (m *MockKubernetesService) UpdateMaster(ctx context.Context, clusterID, version string) error {
 	m.ctrl.T.Helper()

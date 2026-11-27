@@ -77,6 +77,14 @@ type KubernetesService interface {
 	// GetCACertificate returns the cluster CA (PEM) and IBM's rotatedAt value. It never returns a credential, so the
 	// ownership proof and the CA re-check may call it. A compat function (compat.go).
 	GetCACertificate(ctx context.Context, clusterID string) (*CACertificate, error)
+	// SetOutboundTrafficProtection asks IBM to turn the outbound traffic protection of a VPC cluster on (protection
+	// OutboundTrafficProtectionEnabled, IBM's operation "enable-outbound-protection") or off
+	// (OutboundTrafficProtectionDisabled, "disable-outbound-protection"); any other value is refused without a request.
+	// resourceGroupID ("" = none) is sent as X-Auth-Resource-Group, as on every request observed on IBM Cloud. IBM answers
+	// 202 and applies the change asynchronously: GetCluster's OutboundTrafficProtection confirms it (observed on IBM
+	// Cloud within about 25 seconds). Never retried by the client: the caller reads the cluster again before it decides on
+	// another request. A compat function (POST /network/v2/outbound-traffic-protection, compat.go).
+	SetOutboundTrafficProtection(ctx context.Context, clusterID, resourceGroupID, protection string) error
 
 	// ListWorkerPools returns every pool of the cluster. The SDK method calls GET /v2/getWorkerPools
 	// (GetCombinedWorkerPoolResponse; the same zone schema as the VPC answer), which is stable (confirmed by the IKS API

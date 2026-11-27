@@ -66,6 +66,8 @@ const (
 	OpResizeWorkerPool Operation = "ResizeWorkerPool"
 	// OpUpdateMaster is KubernetesService.UpdateMaster.
 	OpUpdateMaster Operation = "UpdateMaster"
+	// OpSetOutboundTrafficProtection is KubernetesService.SetOutboundTrafficProtection.
+	OpSetOutboundTrafficProtection Operation = "SetOutboundTrafficProtection"
 )
 
 // ErrorClass is what an error from KubernetesService means for a controller. Each controller decides what to do for
@@ -119,6 +121,8 @@ const (
 	ClassPoolNameExists ErrorClass = "PoolNameExists"
 	// ClassOperationInProgress is any other 409 on CreateWorkerPool ("worker pool create may already be in
 	// progress"; its code is not yet verified against IBM Cloud). The caller retries after a minute and adopts by name.
+	// On SetOutboundTrafficProtection it is any 409 without a more specific code: IBM's spec documents no 409 there, and
+	// a conflict means the cluster is busy, not that the change is refused; the caller asks again after a wait.
 	ClassOperationInProgress ErrorClass = "OperationInProgress"
 	// ClassClusterMinimum is code E1437 on a pool removal or resize: the change would take the cluster below IBM's
 	// minimum (IKS 1, ROKS 2 workers). Synchronous and side-effect free (observed on IBM Cloud); the caller waits, never
@@ -143,12 +147,15 @@ const (
 	// ClassCARotationInProgress is code E27fd on UpdateMaster (409, "The cluster master cannot be updated while a CA
 	// rotation is in progress."): IBM refuses a master update in every step of a CA rotation before rotation_complete
 	// (observed on IBM Cloud 2026-11-26, IKS 1.36 and ROKS 4.22). IBM took nothing, so it is never
-	// ClassMasterUpdateAlreadyRequested; the caller holds the update until the rotation completes.
+	// ClassMasterUpdateAlreadyRequested; the caller holds the update until the rotation completes. The same code on
+	// SetOutboundTrafficProtection is classified alike (not yet verified against IBM Cloud: whether IBM answers that
+	// operation with it); the caller asks again after a wait.
 	ClassCARotationInProgress ErrorClass = "CARotationInProgress"
 	// ClassMasterNotDeployed is code Ef9cc on UpdateMaster (400, "The master must be in the deployed state to perform and
 	// update."): IBM refuses a master update while the master is not deployed, for example while IBM refreshes it
 	// (observed on IBM Cloud 2026-11-26: masterState updating during a CA rotation step). IBM took nothing; the caller
-	// requests the update again once IBM reports the master deployed.
+	// requests the update again once IBM reports the master deployed. The same code on SetOutboundTrafficProtection is
+	// classified alike (not yet verified against IBM Cloud); the caller asks again after a wait.
 	ClassMasterNotDeployed ErrorClass = "MasterNotDeployed"
 )
 
@@ -323,6 +330,8 @@ func classifyOperation(op Operation, apiErr *APIError) ErrorClass {
 		return classifyPoolSizeChange(apiErr)
 	case OpUpdateMaster:
 		return classifyUpdateMaster(apiErr, versionSkipRefusalCodes)
+	case OpSetOutboundTrafficProtection:
+		return classifySetOutboundTrafficProtection(apiErr)
 	default:
 		return ClassUnknown
 	}
@@ -360,6 +369,25 @@ func classifyUpdateMaster(apiErr *APIError, skipCodes []string) ErrorClass {
 		// upgrade-path endpoint is used: after OpenShift 4.22 the next version can be 4.23 or 5.0. The reasoning holds
 		// as long as CAPIBM requests only a version that endpoint lists for the cluster; reword these comments then
 		// (see the TODO on ibmversion.Minor.Next).
+		return ClassUnknown
+	}
+}
+
+// classifySetOutboundTrafficProtection applies the SetOutboundTrafficProtection rows to apiErr: the answers that mean
+// the cluster is busy, so that IBM took nothing and the change must wait, not be reported as refused. IBM's codes for
+// a CA rotation step (E27fd) and for a master that is not deployed (Ef9cc) come first, whatever the status, as on
+// UpdateMaster, where they were observed on IBM Cloud; any other 409 means a conflicting operation. Whether IBM answers
+// this operation with any of them is not yet verified against IBM Cloud (its spec documents 202, 400, 401, 404 and
+// 500); the rows keep such an answer from becoming a refusal held for an hour.
+func classifySetOutboundTrafficProtection(apiErr *APIError) ErrorClass {
+	switch {
+	case apiErr.Code == codeCARotationInProgress:
+		return ClassCARotationInProgress
+	case apiErr.Code == codeMasterNotDeployed:
+		return ClassMasterNotDeployed
+	case apiErr.StatusCode == http.StatusConflict:
+		return ClassOperationInProgress
+	default:
 		return ClassUnknown
 	}
 }

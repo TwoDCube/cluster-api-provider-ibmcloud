@@ -156,15 +156,20 @@ func (r *IBMCloudManagedControlPlaneReconciler) Reconcile(ctx context.Context, r
 }
 
 // reconcileNormal binds the control plane to its IBM cluster, reports the cluster, keeps its kubeconfig verified, its
-// master on spec.version and its CA as spec.certificateAuthority asks, then requeues at the interval the scope chose,
-// or at steadyStatePoll when nothing is in progress, merged with the master version and CA rotation steps' (mergeSteps)
-// and no later than the kubeconfig deadline, unless IBM rate limited a call: resultWithMasterVersion composes all of
-// it, so that no deadline brings the next reconcile before IBM's Retry-After. scope is this reconcile's scope.
+// master on spec.version, its CA as spec.certificateAuthority asks and its outbound traffic protection on
+// spec.outboundTrafficProtection, then requeues at the interval the scope chose, or at steadyStatePoll when nothing is
+// in progress, merged with the day-2 steps' (the master version step, the CA rotation step and the outbound traffic
+// protection step, mergeDayTwoSteps) and no later than the kubeconfig deadline, unless IBM rate limited a call:
+// resultWithMasterVersion composes all of it, so that no deadline brings the next reconcile before IBM's Retry-After.
+// scope is this reconcile's scope.
 func (r *IBMCloudManagedControlPlaneReconciler) reconcileNormal(ctx context.Context, scope *managedscope.ControlPlaneScope) (ctrl.Result, error) {
 	outcome := scope.ReconcileNormal(ctx)
 	logControlPlaneTerminal(ctx, outcome)
-	step, recheck, err := mergeSteps(ctx, scope.MasterVersionOutcome(), scope.MasterVersionRequeueAfter(),
-		scope.CARotationOutcome(), scope.CARotationRequeueAfter())
+	step, recheck, err := mergeDayTwoSteps(ctx,
+		dayTwoStep{outcome: scope.MasterVersionOutcome(), recheck: scope.MasterVersionRequeueAfter()},
+		dayTwoStep{outcome: scope.CARotationOutcome(), recheck: scope.CARotationRequeueAfter()},
+		dayTwoStep{outcome: scope.OutboundTrafficProtectionOutcome(), recheck: scope.OutboundTrafficProtectionRequeueAfter()},
+	)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -206,6 +211,7 @@ var controlPlaneOwnedConditions = []string{
 	controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateCondition,
 	controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition,
 	controlplanev1.IBMCloudManagedControlPlaneRollingOutCondition,
+	controlplanev1.IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateCondition,
 	controlplanev1.IBMCloudManagedControlPlaneDeletingCondition,
 	controlplanev1.IBMCloudManagedControlPlanePausedCondition,
 }

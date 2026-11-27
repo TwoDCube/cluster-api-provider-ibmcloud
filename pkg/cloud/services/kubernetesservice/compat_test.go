@@ -844,3 +844,115 @@ func TestCreateWorkerPool(t *testing.T) {
 		})
 	}
 }
+
+// TestSetOutboundTrafficProtection covers the COMPAT day-2 call of IBM's outbound traffic protection: the path under the
+// service URL's /global, IBM's operation names, the body {cluster, operation}, the resource group header the observed
+// requests carried, IBM's 202, the refusals without a request and the classification of IBM's error answers, busy
+// answers included. The error bodies are synthesized in IBM's ErrorResponse shape (no
+// error answer of this operation has been captured); Classify reads only their status and code.
+func TestSetOutboundTrafficProtection(t *testing.T) {
+	for _, tc := range []struct {
+		protection    string
+		wantOperation string
+	}{
+		{protection: OutboundTrafficProtectionDisabled, wantOperation: "disable-outbound-protection"},
+		{protection: OutboundTrafficProtectionEnabled, wantOperation: "enable-outbound-protection"},
+	} {
+		t.Run("202 for "+tc.wantOperation, func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusAccepted) })
+			service, limiter := newTestService(t, fake)
+			g.Expect(service.SetOutboundTrafficProtection(context.Background(), testIKSClusterID, testResourceGroupID, tc.protection)).To(Succeed())
+			request := fake.last(t)
+			g.Expect(request.Method).To(Equal(http.MethodPost))
+			g.Expect(request.Path).To(Equal("/global/network/v2/outbound-traffic-protection"))
+			g.Expect(request.RawQuery).To(BeEmpty())
+			g.Expect(request.Header.Get("Authorization")).To(Equal("Bearer " + testToken))
+			g.Expect(request.Header.Get("User-Agent")).To(Equal(testUserAgent))
+			g.Expect(request.Header.Get("Content-Type")).To(Equal("application/json"))
+			g.Expect(request.Header.Values("X-Auth-Resource-Group")).To(Equal([]string{testResourceGroupID}),
+				"every request observed on IBM Cloud carried the cluster's resource group")
+			g.Expect(string(request.Body)).To(MatchJSON(`{"cluster":"` + testIKSClusterID + `","operation":"` + tc.wantOperation + `"}`))
+			g.Expect(fake.received()).To(HaveLen(1))
+			g.Expect(limiter.count()).To(Equal(1), "the call waits on the process-wide limiter like every call")
+		})
+	}
+
+	t.Run("no resource group sends no header", func(t *testing.T) {
+		g := NewWithT(t)
+		fake := newFakeIKS(t, reply(http.StatusAccepted, nil))
+		service, _ := newTestService(t, fake)
+		g.Expect(service.SetOutboundTrafficProtection(context.Background(), testIKSClusterID, "", OutboundTrafficProtectionDisabled)).To(Succeed())
+		g.Expect(fake.last(t).Header.Values("X-Auth-Resource-Group")).To(BeEmpty())
+	})
+
+	t.Run("a 2xx with a body is accepted too", func(t *testing.T) {
+		g := NewWithT(t)
+		fake := newFakeIKS(t, reply(http.StatusAccepted, []byte(`{"message":"accepted"}`)))
+		service, _ := newTestService(t, fake)
+		g.Expect(service.SetOutboundTrafficProtection(context.Background(), testIKSClusterID, testResourceGroupID, OutboundTrafficProtectionDisabled)).To(Succeed())
+	})
+
+	errorCases := []struct {
+		name   string
+		status int
+		body   string
+		want   ErrorClass
+	}{
+		{name: "400 is BadRequest", status: http.StatusBadRequest, want: ClassBadRequest,
+			body: `{"incidentID":"00000000-0000-4000-8000-0000000000c1","code":"E0000","description":"synthesized: refused","type":"General"}`},
+		{name: "401 is Unauthorized", status: http.StatusUnauthorized, want: ClassUnauthorized,
+			body: `{"code":"G0001","description":"You must specify an IAM token as an Authorization header."}`},
+		{name: "403 is PermissionDenied", status: http.StatusForbidden, want: ClassPermissionDenied,
+			body: `{"code":"E0000","description":"synthesized: missing role"}`},
+		{name: "404 is NotFound", status: http.StatusNotFound, want: ClassNotFound,
+			body: `{"code":"G0004","description":"The specified cluster could not be found."}`},
+		{name: "409 is OperationInProgress: the cluster is busy", status: http.StatusConflict, want: ClassOperationInProgress,
+			body: `{"code":"E0000","description":"synthesized: conflict"}`},
+		{name: "409 E27fd is CARotationInProgress, as on updateMaster", status: http.StatusConflict, want: ClassCARotationInProgress,
+			body: `{"code":"E27fd","description":"synthesized: a CA rotation is in progress"}`},
+		{name: "400 Ef9cc is MasterNotDeployed, as on updateMaster", status: http.StatusBadRequest, want: ClassMasterNotDeployed,
+			body: `{"code":"Ef9cc","description":"synthesized: the master must be in the deployed state"}`},
+		{name: "429 is RateLimited", status: http.StatusTooManyRequests, want: ClassRateLimited},
+		{name: "500 is Transient", status: http.StatusInternalServerError, want: ClassTransient,
+			body: `{"code":"E0004","description":"Internal error."}`},
+	}
+	for _, tc := range errorCases {
+		t.Run(tc.name+", sent exactly once", func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, reply(tc.status, []byte(tc.body)))
+			service, _ := newTestService(t, fake)
+			err := service.SetOutboundTrafficProtection(context.Background(), testIKSClusterID, testResourceGroupID, OutboundTrafficProtectionEnabled)
+			g.Expect(Classify(OpSetOutboundTrafficProtection, err)).To(Equal(tc.want))
+			g.Expect(fake.received()).To(HaveLen(1), "a POST of this package is never retried by the client")
+			var apiErr *APIError
+			g.Expect(errors.As(err, &apiErr)).To(BeTrue())
+			g.Expect(apiErr.Operation).To(Equal(OpSetOutboundTrafficProtection))
+			g.Expect(apiErr.StatusCode).To(Equal(tc.status))
+		})
+	}
+
+	for _, tc := range []struct {
+		name       string
+		clusterID  string
+		protection string
+		want       string
+	}{
+		{name: "empty cluster ID", clusterID: "", protection: OutboundTrafficProtectionDisabled, want: "the cluster ID is empty"},
+		{name: "the API's spelling", clusterID: testIKSClusterID, protection: "Disabled",
+			want: `the protection "Disabled" is neither "enabled" nor "disabled"`},
+		{name: "empty protection", clusterID: testIKSClusterID, protection: "", want: `the protection "" is neither`},
+	} {
+		t.Run("refused before sending: "+tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, reply(http.StatusAccepted, nil))
+			service, limiter := newTestService(t, fake)
+			err := service.SetOutboundTrafficProtection(context.Background(), tc.clusterID, testResourceGroupID, tc.protection)
+			g.Expect(err).To(MatchError(ErrInvalidRequest))
+			g.Expect(err.Error()).To(ContainSubstring(tc.want))
+			g.Expect(Classify(OpSetOutboundTrafficProtection, err)).To(Equal(ClassBadRequest))
+			g.Expect(fake.received()).To(BeEmpty())
+			g.Expect(limiter.count()).To(BeZero())
+		})
+	}
+}
