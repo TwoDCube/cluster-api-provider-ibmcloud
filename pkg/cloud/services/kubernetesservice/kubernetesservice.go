@@ -115,8 +115,9 @@ type KubernetesService interface {
 	// "After you set the operating system, you must update your workers"). Never retried by the client. IBM answers 202
 	// (swagger); a 400 Ef9cc or an E27fd is a busy master (ClassMasterNotDeployed, ClassCARotationInProgress), another
 	// 400 for example an operating system IBM does not offer (ClassBadRequest), a 403 one IBM does not change this way
-	// or a missing role (ClassOperatingSystemChangeRefused). A compat function (POST /v2/setWorkerPoolOperatingSystem).
-	SetWorkerPoolOperatingSystem(ctx context.Context, clusterID, poolID, operatingSystem string) error
+	// or a missing role (ClassOperatingSystemChangeRefused). resourceGroupID is the cluster's resource group, required and
+	// sent as X-Auth-Resource-Group, as for CreateCA. A compat function (POST /v2/setWorkerPoolOperatingSystem).
+	SetWorkerPoolOperatingSystem(ctx context.Context, clusterID, resourceGroupID, poolID, operatingSystem string) error
 
 	// ListWorkers returns every worker of the cluster, including deleted ones (showDeleted=true), so that a worker
 	// leaves providerIDList on IBM's "deleted" record rather than on its absence from one listing: dropping a live

@@ -271,7 +271,10 @@ func (s *MachinePoolScope) setPoolOperatingSystem(ctx context.Context, in scaleD
 	if err := s.persist(ctx); err != nil {
 		return Transient(fmt.Errorf("recording the operating system change of pool %s before the IBM call: %w", pool.Name, err))
 	}
-	err := in.clients.kubernetes.SetWorkerPoolOperatingSystem(ctx, clusterID, pool.ID, desired)
+	// The cluster's resource group goes out as X-Auth-Resource-Group, which kubernetesservice requires for this call (IBM
+	// answers createCA without it with 404 A0006 for a cluster outside the account's default resource group). s.ibm,
+	// which built in.clients, has checked that the InfraCluster is loaded.
+	err := in.clients.kubernetes.SetWorkerPoolOperatingSystem(ctx, clusterID, s.InfraCluster.Spec.ResourceGroup.ID, pool.ID, desired)
 	rollingOut := infrav1.IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason
 	switch kubernetesservice.Classify(kubernetesservice.OpSetWorkerPoolOperatingSystem, err) {
 	case kubernetesservice.ClassNone:

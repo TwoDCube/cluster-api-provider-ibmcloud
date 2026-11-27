@@ -1286,8 +1286,8 @@ func newFlowIBM(t *testing.T, mock *ksmock.MockKubernetesService, clk clock.Pass
 	mock.EXPECT().RemoveWorkerPool(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.removeWorkerPool).AnyTimes()
 	mock.EXPECT().ListWorkers(gomock.Any(), gomock.Any()).DoAndReturn(ibm.listWorkers).AnyTimes()
 	mock.EXPECT().ReplaceWorker(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.replaceWorker).AnyTimes()
-	mock.EXPECT().CreateCA(gomock.Any(), gomock.Any()).DoAndReturn(ibm.createCA).AnyTimes()
-	mock.EXPECT().RotateCACertificate(gomock.Any(), gomock.Any()).DoAndReturn(ibm.rotateCACertificate).AnyTimes()
+	mock.EXPECT().CreateCA(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.createCA).AnyTimes()
+	mock.EXPECT().RotateCACertificate(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.rotateCACertificate).AnyTimes()
 	return ibm
 }
 
@@ -1577,14 +1577,18 @@ func (ibm *flowIBM) replaceWorker(_ context.Context, _, workerID string, update 
 const flowCASteps = 3
 
 // createCA starts IBM's create step of a CA rotation, as observed on IBM Cloud 2026-11-26: create_in_progress with the
-// request as the trigger date and the master refreshed for the whole step. A createCA while a rotation runs is a test
-// failure: CAPIBM never sends one then.
-func (ibm *flowIBM) createCA(_ context.Context, clusterID string) error {
+// request as the trigger date and the master refreshed for the whole step. A request without the cluster's resource
+// group is answered as IBM answered it on 2026-11-27 (caResourceGroupRefusal). A createCA while a rotation runs is a
+// test failure: CAPIBM never sends one then.
+func (ibm *flowIBM) createCA(_ context.Context, clusterID, resourceGroupID string) error {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
 	ibm.record("CreateCA " + clusterID)
 	if ibm.cluster == nil || clusterID != ibm.cluster.ID {
 		return notFound(kubernetesservice.OpCreateCA)
+	}
+	if err := ibm.caResourceGroupRefusal(kubernetesservice.OpCreateCA, resourceGroupID); err != nil {
+		return err
 	}
 	if status := ibm.cluster.CARotationStatus; status != "" && status != managedscope.CARotationStatusComplete {
 		ibm.t.Errorf("CreateCA while IBM's CA rotation is in %s", status)
@@ -1595,13 +1599,17 @@ func (ibm *flowIBM) createCA(_ context.Context, clusterID string) error {
 }
 
 // rotateCACertificate starts IBM's rotate step, as observed on IBM Cloud 2026-11-26: 400 Effc1 while a worker IBM
-// created before the end of the create step is left, rotating otherwise.
-func (ibm *flowIBM) rotateCACertificate(_ context.Context, clusterID string) error {
+// created before the end of the create step is left, rotating otherwise. A request without the cluster's resource group
+// is answered like createCA's (caResourceGroupRefusal).
+func (ibm *flowIBM) rotateCACertificate(_ context.Context, clusterID, resourceGroupID string) error {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
 	ibm.record("RotateCACertificate " + clusterID)
 	if ibm.cluster == nil || clusterID != ibm.cluster.ID {
 		return notFound(kubernetesservice.OpRotateCACertificate)
+	}
+	if err := ibm.caResourceGroupRefusal(kubernetesservice.OpRotateCACertificate, resourceGroupID); err != nil {
+		return err
 	}
 	if status := ibm.cluster.CARotationStatus; status != managedscope.CARotationStatusReadyForRotation {
 		ibm.t.Errorf("RotateCACertificate while IBM's CA rotation is in %q", status)
@@ -1615,6 +1623,26 @@ func (ibm *flowIBM) rotateCACertificate(_ context.Context, clusterID string) err
 	}
 	ibm.setCAStep(managedscope.CARotationStatusRotating, ibm.clock.Now(), time.Time{})
 	return nil
+}
+
+// caResourceGroupRefusal is the simulated IBM's answer to a CA request whose X-Auth-Resource-Group is not the cluster's
+// resource group, nil otherwise; the caller holds mu. Observed on IBM Cloud 2026-11-27 (IKS 1.36 in eu-de, a cluster of
+// a resource group other than the account's default): createCA without the header answered 404 A0006 although the
+// cluster existed, and changed nothing. The simulator is stricter than what was observed: it gives the same answer to
+// rotateCACert and to a wrong non-empty group, neither of which was sent live, because every value but the cluster's
+// is a CAPIBM bug (spec.resourceGroup.id is the group the binding checked). The simulated cluster is always in the
+// Cluster's resource group, never the account's default, so any such request fails the flow, as the live CA lane failed.
+//
+// Parameters:
+//   - op is the CA operation, for the error.
+//   - resourceGroupID is the resource group the request carried.
+func (ibm *flowIBM) caResourceGroupRefusal(op kubernetesservice.Operation, resourceGroupID string) error {
+	if resourceGroupID == ibm.cluster.ResourceGroupID {
+		return nil
+	}
+	ibm.t.Errorf("%s sent with resource group %q, not the cluster's %q", op, resourceGroupID, ibm.cluster.ResourceGroupID)
+	return &kubernetesservice.APIError{Operation: op, StatusCode: http.StatusNotFound, Code: "A0006", IncidentID: "incident-a0006",
+		Description: "The specified cluster could not be found. If applicable, make sure that you target the correct resource group or region."}
 }
 
 // setCAStep sets IBM's caCertRotationStatus and the master state that goes with it; the caller holds mu.

@@ -548,12 +548,23 @@ type setWorkerPoolOperatingSystemBody struct {
 // verified against IBM Cloud (no live change of a pool's operating system was made): default, the swagger's 202 and its
 // documented 400, 403 and 404; fallback, Classify maps any 403 to ClassOperatingSystemChangeRefused and the caller
 // reports IBM's text, so an answer of another shape still reaches the operator.
-func (s *Service) SetWorkerPoolOperatingSystem(ctx context.Context, clusterID, poolID, operatingSystem string) error {
+//
+// The request carries X-Auth-Resource-Group, and an empty resourceGroupID is refused without a request
+// (requireResourceGroup). Not yet verified against IBM Cloud whether this operation needs the header: default, sent,
+// because createCA, the other cluster-scoped POST without an SDK method, answered 404 A0006 without it for an existing
+// cluster outside the account's default resource group (observed on IBM Cloud 2026-11-27), and IBM's recovery text for
+// A0006 tells CLI users to target the cluster's resource group; fallback, should IBM not need it, the header changes
+// nothing: the raw API probes of 2026-11-16 to 2026-11-26 sent it on every request, including requests of operations
+// that also work without it (createWorkerPool, replaceWorker, getKubeconfig), and IBM accepted them all.
+func (s *Service) SetWorkerPoolOperatingSystem(ctx context.Context, clusterID, resourceGroupID, poolID, operatingSystem string) error {
 	switch {
 	case clusterID == "":
 		return invalidRequest(OpSetWorkerPoolOperatingSystem, "the cluster ID is empty; pass status.clusterID of the IBMCloudManagedControlPlane")
 	case poolID == "":
 		return invalidRequest(OpSetWorkerPoolOperatingSystem, "the pool ID is empty; pass the ID of a pool that ListWorkerPools returned")
+	}
+	if err := requireResourceGroup(OpSetWorkerPoolOperatingSystem, resourceGroupID); err != nil {
+		return err
 	}
 	if problem := operatingSystemProblem("the operating system", operatingSystem, false); problem != "" {
 		return invalidRequest(OpSetWorkerPoolOperatingSystem, problem)
@@ -565,6 +576,7 @@ func (s *Service) SetWorkerPoolOperatingSystem(ctx context.Context, clusterID, p
 	}
 	builder.AddHeader("Accept", "application/json")
 	builder.AddHeader("Content-Type", "application/json")
+	builder.AddHeader("X-Auth-Resource-Group", resourceGroupID)
 	body := setWorkerPoolOperatingSystemBody{Cluster: clusterID, WorkerPool: poolID, OperatingSystem: operatingSystem}
 	if _, err := builder.SetBodyContentJSON(body); err != nil {
 		return fmt.Errorf("kubernetesservice: %s: encoding the body: %w", OpSetWorkerPoolOperatingSystem, err)

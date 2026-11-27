@@ -896,8 +896,8 @@ func testRolloutOperatingSystemChange(t *testing.T) {
 	ibm.update(func(w *kubernetesservice.Worker) {
 		w.ActualOperatingSystem, w.DesiredOperatingSystem = "UBUNTU_20_64", "UBUNTU_20_64"
 	})
-	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), mpTestClusterID, mpTestPoolID, "UBUNTU_24_64").DoAndReturn(
-		func(context.Context, string, string, string) error {
+	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), mpTestClusterID, testResourceGroupID, mpTestPoolID, "UBUNTU_24_64").DoAndReturn(
+		func(context.Context, string, string, string, string) error {
 			persisted := f.stored().Status.OperatingSystemUpdate
 			g.Expect(persisted.OperatingSystem).To(Equal("UBUNTU_24_64"), "persisted before the call")
 			g.Expect(persisted.LastRequestTime.Time).To(BeTemporally("==", mpTestNow))

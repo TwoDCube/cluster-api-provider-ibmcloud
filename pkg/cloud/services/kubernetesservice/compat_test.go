@@ -1098,6 +1098,11 @@ func TestSetOutboundTrafficProtection(t *testing.T) {
 	}
 }
 
+// TestSetWorkerPoolOperatingSystem covers the COMPAT call of IBM's setWorkerPoolOperatingSystem: the path, the body
+// {cluster, workerPool, operatingSystem}, the X-Auth-Resource-Group header of the cluster's resource group (sent because
+// createCA, the other cluster-scoped POST without an SDK method, answered 404 A0006 without it on 2026-11-27), IBM's 202,
+// the refusals without a request and the classification of IBM's error answers. No answer of this operation has been
+// captured; the error bodies are synthesized in IBM's ErrorResponse shape, Ef9cc's as captured on updateMaster.
 func TestSetWorkerPoolOperatingSystem(t *testing.T) {
 	accepted := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusAccepted) }
 
@@ -1105,7 +1110,7 @@ func TestSetWorkerPoolOperatingSystem(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, accepted)
 		service, limiter := newTestService(t, fake)
-		g.Expect(service.SetWorkerPoolOperatingSystem(context.Background(), testIKSClusterID, testIKSClusterID+"-00000a1", "UBUNTU_24_64")).To(Succeed())
+		g.Expect(service.SetWorkerPoolOperatingSystem(context.Background(), testIKSClusterID, testResourceGroupID, testIKSClusterID+"-00000a1", "UBUNTU_24_64")).To(Succeed())
 		g.Expect(fake.received()).To(HaveLen(1))
 		request := fake.last(t)
 		g.Expect(request.Method).To(Equal(http.MethodPost))
@@ -1113,7 +1118,10 @@ func TestSetWorkerPoolOperatingSystem(t *testing.T) {
 		g.Expect(request.RawQuery).To(BeEmpty())
 		g.Expect(request.Header.Get("Authorization")).To(Equal("Bearer " + testToken))
 		g.Expect(request.Header.Get("Content-Type")).To(Equal("application/json"))
+		g.Expect(request.Header.Get("Accept")).To(Equal("application/json"))
 		g.Expect(request.Header.Values("User-Agent")).To(Equal([]string{testUserAgent}))
+		g.Expect(request.Header.Values("X-Auth-Resource-Group")).To(Equal([]string{testResourceGroupID}),
+			"the cluster's resource group, which createCA needed to find a cluster outside the account's default group")
 		g.Expect(string(request.Body)).To(MatchJSON(`{"cluster": "` + testIKSClusterID + `", "workerPool": "` + testIKSClusterID +
 			`-00000a1", "operatingSystem": "UBUNTU_24_64"}`))
 		g.Expect(limiter.count()).To(Equal(1))
@@ -1123,7 +1131,7 @@ func TestSetWorkerPoolOperatingSystem(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, reply(http.StatusAccepted, []byte(`{}`)))
 		service, _ := newTestService(t, fake)
-		g.Expect(service.SetWorkerPoolOperatingSystem(context.Background(), testROKSClusterID, "p", "RHCOS")).To(Succeed())
+		g.Expect(service.SetWorkerPoolOperatingSystem(context.Background(), testROKSClusterID, testResourceGroupID, "p", "RHCOS")).To(Succeed())
 	})
 
 	errorCases := []struct {
@@ -1153,7 +1161,7 @@ func TestSetWorkerPoolOperatingSystem(t *testing.T) {
 			g := NewWithT(t)
 			fake := newFakeIKS(t, reply(tc.status, tc.body))
 			service, _ := newTestService(t, fake)
-			err := service.SetWorkerPoolOperatingSystem(context.Background(), testIKSClusterID, "p", "UBUNTU_24_64")
+			err := service.SetWorkerPoolOperatingSystem(context.Background(), testIKSClusterID, testResourceGroupID, "p", "UBUNTU_24_64")
 			g.Expect(Classify(OpSetWorkerPoolOperatingSystem, err)).To(Equal(tc.expected))
 			g.Expect(fake.received()).To(HaveLen(1), "sent exactly once, never retried by the client")
 		})
@@ -1163,7 +1171,7 @@ func TestSetWorkerPoolOperatingSystem(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, reply(http.StatusBadRequest, []byte(`{"code":"E0001","description":"synthesized","incidentID":"i-1"}`)))
 		service, _ := newTestService(t, fake)
-		err := service.SetWorkerPoolOperatingSystem(context.Background(), testIKSClusterID, "p", "UBUNTU_24_64")
+		err := service.SetWorkerPoolOperatingSystem(context.Background(), testIKSClusterID, testResourceGroupID, "p", "UBUNTU_24_64")
 		var apiErr *APIError
 		g.Expect(errors.As(err, &apiErr)).To(BeTrue())
 		g.Expect(*apiErr).To(Equal(APIError{Operation: OpSetWorkerPoolOperatingSystem, StatusCode: http.StatusBadRequest,
@@ -1175,9 +1183,14 @@ func TestSetWorkerPoolOperatingSystem(t *testing.T) {
 		clusterID       string
 		poolID          string
 		operatingSystem string
+		// noResourceGroup sends an empty resource group; every other case sends testResourceGroupID.
+		noResourceGroup bool
 		message         string
 	}{
 		{name: "empty cluster ID", poolID: "p", operatingSystem: "RHCOS", message: "the cluster ID is empty"},
+		// The whole text: it must not claim that setWorkerPoolOperatingSystem needs the header, which is not yet verified.
+		{name: "empty resource group", clusterID: "c", poolID: "p", operatingSystem: "RHCOS", noResourceGroup: true,
+			message: "SetWorkerPoolOperatingSystem: " + resourceGroupRefusal},
 		{name: "empty pool ID", clusterID: "c", operatingSystem: "RHCOS", message: "the pool ID is empty"},
 		{name: "empty operating system", clusterID: "c", poolID: "p", message: "the operating system is empty"},
 		{name: "lower-case operating system", clusterID: "c", poolID: "p", operatingSystem: "rhcos",
@@ -1190,7 +1203,11 @@ func TestSetWorkerPoolOperatingSystem(t *testing.T) {
 			g := NewWithT(t)
 			fake := newFakeIKS(t, accepted)
 			service, limiter := newTestService(t, fake)
-			err := service.SetWorkerPoolOperatingSystem(context.Background(), tc.clusterID, tc.poolID, tc.operatingSystem)
+			resourceGroupID := testResourceGroupID
+			if tc.noResourceGroup {
+				resourceGroupID = ""
+			}
+			err := service.SetWorkerPoolOperatingSystem(context.Background(), tc.clusterID, resourceGroupID, tc.poolID, tc.operatingSystem)
 			g.Expect(err).To(MatchError(ErrInvalidRequest))
 			g.Expect(err.Error()).To(ContainSubstring(tc.message))
 			g.Expect(Classify(OpSetWorkerPoolOperatingSystem, err)).To(Equal(ClassBadRequest))
