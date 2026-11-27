@@ -29,12 +29,13 @@ import (
 
 // This file is the registry bucket check of the ROKS lane.
 //
-// A ROKS cluster on VPC is created with a Cloud Object Storage instance (openShift.imageRegistry.cos.instanceCRN, which
-// the ROKS flavors fill from COS_INSTANCE_CRN), and IBM creates a bucket in that instance to back the cluster's
-// internal image registry. Deleting the cluster keeps the bucket and everything in it unless the DELETE carries
-// deleteOpenShiftRegistryCOSBucket=true, which asks IBM to delete the bucket and its service key. The lane's cluster
-// is created with spec.deletion.registryBucket: Delete (DELETION_REGISTRY_BUCKET in the e2e config), so CAPIBM's
-// DELETE carries that parameter, and so do the DELETEs of the IBM backstop and the janitor (ClusterService.DeleteCluster).
+// A ROKS cluster on VPC is created with a Cloud Object Storage instance (openShift.imageRegistry.cos, which the ROKS
+// lane points at COS_INSTANCE_CRN by CRN, GUID or name, cosreference.go), and IBM creates a bucket in that instance to
+// back the cluster's internal image registry. Deleting the cluster keeps the bucket and everything in it unless the
+// DELETE carries deleteOpenShiftRegistryCOSBucket=true, which asks IBM to delete the bucket and its service key. The
+// lane's cluster is created with spec.deletion.registryBucket: Delete (DELETION_REGISTRY_BUCKET in the e2e config), so
+// CAPIBM's DELETE carries that parameter, and so do the DELETEs of the IBM backstop and the janitor
+// (ClusterService.DeleteCluster).
 // The inventory diff (inventory.go) lists no buckets and would not notice a bucket that IBM left.
 //
 // So the ROKS lane lists the instance's buckets before it creates anything and, once IBM answers 404 for its cluster,
@@ -54,6 +55,12 @@ const COSInstanceCRNVariable = "COS_INSTANCE_CRN"
 // (https://cloud.ibm.com/docs/openshift?topic=openshift-registry#cos-registry-steps, "Configuring the COS bucket"). A
 // new bucket of another form is never attributed to the run (see DiffBuckets for what each scope does with those).
 const registryBucketPrefix = "roks-"
+
+// cosInstanceCRNPattern is the rule of the IBMCloudManagedControlPlane API for
+// spec.openShift.imageRegistry.cos.reference.crn (api/managed/controlplane/v1alpha1), so that the lane refuses a CRN
+// before it creates anything that the API server would refuse later. It admits no white space, so a value with a
+// trailing newline is refused too.
+var cosInstanceCRNPattern = regexp.MustCompile(`^crn:v1:[^:\s]+:[^:\s]+:cloud-object-storage:[^:\s]+:a/[^:\s]+:[^:\s]+::$`)
 
 // cosLocationPattern accepts the COS locations that IBM's endpoints are named after: regions such as "us-south", the
 // cross-region geographies "us", "eu" and "ap", and single sites such as "ams03"
@@ -80,14 +87,14 @@ type BucketLister interface {
 }
 
 // ValidateCOSInstanceCRN returns an error unless crn has the form of a Cloud Object Storage instance CRN: the form that
-// the IBMCloudManagedControlPlane API accepts for openShift.imageRegistry.cos.instanceCRN ("crn:v1:" and the service
-// name cloud-object-storage), without white space.
+// the IBMCloudManagedControlPlane API accepts for openShift.imageRegistry.cos.reference.crn,
+// crn:v1:<cname>:<ctype>:cloud-object-storage:<location>:a/<account ID>:<instance GUID>:: (cosInstanceCRNPattern), so
+// neither a bucket CRN nor one of another service.
 //
 // Parameters:
 //   - crn is the value of COSInstanceCRNVariable.
 func ValidateCOSInstanceCRN(crn string) error {
-	if !strings.HasPrefix(crn, "crn:v1:") || !strings.Contains(crn, ":cloud-object-storage:") ||
-		strings.ContainsAny(crn, " \t\r\n") {
+	if !cosInstanceCRNPattern.MatchString(crn) {
 		return fmt.Errorf("%s %q is not the CRN of a Cloud Object Storage instance: set the CRN (for example "+
 			"crn:v1:bluemix:public:cloud-object-storage:global:a/<account ID>:<instance GUID>::) of the standard COS "+
 			"instance that the ROKS clusters store their image registry in", COSInstanceCRNVariable, crn)

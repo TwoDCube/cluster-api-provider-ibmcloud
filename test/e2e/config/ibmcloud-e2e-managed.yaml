@@ -142,6 +142,14 @@ variables:
   # fails the lane naming it, the lane and cluster scopes only name it in the log. The API key needs at least the Reader
   # role on the instance, for the bucket listing.
   COS_INSTANCE_CRN: "${COS_INSTANCE_CRN:-}"
+  # How the ROKS lane's control plane references that instance (spec.openShift.imageRegistry.cos.reference), so that
+  # one run exercises one of CAPIBM's lookups on IBM Cloud: "crn" (default) COS_INSTANCE_CRN itself, "id" its GUID
+  # (taken from the CRN), "name" COS_INSTANCE_NAME, which must name that instance in IBMCLOUD_RESOURCE_GROUP_ID (CAPIBM
+  # looks a name up there). The lane sets the template variables COS_INSTANCE and COS_INSTANCE_REFERENCE from them, and
+  # after the create checks that the control plane resolved the reference to COS_INSTANCE_CRN (status.cosInstance).
+  # Any other value fails the lane before it creates anything.
+  E2E_MANAGED_COS_REFERENCE: "${E2E_MANAGED_COS_REFERENCE:-crn}"
+  COS_INSTANCE_NAME: "${COS_INSTANCE_NAME:-}"
   WORKER_UPDATE_POLICY: "Manual"
   # The templates read it into the control plane's spec.deletion.persistentStorage (default Retain). Every lane deletes
   # its cluster with Delete, so that its DELETE asks IBM to delete the cluster's persistent storage too, as a test
