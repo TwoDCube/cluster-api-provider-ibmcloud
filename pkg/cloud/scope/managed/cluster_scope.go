@@ -41,10 +41,11 @@ import (
 )
 
 // This file is the InfraCluster scope. An IBMCloudManagedCluster only references an existing VPC network: CAPIBM
-// creates and deletes nothing in it. The scope checks that the resource group, the VPC and the subnet of every zone
-// exist and fit together, and publishes what it found for the control plane and the pools. It reads only:
-// GetResourceGroup by ID (never GetResourceGroupByName, which reads the account from the environment), the VPC by ID
-// or by name in the region, and each subnet by ID or by name inside that VPC.
+// creates and deletes nothing in it. The scope checks that the resource group, the VPC, the subnet of every zone and
+// the security groups of spec.securityGroups exist and fit together, and publishes what it found for the control plane
+// and the pools. It reads only: GetResourceGroup by ID (never GetResourceGroupByName, which reads the account from the
+// environment), the VPC by ID or by name in the region, each subnet by ID or by name inside that VPC, and each security
+// group by ID or by name inside that VPC.
 
 const (
 	// lowFreeIPv4Addresses is the free-address count below which NetworkReady carries an informational warning: every
@@ -164,9 +165,11 @@ func (s *ClusterScope) ibm(ctx context.Context) (*infraClients, error) {
 }
 
 // ReconcileNetwork validates the network references and publishes the result: status.vpc, status.zones,
-// status.failureDomains, NetworkReady and the sticky status.initialization.provisioned. A reference that disappears
-// later flips NetworkReady to False but never provisioned back; the last published status stays as it was. ctx is
-// the reconcile context.
+// status.securityGroups, status.failureDomains, NetworkReady and the sticky status.initialization.provisioned. A
+// reference that disappears later flips NetworkReady to False but never provisioned back; the last published status
+// stays as it was. The security groups are the exception (keptSecurityGroups): once every one resolved, a later
+// lookup that fails only adds a note to a True NetworkReady, because IBM applies them only when it creates the
+// cluster and spec.securityGroups cannot change. ctx is the reconcile context.
 func (s *ClusterScope) ReconcileNetwork(ctx context.Context) Outcome {
 	clients, err := s.ibm(ctx)
 	if err != nil {
@@ -183,8 +186,46 @@ func (s *ClusterScope) ReconcileNetwork(ctx context.Context) Outcome {
 	if problem != nil {
 		return s.fail(problem)
 	}
-	s.publish(vpcFound, zones)
+	securityGroups, problem := s.resolveSecurityGroups(clients, vpcFound)
+	securityGroupNote := ""
+	if problem != nil {
+		kept, note := s.keptSecurityGroups(problem)
+		if kept == nil {
+			return s.fail(problem)
+		}
+		securityGroups, securityGroupNote = kept, note
+	}
+	s.publish(vpcFound, zones, securityGroups, securityGroupNote)
 	return Done()
+}
+
+// keptSecurityGroups decides what a failed security group lookup means once the groups resolved before: it returns
+// the published status.securityGroups and the note for NetworkReady's message, or nil when the failure is reported as
+// usual (fail): when it is transient, or when status.securityGroups does not hold one resolved group per entry of
+// spec.securityGroups yet.
+//
+// IBM applies cluster security groups only when it creates the cluster and cannot change them afterwards, and
+// spec.securityGroups is immutable, so a group renamed, deleted or moved after it resolved can neither be fixed in the
+// spec nor change the cluster: turning NetworkReady (and with it the InfraCluster's Ready and the Cluster's
+// InfrastructureReady) False would report a problem nobody can act on for the life of the cluster. The published groups
+// stay, and a control plane that has not created its cluster yet still sends them: if a group is gone by then, IBM
+// refuses the create, which the control plane reports. A lookup that succeeds again publishes its result, for example
+// the ID of a group created again under its old name before the cluster exists.
+//
+// problem is the failure of resolveSecurityGroups.
+func (s *ClusterScope) keptSecurityGroups(problem *networkProblem) ([]infrav1.ResolvedResource, string) {
+	infra := s.IBMCloudManagedCluster
+	published := infra.Status.SecurityGroups
+	if problem.transient || len(published) == 0 || len(published) != len(infra.Spec.SecurityGroups) {
+		return nil, ""
+	}
+	for _, group := range published {
+		if group.ID == "" {
+			return nil, ""
+		}
+	}
+	return published, fmt.Sprintf("%s; CAPIBM keeps status.securityGroups as last resolved, because IBM applies security "+
+		"groups only when it creates the cluster and a created cluster keeps them", problem.message)
 }
 
 // clientsProblem is the problem of an ibm failure, before any IBM call. The message names the identity by its
@@ -472,16 +513,174 @@ func (s *ClusterScope) checkSubnetPlacement(zone infrav1.ZoneSubnet, subnet *vpc
 	return nil
 }
 
+// resolveSecurityGroups resolves spec.securityGroups in spec order: a group given by ID with GetSecurityGroup, a group
+// given by name among the security groups of the VPC (listed at most once, and only when a name is given). Each group
+// must belong to the VPC, because IBM applies only groups of the cluster's VPC to its workers, and no group may be
+// named twice (an id and a name of the same group; the CRD rejects the same id or name twice). Nothing is resolved, and
+// no call is made, for an InfraCluster without security groups.
+//
+// Parameters:
+//   - clients are this reconcile's IBM clients.
+//   - vpcFound is the resolved VPC.
+func (s *ClusterScope) resolveSecurityGroups(clients *infraClients, vpcFound *vpcv1.VPC) ([]infrav1.ResolvedResource, *networkProblem) {
+	references := s.IBMCloudManagedCluster.Spec.SecurityGroups
+	if len(references) == 0 {
+		return nil, nil
+	}
+	var vpcGroups []vpcv1.SecurityGroup
+	listed := false
+	resolved := make([]infrav1.ResolvedResource, 0, len(references))
+	for i, reference := range references {
+		var group *vpcv1.SecurityGroup
+		var problem *networkProblem
+		if reference.ID != "" {
+			group, problem = s.getSecurityGroup(clients, i, reference.ID)
+		} else {
+			if !listed {
+				vpcGroups, problem = s.listVPCSecurityGroups(clients, vpcFound)
+				if problem != nil {
+					return nil, problem
+				}
+				listed = true
+			}
+			group, problem = s.securityGroupByName(i, reference.Name, vpcFound, vpcGroups)
+		}
+		if problem != nil {
+			return nil, problem
+		}
+		if problem := s.checkSecurityGroupVPC(i, group, vpcFound); problem != nil {
+			return nil, problem
+		}
+		entry := infrav1.ResolvedResource{ID: ptr.Deref(group.ID, ""), Name: ptr.Deref(group.Name, "")}
+		for j, earlier := range resolved {
+			if earlier.ID == entry.ID {
+				message := fmt.Sprintf("spec.securityGroups[%d] and spec.securityGroups[%d] of %s both name security group %s; "+
+					"list each security group once", j, i, s.objectName(), resourceLabel(entry))
+				reason := infrav1.IBMCloudManagedClusterNetworkReadySecurityGroupListedTwiceReason
+				return nil, &networkProblem{reason: reason, message: message, outcome: Terminal(reason, message)}
+			}
+		}
+		resolved = append(resolved, entry)
+	}
+	return resolved, nil
+}
+
+// getSecurityGroup gets the security group spec.securityGroups[index] names by ID.
+//
+// Parameters:
+//   - clients are this reconcile's IBM clients.
+//   - index is the position of the reference in spec.securityGroups, for messages.
+//   - id is its ID.
+func (s *ClusterScope) getSecurityGroup(clients *infraClients, index int, id string) (*vpcv1.SecurityGroup, *networkProblem) {
+	action := fmt.Sprintf("getting security group %s", id)
+	group, response, err := clients.vpc.GetSecurityGroup(&vpcv1.GetSecurityGroupOptions{ID: core.StringPtr(id)})
+	if err != nil || group == nil {
+		return nil, s.callProblem(clients.identity, action, vpcRole, response, err, &networkProblem{
+			reason: infrav1.IBMCloudManagedClusterNetworkReadySecurityGroupNotFoundReason,
+			message: fmt.Sprintf("security group %s (spec.securityGroups[%d] of %s) does not exist in region %s; set the ID of an "+
+				"existing security group of the VPC", id, index, s.objectName(), s.IBMCloudManagedCluster.Spec.Region),
+		})
+	}
+	return group, nil
+}
+
+// listVPCSecurityGroups lists every security group of the VPC.
+//
+// Parameters:
+//   - clients are this reconcile's IBM clients.
+//   - vpcFound is the resolved VPC.
+func (s *ClusterScope) listVPCSecurityGroups(clients *infraClients, vpcFound *vpcv1.VPC) ([]vpcv1.SecurityGroup, *networkProblem) {
+	action := fmt.Sprintf("listing the security groups of VPC %s", vpcLabel(vpcFound))
+	var groups []vpcv1.SecurityGroup
+	options := &vpcv1.ListSecurityGroupsOptions{VPCID: vpcFound.ID, Limit: ptr.To(listPageLimit)}
+	for page := 0; ; page++ {
+		if page == maxListPages {
+			return nil, s.pagingProblem(action)
+		}
+		list, response, err := clients.vpc.ListSecurityGroups(options)
+		if err != nil || list == nil {
+			return nil, s.callProblem(clients.identity, action, vpcRole, response, err, nil)
+		}
+		groups = append(groups, list.SecurityGroups...)
+		next, err := list.GetNextStart()
+		if err != nil {
+			return nil, s.callProblem(clients.identity, action, vpcRole, nil, err, nil)
+		}
+		if next == nil {
+			return groups, nil
+		}
+		options.Start = next
+	}
+}
+
+// securityGroupByName returns the security group of the VPC named name. Names are matched inside the VPC only, and a
+// name that matches several groups is an error, never a guess.
+//
+// Parameters:
+//   - index is the position of the reference in spec.securityGroups, for messages.
+//   - name is its name.
+//   - vpcFound is the resolved VPC.
+//   - vpcGroups are the security groups of that VPC.
+func (s *ClusterScope) securityGroupByName(index int, name string, vpcFound *vpcv1.VPC, vpcGroups []vpcv1.SecurityGroup) (*vpcv1.SecurityGroup, *networkProblem) {
+	var matches []*vpcv1.SecurityGroup
+	for i := range vpcGroups {
+		if ptr.Deref(vpcGroups[i].Name, "") == name {
+			matches = append(matches, &vpcGroups[i])
+		}
+	}
+	switch len(matches) {
+	case 0:
+		message := fmt.Sprintf("no security group named %s exists in VPC %s (spec.securityGroups[%d] of %s); create it or "+
+			"correct the name", name, vpcLabel(vpcFound), index, s.objectName())
+		reason := infrav1.IBMCloudManagedClusterNetworkReadySecurityGroupNotFoundReason
+		return nil, &networkProblem{reason: reason, message: message, outcome: Terminal(reason, message)}
+	case 1:
+		return matches[0], nil
+	default:
+		message := fmt.Sprintf("%d security groups of VPC %s are named %s; set the id of spec.securityGroups[%d] in %s",
+			len(matches), vpcLabel(vpcFound), name, index, s.objectName())
+		reason := infrav1.IBMCloudManagedClusterNetworkReadySecurityGroupNameAmbiguousReason
+		return nil, &networkProblem{reason: reason, message: message, outcome: Terminal(reason, message)}
+	}
+}
+
+// checkSecurityGroupVPC confirms that group belongs to the VPC: IBM applies only security groups of the cluster's VPC
+// to its workers.
+//
+// Parameters:
+//   - index is the position of the reference in spec.securityGroups, for messages.
+//   - group is the security group found for it.
+//   - vpcFound is the resolved VPC.
+func (s *ClusterScope) checkSecurityGroupVPC(index int, group *vpcv1.SecurityGroup, vpcFound *vpcv1.VPC) *networkProblem {
+	groupVPCID := ""
+	groupVPCLabel := "an unknown VPC"
+	if group.VPC != nil {
+		groupVPCID = ptr.Deref(group.VPC.ID, "")
+		groupVPCLabel = labelOf(group.VPC.Name, group.VPC.ID)
+	}
+	if groupVPCID == ptr.Deref(vpcFound.ID, "") {
+		return nil
+	}
+	message := fmt.Sprintf("security group %s (spec.securityGroups[%d]) is in VPC %s, but %s uses VPC %s; set a security "+
+		"group of VPC %s", labelOf(group.Name, group.ID), index, groupVPCLabel, s.objectName(), vpcLabel(vpcFound), vpcLabel(vpcFound))
+	reason := infrav1.IBMCloudManagedClusterNetworkReadySecurityGroupNotInVPCReason
+	return &networkProblem{reason: reason, message: message, outcome: Terminal(reason, message)}
+}
+
 // publish writes the confirmed network into status, sets NetworkReady to True with the informational messages, and
 // sets the sticky provisioned flag.
 //
 // Parameters:
 //   - vpcFound is the resolved VPC.
 //   - zones are the resolved zones, in spec order.
-func (s *ClusterScope) publish(vpcFound *vpcv1.VPC, zones []infrav1.ResolvedZone) {
+//   - securityGroups are the resolved security groups, in spec order; nil when spec.securityGroups is omitted.
+//   - securityGroupNote is keptSecurityGroups' note when securityGroups are the groups resolved before, else "".
+func (s *ClusterScope) publish(vpcFound *vpcv1.VPC, zones []infrav1.ResolvedZone, securityGroups []infrav1.ResolvedResource,
+	securityGroupNote string) {
 	infra := s.IBMCloudManagedCluster
 	infra.Status.VPC = infrav1.ResolvedResource{ID: ptr.Deref(vpcFound.ID, ""), Name: ptr.Deref(vpcFound.Name, "")}
 	infra.Status.Zones = zones
+	infra.Status.SecurityGroups = securityGroups
 	failureDomains := make([]infrav1.FailureDomain, 0, len(zones))
 	for _, zone := range zones {
 		failureDomains = append(failureDomains, infrav1.FailureDomain{Name: zone.Name})
@@ -491,7 +690,7 @@ func (s *ClusterScope) publish(vpcFound *vpcv1.VPC, zones []infrav1.ResolvedZone
 		Type:    infrav1.IBMCloudManagedClusterNetworkReadyCondition,
 		Status:  metav1.ConditionTrue,
 		Reason:  infrav1.IBMCloudManagedClusterNetworkReadyReason,
-		Message: networkNotes(zones),
+		Message: networkNotes(zones, securityGroupNote),
 	})
 	// Sticky: once every reference resolved, the Cluster's infrastructure stays provisioned (CAPI InfraCluster
 	// contract); a later problem only shows in NetworkReady.
@@ -614,10 +813,17 @@ func resolvedZone(zoneName string, subnet *vpcv1.Subnet) infrav1.ResolvedZone {
 }
 
 // networkNotes is the informational message of a True NetworkReady: zones without a public gateway (the ROKS web
-// console and OperatorHub need egress) and subnets with fewer than lowFreeIPv4Addresses free addresses. zones are the
-// resolved zones in spec order, so the message is the same on every reconcile.
-func networkNotes(zones []infrav1.ResolvedZone) string {
+// console and OperatorHub need egress), subnets with fewer than lowFreeIPv4Addresses free addresses, and the security
+// groups kept after a failed lookup. The message is the same on every reconcile while nothing changes.
+//
+// Parameters:
+//   - zones are the resolved zones in spec order.
+//   - securityGroupNote is keptSecurityGroups' note, or "" when the security groups resolved.
+func networkNotes(zones []infrav1.ResolvedZone, securityGroupNote string) string {
 	var notes []string
+	if securityGroupNote != "" {
+		notes = append(notes, securityGroupNote)
+	}
 	for _, zone := range zones {
 		if zone.PublicGateway == infrav1.PublicGatewayStateNotAttached {
 			notes = append(notes, fmt.Sprintf("subnet %s (zone %s) has no public gateway, so its workers have no public egress, "+
