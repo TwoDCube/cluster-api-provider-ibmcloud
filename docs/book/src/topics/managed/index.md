@@ -58,6 +58,9 @@ Use the clusterctl flavor templates described in [Topology and flavors](./topolo
 * It drains a worker's Node, respecting PodDisruptionBudgets, before every IBM call that removes the worker
   (rollout, scale-down, pool removal). It never force-deletes a pod and never deletes a Node object.
 * It runs one worker disruption per Cluster at a time and never goes below IBM's minimum worker count.
+* It rotates the cluster's certificate authority when you ask for it (`spec.certificateAuthority.rotateAfter`): IBM's
+  new CA, a drained replacement of every worker it manages, IBM's rotate, and a new kubeconfig at each step; you never
+  run `ibmcloud ks cluster ca create` or `ca rotate` (see [CA rotation](./kubeconfig-and-security.md#ca-rotation)).
 * It writes only two spec fields, both required by Cluster API: `IBMCloudManagedControlPlane.spec.controlPlaneEndpoint`
   (kept on IBM's control plane URL) and `IBMCloudManagedMachinePool.spec.providerIDList`. Everything else in spec is
   yours (see [GitOps](./gitops.md)).
@@ -113,7 +116,7 @@ control plane's `spec.version`, the minor you asked for (`1.36`), not the versio
 * [Upgrades and update policy](./upgrades.md): control plane minor upgrades, worker fix packs, `rollout.after`,
   versions.
 * [Kubeconfig and security](./kubeconfig-and-security.md): the admin certificate, the contract deviation and its
-  mitigations.
+  mitigations, and the CA rotation CAPIBM carries out.
 * [Trust model](./trust-model.md): who can make CAPIBM do what, and what later releases keep compatible.
 * [GitOps](./gitops.md): what to keep in Git, prune protection for pools, unsafe sync settings.
 * [clusterctl move](./clusterctl-move.md): moving managed clusters and the binding proof.

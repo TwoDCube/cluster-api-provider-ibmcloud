@@ -49,32 +49,115 @@ stored Secret; a probe failure makes `Available` `False` (`WorkloadAPIUnreachabl
 
 ### CA rotation
 
-A CA rotation is started by the cluster's owner, never by CAPIBM: `ibmcloud ks cluster ca create`, then, after every
-worker of the cluster was replaced, `ibmcloud ks cluster ca rotate` (`ibmcloud oc` on ROKS is the same command;
-[IBM docs](https://cloud.ibm.com/docs/containers?topic=containers-cert-rotate)). IBM refuses the rotate until all
-workers are replaced. CAPIBM follows IBM's `caCertRotationStatus` on both IKS and ROKS:
+Rotating the cluster CA is how you revoke every credential the old CA issued, the admin certificates included. You ask
+for it declaratively, and CAPIBM carries out all of it; you never run `ibmcloud ks cluster ca create` or
+`ibmcloud ks cluster ca rotate`:
 
-| IBM status | What happens | KubeconfigReady | Control plane updates | Poll |
-|---|---|---|---|---|
-| empty | no CA rotation was ever started | from the probe | allowed | steady |
-| `create_in_progress` | IBM creates the new CA and refreshes the control plane (30 to 50 minutes); worker replacements wait while it does (`WaitingForControlPlaneUpgrade`) | from the probe, note `CARotationInProgress`; a failure is `Unknown`, `CARotationInProgress` | held (`BlockedByCARotation`) | every minute |
-| `ready_for_rotation` | the new CA is in use; IBM waits for you to replace every worker and run `ca rotate` | from the probe, note `CARotationWaiting`; a failure is `False` | held, the message says what to run | steady |
-| `rotating` | IBM removes the old CA (30 to 45 minutes); certificates it issued stop working; worker replacements wait while IBM refreshes the control plane (`WaitingForControlPlaneUpgrade`) | from the probe, note `CARotationInProgress`; a failure is `Unknown`, `CARotationInProgress` | held | every minute |
-| `rotation_complete` | done; IBM keeps this status until the next `ca create` | from the probe | allowed | steady |
-| any other value | a status CAPIBM does not know | from the probe, note `CARotationStatusUnknown` | held | steady |
+```yaml
+apiVersion: controlplane.cluster.x-k8s.io/v1alpha1
+kind: IBMCloudManagedControlPlane
+spec:
+  certificateAuthority:
+    rotateAfter: "2026-11-27T09:00:00Z"
+```
+
+or, for a running cluster, `kubectl patch ibmcloudmanagedcontrolplane <name> --type merge -p
+'{"spec":{"certificateAuthority":{"rotateAfter":"'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"}}}'`.
+
+**What the field means.** Once `rotateAfter` has passed, CAPIBM makes sure that the cluster's current CA was created at
+or after it and that the old CA has been removed. A cluster IBM created at or after `rotateAfter` already has a newer CA
+and is not rotated, so a template may carry the field (a CA rotation someone else starts on such a cluster later is not
+CAPIBM's, see below). A later time asks for another rotation; a time in the future
+schedules one (`CertificateAuthorityUpToDate` is `True`, `RotationScheduled`, until then). Removing the field stops CAPIBM
+at the next step boundary: it sends nothing more, and IBM finishes the step it runs on its own.
+
+**What CAPIBM does**, with IBM's two steps and a drained replacement of every worker in between:
+
+1. It asks IBM for a new CA (`createCA`; IBM's `ca create`). IBM creates it and refreshes the control plane, which takes
+   30 to 50 minutes; IBM reports the control plane as `updating` meanwhile, but it stays usable.
+2. Once IBM reports the new CA ready (`ready_for_rotation`), every IBMCloudManagedMachinePool of the Cluster replaces
+   each worker whose Node was created before the end of IBM's create step: one worker at a time per Cluster, drained
+   like a [`spec.rollout.after`](./worker-pools.md) rollout (the disruption token, the Eviction API with
+   PodDisruptionBudgets, the capacity guard, IBM's minimum, `minReadySeconds`). The replacements carry certificates of
+   the new CA. The workers' events and `WorkersUpToDate` name the reason, `CARotationRequested`.
+3. Once every pool reports its workers replaced, CAPIBM asks IBM to rotate to the new CA (`rotateCACert`; IBM's
+   `ca rotate`). IBM removes the old CA in 30 to 45 minutes, which invalidates every certificate the old CA issued.
+4. IBM reports `rotation_complete`; `CertificateAuthorityUpToDate` turns `True` (`RotationComplete`).
+
+A whole rotation takes two to three hours plus the worker replacements (about 6 to 10 minutes per worker, plus the
+settle time between disruptions). It disrupts each worker once, like a rollout. CAPIBM refreshes the kubeconfig Secret
+at every step, so the Secret keeps working throughout. Events mark the steps: `CARotationCreateRequested`,
+`CARotationRotateRequested` and `CARotationCompleted` (Normal), and `CARotationUnmanagedWorkers` (Warning, below).
+
+**Control plane updates.** A control plane update that is already in flight goes first: the rotation starts once it has
+finished (`WaitingForVersionUpdate`). Once the rotation has started, IBM holds control plane updates until
+`rotation_complete` (it refuses them with `E27fd`), and CAPIBM holds a raised `spec.version` too (`VersionUpToDate`
+`BlockedByCARotation`) and requests it right after the rotation. A control plane patch IBM queues while it waits for the
+workers (`ready_for_rotation`, shown as a newer target version) does not hold the workers' replacements: IBM applies it
+only after the rotation, which waits for those replacements. A control plane update IBM applies right then still holds
+them until it has finished.
+
+**IBM pools that no IBMCloudManagedMachinePool manages.** IBM refuses the rotate (`Effc1`) until every worker of the
+cluster has been replaced, also workers CAPIBM does not manage. CAPIBM starts and drives the rotation anyway, because a CA
+rotation can be urgent: it names each such pool and its worker count in `CertificateAuthorityUpToDate`, emits the Warning
+event `CARotationUnmanagedWorkers` once per rotation, and asks IBM to rotate every five minutes once its own pools are done
+(`WaitingForUnmanagedWorkers`). Replace those workers (`ibmcloud ks worker replace --cluster <id> --worker <worker>`), or
+manage the pools with IBMCloudManagedMachinePools.
+
+**A rotation started outside CAPIBM.** If someone ran `ibmcloud ks cluster ca create` (or `ibmcloud oc`), IBM shows the
+rotation, and what CAPIBM does depends on whether `rotateAfter` asks for it:
+
+* Without `rotateAfter`, CAPIBM drives nothing and tells you how to let it finish the rotation: set `rotateAfter` to the
+  start of that rotation, which the message names. CAPIBM then replaces the workers and rotates.
+* With a `rotateAfter` that the cluster's CA had not satisfied when the rotation began, CAPIBM finishes the running
+  rotation (IBM takes no new one while it runs). When the rotation began before `rotateAfter`, CAPIBM then starts
+  another, which replaces every worker again; the message says so, and setting `rotateAfter` to the running rotation's
+  start accepts it instead.
+* With a `rotateAfter` that was already satisfied when the rotation began (by the cluster's creation, for example from a
+  template that carries the field, or by an earlier rotation), the rotation is not CAPIBM's: CAPIBM replaces no worker
+  and sends nothing for it, so that nobody's credentials of the old CA stop working without a request.
+  `CertificateAuthorityUpToDate` stays `True` (`RotationComplete`) and names the start to set `rotateAfter` to, which
+  makes CAPIBM finish it.
+
+A time earlier than the named start is not the same: a `rotateAfter` the cluster's creation or the previous rotation
+already satisfies does not ask for this rotation.
+
+How the steps show:
+
+| IBM status | What happens | CertificateAuthorityUpToDate | KubeconfigReady | Control plane updates | Poll |
+|---|---|---|---|---|---|
+| empty | no CA rotation was ever started | `True` (`NoRotationRequested`, `RotationScheduled`, `RotationComplete` for a newer cluster) or `False` `CreatingCertificateAuthority` once CAPIBM asks (or `WaitingForVersionUpdate`, `WaitingForIBM`, `RotationRefused`); `Unknown` `UnknownRotationStatus` when IBM reported a step before (IBM's error path) | from the probe | allowed | steady |
+| `create_in_progress` | IBM creates the new CA and refreshes the control plane (30 to 50 minutes); worker replacements wait (`WaitingForControlPlaneUpgrade`) | `False` `CreatingCertificateAuthority` | from the probe, note `CARotationInProgress`; a failure is `Unknown`, `CARotationInProgress` | held (`BlockedByCARotation`) | every minute |
+| `ready_for_rotation` | the new CA is in use; the pools replace their workers, then CAPIBM asks IBM to rotate | `False` `ReplacingWorkers` (also while a listing of the pools fails: the pools go on replacing), then `RotatingCertificateAuthority`; `WaitingForUnmanagedWorkers` or `WaitingForIBM` while IBM answers `Effc1` or its state holds the rotate | from the probe, note `CARotationWaiting`; a failure is `False` | held | steady |
+| `rotating` | IBM removes the old CA (30 to 45 minutes); certificates it issued stop working; worker replacements wait | `False` `RotatingCertificateAuthority` | from the probe, note `CARotationInProgress`; a failure is `Unknown`, `CARotationInProgress` | held | every minute |
+| `rotation_complete` | done; IBM keeps this status until the next rotation | `True` `RotationComplete` when the request is satisfied; otherwise (a `rotateAfter` later than the last rotation's start) `False` `CreatingCertificateAuthority` once CAPIBM asks for the next rotation, or `WaitingForVersionUpdate`, `WaitingForIBM` or `RotationRefused` while something holds that request | from the probe | allowed | steady |
+| any other value | a status CAPIBM does not know; CAPIBM sends nothing | `Unknown` `UnknownRotationStatus` | from the probe, note `CARotationStatusUnknown` | held | steady |
+
+The rows show a rotation CAPIBM drives. For one it does not drive (no `rotateAfter`, or one that began after the request
+was satisfied, see above), `CertificateAuthorityUpToDate` stays `True` (`NoRotationRequested` or `RotationComplete`) in
+every step and, until IBM rotates, names the start to set `rotateAfter` to; control plane updates are held all the same.
 
 While IBM creates the new CA or rotates to it, IBM reports the control plane as `updating` ("Refresh in progress."), but
 the control plane stays usable: `Available` stays `True`, and CAPIBM keeps probing and refreshing the kubeconfig. CAPIBM
 fetches the CA and the credential again at every step change (the `ca-rotation-marker` annotation records the step and
-IBM's two dates). At `ready_for_rotation` that is an admin certificate of the new CA, which keeps working through your
-`ca rotate` and after it, before the rotate stops the old CA's certificates; after the rotation the Secret carries the
-new CA on its own. IBM holds control plane updates during a CA rotation (it refuses them with `E27fd`); CAPIBM holds
-them too and requests the update once IBM reports `rotation_complete`. If IBM answers an empty status after a step was
-recorded (an error IBM only logs), CAPIBM keeps the recorded step and refreshes nothing; a credential that stops working
-is still refreshed after a 401.
+IBM's two dates). At `ready_for_rotation` that is an admin certificate of the new CA, which keeps working through the
+rotate and after it; after the rotation the Secret carries the new CA on its own. If IBM answers an empty status after a
+step was recorded (an error IBM only logs), CAPIBM keeps the recorded step and refreshes nothing, and sends no CA
+request (`CertificateAuthorityUpToDate` `Unknown`) until IBM reports the status again; a credential that stops
+working is still refreshed after a 401.
+
+CAPIBM records the rotation in `status.certificateAuthority.rotation`: the `rotateAfter` it serves, when IBM's create
+step began (`startTime`), CAPIBM's requests (`createRequestTime`, `createAttempts`, `rotateRequestTime`), the worker
+cutoff (`replaceWorkersCreatedBefore`), the completion (`completionTime`) and IBM's last step. A request is written
+before it is sent, so a request whose answer was lost is not sent again for ten minutes (the create) or five (the
+rotate); a request IBM refused with HTTP 403 or 400 (`RotationRefused`, which names IBM's code) is sent again an hour
+later, or at once after a change of the spec. Until IBM shows the create step of a new rotation, the record keeps the
+start of the last one, so a request IBM refused, lost or does not show yet never counts as satisfied by the rotation
+before it. After `clusterctl move` the record starts empty and CAPIBM derives it again from IBM; for a rotation IBM
+already shows completed, IBM's rotate request date stands in for the create's start.
 
 These steps, timings and answers were observed on IBM Cloud on IKS 1.36 and ROKS 4.22 (2026-11-26). A kubeconfig
-copied out of the Secret before `ca create` (more precisely, before CAPIBM's refresh at `ready_for_rotation`) holds a
+copied out of the Secret before the rotation (more precisely, before CAPIBM's refresh at `ready_for_rotation`) holds a
 certificate of the old CA and stops working during `rotating`: on IKS it fails TLS verification ("certificate signed by
 unknown authority"), on ROKS it is rejected with 401. A copy taken at or after `ready_for_rotation` keeps working. Fetch
 it again from the Secret.
@@ -83,6 +166,7 @@ it again from the Secret.
 may cause does not report the kubeconfig as broken. `Available` still reports the probe: when the stored kubeconfig
 fails the probe, `Available` is `False` (`WorkloadAPIUnreachable`) and the control plane's `Ready` is `False` too; when
 only a refresh fails and the stored kubeconfig still passes, `Available` stays `True` and `Ready` is `Unknown`.
+`CertificateAuthorityUpToDate` is not part of `Ready`: a rotation in progress is progress, not a failure.
 
 ### When IBM moves the control plane
 
@@ -172,7 +256,7 @@ The Cluster API control plane contract says (`control-plane.md`, Cluster API v1.
 
 IBM's admin certificate is valid for two years from its first fetch, and IBM returns the same certificate on repeated
 fetches until 15% of its lifetime is left. CAPIBM can neither shorten IBM's lifetime nor make IBM issue a new
-certificate earlier (only a CA rotation, which the cluster's owner starts, does), so fetching more often would not
+certificate earlier (only a CA rotation does, which you ask CAPIBM for with `spec.certificateAuthority.rotateAfter`), so fetching more often would not
 shorten the exposure. It is the one static credential IBM issues for both IKS and ROKS, it works through the public
 control plane, and it needs only the role that creating clusters already requires. CAPIBM therefore renews the
 certificate as soon as IBM issues a new one (85% of the lifetime, about 620 days of a two-year certificate, instead of
@@ -192,13 +276,10 @@ it, and documents the deviation with these mitigations.
   cluster as cluster-admin credentials.
 * **CA rotation is the only revocation.** Rotating the cluster CA invalidates every admin certificate the old CA
   issued, that is every one issued before IBM published the new CA during `ca create`, whoever fetched it, also after
-  the IAM credentials that fetched it were removed. Follow IBM's CA rotation procedure
-  (`ibmcloud ks cluster ca create`, then `ibmcloud ks cluster ca rotate`; `ibmcloud oc` on ROKS). IBM's procedure
-  replaces every VPC worker between the two commands (IBM refuses the rotate before); with CAPIBM, set
-  [`spec.rollout.after`](./upgrades.md#rolling-workers-on-request-specrolloutafter) on each pool to replace them
-  drained, once `KubeconfigReady` notes `CARotationWaiting`. CAPIBM follows every step
-  ([CA rotation](#ca-rotation)), holds control plane upgrades until IBM reports `rotation_complete`
-  (`BlockedByCARotation`) and fetches the new credential at each step.
+  the IAM credentials that fetched it were removed. Set `spec.certificateAuthority.rotateAfter` to now, and CAPIBM runs
+  IBM's whole procedure: the new CA, a drained replacement of every worker, the rotate, and a new credential at each
+  step ([CA rotation](#ca-rotation)); control plane upgrades wait until IBM reports `rotation_complete`
+  (`BlockedByCARotation`).
 * **Never copy the Secret to move a cluster.** Copying it hands over cluster-admin. Use
   [clusterctl move](./clusterctl-move.md).
 

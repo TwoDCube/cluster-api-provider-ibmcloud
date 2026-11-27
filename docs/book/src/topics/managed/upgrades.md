@@ -28,10 +28,10 @@ CAPIBM then:
    (`BlockedByCARotation`, [CA rotation](./kubeconfig-and-security.md#ca-rotation)), a cluster state and control plane
    state that allow it (`BlockedByClusterState`; IBM's `unsupported`, `scaled_down` and `update_canceled` states do
    allow it, IBM takes no update while it deploys the control plane; while it refreshes the control plane the request
-   waits as `UpgradePending`, or as `BlockedByCARotation` during a CA rotation; and IBM's control plane health never
-   blocks it, because a health other than `normal` does not mean that the control plane is unusable), IBM offers the
-   minor (`VersionNotAvailable`), and no worker is too far behind (`BlockedByWorkerSkew`: workers may lag the target by
-   at most 2 minors on IKS and 1 on ROKS; CAPIBM never forces);
+   waits as `UpgradePending`, or as `BlockedByCARotation` during a CA rotation, until CAPIBM has driven the rotation to
+   its end; and IBM's control plane health never blocks it, because a health other than `normal` does not mean that the
+   control plane is unusable), IBM offers the minor (`VersionNotAvailable`), and no worker is too far behind
+   (`BlockedByWorkerSkew`: workers may lag the target by at most 2 minors on IKS and 1 on ROKS; CAPIBM never forces);
 2. records the request in `status.versionUpdateRequest` and sets `VersionUpToDate=False` (`UpgradePending`) and
    `RollingOut=True` (`VersionUpdateInProgress`) **before** it calls IBM, so a request whose answer is lost is sent
    again only after a 5-minute grace, never on every poll; once IBM takes the request (it answers, or shows the update
@@ -221,6 +221,8 @@ When the control plane minor moves, every worker of every pool that is behind it
 time per Cluster and drained, under both update policies. `MachinePool.spec.template.spec.version` is ignored (the
 `WorkersUpToDate` message says so); IBM chooses the worker version. Until the control plane update is done, worker
 replacements wait (`WaitingForControlPlaneUpgrade`), and the same applies while IBM applies a control plane patch.
+During a CA rotation that waits for the workers, a control plane patch IBM only shows queued does not hold them: IBM
+holds it until the rotation has completed ([CA rotation](./kubeconfig-and-security.md#ca-rotation)).
 
 ## Worker fix packs and the update policy
 
@@ -240,6 +242,7 @@ is replaced when any of them makes it due:
 |---|---|---|
 | `MinorBehind` | the worker's minor is below the control plane minor | always |
 | `PatchAvailable` | same minor, and IBM offers a newer fix pack for it | under `Automatic` |
+| `CARotationRequested` | the control plane rotates the cluster's CA ([`spec.certificateAuthority.rotateAfter`](./kubeconfig-and-security.md#ca-rotation)) and the worker's Node was created before the end of IBM's create step | always |
 | `RolloutRequested` | `spec.rollout.after` has passed and the worker's Node was created before it | always |
 | `UpToDate` | none of the above | never |
 
@@ -255,8 +258,10 @@ versions, never IBM fix packs.
 
 `spec.rollout.after` has the Cluster API MachineDeployment semantics: once the time has passed, **every** worker whose
 Node was created before it is replaced, one at a time and drained, on the newest fix pack of the control plane minor,
-under both policies and also when it is up to date (for example after a CA rotation). Workers created after that time
-are never replaced because of it.
+under both policies and also when it is up to date. Workers created after that time are never replaced because of it. A
+CA rotation needs no `rollout.after`: the control plane's `spec.certificateAuthority.rotateAfter` replaces every worker
+through the same drained path ([CA rotation](./kubeconfig-and-security.md#ca-rotation)). With both, a worker whose Node
+is older than either time is replaced once.
 
 `clusterctl alpha rollout restart` supports only MachineDeployments and KubeadmControlPlanes, so set the field with
 `kubectl patch` (or in Git, see [GitOps](./gitops.md)):
