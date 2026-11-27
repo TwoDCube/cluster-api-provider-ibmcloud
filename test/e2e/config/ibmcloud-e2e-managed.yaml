@@ -1,5 +1,6 @@
 # e2e configuration of the managed Kubernetes lanes (IKS and ROKS; test/e2e/managed_test.go). Selected by
-# `make set-flavor` for E2E_FLAVOR=managed-iks (the IKS lane) and E2E_FLAVOR=managed-roks-single-zone (the ROKS lane);
+# `make set-flavor` for E2E_FLAVOR=managed-iks (the IKS lane), E2E_FLAVOR=managed-roks-single-zone (the ROKS lane) and
+# E2E_FLAVOR=managed-iks-single-zone (the opt-in CA rotation lane, managed_carotation_test.go);
 # `make test-e2e` runs it through envsubst first. The IBM Cloud API key is never a variable here: the CI script exports
 # IBMCLOUD_API_KEY, clusterctl init puts it into manager-bootstrap-credentials, and the lanes read it through their
 # identity fixture (test/e2e/managed_identity.go). No account, resource group or VPC ID is recorded here: every IBM
@@ -52,6 +53,8 @@ providers:
           # tests create exactly what users get; a kustomize build would drop the quotes these templates need.
           - sourcePath: "${PWD}/test/e2e/data/templates/cluster-template-managed-iks.yaml"
             targetName: "cluster-template-managed-iks.yaml"
+          - sourcePath: "${PWD}/test/e2e/data/templates/cluster-template-managed-iks-single-zone.yaml"
+            targetName: "cluster-template-managed-iks-single-zone.yaml"
           - sourcePath: "${PWD}/test/e2e/data/templates/cluster-template-managed-roks-single-zone.yaml"
             targetName: "cluster-template-managed-roks-single-zone.yaml"
 
@@ -177,6 +180,16 @@ intervals:
   # two pools one at a time per Cluster: 6 x 20 = 120 minutes (TestIKSWorkerRolloutWaitCoversEveryReplacement).
   managed-iks/wait-worker-rollout: ["120m", "30s"]
   managed-iks/wait-drain-blocked: ["30m", "15s"]
+  # The opt-in CA rotation lane (managed_carotation_test.go, E2E_FLAVOR=managed-iks-single-zone): one zone, so the
+  # create is about as fast as the IKS lane's. wait-ca-rotation covers each of the rotation's waits: IBM's create step
+  # (33 minutes on IKS 1.36 when measured, up to 50 on ROKS), the replacement of the lane's 3 workers (20 minutes each,
+  # as for wait-worker-rollout) and IBM's rotate step (34 minutes on IKS, up to 45), plus the steady polls between them
+  # (TestCARotationWaitCoversTheRotation).
+  managed-iks-ca/wait-cluster: ["60m", "30s"]
+  managed-iks-ca/wait-control-plane: ["60m", "30s"]
+  managed-iks-ca/wait-worker-nodes: ["60m", "30s"]
+  managed-iks-ca/wait-pool-change: ["60m", "30s"]
+  managed-iks-ca/wait-ca-rotation: ["165m", "1m"]
   managed-roks/wait-cluster: ["120m", "30s"]
   managed-roks/wait-control-plane: ["120m", "30s"]
   managed-roks/wait-worker-nodes: ["90m", "30s"]

@@ -441,9 +441,9 @@ func (l *managedLane) setUp(specCtx SpecContext) {
 	Expect(bootstrapClusterProxy).NotTo(BeNil(), "bootstrapClusterProxy is required for the %s lane", l.input.Lane)
 	// A managed flavor that no lane runs (for example managed-roks) would skip both lanes and pass having tested
 	// nothing, so it fails here instead (ci-e2e.sh refuses it before leasing anything).
-	if strings.HasPrefix(flavor, "managed") && flavor != iksFlavor && flavor != roksFlavor {
-		Fail(fmt.Sprintf("-e2e.flavor (E2E_FLAVOR) %q runs no managed lane; use %s (IKS lane) or %s (ROKS lane)",
-			flavor, iksFlavor, roksFlavor))
+	if strings.HasPrefix(flavor, "managed") && flavor != iksFlavor && flavor != roksFlavor && flavor != iksSingleZoneFlavor {
+		Fail(fmt.Sprintf("-e2e.flavor (E2E_FLAVOR) %q runs no managed lane; use %s (IKS lane), %s (ROKS lane) or %s "+
+			"(the opt-in CA rotation lane)", flavor, iksFlavor, roksFlavor, iksSingleZoneFlavor))
 	}
 	if flavor != l.input.Flavor {
 		Skip(fmt.Sprintf("the %s lane runs only with -e2e.flavor=%s (E2E_FLAVOR); this run uses %q",
@@ -953,19 +953,28 @@ func (l *managedLane) scaleDownInitialPool(specCtx SpecContext) {
 
 // addPool adds a pool of 1 worker per zone with the initial pool's flavor and zones.
 func (l *managedLane) addPool(specCtx SpecContext) {
-	ctx := l.stepContext(specCtx)
+	l.addExtraPool(l.stepContext(specCtx), extraPoolReplicas)
+}
+
+// addExtraPool adds the pool extraPoolName of replicas workers with the initial pool's flavor and zones, and waits
+// until it is settled and its Nodes and its MachinePool's Nodes exist.
+//
+// Parameters:
+//   - ctx is the step's context.
+//   - replicas is the new pool's size, a multiple of the initial pool's zones.
+func (l *managedLane) addExtraPool(ctx context.Context, replicas int32) {
 	c := managedClient(l.mgmt)
 	_, workload := l.workload(ctx)
 	initial, err := getPool(ctx, c, l.poolKey(initialPoolName))
 	Expect(err).NotTo(HaveOccurred())
 
-	machinePool, infraPool := extraPoolObjects(l.cluster(), initial, extraPoolReplicas)
-	Byf("Creating worker pool %s (%d workers)", infraPool.Spec.PoolName, extraPoolReplicas)
+	machinePool, infraPool := extraPoolObjects(l.cluster(), initial, replicas)
+	Byf("Creating worker pool %s (%d workers)", infraPool.Spec.PoolName, replicas)
 	Expect(c.Create(ctx, infraPool)).To(Succeed())
 	Expect(c.Create(ctx, machinePool)).To(Succeed())
 
-	waitForPoolSettled(ctx, c, l.poolKey(extraPoolName), int(extraPoolReplicas), l.intervals("wait-pool-change")...)
-	waitForPoolNodes(ctx, workload, extraPoolName, int(extraPoolReplicas), l.intervals("wait-pool-change")...)
+	waitForPoolSettled(ctx, c, l.poolKey(extraPoolName), int(replicas), l.intervals("wait-pool-change")...)
+	waitForPoolNodes(ctx, workload, extraPoolName, int(replicas), l.intervals("wait-pool-change")...)
 	framework.WaitForMachinePoolNodesToExist(ctx, framework.WaitForMachinePoolNodesToExistInput{
 		Getter: c, MachinePool: machinePool,
 	}, l.intervals("wait-worker-nodes")...)
