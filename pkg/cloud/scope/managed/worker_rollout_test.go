@@ -47,6 +47,7 @@ func TestClassifyWorkerUpdate(t *testing.T) {
 		worker       kubernetesservice.Worker
 		policy       infrav1.WorkerUpdatePolicy
 		rolloutAfter time.Time
+		caCutoff     time.Time
 		nodeCreated  time.Time
 		want         WorkerUpdateDecision
 	}{
@@ -147,11 +148,63 @@ func TestClassifyWorkerUpdate(t *testing.T) {
 			worker: upToDate, policy: automatic, nodeCreated: olderNode,
 			want: WorkerUpdateDecision{Class: WorkerUpdateUpToDate},
 		},
+		// The cutoff of a CA rotation the control plane drives: every older Node is replaced, whatever the policy; a Node
+		// created at or after it, or no Node, is not. With rollout.after too, a Node older than either is due.
+		{
+			name:   "a Node older than the CA rotation cutoff is CARotationRequested and due under Manual",
+			worker: upToDate, policy: manual, caCutoff: newerNode, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested, Due: true, DueBecause: WorkerUpdateCARotationRequested},
+		},
+		{
+			name:   "a Node created at the CA rotation cutoff is not older",
+			worker: upToDate, policy: manual, caCutoff: newerNode, nodeCreated: newerNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateUpToDate},
+		},
+		{
+			name:   "a worker without a Node is never CARotationRequested",
+			worker: upToDate, policy: manual, caCutoff: newerNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateUpToDate},
+		},
+		{
+			name:   "a Manual patch older than the CA rotation cutoff is due for the rotation",
+			worker: patch, policy: manual, caCutoff: newerNode, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdatePatchAvailable, Due: true, DueBecause: WorkerUpdateCARotationRequested},
+		},
+		{
+			name:   "a worker a minor behind and older than the cutoff is due for its minor first",
+			worker: minorBehind, policy: manual, caCutoff: newerNode, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateMinorBehind, Due: true, DueBecause: WorkerUpdateMinorBehind},
+		},
+		{
+			name:   "the CA rotation goes before a passed rollout.after",
+			worker: upToDate, policy: manual, rolloutAfter: passed, caCutoff: newerNode, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested, Due: true, DueBecause: WorkerUpdateCARotationRequested},
+		},
+		{
+			name:   "a Node between the cutoff and a later passed rollout.after is due for the rollout",
+			worker: upToDate, policy: manual, rolloutAfter: passed, caCutoff: now.Add(-72 * time.Hour), nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateRolloutRequested, Due: true, DueBecause: WorkerUpdateRolloutRequested},
+		},
+		{
+			name:   "a Node between a passed rollout.after and a later cutoff is due for the rotation",
+			worker: upToDate, policy: manual, rolloutAfter: now.Add(-72 * time.Hour), caCutoff: newerNode, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested, Due: true, DueBecause: WorkerUpdateCARotationRequested},
+		},
+		{
+			name: "a deleted worker is never due for the rotation",
+			worker: func() kubernetesservice.Worker {
+				w := upToDate
+				w.ActualState = WorkerStateDeleted
+				return w
+			}(),
+			policy: manual, caCutoff: newerNode, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateUpToDate},
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-			got, err := ClassifyWorkerUpdate(tc.worker, master, tc.policy, tc.rolloutAfter, tc.nodeCreated, now)
+			got, err := ClassifyWorkerUpdate(tc.worker, master, tc.policy, tc.rolloutAfter, tc.caCutoff, tc.nodeCreated, now)
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(got).To(Equal(tc.want))
 		})
@@ -161,9 +214,9 @@ func TestClassifyWorkerUpdate(t *testing.T) {
 func TestClassifyWorkerUpdateRejects(t *testing.T) {
 	g := NewWithT(t)
 	w := loadWorkers(t, "iks-getWorkers-normal.json")[0]
-	_, err := ClassifyWorkerUpdate(w, mustMinor(t, "1.36"), "Sometimes", time.Time{}, time.Time{}, rolloutNow())
+	_, err := ClassifyWorkerUpdate(w, mustMinor(t, "1.36"), "Sometimes", time.Time{}, time.Time{}, time.Time{}, rolloutNow())
 	g.Expect(err).To(MatchError(ContainSubstring(`spec.workerUpdates.policy is "Sometimes"; want "Manual" (also when omitted) or "Automatic"`)))
-	_, err = ClassifyWorkerUpdate(w, mustMinor(t, "1.36"), infrav1.WorkerUpdatePolicyManual, time.Time{}, time.Time{}, time.Time{})
+	_, err = ClassifyWorkerUpdate(w, mustMinor(t, "1.36"), infrav1.WorkerUpdatePolicyManual, time.Time{}, time.Time{}, time.Time{}, time.Time{})
 	g.Expect(err).To(MatchError(ContainSubstring("now is not set")))
 }
 

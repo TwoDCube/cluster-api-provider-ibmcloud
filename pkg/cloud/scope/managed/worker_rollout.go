@@ -29,24 +29,33 @@ import (
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/util/ibmversion"
 )
 
-// This file decides which worker a rollout replaces next. Three triggers make a worker due: its minor is behind the
+// This file decides which worker a rollout replaces next. Four triggers make a worker due: its minor is behind the
 // master's (always: workers follow the master minor), IBM offers it a newer fix pack (only under the Automatic
-// policy), or spec.rollout.after has passed and its Node is older (always: CAPI MachineDeployment semantics). Both
-// functions are pure; the pool controller runs the replace through DecideDisruptionStep, one worker at a time.
+// policy), the control plane rotates the cluster's CA and its Node is older than the rotation's cutoff (always: IBM
+// refuses the rotate until every worker is replaced), or spec.rollout.after has passed and its Node is older (always:
+// CAPI MachineDeployment semantics). Both functions are pure; the pool controller runs the replace through
+// DecideDisruptionStep, one worker at a time.
 
 // WorkerUpdateRolloutRequested is a worker whose Node was created before spec.rollout.after, once that time has
 // passed. Such a worker is always replaced, whatever the policy and whether or not it has an update: rollout.after
 // recycles workers that are up to date too, as a MachineDeployment's rolloutAfter does.
 const WorkerUpdateRolloutRequested WorkerUpdateClass = "RolloutRequested"
 
+// WorkerUpdateCARotationRequested is a worker whose Node was created before the cutoff of a CA rotation the control
+// plane drives (status.certificateAuthority.rotation.replaceWorkersCreatedBefore, while IBM waits for the workers in
+// ready_for_rotation): its certificates may come from the old CA, and IBM refuses the rotate to the new CA until every
+// such worker is replaced (observed on IBM Cloud 2026-11-26, 400 Effc1). Such a worker is always replaced, whatever the
+// policy, like a RolloutRequested one; a worker without a Node never is.
+const WorkerUpdateCARotationRequested WorkerUpdateClass = "CARotationRequested"
+
 // WorkerUpdateDecision is ClassifyWorkerUpdate's answer for one worker.
 type WorkerUpdateDecision struct {
 	// Class is the class the worker reports in messages and status: the first that matches in the order MinorBehind,
-	// PatchAvailable, RolloutRequested, else UpToDate.
+	// PatchAvailable, CARotationRequested, RolloutRequested, else UpToDate.
 	Class WorkerUpdateClass
 
 	// Due is true when any class of the worker makes it due: MinorBehind, PatchAvailable under the Automatic policy,
-	// or RolloutRequested.
+	// CARotationRequested or RolloutRequested.
 	Due bool
 
 	// DueBecause is the first class, in the same order, that makes the worker due: the reason its replace reports.
@@ -57,37 +66,44 @@ type WorkerUpdateDecision struct {
 
 // ClassifyWorkerUpdate classifies one worker for a rollout. It is pure.
 //
-// The worker is MinorBehind or PatchAvailable as UpdateAvailability says, and RolloutRequested when rolloutAfter is
-// set and not after now and the worker's Node was created before rolloutAfter. The reported class is the first match;
-// the worker is due when any class makes it due: MinorBehind always, PatchAvailable only under Automatic,
-// RolloutRequested always. So Manual plus a newer fix pack plus a passed rollout.after on an older Node is due, with
-// DueBecause RolloutRequested, as CAPI MachineDeployment semantics require. A worker IBM lists as deleted is UpToDate
-// and never due.
+// The worker is MinorBehind or PatchAvailable as UpdateAvailability says, CARotationRequested when caCutoff is set and
+// the worker's Node was created before it, and RolloutRequested when rolloutAfter is set and not after now and the
+// worker's Node was created before rolloutAfter. With both triggers, a worker is due when its Node is older than either,
+// that is older than the later of the two. The reported class is the first match; the worker is due when any class
+// makes it due: MinorBehind always, PatchAvailable only under Automatic, CARotationRequested and RolloutRequested
+// always. So Manual plus a newer fix pack plus a passed rollout.after on an older Node is due, with DueBecause
+// RolloutRequested, as CAPI MachineDeployment semantics require. A worker IBM lists as deleted is UpToDate and never due.
 //
 // Parameters:
 //   - w: the worker as ListWorkers returned it.
 //   - masterMinor: the master's minor, as for UpdateAvailability.
 //   - policy: the pool's spec.workerUpdates.policy; "" means Manual, the API's documented default.
 //   - rolloutAfter: the pool's spec.rollout.after; the zero time means unset.
+//   - caCutoff: the cutoff of a CA rotation the control plane drives while IBM waits for the workers
+//     (CARotationCutoff); the zero time means none.
 //   - nodeCreated: the creationTimestamp of the worker's Node, found through ClusterCache by its provider ID; the zero
-//     time means that the worker has no Node, and such a worker is never RolloutRequested (there is nothing older to
-//     recycle, and a worker still joining must not be replaced).
+//     time means that the worker has no Node, and such a worker is never RolloutRequested or CARotationRequested (there
+//     is nothing older to recycle, and a worker still joining must not be replaced).
 //   - now: the controller's clock reading.
 //
 // It returns an error naming the argument to fix when policy is not "", Manual or Automatic, or now is zero.
 func ClassifyWorkerUpdate(w kubernetesservice.Worker, masterMinor ibmversion.Minor, policy infrav1.WorkerUpdatePolicy,
-	rolloutAfter, nodeCreated, now time.Time) (WorkerUpdateDecision, error) {
+	rolloutAfter, caCutoff, nodeCreated, now time.Time) (WorkerUpdateDecision, error) {
 	if err := validateRolloutSettings(policy, now); err != nil {
 		return WorkerUpdateDecision{}, err
 	}
 	availability := UpdateAvailability(w, masterMinor)
 	rolloutRequested := w.ActualState != WorkerStateDeleted && !rolloutAfter.IsZero() && !rolloutAfter.After(now) &&
 		!nodeCreated.IsZero() && nodeCreated.Before(rolloutAfter)
+	caRotationRequested := w.ActualState != WorkerStateDeleted && !caCutoff.IsZero() && !nodeCreated.IsZero() &&
+		nodeCreated.Before(caCutoff)
 
 	decision := WorkerUpdateDecision{Class: WorkerUpdateUpToDate}
 	switch {
 	case availability != WorkerUpdateUpToDate:
 		decision.Class = availability
+	case caRotationRequested:
+		decision.Class = WorkerUpdateCARotationRequested
 	case rolloutRequested:
 		decision.Class = WorkerUpdateRolloutRequested
 	}
@@ -96,6 +112,8 @@ func ClassifyWorkerUpdate(w kubernetesservice.Worker, masterMinor ibmversion.Min
 		decision.DueBecause = WorkerUpdateMinorBehind
 	case availability == WorkerUpdatePatchAvailable && policy == infrav1.WorkerUpdatePolicyAutomatic:
 		decision.DueBecause = WorkerUpdatePatchAvailable
+	case caRotationRequested:
+		decision.DueBecause = WorkerUpdateCARotationRequested
 	case rolloutRequested:
 		decision.DueBecause = WorkerUpdateRolloutRequested
 	}
@@ -137,6 +155,10 @@ type ReplacementCandidates struct {
 
 	// RolloutAfter is the pool's spec.rollout.after; the zero time means unset.
 	RolloutAfter time.Time
+
+	// CARotationCutoff is the cutoff of a CA rotation the control plane drives while IBM waits for the workers
+	// (CARotationCutoff); the zero time means none.
+	CARotationCutoff time.Time
 
 	// NodeCreated maps a worker ID to the creationTimestamp of its Node, found through ClusterCache by provider ID. A
 	// worker without an entry has no Node.
@@ -184,7 +206,7 @@ func PickReplacement(in ReplacementCandidates) (ReplacementPick, bool, error) {
 		if w.PoolID != in.PoolID || WorkerBeingRemoved(w) {
 			continue
 		}
-		decision, err := ClassifyWorkerUpdate(w, in.MasterMinor, in.Policy, in.RolloutAfter, in.NodeCreated[w.ID], in.Now)
+		decision, err := ClassifyWorkerUpdate(w, in.MasterMinor, in.Policy, in.RolloutAfter, in.CARotationCutoff, in.NodeCreated[w.ID], in.Now)
 		if err != nil {
 			return ReplacementPick{}, false, err
 		}
