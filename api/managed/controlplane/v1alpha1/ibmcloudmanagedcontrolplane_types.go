@@ -76,6 +76,29 @@ const (
 	PublicServiceEndpointDisabled PublicServiceEndpointPolicy = "Disabled"
 )
 
+// ManagementEndpoint selects the IBM master endpoint through which CAPIBM manages the cluster: the server of the
+// kubeconfig Secret, spec.controlPlaneEndpoint and the address CAPIBM probes. The management cluster must be able to
+// reach the selected endpoint; CAPIBM never falls back to another one.
+// +kubebuilder:validation:Enum=Default;Private;VirtualPrivateEndpoint
+type ManagementEndpoint string
+
+const (
+	// ManagementEndpointDefault uses IBM's master URL (getCluster's masterURL, the server of IBM's default admin
+	// kubeconfig): the public service endpoint of a cluster with one, the private master URL of a private-only cluster.
+	// It is also the meaning of an omitted endpoints.management.
+	ManagementEndpointDefault ManagementEndpoint = "Default"
+	// ManagementEndpointPrivate uses IBM's private service endpoint URL (getCluster's
+	// serviceEndpoints.privateServiceEndpointURL; IBM's admin kubeconfig with endpointType=private). The management
+	// cluster must reach IBM's private service network: it runs in IBM Cloud, or connects through a Transit Gateway, a
+	// VPN or Direct Link.
+	ManagementEndpointPrivate ManagementEndpoint = "Private"
+	// ManagementEndpointVirtualPrivateEndpoint uses the URL of the cluster's virtual private endpoint (VPE) gateway in
+	// its VPC (getCluster's virtualPrivateEndpointURL; IBM's admin kubeconfig with endpointType=vpe). The management
+	// cluster must run in the cluster's VPC or in a network connected to it, and the VPE gateway's security group must
+	// admit it.
+	ManagementEndpointVirtualPrivateEndpoint ManagementEndpoint = "VirtualPrivateEndpoint"
+)
+
 // PersistentStoragePolicy selects what CAPIBM asks IBM to do with the persistent storage of the cluster when CAPIBM
 // deletes the IBM cluster. It sets the deleteResources parameter of IBM's cluster DELETE, the API form of
 // "ibmcloud ks cluster rm --delete-storage".
@@ -153,7 +176,7 @@ const (
 // spec.version, filled with the IBM product minor rather than a Kubernetes semantic version: IBM selects the patch, so
 // the only version a user controls is the minor ("1.36", "4.21"), and for OpenShift that minor is an OpenShift one.
 //
-// The first four rules below are spec-level on purpose: a field-level transition rule does not run when the field is
+// The first five rules below are spec-level on purpose: a field-level transition rule does not run when the field is
 // added or removed after creation, which is exactly what the presence and effective-value rules must catch. The
 // controlPlaneEndpoint rule is a transition rule and does not run on create, so a user CAN set controlPlaneEndpoint at
 // create (clusterctl move and restores must). Its presence is only a never-recreate marker: it never proves ownership.
@@ -165,6 +188,7 @@ const (
 // +kubebuilder:validation:XValidation:rule="self.distribution == 'Kubernetes' ? (self.version.startsWith('1.') && !has(self.openShift)) : (self.version.startsWith('4.') && has(self.openShift))",message="distribution Kubernetes needs a 1.x version and no openShift; distribution OpenShift needs a 4.x version and openShift.imageRegistry.cos.instanceCRN"
 // +kubebuilder:validation:XValidation:rule="has(self.ibmCloudClusterName) == has(oldSelf.ibmCloudClusterName)",message="ibmCloudClusterName cannot be added or removed after creation"
 // +kubebuilder:validation:XValidation:rule="(has(self.endpoints) && has(self.endpoints.publicServiceEndpoint) ? self.endpoints.publicServiceEndpoint : 'Enabled') == (has(oldSelf.endpoints) && has(oldSelf.endpoints.publicServiceEndpoint) ? oldSelf.endpoints.publicServiceEndpoint : 'Enabled')",message="endpoints.publicServiceEndpoint is immutable: IBM cannot switch a cluster between public and private-only"
+// +kubebuilder:validation:XValidation:rule="(has(self.endpoints) && has(self.endpoints.management) ? self.endpoints.management : 'Default') == (has(oldSelf.endpoints) && has(oldSelf.endpoints.management) ? oldSelf.endpoints.management : 'Default')",message="endpoints.management is immutable: Cluster API copies spec.controlPlaneEndpoint into the Cluster only once, so the endpoint CAPIBM manages the cluster through is chosen at creation"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.controlPlaneEndpoint) || has(self.controlPlaneEndpoint)",message="controlPlaneEndpoint cannot be removed once set: it marks the IBM cluster as existing"
 // +kubebuilder:validation:XValidation:rule="!has(self.openShift) || !has(self.openShift.networkPlugin) || self.openShift.networkPlugin != 'OVNKubernetes' || self.version.matches('^4[.]([2-9][0-9]|[1-9][0-9]{2,})$') || self.version.matches('^([5-9]|[1-9][0-9]+)[.]')",message="openShift.networkPlugin OVNKubernetes needs OpenShift 4.20 or later in version: IBM offers OVN-Kubernetes from 4.20 on, with RHCOS workers only"
 // +kubebuilder:validation:XValidation:rule="!has(self.deletion) || !has(self.deletion.registryBucket) || self.distribution == 'OpenShift'",message="deletion.registryBucket is only valid with distribution OpenShift: IKS clusters have no registry bucket"
@@ -211,7 +235,7 @@ type IBMCloudManagedControlPlaneSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="ibmCloudClusterName is immutable"
 	IBMCloudClusterName string `json:"ibmCloudClusterName,omitempty"`
 
-	// endpoints configures the master service endpoints at creation.
+	// endpoints configures the master service endpoints at creation and the one CAPIBM manages the cluster through.
 	// +optional
 	Endpoints EndpointsSpec `json:"endpoints,omitempty,omitzero"`
 
@@ -243,12 +267,13 @@ type IBMCloudManagedControlPlaneSpec struct {
 	// +optional
 	CertificateAuthority CertificateAuthoritySpec `json:"certificateAuthority,omitempty,omitzero"`
 
-	// controlPlaneEndpoint is the CAPI contract field: the host and port of the IBM master URL. The controller sets it
-	// when the master is first ready and keeps it equal to IBM's master URL, which IBM can change during the cluster's
-	// life (for example to port 443 when an OpenShift master goes from 4.21 to 4.22 in some regions); any other value
-	// is overwritten, so do not set it. Once set it cannot be removed, and CAPIBM treats the IBM cluster as existing
-	// and never creates one. Cluster API copies it into the Cluster only once, so after IBM changes the URL the
-	// Cluster's spec.controlPlaneEndpoint keeps the first value (the KubeconfigReady condition says so).
+	// controlPlaneEndpoint is the CAPI contract field: the host and port of the IBM master URL that
+	// endpoints.management selects (IBM's master URL when it is omitted). The controller sets it when that URL is first
+	// usable and keeps it equal to it, and IBM can change it during the cluster's life (for example to port 443 when an
+	// OpenShift master goes from 4.21 to 4.22 in some regions); any other value is overwritten, so do not set it. Once
+	// set it cannot be removed, and CAPIBM treats the IBM cluster as existing and never creates one. Cluster API copies
+	// it into the Cluster only once, so after IBM changes the URL the Cluster's spec.controlPlaneEndpoint keeps the first
+	// value (the KubeconfigReady condition says so).
 	// +optional
 	ControlPlaneEndpoint APIEndpoint `json:"controlPlaneEndpoint,omitempty,omitzero"`
 }
@@ -309,6 +334,28 @@ type EndpointsSpec struct {
 	// effective values).
 	// +optional
 	PublicServiceEndpoint PublicServiceEndpointPolicy `json:"publicServiceEndpoint,omitempty"`
+
+	// management selects the IBM master endpoint through which CAPIBM manages the cluster: the server of the
+	// <cluster>-kubeconfig Secret, spec.controlPlaneEndpoint and the address CAPIBM probes. The management cluster must
+	// reach it; CAPIBM never falls back to another endpoint, and KubeconfigReady says what it cannot reach.
+	// Default (also when omitted) uses IBM's master URL: the public service endpoint, or on a private-only cluster the
+	// private master URL.
+	// Private uses IBM's private service endpoint URL. The management cluster must reach IBM's private service network:
+	// it runs in IBM Cloud, or connects through a Transit Gateway, a VPN or Direct Link. Offered on public and private
+	// and on private-only clusters. On a private-only Kubernetes cluster IBM's master URL is the private service
+	// endpoint URL, so Private and Default are the same address; on a private-only OpenShift cluster they are two hosts
+	// that serve different certificates (CAPIBM trusts each with what verifies it).
+	// VirtualPrivateEndpoint uses the URL of the cluster's virtual private endpoint (VPE) gateway in its VPC. The
+	// management cluster must run in the cluster's VPC or in a network connected to it, and the VPE gateway's security
+	// group (kube-vpegw-<clusterID>, which IBM manages) must admit it. IBM reports this URL only once the master is
+	// deployed; CAPIBM waits for it.
+	// Not yet verified end to end against IBM Cloud: CAPIBM managing a cluster through Private or
+	// VirtualPrivateEndpoint (the URLs and certificates were observed from inside a cluster's VPC; the kubeconfig and
+	// probe flow through them was not run yet).
+	// Immutable (spec-level rule compares effective values): Cluster API copies spec.controlPlaneEndpoint into the
+	// Cluster only once.
+	// +optional
+	Management ManagementEndpoint `json:"management,omitempty"`
 }
 
 // DeletionSpec configures the deletion of the IBM cluster: what CAPIBM asks IBM to delete with it, its persistent
