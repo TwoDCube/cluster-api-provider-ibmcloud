@@ -161,6 +161,8 @@ var managedMachinePoolConditionCatalogue = []conditionCatalogue{
 			infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyDrainingNodeReason,
 			infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyWorkerOperationStuckReason,
 			infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyAutoRebalanceDisabledReason,
+			infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyInvalidConfigurationReason,
+			infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyOperatingSystemChangeRefusedReason,
 		},
 	},
 	{
@@ -168,6 +170,8 @@ var managedMachinePoolConditionCatalogue = []conditionCatalogue{
 		reasons: []string{
 			infrav1.IBMCloudManagedMachinePoolWorkersUpToDateReason,
 			infrav1.IBMCloudManagedMachinePoolWorkersUpToDatePatchUpdateAvailableReason,
+			infrav1.IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemUpdateAvailableReason,
+			infrav1.IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemNotAppliedReason,
 			infrav1.IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason,
 			infrav1.IBMCloudManagedMachinePoolWorkersUpToDateDrainingNodeReason,
 			infrav1.IBMCloudManagedMachinePoolWorkersUpToDateReplacingWorkerReason,
