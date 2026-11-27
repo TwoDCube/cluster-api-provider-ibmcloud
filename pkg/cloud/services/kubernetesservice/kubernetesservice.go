@@ -66,8 +66,11 @@ type KubernetesService interface {
 	// GetAdminKubeconfig returns the parts of IBM's admin kubeconfig (getKubeconfig?admin=true&format=json): the
 	// server, the CA (IKS only) and the admin client certificate and key. It rejects a user entry that uses a token, an
 	// exec plugin, an auth provider or a password: the admin certificate is the only credential CAPIBM accepts, never a
-	// token or the OpenShift OAuth server. A compat function (compat.go).
-	GetAdminKubeconfig(ctx context.Context, clusterID string) (*AdminKubeconfig, error)
+	// token or the OpenShift OAuth server. endpoint selects the kubeconfig's server (endpointType):
+	// KubeconfigEndpointDefault sends none, so IBM names the cluster's masterURL; private and vpe ask for the private
+	// service endpoint or the virtual private endpoint; any other value is refused without a request. A compat function
+	// (compat.go).
+	GetAdminKubeconfig(ctx context.Context, clusterID string, endpoint KubeconfigEndpoint) (*AdminKubeconfig, error)
 	// CreateCA starts IBM's first step of a CA rotation, the creation of a new CA (`ibmcloud ks cluster ca create`):
 	// getCluster's caCertRotationStatus goes to create_in_progress and, 30 to 50 minutes later, to ready_for_rotation.
 	// Never retried by the client. A compat function (POST /v2/createCA), answered 201 with an empty body (observed on

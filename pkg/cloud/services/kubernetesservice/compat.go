@@ -44,18 +44,25 @@ const maxKubeconfigBytes = 1 << 20
 // GetAdminKubeconfig implements KubernetesService.
 //
 // COMPAT(container-services-go-sdk@61af133): GetKubeconfig discards the response body (Request(request, nil)),
-// requires XAuthRefreshToken (validate:"required") and has no endpointType. Delete when GetKubeconfigWithContext
-// returns the body without a refresh token, and the replacement still keeps the body out of go-sdk-core's debug log;
-// callers do not change.
+// requires XAuthRefreshToken (validate:"required") and has no endpointType, although IBM's swagger documents the
+// endpointType query parameter of GET /v2/getKubeconfig. Delete when GetKubeconfigWithContext returns the body without
+// a refresh token and takes endpointType (IBM's SDK team delivers the operations CAPIBM needs), and the replacement
+// still keeps the body out of go-sdk-core's debug log; callers do not change.
 //
 // The request is the one exception to "execute through BaseService.Request": at debug level Request dumps whole
 // response bodies, and this body holds the cluster-admin private key. So the request is built with
 // core.NewRequestBuilder on the BaseService URL, signed with the BaseService authenticator, given the User-Agent,
 // and executed with the BaseService http.Client (the limited transport). The body is read through a 1 MiB cap,
-// parsed with clientcmd.Load (JSON is YAML), and never logged or quoted in an error.
-func (s *Service) GetAdminKubeconfig(ctx context.Context, clusterID string) (*AdminKubeconfig, error) {
+// parsed with clientcmd.Load (JSON is YAML), and never logged or quoted in an error. endpoint is sent as
+// endpointType only when it is not KubeconfigEndpointDefault, so that the default request stays the one observed on
+// IBM Cloud; a value CAPIBM does not offer is refused without a request.
+func (s *Service) GetAdminKubeconfig(ctx context.Context, clusterID string, endpoint KubeconfigEndpoint) (*AdminKubeconfig, error) {
 	if clusterID == "" {
 		return nil, invalidRequest(OpGetAdminKubeconfig, "the cluster ID is empty; pass status.clusterID of the IBMCloudManagedControlPlane")
+	}
+	if !endpoint.valid() {
+		return nil, invalidRequest(OpGetAdminKubeconfig, fmt.Sprintf("the endpoint type %q is not supported; pass %q (IBM's default), %q or %q",
+			endpoint, KubeconfigEndpointDefault, KubeconfigEndpointPrivate, KubeconfigEndpointVPE))
 	}
 	ctx, tracker := trackCall(ctx)
 	builder := core.NewRequestBuilder(core.GET).WithContext(ctx)
@@ -67,6 +74,9 @@ func (s *Service) GetAdminKubeconfig(ctx context.Context, clusterID string) (*Ad
 	// format=json returns the admin client certificate and key inline (observed on IBM Cloud;
 	// assumptions.AdminKubeconfigFormat).
 	builder.AddQuery("format", "json")
+	if endpoint != KubeconfigEndpointDefault {
+		builder.AddQuery("endpointType", string(endpoint))
+	}
 	builder.AddHeader("Accept", "application/json")
 	request, err := builder.Build()
 	if err != nil {

@@ -284,6 +284,32 @@ type CACertificate struct {
 	RotatedAt string
 }
 
+// KubeconfigEndpoint selects the server of IBM's admin kubeconfig: getKubeconfig's endpointType query parameter as a
+// named choice. IBM's swagger (2026-11-17) documents the values default, private, vpe, link and vpc, default being the
+// default. CAPIBM manages VPC Gen2 clusters only, so it offers the three that select an endpoint of such a cluster and
+// never sends link (Satellite) or vpc (undocumented meaning).
+type KubeconfigEndpoint string
+
+const (
+	// KubeconfigEndpointDefault sends no endpointType: IBM's default, whose server is the cluster's masterURL
+	// (observed on IBM Cloud on both flavors).
+	KubeconfigEndpointDefault KubeconfigEndpoint = ""
+	// KubeconfigEndpointPrivate sends endpointType=private: a kubeconfig for the private service endpoint.
+	KubeconfigEndpointPrivate KubeconfigEndpoint = "private"
+	// KubeconfigEndpointVPE sends endpointType=vpe: a kubeconfig for the cluster's virtual private endpoint gateway.
+	KubeconfigEndpointVPE KubeconfigEndpoint = "vpe"
+)
+
+// valid reports whether e is one of the values CAPIBM sends.
+func (e KubeconfigEndpoint) valid() bool {
+	switch e {
+	case KubeconfigEndpointDefault, KubeconfigEndpointPrivate, KubeconfigEndpointVPE:
+		return true
+	default:
+		return false
+	}
+}
+
 // PersistentStorage is what DeleteCluster asks IBM to do with the persistent storage of the cluster it deletes. It is
 // IBM's deleteResources query parameter as a named choice, so that a call site says which one it makes: the zero value
 // is neither and DeleteCluster refuses it, because a deletion of data must never be the result of a forgotten argument.

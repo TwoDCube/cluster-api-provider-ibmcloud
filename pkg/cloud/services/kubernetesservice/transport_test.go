@@ -86,7 +86,7 @@ func limiterCalls(t *testing.T) []limiterCall {
 			name:   "GetAdminKubeconfig",
 			answer: reply(http.StatusOK, synthesizeKubeconfig(t, "iks-kubeconfig-shape.json", newTestCredentials(t), kubeconfigOptions{})),
 			call: func(ctx context.Context, s *Service) error {
-				_, err := s.GetAdminKubeconfig(ctx, testIKSClusterID)
+				_, err := s.GetAdminKubeconfig(ctx, testIKSClusterID, KubeconfigEndpointDefault)
 				return err
 			},
 		},

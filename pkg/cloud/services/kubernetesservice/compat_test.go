@@ -178,7 +178,7 @@ func TestGetAdminKubeconfig(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, reply(http.StatusOK, synthesizeKubeconfig(t, "iks-kubeconfig-shape.json", credentials, kubeconfigOptions{})))
 		service, limiter := newTestService(t, fake)
-		admin, err := service.GetAdminKubeconfig(context.Background(), testIKSClusterID)
+		admin, err := service.GetAdminKubeconfig(context.Background(), testIKSClusterID, KubeconfigEndpointDefault)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(admin.Server).To(Equal("https://c111.eu-de.containers.cloud.ibm.com:30101"))
 		g.Expect(admin.CertificateAuthorityPEM).To(Equal(credentials.caPEM))
@@ -198,13 +198,66 @@ func TestGetAdminKubeconfig(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, reply(http.StatusOK, synthesizeKubeconfig(t, "roks-kubeconfig-shape.json", credentials, kubeconfigOptions{})))
 		service, _ := newTestService(t, fake)
-		admin, err := service.GetAdminKubeconfig(context.Background(), testROKSClusterID)
+		admin, err := service.GetAdminKubeconfig(context.Background(), testROKSClusterID, KubeconfigEndpointDefault)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(admin.Server).To(Equal("https://c113-e.eu-de.containers.cloud.ibm.com:30102"))
 		g.Expect(admin.CertificateAuthorityPEM).To(BeNil())
 		g.Expect(admin.CertificatePEM).To(Equal(credentials.certPEM))
 		g.Expect(admin.KeyPEM).To(Equal(credentials.keyPEM))
 	})
+
+	// endpointType is the swagger's query parameter of GET /v2/getKubeconfig (values default, private, vpe, link, vpc).
+	// The default request sends none, so that it stays the request observed on IBM Cloud; private and vpe select the
+	// endpoint spec.endpoints.management names. The answer is parsed the same way whatever endpoint it is for.
+	for _, tc := range []struct {
+		endpoint KubeconfigEndpoint
+		rawQuery string
+		server   string
+	}{
+		{endpoint: KubeconfigEndpointDefault, rawQuery: "admin=true&cluster=" + testIKSClusterID + "&format=json"},
+		{endpoint: KubeconfigEndpointPrivate, rawQuery: "admin=true&cluster=" + testIKSClusterID + "&endpointType=private&format=json",
+			server: "https://c111.private.eu-de.containers.cloud.ibm.com:30101"},
+		{endpoint: KubeconfigEndpointVPE, rawQuery: "admin=true&cluster=" + testIKSClusterID + "&endpointType=vpe&format=json",
+			server: "https://iksclusterid00000001.vpe.private.eu-de.containers.cloud.ibm.com:30101"},
+	} {
+		t.Run(fmt.Sprintf("endpoint type %q sends the query %s", tc.endpoint, tc.rawQuery), func(t *testing.T) {
+			g := NewWithT(t)
+			opts := kubeconfigOptions{}
+			if tc.server != "" {
+				opts.cluster = func(cluster map[string]any) { cluster["server"] = tc.server }
+			}
+			fake := newFakeIKS(t, reply(http.StatusOK, synthesizeKubeconfig(t, "iks-kubeconfig-shape.json", credentials, opts)))
+			service, limiter := newTestService(t, fake)
+			admin, err := service.GetAdminKubeconfig(context.Background(), testIKSClusterID, tc.endpoint)
+			g.Expect(err).ToNot(HaveOccurred())
+			request := fake.last(t)
+			g.Expect(request.Method).To(Equal(http.MethodGet))
+			g.Expect(request.Path).To(Equal("/global/v2/getKubeconfig"))
+			g.Expect(request.RawQuery).To(Equal(tc.rawQuery))
+			g.Expect(request.Header.Values("X-Auth-Refresh-Token")).To(BeEmpty())
+			g.Expect(limiter.count()).To(Equal(1))
+			g.Expect(admin.CertificatePEM).To(Equal(credentials.certPEM))
+			if tc.server != "" {
+				g.Expect(admin.Server).To(Equal(tc.server), "the server of IBM's answer is returned as it is; the caller compares it")
+			}
+		})
+	}
+
+	// link (Satellite) and vpc are documented by the swagger but select nothing of a VPC Gen2 cluster CAPIBM manages;
+	// "default" is IBM's spelling of the default, which CAPIBM expresses by sending nothing.
+	for _, endpoint := range []KubeconfigEndpoint{"link", "vpc", "default", "VPE", "private "} {
+		t.Run(fmt.Sprintf("endpoint type %q is refused before sending", endpoint), func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, reply(http.StatusOK, nil))
+			service, limiter := newTestService(t, fake)
+			admin, err := service.GetAdminKubeconfig(context.Background(), testIKSClusterID, endpoint)
+			g.Expect(admin).To(BeNil())
+			g.Expect(err).To(MatchError(ErrInvalidRequest))
+			g.Expect(err).To(MatchError(ContainSubstring(fmt.Sprintf("the endpoint type %q is not supported", endpoint))))
+			g.Expect(fake.received()).To(BeEmpty())
+			g.Expect(limiter.count()).To(BeZero())
+		})
+	}
 
 	// ManagementServerURL relies on IBM's admin kubeconfig naming masterURL as its server. The ca-mon captures show it
 	// before and after IBM moved the control plane from a NodePort to port 443 on the update from 4.21 to 4.22: the
@@ -221,7 +274,7 @@ func TestGetAdminKubeconfig(t *testing.T) {
 			g.Expect(json.Unmarshal(fixture(t, tc.cluster), &captured)).To(Succeed())
 			fake := newFakeIKS(t, reply(http.StatusOK, synthesizeKubeconfig(t, tc.shape, credentials, kubeconfigOptions{})))
 			service, _ := newTestService(t, fake)
-			admin, err := service.GetAdminKubeconfig(context.Background(), testROKSClusterID)
+			admin, err := service.GetAdminKubeconfig(context.Background(), testROKSClusterID, KubeconfigEndpointDefault)
 			g.Expect(err).ToNot(HaveOccurred())
 			g.Expect(admin.Server).To(Equal(captured.ControlPlaneURL))
 			g.Expect(admin.CertificateAuthorityPEM).To(BeNil(), "a publicly trusted certificate before and after the move")
@@ -236,7 +289,7 @@ func TestGetAdminKubeconfig(t *testing.T) {
 		})
 		fake := newFakeIKS(t, reply(http.StatusOK, body))
 		service, _ := newTestService(t, fake)
-		admin, err := service.GetAdminKubeconfig(context.Background(), testIKSClusterID)
+		admin, err := service.GetAdminKubeconfig(context.Background(), testIKSClusterID, KubeconfigEndpointDefault)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(admin.KeyPEM).To(Equal(credentials.keyPEM))
 	})
@@ -319,7 +372,7 @@ func TestGetAdminKubeconfig(t *testing.T) {
 			g := NewWithT(t)
 			fake := newFakeIKS(t, reply(http.StatusOK, synthesizeKubeconfig(t, "iks-kubeconfig-shape.json", credentials, tc.opts)))
 			service, _ := newTestService(t, fake)
-			admin, err := service.GetAdminKubeconfig(context.Background(), testIKSClusterID)
+			admin, err := service.GetAdminKubeconfig(context.Background(), testIKSClusterID, KubeconfigEndpointDefault)
 			g.Expect(admin).To(BeNil())
 			g.Expect(err).To(MatchError(ContainSubstring(tc.message)))
 			g.Expect(err.Error()).ToNot(ContainSubstring(base64.StdEncoding.EncodeToString(credentials.keyPEM)))
@@ -330,7 +383,7 @@ func TestGetAdminKubeconfig(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, reply(http.StatusOK, []byte(`{"clusters": "synthetic-secret-material"}`)))
 		service, _ := newTestService(t, fake)
-		_, err := service.GetAdminKubeconfig(context.Background(), testIKSClusterID)
+		_, err := service.GetAdminKubeconfig(context.Background(), testIKSClusterID, KubeconfigEndpointDefault)
 		g.Expect(err).To(MatchError(ContainSubstring("is not a kubeconfig")))
 		g.Expect(err.Error()).ToNot(ContainSubstring("synthetic-secret-material"))
 	})
@@ -344,7 +397,7 @@ func TestGetAdminKubeconfig(t *testing.T) {
 		})
 		fake := newFakeIKS(t, reply(http.StatusOK, large))
 		service, _ := newTestService(t, fake)
-		_, err := service.GetAdminKubeconfig(context.Background(), testIKSClusterID)
+		_, err := service.GetAdminKubeconfig(context.Background(), testIKSClusterID, KubeconfigEndpointDefault)
 		g.Expect(err).To(MatchError(ContainSubstring("exceeds 1048576 bytes")))
 	})
 
@@ -363,7 +416,7 @@ func TestGetAdminKubeconfig(t *testing.T) {
 			g := NewWithT(t)
 			fake := newFakeIKS(t, reply(tc.status, tc.body))
 			service, _ := newTestService(t, fake)
-			_, err := service.GetAdminKubeconfig(context.Background(), testIKSClusterID)
+			_, err := service.GetAdminKubeconfig(context.Background(), testIKSClusterID, KubeconfigEndpointDefault)
 			g.Expect(Classify(OpGetAdminKubeconfig, err)).To(Equal(tc.expected))
 			var apiErr *APIError
 			g.Expect(errors.As(err, &apiErr)).To(BeTrue())
@@ -376,7 +429,7 @@ func TestGetAdminKubeconfig(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, reply(http.StatusNotFound, []byte(`{"code":"G0004","description":"The specified cluster could not be found.","incidentID":"inc-404"}`)))
 		service, _ := newTestService(t, fake)
-		_, err := service.GetAdminKubeconfig(context.Background(), testIKSClusterID)
+		_, err := service.GetAdminKubeconfig(context.Background(), testIKSClusterID, KubeconfigEndpointDefault)
 		var apiErr *APIError
 		g.Expect(errors.As(err, &apiErr)).To(BeTrue())
 		g.Expect(apiErr.Code).To(Equal("G0004"))
@@ -388,7 +441,7 @@ func TestGetAdminKubeconfig(t *testing.T) {
 		fake := newFakeIKS(t, reply(http.StatusOK, nil))
 		service, _ := newTestService(t, fake)
 		fake.server.Close()
-		_, err := service.GetAdminKubeconfig(context.Background(), testIKSClusterID)
+		_, err := service.GetAdminKubeconfig(context.Background(), testIKSClusterID, KubeconfigEndpointDefault)
 		g.Expect(err).To(HaveOccurred())
 		g.Expect(Classify(OpGetAdminKubeconfig, err)).To(Equal(ClassTransient))
 	})
@@ -397,7 +450,7 @@ func TestGetAdminKubeconfig(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, reply(http.StatusOK, nil))
 		service, limiter := newTestService(t, fake)
-		_, err := service.GetAdminKubeconfig(context.Background(), "")
+		_, err := service.GetAdminKubeconfig(context.Background(), "", KubeconfigEndpointDefault)
 		g.Expect(err).To(MatchError(ErrInvalidRequest))
 		g.Expect(fake.received()).To(BeEmpty())
 		g.Expect(limiter.count()).To(BeZero())
@@ -433,7 +486,7 @@ func TestGetAdminKubeconfigAuthentication(t *testing.T) {
 			service, err := newService(opts, fake.server.Client().Transport)
 			g.Expect(err).ToNot(HaveOccurred())
 
-			_, err = service.GetAdminKubeconfig(context.Background(), testIKSClusterID)
+			_, err = service.GetAdminKubeconfig(context.Background(), testIKSClusterID, KubeconfigEndpointDefault)
 			g.Expect(Classify(OpGetAdminKubeconfig, err)).To(Equal(tc.expected))
 			g.Expect(errors.Is(err, ErrCredentialsRejected)).To(Equal(tc.rejected))
 			var rejected *CredentialsRejectedError
@@ -706,7 +759,7 @@ func TestAdminKubeconfigNeverLogged(t *testing.T) {
 		g.Expect(captured.String()).To(ContainSubstring("Response:"))
 		g.Expect(captured.String()).To(ContainSubstring(testIKSClusterID))
 
-		admin, err := service.GetAdminKubeconfig(context.Background(), testIKSClusterID)
+		admin, err := service.GetAdminKubeconfig(context.Background(), testIKSClusterID, KubeconfigEndpointDefault)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(admin.KeyPEM).To(Equal(credentials.keyPEM))
 
@@ -727,7 +780,7 @@ func TestUserAgentOnTheCompatPath(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, reply(http.StatusOK, synthesizeKubeconfig(t, "roks-kubeconfig-shape.json", newTestCredentials(t), kubeconfigOptions{})))
 		service, _ := newTestService(t, fake)
-		_, err := service.GetAdminKubeconfig(context.Background(), testROKSClusterID)
+		_, err := service.GetAdminKubeconfig(context.Background(), testROKSClusterID, KubeconfigEndpointDefault)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(fake.last(t).Header.Values("User-Agent")).To(Equal([]string{testUserAgent}))
 	})
