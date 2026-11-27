@@ -17,8 +17,10 @@ limitations under the License.
 package resourcecontroller
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/IBM/go-sdk-core/v5/core"
 	"github.com/IBM/platform-services-go-sdk/resourcecontrollerv2"
@@ -290,7 +292,9 @@ func (s *Service) CreateResourceKey(options *resourcecontrollerv2.CreateResource
 	return s.client.CreateResourceKey(options)
 }
 
-// NewService returns a new service for the IBM Cloud Resource Controller api client.
+// NewService returns a new service for the IBM Cloud Resource Controller api client. When options.Authenticator is nil
+// it builds one from the environment (IBM_CREDENTIALS_FILE, IBMCLOUD_*), which the existing PowerVS callers rely on; the
+// managed Kubernetes controllers use NewServiceWithAuthenticatorAndTimeout, which never does.
 func NewService(options ServiceOptions) (ResourceController, error) {
 	if options.ResourceControllerV2Options == nil {
 		options.ResourceControllerV2Options = &resourcecontrollerv2.ResourceControllerV2Options{}
@@ -309,4 +313,56 @@ func NewService(options ServiceOptions) (ResourceController, error) {
 	return &Service{
 		client: service,
 	}, nil
+}
+
+// NewServiceWithAuthenticatorAndTimeout returns a Resource Controller Service that sends every request to serviceURL,
+// authenticated by auth, and aborts each request, from dialing to reading the whole response body, after timeout. The
+// managed Kubernetes controllers use it to look up the Cloud Object Storage instance of an OpenShift cluster's
+// registry.
+//
+// Unlike NewService it never reads credentials from the environment: NewService builds an authenticator from
+// IBM_CREDENTIALS_FILE or IBMCLOUD_* variables when it gets none, so a caller that lost its credentials would silently
+// act as whatever identity the environment holds. Here a nil authenticator is an error, because the managed Kubernetes
+// controllers must act only as the identity they resolved for the Cluster.
+//
+// Why a timeout: go-sdk-core's default HTTP client (core.DefaultHTTPClient, go-sdk-core v5.25.3
+// base_service.go:782-786) has neither an overall Client.Timeout nor a ResponseHeaderTimeout, and the methods of the
+// ResourceController interface take no context. Without a timeout, one response that never arrives would block the
+// reconcile that waits for it for good. The HTTP client is a fresh core.DefaultHTTPClient() with Timeout set, installed
+// with BaseService.SetHTTPClient, so go-sdk-core's pooled transport and its minimum TLS version 1.2 stay as they are, and
+// no other client shares the timeout. SDK retries stay off, as go-sdk-core leaves them, so timeout bounds the whole call.
+//
+// Parameters:
+//   - serviceURL is the Resource Controller API URL, for example resourcecontrollerv2.DefaultServiceURL or the rc entry
+//     of --service-endpoint. It goes to the SDK as it is; empty selects the SDK's default,
+//     resourcecontrollerv2.DefaultServiceURL.
+//   - auth authenticates every request. It must not be nil, including a typed nil such as
+//     (*core.IamAuthenticator)(nil): there is deliberately no fallback to the environment.
+//   - timeout bounds each request (http.Client.Timeout) and must be positive.
+//
+// It makes no network call; go-sdk-core validates auth (for example that an IAM authenticator has an API key) but
+// fetches the first token only on the first request.
+func NewServiceWithAuthenticatorAndTimeout(serviceURL string, auth core.Authenticator, timeout time.Duration) (ResourceController, error) {
+	if timeout <= 0 {
+		return nil, fmt.Errorf("resource controller client request timeout is %s: pass a positive duration, for example 30s, "+
+			"so that a Resource Controller response that never arrives cannot block the caller", timeout)
+	}
+	// core.IsNil also catches a typed nil inside the interface, which a plain auth == nil check would let through.
+	if core.IsNil(auth) {
+		return nil, errors.New("resource controller client authenticator is nil: pass the authenticator of the IBM Cloud " +
+			"credentials the client acts as (a Resource Controller client built with an explicit authenticator never reads " +
+			"credentials from the environment)")
+	}
+	rcClient, err := resourcecontrollerv2.NewResourceControllerV2(&resourcecontrollerv2.ResourceControllerV2Options{
+		Authenticator: auth,
+		URL:           serviceURL,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("creating the Resource Controller client for %s: %w", serviceURL, err)
+	}
+	// A new client per service: setting Timeout on a shared client would change every other client that uses it.
+	httpClient := core.DefaultHTTPClient()
+	httpClient.Timeout = timeout
+	rcClient.Service.SetHTTPClient(httpClient)
+	return &Service{client: rcClient}, nil
 }
