@@ -1,0 +1,7 @@
+{
+  "incidentID": "00000000-0000-4000-8000-0000000000f8",
+  "code": "A0006",
+  "description": "The specified cluster could not be found. If applicable, make sure that you target the correct resource group or region.",
+  "type": "Authentication",
+  "recoveryCLI": "To list the clusters you have access to, run 'ibmcloud ks cluster ls'. To set the resource group, get the cluster's resource group, compare it to groups that you have access to, and target the group: 'ibmcloud ks cluster get <cluster_name_or_ID>', 'ibmcloud resource groups', and 'ibmcloud target -g <resource_group>'. To target a region, run 'ibmcloud ks init --host <regional_endpoint>'."
+}

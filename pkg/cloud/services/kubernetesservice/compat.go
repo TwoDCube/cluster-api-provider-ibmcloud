@@ -56,6 +56,15 @@ const maxKubeconfigBytes = 1 << 20
 // parsed with clientcmd.Load (JSON is YAML), and never logged or quoted in an error. endpoint is sent as
 // endpointType only when it is not KubeconfigEndpointDefault, so that the default request stays the one observed on
 // IBM Cloud; a value CAPIBM does not offer is refused without a request.
+//
+// No X-Auth-Resource-Group is sent. For the default request (no endpointType): observed on IBM Cloud on every e2e lane
+// (2026-11-17 to 2026-11-27, clusters of a resource group other than the account's default), IBM finds the cluster by
+// its ID without the header. For endpointType private and vpe, which CAPIBM has not sent live: not yet verified against
+// IBM Cloud. Default, no header either: they are the same getKubeconfig operation with one more query parameter, and the
+// need for the header was observed per operation (IBM refused createCA without it and answered getKubeconfig, getCACert
+// and createWorkerPool without it, for the same cluster). Fallback, should IBM answer them with 404 A0006: GetAdminKubeconfig takes
+// the cluster's resource group (spec.resourceGroup.id) and sends it as CreateCA does; until then the error keeps IBM's
+// code, which the control plane's KubeconfigReady message shows.
 func (s *Service) GetAdminKubeconfig(ctx context.Context, clusterID string, endpoint KubeconfigEndpoint) (*AdminKubeconfig, error) {
 	if clusterID == "" {
 		return nil, invalidRequest(OpGetAdminKubeconfig, "the cluster ID is empty; pass status.clusterID of the IBMCloudManagedControlPlane")
@@ -192,7 +201,9 @@ type caCertificateResponse struct {
 // COMPAT(container-services-go-sdk@61af133): the SDK has no getCACert operation. Delete when the SDK adds getCACert;
 // callers do not change.
 //
-// The answer holds no credential, so it goes through BaseService.Request like every SDK call.
+// The answer holds no credential, so it goes through BaseService.Request like every SDK call. No X-Auth-Resource-Group
+// is sent: observed on IBM Cloud on every e2e lane (2026-11-17 to 2026-11-27, clusters of a resource group other than
+// the account's default), IBM finds the cluster by its ID without the header.
 func (s *Service) GetCACertificate(ctx context.Context, clusterID string) (*CACertificate, error) {
 	if clusterID == "" {
 		return nil, invalidRequest(OpGetCACertificate, "the cluster ID is empty; pass the IBM cluster ID")
@@ -232,13 +243,15 @@ type caRotationBody struct {
 // COMPAT(container-services-go-sdk@61af133): the SDK (and IBM's published API specification) has no createCA
 // operation; IBM's CLI runs it for `ibmcloud ks cluster ca create`. Delete when the SDK adds it; callers do not change.
 //
-// POST /v2/createCA {"cluster": "<ID>"}. Observed on IBM Cloud 2026-11-26 (IKS 1.36 and ROKS 4.22 in eu-de): 201 with an
-// empty body, and getCluster's caCertRotationStatus showed create_in_progress two seconds later; 404 G0004 for a
-// cluster ID IBM does not know. The answer holds no credential, so the request goes through BaseService.Request like
-// every SDK call, without retries (NewService disables them): a resent create is what the control plane's request
-// record controls itself.
-func (s *Service) CreateCA(ctx context.Context, clusterID string) error {
-	return s.postCARotation(ctx, OpCreateCA, "/v2/createCA", clusterID)
+// POST /v2/createCA {"cluster": "<ID>"} with X-Auth-Resource-Group. Observed on IBM Cloud 2026-11-26 (IKS 1.36 and ROKS
+// 4.22 in eu-de, requests with the header): 201 with an empty body, and getCluster's caCertRotationStatus showed
+// create_in_progress two seconds later; 404 G0004 for a cluster ID IBM does not know. Observed on IBM Cloud 2026-11-27
+// (IKS 1.36 in eu-de, a cluster of a resource group other than the account's default): without the header IBM answers
+// 404 A0006 for that existing cluster, so resourceGroupID is required (requireResourceGroup). The answer holds no
+// credential, so the request goes through BaseService.Request like every SDK call, without retries (NewService disables
+// them): a resent create is what the control plane's request record controls itself.
+func (s *Service) CreateCA(ctx context.Context, clusterID, resourceGroupID string) error {
+	return s.postCARotation(ctx, OpCreateCA, "/v2/createCA", clusterID, resourceGroupID)
 }
 
 // RotateCACertificate implements KubernetesService.
@@ -246,26 +259,56 @@ func (s *Service) CreateCA(ctx context.Context, clusterID string) error {
 // COMPAT(container-services-go-sdk@61af133): the SDK (and IBM's published API specification) has no rotateCACert
 // operation; IBM's CLI runs it for `ibmcloud ks cluster ca rotate`. Delete when the SDK adds it; callers do not change.
 //
-// POST /v2/rotateCACert {"cluster": "<ID>"}. Observed on IBM Cloud 2026-11-26 (IKS 1.36 and ROKS 4.22 in eu-de): 204 with
-// an empty body once every worker of the cluster had been replaced after the new CA was created, and getCluster showed
-// rotating two seconds later; before that 400 Effc1 (ClassWorkersNotReplaced), which changed nothing. Sent through
-// BaseService.Request without retries, as CreateCA.
-func (s *Service) RotateCACertificate(ctx context.Context, clusterID string) error {
-	return s.postCARotation(ctx, OpRotateCACertificate, "/v2/rotateCACert", clusterID)
+// POST /v2/rotateCACert {"cluster": "<ID>"} with X-Auth-Resource-Group. Observed on IBM Cloud 2026-11-26 (IKS 1.36 and
+// ROKS 4.22 in eu-de, requests with the header): 204 with an empty body once every worker of the cluster had been
+// replaced after the new CA was created, and getCluster showed rotating two seconds later; before that 400 Effc1
+// (ClassWorkersNotReplaced), which changed nothing. The header is required as for CreateCA: the rotate was never sent
+// without it, and its sibling createCA does not find a cluster outside the account's default resource group without
+// it. Sent through BaseService.Request without retries, as CreateCA.
+func (s *Service) RotateCACertificate(ctx context.Context, clusterID, resourceGroupID string) error {
+	return s.postCARotation(ctx, OpRotateCACertificate, "/v2/rotateCACert", clusterID, resourceGroupID)
 }
 
-// postCARotation sends one CA rotation request, a POST of {"cluster": clusterID} to path, through the SDK client's
-// BaseService.Request, and returns nil for any 2xx answer (IBM answers createCA with 201 and rotateCACert with 204, both
-// with an empty body, which is not decoded).
+// requireResourceGroup refuses, before any request, a call that IBM may resolve through the targeted resource group
+// when resourceGroupID is empty. Observed on IBM Cloud 2026-11-27 (createCA for an existing IKS 1.36 cluster of a
+// resource group other than the account's default, eu-de): without X-Auth-Resource-Group IBM answered 404 A0006 ("The
+// specified cluster could not be found. If applicable, make sure that you target the correct resource group or
+// region."), an answer that reads like a deleted cluster; the refusal names the missing input instead. A cluster of the
+// default resource group may not need the header, but CAPIBM always knows the cluster's group (the
+// IBMCloudManagedCluster requires it), so a missing value is a caller's bug, never a choice. The message is shared by
+// every operation that calls this (createCA, rotateCACert, setWorkerPoolOperatingSystem), so it states only what was
+// observed, IBM's A0006 to createCA, and never that the refused operation itself needs the header: for rotateCACert and
+// setWorkerPoolOperatingSystem that is not yet verified (see their docs).
+//
+// Parameters:
+//   - op is the operation, for the error.
+//   - resourceGroupID is the value the caller passes for X-Auth-Resource-Group.
+func requireResourceGroup(op Operation, resourceGroupID string) error {
+	if resourceGroupID == "" {
+		return invalidRequest(op, "the resource group ID is empty; pass spec.resourceGroup.id of the IBMCloudManagedCluster, "+
+			"which CAPIBM sends as X-Auth-Resource-Group so that IBM finds the cluster (IBM answered createCA without the "+
+			"header with 404 A0006 for a cluster outside the account's default resource group)")
+	}
+	return nil
+}
+
+// postCARotation sends one CA rotation request, a POST of {"cluster": clusterID} to path with X-Auth-Resource-Group,
+// through the SDK client's BaseService.Request, and returns nil for any 2xx answer (IBM answers createCA with 201 and
+// rotateCACert with 204, both with an empty body, which is not decoded).
 //
 // Parameters:
 //   - ctx carries the deadline.
 //   - op is the operation, for errors and Classify.
 //   - path is the request path below the service URL.
 //   - clusterID is the IBM cluster ID; an empty one is refused without a request.
-func (s *Service) postCARotation(ctx context.Context, op Operation, path, clusterID string) error {
+//   - resourceGroupID is the cluster's resource group (spec.resourceGroup.id of the IBMCloudManagedCluster), sent as
+//     X-Auth-Resource-Group; an empty one is refused without a request (requireResourceGroup).
+func (s *Service) postCARotation(ctx context.Context, op Operation, path, clusterID, resourceGroupID string) error {
 	if clusterID == "" {
 		return invalidRequest(op, "the cluster ID is empty; pass status.clusterID of the IBMCloudManagedControlPlane")
+	}
+	if err := requireResourceGroup(op, resourceGroupID); err != nil {
+		return err
 	}
 	ctx, tracker := trackCall(ctx)
 	builder := core.NewRequestBuilder(core.POST).WithContext(ctx)
@@ -274,6 +317,7 @@ func (s *Service) postCARotation(ctx context.Context, op Operation, path, cluste
 	}
 	builder.AddHeader("Accept", "application/json")
 	builder.AddHeader("Content-Type", "application/json")
+	builder.AddHeader("X-Auth-Resource-Group", resourceGroupID)
 	if _, err := builder.SetBodyContentJSON(caRotationBody{Cluster: clusterID}); err != nil {
 		return fmt.Errorf("kubernetesservice: %s: encoding the body: %w", op, err)
 	}

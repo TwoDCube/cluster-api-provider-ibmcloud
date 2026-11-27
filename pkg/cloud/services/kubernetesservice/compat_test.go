@@ -191,6 +191,8 @@ func TestGetAdminKubeconfig(t *testing.T) {
 		g.Expect(request.Header.Get("Authorization")).To(Equal("Bearer " + testToken))
 		g.Expect(request.Header.Get("Accept")).To(Equal("application/json"))
 		g.Expect(request.Header.Values("X-Auth-Refresh-Token")).To(BeEmpty())
+		g.Expect(request.Header.Values("X-Auth-Resource-Group")).To(BeEmpty(),
+			"the request observed on IBM Cloud: IBM finds the cluster by its ID without the header")
 		g.Expect(limiter.count()).To(Equal(1))
 	})
 
@@ -208,17 +210,24 @@ func TestGetAdminKubeconfig(t *testing.T) {
 
 	// endpointType is the swagger's query parameter of GET /v2/getKubeconfig (values default, private, vpe, link, vpc).
 	// The default request sends none, so that it stays the request observed on IBM Cloud; private and vpe select the
-	// endpoint spec.endpoints.management names. The answer is parsed the same way whatever endpoint it is for.
+	// endpoint spec.endpoints.management names. The answer is parsed the same way whatever endpoint it is for. No request
+	// carries X-Auth-Resource-Group: observed on IBM Cloud for the default request only; private and vpe were never sent
+	// live, so for them the absence is the "Not yet verified against IBM Cloud" default of GetAdminKubeconfig's doc.
 	for _, tc := range []struct {
 		endpoint KubeconfigEndpoint
 		rawQuery string
 		server   string
+		// noResourceGroupBecause is the source of the absent X-Auth-Resource-Group, the assertion's message.
+		noResourceGroupBecause string
 	}{
-		{endpoint: KubeconfigEndpointDefault, rawQuery: "admin=true&cluster=" + testIKSClusterID + "&format=json"},
+		{endpoint: KubeconfigEndpointDefault, rawQuery: "admin=true&cluster=" + testIKSClusterID + "&format=json",
+			noResourceGroupBecause: "observed on IBM Cloud: IBM finds the cluster by its ID without the header"},
 		{endpoint: KubeconfigEndpointPrivate, rawQuery: "admin=true&cluster=" + testIKSClusterID + "&endpointType=private&format=json",
-			server: "https://c111.private.eu-de.containers.cloud.ibm.com:30101"},
+			server:                 "https://c111.private.eu-de.containers.cloud.ibm.com:30101",
+			noResourceGroupBecause: "not yet verified against IBM Cloud: the default request's operation with endpointType added"},
 		{endpoint: KubeconfigEndpointVPE, rawQuery: "admin=true&cluster=" + testIKSClusterID + "&endpointType=vpe&format=json",
-			server: "https://iksclusterid00000001.vpe.private.eu-de.containers.cloud.ibm.com:30101"},
+			server:                 "https://iksclusterid00000001.vpe.private.eu-de.containers.cloud.ibm.com:30101",
+			noResourceGroupBecause: "not yet verified against IBM Cloud: the default request's operation with endpointType added"},
 	} {
 		t.Run(fmt.Sprintf("endpoint type %q sends the query %s", tc.endpoint, tc.rawQuery), func(t *testing.T) {
 			g := NewWithT(t)
@@ -235,6 +244,7 @@ func TestGetAdminKubeconfig(t *testing.T) {
 			g.Expect(request.Path).To(Equal("/global/v2/getKubeconfig"))
 			g.Expect(request.RawQuery).To(Equal(tc.rawQuery))
 			g.Expect(request.Header.Values("X-Auth-Refresh-Token")).To(BeEmpty())
+			g.Expect(request.Header.Values("X-Auth-Resource-Group")).To(BeEmpty(), tc.noResourceGroupBecause)
 			g.Expect(limiter.count()).To(Equal(1))
 			g.Expect(admin.CertificatePEM).To(Equal(credentials.certPEM))
 			if tc.server != "" {
@@ -543,6 +553,8 @@ func TestGetCACertificate(t *testing.T) {
 		g.Expect(request.RawQuery).To(Equal("cluster=" + testIKSClusterID))
 		g.Expect(request.Header.Get("Authorization")).To(Equal("Bearer " + testToken))
 		g.Expect(request.Header.Get("User-Agent")).To(Equal(testUserAgent))
+		g.Expect(request.Header.Values("X-Auth-Resource-Group")).To(BeEmpty(),
+			"the request observed on IBM Cloud: IBM finds the cluster by its ID without the header")
 		g.Expect(limiter.count()).To(Equal(1))
 	})
 
@@ -608,23 +620,40 @@ func TestGetCACertificate(t *testing.T) {
 	})
 }
 
+// resourceGroupRefusal is the whole problem text of requireResourceGroup, written out here so that a change of the
+// production text fails the tests. Every operation that needs a resource group reuses it, so it states only what was
+// observed (IBM's A0006 to createCA) and never that the refused operation itself needs the header.
+const resourceGroupRefusal = "the resource group ID is empty; pass spec.resourceGroup.id of the IBMCloudManagedCluster, " +
+	"which CAPIBM sends as X-Auth-Resource-Group so that IBM finds the cluster (IBM answered createCA without the header " +
+	"with 404 A0006 for a cluster outside the account's default resource group)"
+
 // TestCARotationRequests covers the two compat calls of a CA rotation, CreateCA and RotateCACertificate, against the
 // answers observed on IBM Cloud 2026-11-26 (IKS 1.36 and ROKS 4.22 in eu-de): POST /v2/createCA and POST
-// /v2/rotateCACert with the body {"cluster": "<ID>"}, as IBM's CLI plugin sends them; 201 and 204 with an empty body;
-// 400 Effc1 to a rotate before every worker was replaced; 404 G0004 for a cluster IBM does not know. The error bodies are
-// the scrubbed live answers (testdata/error-Effc1-*, testdata/error-G0004-*).
+// /v2/rotateCACert with the body {"cluster": "<ID>"}, as IBM's CLI plugin sends them, and the X-Auth-Resource-Group
+// header of the cluster's resource group; 201 and 204 with an empty body; 400 Effc1 to a rotate before every worker was
+// replaced; 404 G0004 for a cluster IBM does not know. Both calls refuse an empty resource group before sending: on
+// 2026-11-27 IBM answered a createCA without the header with 404 A0006 for an existing cluster of a resource group other
+// than the account's default (the opt-in CA rotation e2e lane in eu-de). The error bodies are the scrubbed live answers
+// (testdata/error-Effc1-*, testdata/error-G0004-*, and testdata/error-A0006-createCA-no-resource-group.json, IBM's
+// answer to a raw createCA without the header at 2026-11-27T20:57:02Z, its incident ID replaced by a placeholder).
+// rotateCACert was never sent without the header, so its A0006 subtest replays createCA's answer and says so.
 func TestCARotationRequests(t *testing.T) {
 	calls := []struct {
 		name   string
 		op     Operation
 		path   string
 		status int
-		send   func(*Service, string) error
+		send   func(s *Service, clusterID, resourceGroupID string) error
+		// a0006Source says where the A0006 answer of the subtest comes from: IBM's own answer to this operation, or
+		// createCA's answer replayed for an operation whose answer without the header was never captured.
+		a0006Source string
 	}{
 		{name: "CreateCA", op: OpCreateCA, path: "/global/v2/createCA", status: http.StatusCreated,
-			send: func(s *Service, id string) error { return s.CreateCA(context.Background(), id) }},
+			send:        func(s *Service, id, rg string) error { return s.CreateCA(context.Background(), id, rg) },
+			a0006Source: "live A0006"},
 		{name: "RotateCACertificate", op: OpRotateCACertificate, path: "/global/v2/rotateCACert", status: http.StatusNoContent,
-			send: func(s *Service, id string) error { return s.RotateCACertificate(context.Background(), id) }},
+			send:        func(s *Service, id, rg string) error { return s.RotateCACertificate(context.Background(), id, rg) },
+			a0006Source: "createCA's live A0006 replayed; rotateCACert's own answer was never captured"},
 	}
 	for _, call := range calls {
 		t.Run(call.name+" posts the cluster ID and accepts IBM's empty answer", func(t *testing.T) {
@@ -632,23 +661,58 @@ func TestCARotationRequests(t *testing.T) {
 			// IBM answers with no body and no Content-Type; nothing is decoded.
 			fake := newFakeIKS(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(call.status) })
 			service, limiter := newTestService(t, fake)
-			g.Expect(call.send(service, testIKSClusterID)).To(Succeed())
+			g.Expect(call.send(service, testIKSClusterID, testResourceGroupID)).To(Succeed())
 			request := fake.last(t)
 			g.Expect(request.Method).To(Equal(http.MethodPost))
 			g.Expect(request.Path).To(Equal(call.path))
 			g.Expect(request.RawQuery).To(BeEmpty())
 			g.Expect(string(request.Body)).To(MatchJSON(fmt.Sprintf(`{"cluster": %q}`, testIKSClusterID)))
 			g.Expect(request.Header.Get("Content-Type")).To(Equal("application/json"))
+			g.Expect(request.Header.Get("Accept")).To(Equal("application/json"))
 			g.Expect(request.Header.Get("Authorization")).To(Equal("Bearer " + testToken))
 			g.Expect(request.Header.Get("User-Agent")).To(Equal(testUserAgent))
+			g.Expect(request.Header.Values("X-Auth-Resource-Group")).To(Equal([]string{testResourceGroupID}),
+				"without the cluster's resource group IBM answered createCA with 404 A0006 for an existing cluster (observed on IBM "+
+					"Cloud 2026-11-27); rotateCACert, never sent without it, carries it too")
+			g.Expect(fake.received()).To(HaveLen(1))
 			g.Expect(limiter.count()).To(Equal(1))
+		})
+
+		t.Run(call.name+" refuses an empty resource group before sending", func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, reply(call.status, nil))
+			service, limiter := newTestService(t, fake)
+			err := call.send(service, testIKSClusterID, "")
+			g.Expect(err).To(MatchError(ErrInvalidRequest))
+			g.Expect(err.Error()).To(HaveSuffix(string(call.op)+": "+resourceGroupRefusal),
+				"the whole text, which must hold for every operation that reuses it")
+			g.Expect(Classify(call.op, err)).To(Equal(ClassBadRequest))
+			g.Expect(fake.received()).To(BeEmpty())
+			g.Expect(limiter.count()).To(BeZero())
+		})
+
+		t.Run(call.name+" of a cluster IBM does not find in the resource group is NotFound with IBM's code ("+call.a0006Source+")", func(t *testing.T) {
+			g := NewWithT(t)
+			// IBM's answer to a createCA without the header for an existing cluster of a resource group other than the
+			// account's default (observed on IBM Cloud 2026-11-27); for rotateCACert the same answer is assumed, not
+			// observed. CAPIBM sends spec.resourceGroup.id, which the binding has compared with the cluster's, so an A0006
+			// is classified like any 404 and keeps IBM's code for the operator.
+			fake := newFakeIKS(t, reply(http.StatusNotFound, fixture(t, "error-A0006-createCA-no-resource-group.json")))
+			service, _ := newTestService(t, fake)
+			err := call.send(service, testIKSClusterID, testResourceGroupID)
+			g.Expect(Classify(call.op, err)).To(Equal(ClassNotFound))
+			var apiErr *APIError
+			g.Expect(errors.As(err, &apiErr)).To(BeTrue())
+			g.Expect(*apiErr).To(Equal(APIError{Operation: call.op, StatusCode: http.StatusNotFound, Code: "A0006",
+				Description: "The specified cluster could not be found. If applicable, make sure that you target the correct " +
+					"resource group or region.", IncidentID: "00000000-0000-4000-8000-0000000000f8"}))
 		})
 
 		t.Run(call.name+" sends a POST answered 500 exactly once", func(t *testing.T) {
 			g := NewWithT(t)
 			fake := newFakeIKS(t, reply(http.StatusInternalServerError, []byte(`{"code":"E0004","description":"synthesized"}`)))
 			service, _ := newTestService(t, fake)
-			err := call.send(service, testIKSClusterID)
+			err := call.send(service, testIKSClusterID, testResourceGroupID)
 			g.Expect(Classify(call.op, err)).To(Equal(ClassTransient))
 			g.Expect(fake.received()).To(HaveLen(1))
 		})
@@ -657,7 +721,7 @@ func TestCARotationRequests(t *testing.T) {
 			g := NewWithT(t)
 			fake := newFakeIKS(t, reply(call.status, nil))
 			service, limiter := newTestService(t, fake)
-			err := call.send(service, "")
+			err := call.send(service, "", testResourceGroupID)
 			g.Expect(err).To(MatchError(ErrInvalidRequest))
 			g.Expect(err.Error()).To(ContainSubstring(string(call.op) + ": the cluster ID is empty"))
 			g.Expect(Classify(call.op, err)).To(Equal(ClassBadRequest))
@@ -669,7 +733,7 @@ func TestCARotationRequests(t *testing.T) {
 			g := NewWithT(t)
 			fake := newFakeIKS(t, reply(http.StatusNotFound, fixture(t, "error-G0004-createCA-unknown-cluster.json")))
 			service, _ := newTestService(t, fake)
-			err := call.send(service, testIKSClusterID)
+			err := call.send(service, testIKSClusterID, testResourceGroupID)
 			g.Expect(Classify(call.op, err)).To(Equal(ClassNotFound))
 			var apiErr *APIError
 			g.Expect(errors.As(err, &apiErr)).To(BeTrue())
@@ -681,7 +745,7 @@ func TestCARotationRequests(t *testing.T) {
 			g := NewWithT(t)
 			fake := newFakeIKS(t, reply(http.StatusForbidden, []byte(`{"code":"E0033","description":"synthesized: not authorized"}`)))
 			service, _ := newTestService(t, fake)
-			g.Expect(Classify(call.op, call.send(service, testIKSClusterID))).To(Equal(ClassPermissionDenied))
+			g.Expect(Classify(call.op, call.send(service, testIKSClusterID, testResourceGroupID))).To(Equal(ClassPermissionDenied))
 		})
 	}
 
@@ -689,7 +753,7 @@ func TestCARotationRequests(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, reply(http.StatusBadRequest, fixture(t, "error-Effc1-rotateCACert-workers-not-replaced.json")))
 		service, _ := newTestService(t, fake)
-		err := service.RotateCACertificate(context.Background(), testIKSClusterID)
+		err := service.RotateCACertificate(context.Background(), testIKSClusterID, testResourceGroupID)
 		g.Expect(Classify(OpRotateCACertificate, err)).To(Equal(ClassWorkersNotReplaced))
 		var apiErr *APIError
 		g.Expect(errors.As(err, &apiErr)).To(BeTrue())
@@ -705,7 +769,7 @@ func TestCARotationRequests(t *testing.T) {
 		// The code was observed on rotateCACert only; on any other operation the 400 stays a BadRequest.
 		fake := newFakeIKS(t, reply(http.StatusBadRequest, fixture(t, "error-Effc1-rotateCACert-workers-not-replaced.json")))
 		service, _ := newTestService(t, fake)
-		g.Expect(Classify(OpCreateCA, service.CreateCA(context.Background(), testIKSClusterID))).To(Equal(ClassBadRequest))
+		g.Expect(Classify(OpCreateCA, service.CreateCA(context.Background(), testIKSClusterID, testResourceGroupID))).To(Equal(ClassBadRequest))
 	})
 }
 
