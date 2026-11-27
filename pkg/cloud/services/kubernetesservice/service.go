@@ -471,7 +471,9 @@ func (s *Service) RemoveWorkerPool(ctx context.Context, clusterID, poolID string
 // desiredOperatingSystem, although IBM's spec has both (swagger GetWorkerResponseLifecycle) and IBM's getWorkers answer
 // carries them (observed on IBM Cloud in every captured answer, IKS and ROKS, for example
 // testdata/iks-getWorkers-deployed.json), and VpcGetWorkersWithContext discards the raw answer. So ListWorkers sends
-// the SDK's own request (GET /v2/vpc/getWorkers with the SDK's headers and the cluster and showDeleted queries) through
+// the SDK's own request (GET /v2/vpc/getWorkers with the SDK's headers and the cluster and showDeleted queries, and no
+// X-Auth-Resource-Group: observed on IBM Cloud on every e2e lane, 2026-11-17 to 2026-11-27, clusters of a resource group
+// other than the account's default, IBM finds the cluster by its ID without the header) through
 // the SDK client's BaseService.Request into raw JSON, decodes it with the SDK's own UnmarshalGetWorkerResponse, and
 // reads the two lifecycle fields from the same answer the way the SDK reads its other fields. Delete when
 // GetWorkerResponseLifecycle carries both fields: VpcGetWorkersWithContext then gives everything again; callers do not

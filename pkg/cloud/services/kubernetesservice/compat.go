@@ -387,7 +387,9 @@ type createWorkerPoolResponse struct {
 // The one call creates the pool in every zone and IBM provisions its workers there: observed on IBM Cloud 2026-11-17 and
 // 2026-11-18 in the add-pool step of the IKS e2e lane, and a path under /v2 does not change (confirmed by the IKS API
 // team, 2026-11-23). An earlier zone-less create plus one zone add per zone was kept as an inactive fallback until then
-// and has been removed.
+// and has been removed. No X-Auth-Resource-Group is sent: observed on IBM Cloud (the add-pool steps above and the
+// CA lane's pool with operatingSystem UBUNTU_24_64 on 2026-11-27, all in a resource group other than the account's
+// default), IBM finds the cluster by its ID without the header.
 func (s *Service) CreateWorkerPool(ctx context.Context, req CreateWorkerPoolRequest) (string, error) {
 	if err := req.validate(); err != nil {
 		return "", err

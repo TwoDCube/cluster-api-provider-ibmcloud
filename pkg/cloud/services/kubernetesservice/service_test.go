@@ -1316,8 +1316,12 @@ func TestListWorkers(t *testing.T) {
 		g.Expect(err).ToNot(HaveOccurred())
 		request := fake.last(t)
 		g.Expect(request.Method).To(Equal(http.MethodGet))
+		g.Expect(request.Path).To(Equal("/global/v2/vpc/getWorkers"))
 		g.Expect(request.RawQuery).To(Equal("cluster=" + testIKSClusterID + "&showDeleted=true"))
 		g.Expect(request.Header.Get("Authorization")).To(Equal("Bearer " + testToken))
+		g.Expect(request.Header.Values("X-Auth-Resource-Group")).To(BeEmpty(),
+			"the request observed on IBM Cloud: IBM finds the cluster by its ID without the header")
+		g.Expect(request.Body).To(BeEmpty())
 	})
 
 	t.Run("a deleted record decodes with its state", func(t *testing.T) {
@@ -1359,7 +1363,7 @@ func TestListWorkers(t *testing.T) {
 				g.Expect(received).To(HaveLen(2))
 				g.Expect(received[0].Path).To(Equal(received[1].Path), "the same path as the SDK")
 				g.Expect(received[0].RawQuery).To(Equal(received[1].RawQuery), "the same query as the SDK")
-				for _, header := range []string{"Accept", "X-Ibmcloud-Sdk-Analytics", "Authorization", "User-Agent"} {
+				for _, header := range []string{"Accept", "X-Ibmcloud-Sdk-Analytics", "Authorization", "User-Agent", "X-Auth-Resource-Group"} {
 					g.Expect(received[0].Header.Values(header)).To(Equal(received[1].Header.Values(header)), "header %s", header)
 				}
 
