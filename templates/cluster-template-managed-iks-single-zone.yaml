@@ -46,6 +46,9 @@ metadata:
 spec:
   distribution: Kubernetes
   version: "${IKS_VERSION:=1.36}"   # MAJOR.MINOR only; IBM applies the newest patch
+  # Enabled (IBM's default) blocks the workers' public egress, Disabled allows it through public gateways; mutable. See
+  # https://cluster-api-ibmcloud.sigs.k8s.io/topics/managed/creating-a-cluster.html#outbound-traffic-protection
+  outboundTrafficProtection: "${OUTBOUND_TRAFFIC_PROTECTION:=Enabled}"
   # The IBM cluster is named after the Cluster, with an admission warning. To choose the name, see
   # https://cluster-api-ibmcloud.sigs.k8s.io/topics/managed/creating-a-cluster.html#naming-the-ibm-cluster
   # What CAPIBM asks IBM to do with the persistent storage of the cluster when the cluster is deleted: Retain to keep

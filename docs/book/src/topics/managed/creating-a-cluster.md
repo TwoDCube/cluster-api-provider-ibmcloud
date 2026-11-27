@@ -51,11 +51,13 @@ with a shorter name.
 
 ## 2. What happens
 
-1. The `IBMCloudManagedCluster` checks the resource group, the VPC and the subnet of every zone (it exists, is in the
-   VPC and lies in that zone) before anything is billed, and sets `NetworkReady=True`. Nothing is created in your VPC.
+1. The `IBMCloudManagedCluster` checks the resource group, the VPC, the subnet of every zone (it exists, is in the
+   VPC and lies in that zone) and the security groups of `spec.securityGroups`, if any, before anything is billed, and
+   sets `NetworkReady=True`. Nothing is created in your VPC.
 2. The control plane finds the cluster's initial worker pool (the one pool with `spec.creation: WithCluster`, below),
    checks that IBM offers `spec.version`, records the create attempt in its status and sends one
-   `createCluster` request, which carries the initial pool. Event `SuccessfulCreateIBMCluster`.
+   `createCluster` request, which carries the initial pool and the create-only settings: outbound traffic protection,
+   security groups and, on OpenShift, the network plugin (below). Event `SuccessfulCreateIBMCluster`.
 3. IBM provisions the control plane. The endpoint and the kubeconfig become available 16 to 25 minutes after the
    request; the control plane then sets `spec.controlPlaneEndpoint`, writes the `<cluster>-kubeconfig` Secret after
    verifying it, and sets `status.initialization.controlPlaneInitialized`. Cluster API copies the endpoint into the
@@ -185,6 +187,103 @@ cannot change later. CAPIBM checks IBM's documented rules before it sends anythi
 
 Custom ranges cannot be shared between clusters, so a fixed range in a template makes the second cluster from it fail.
 
+## Outbound traffic protection
+
+IBM blocks the public outbound traffic of the workers of new VPC clusters (IKS 1.30 and later, ROKS 4.15 and later):
+with this **outbound traffic protection** the workers reach IBM's own services (IBM Cloud Container Registry, Cloud
+Object Storage, IAM and the Kubernetes Service API) through private endpoints, but no public registry and no other
+public destination, whatever public gateway their subnets have. `spec.outboundTrafficProtection` of the
+`IBMCloudManagedControlPlane` chooses it:
+
+```yaml
+spec:
+  outboundTrafficProtection: Disabled   # Enabled or Disabled; omitted: IBM's default, never changed by CAPIBM
+```
+
+* `Enabled` is IBM's default. Workloads that pull images from `registry.k8s.io`,
+  Docker Hub or `quay.io`, or that call public services, need the images mirrored to IBM Cloud Container Registry, or
+  security groups that allow the traffic ([Cluster security groups](#cluster-security-groups)), or `Disabled`. On ROKS,
+  OperatorHub needs public egress too.
+* `Disabled` lets the workers reach public destinations through the public gateways of their subnets; without a public
+  gateway they still reach none ([Prerequisites](./prerequisites.md#vpc-and-other-ibm-resources)).
+* Omitted: CAPIBM creates the cluster with IBM's default (`Enabled`) and afterwards **never changes** the protection;
+  it only reports what IBM applies (`NotManaged`). A control plane without the field never cuts or opens the egress of a
+  running cluster, whether it was written before CAPIBM managed the protection, binds an existing cluster
+  ([Recovering ownership](./clusterctl-move.md#recovering-ownership)) or comes back from a backup.
+
+The templates set it from `OUTBOUND_TRAFFIC_PROTECTION` (default `Enabled`). CAPIBM sends the value with the create
+request, so a cluster created `Disabled` never blocks its workers. The field is **mutable**, and a set value is
+enforced: whenever IBM reports the other value (the field changed, someone changed the cluster outside CAPIBM, or the
+control plane bound an existing cluster), CAPIBM changes the IBM cluster with IBM's outbound traffic protection
+operation, the API form of `ibmcloud ks vpc outbound-traffic-protection enable|disable`, once IBM reports the cluster
+`normal` (or `warning`) with its control plane deployed, no control plane update pending and no step of a CA rotation
+running. IBM applied a change within about 25 seconds on IBM Cloud. Enabling it cuts the public traffic of running
+workloads at once; the admission webhook returns a warning when an update makes CAPIBM change the cluster (it compares
+with the value IBM reports when the field was omitted before). While the field is set, a change made with the `ibmcloud`
+CLI is changed back, so do not use the CLI for it; remove the field first if the CLI must decide.
+
+`status.outboundTrafficProtection` shows what IBM reports (`Enabled` or `Disabled`; also the `Outbound` column of
+`kubectl get ibmcmcp -o wide`), and the `OutboundTrafficProtectionUpToDate` condition says whether it matches the spec:
+`True` with `UpToDate`, or with `NotManaged` while the field is omitted; `False` with `Changing` while CAPIBM waits for
+IBM to apply a request, `WaitingForCluster` while IBM's state holds the change or IBM answered a request as busy (HTTP
+409, or its codes for a CA rotation step or a control plane that is not deployed; CAPIBM asks again after 1, 2, 4, 8 and
+then 15 minutes), `ChangeRefused` or `PermissionDenied` when IBM refused it (CAPIBM asks again an hour later); `Unknown`
+with `NotReported` when IBM does not report the protection for the cluster, as for a cluster created before IBM
+introduced it, which CAPIBM then neither confirms nor changes. CAPIBM never sends a request twice in a row without
+reading the cluster between: after a request whose answer was lost it reads the cluster every minute and asks again
+only after 1, 2, 4, 8 and then 15 minutes, and after an accepted one only when IBM still reports the old value 15
+minutes later ([Troubleshooting](./troubleshooting.md#outboundtrafficprotectionuptodate-is-not-true)).
+
+## Cluster security groups
+
+IBM applies its own security group `kube-<clusterID>` to every worker. Up to four more security groups of the cluster's
+VPC can be applied next to it, for example to allow the workers outbound traffic to chosen destinations while outbound
+traffic protection stays on. List them in `spec.securityGroups` of the `IBMCloudManagedCluster`, each by `id` or by
+`name` (names are looked up inside the VPC; a name that matches more than one group is rejected, so give the ID):
+
+```yaml
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: IBMCloudManagedCluster
+spec:
+  securityGroups:
+  - name: allow-registry
+  - id: r006-00000000-0000-0000-0000-000000000000
+```
+
+IBM applies cluster security groups only when it creates the cluster and cannot change them afterwards, so the list
+is immutable, and it cannot be added or removed after the `IBMCloudManagedCluster` is created (the rules inside the
+groups can change at any time). IBM applies at most five security groups to a worker, `kube-<clusterID>` included,
+hence four. The `IBMCloudManagedCluster` resolves the groups into `status.securityGroups` and checks that they exist in
+its VPC (`NetworkReady` names a missing, ambiguous or foreign group), and the control plane sends their IDs with the
+create request; it waits while they are not resolved. Once every group resolved, `status.securityGroups` stays: a group
+renamed, deleted or moved later only adds a note to the `NetworkReady` message, which stays `True`, because the
+cluster keeps the groups IBM applied at create and the list cannot change. CAPIBM never creates, changes or deletes a
+security group.
+Security groups for single pools are not supported.
+
+## Container network plugin (OpenShift)
+
+A Red Hat OpenShift on IBM Cloud cluster runs Calico by default. From OpenShift 4.20 on, IBM offers OVN-Kubernetes for
+VPC clusters with RHCOS workers (IBM's default operating system on ROKS). `spec.openShift.networkPlugin` chooses it:
+
+```yaml
+spec:
+  openShift:
+    networkPlugin: OVNKubernetes   # Calico or OVNKubernetes; omitted means IBM's default (Calico)
+```
+
+IBM sets the plugin only when it creates the cluster, so the field is immutable, and it cannot be added or removed
+after creation; omitted is not the same as `Calico`, because IBM chooses then. The API server rejects
+`OVNKubernetes` for a `version` below 4.20. With OVN-Kubernetes, no subnet of the VPC may overlap 100.64.0.0/16,
+100.88.0.0/16 or 169.254.64.0/18, which OVN-Kubernetes uses on IBM Cloud, or pod networking fails; CAPIBM refuses to
+create the cluster when a zone subnet of the `IBMCloudManagedCluster` overlaps them (`InvalidConfiguration`), and it
+refuses to create a worker pool in a zone added later whose subnet overlaps them (`WorkerPoolReady` `False` with
+`SubnetOverlapsNetworkPlugin`), so choose the subnet of every zone you add with that in mind. IBM
+refuses OVN-Kubernetes for workers that are not RHCOS: `IBMClusterProvisioned` is `False` with `InvalidConfiguration`
+and IBM's code, and the `IBMCreateRefused` event carries IBM's description. `status.networkPlugin` shows the plugin IBM
+reports. See IBM's
+[Selecting a container network interface](https://cloud.ibm.com/docs/openshift?topic=openshift-cni).
+
 ## Private-only clusters
 
 `spec.endpoints.publicServiceEndpoint: Disabled` creates a cluster without a public control plane endpoint. The
@@ -213,9 +312,11 @@ verified** yet.
   families, Montreal for example `bxf.4x16`).
 * `entitlement: OCPEntitled` on a pool marks it as covered by an existing OpenShift entitlement (Cloud Pak); it is
   OpenShift only and immutable.
-* OperatorHub and public registries need public egress: a public gateway on the subnets and IBM's outbound traffic
-  protection turned off ([Prerequisites](./prerequisites.md#vpc-and-other-ibm-resources)). Without a public gateway, IBM
-  reports the ingress as `critical`, which CAPIBM ignores.
+* OperatorHub and public registries need public egress: a public gateway on the subnets and
+  `spec.outboundTrafficProtection: Disabled` ([Outbound traffic protection](#outbound-traffic-protection)). Without a
+  public gateway, IBM reports the ingress as `critical`, which CAPIBM ignores.
+* The container network plugin is Calico unless `spec.openShift.networkPlugin` asks for OVN-Kubernetes (OpenShift 4.20
+  and later; [Container network plugin](#container-network-plugin-openshift)).
 * IBM's default worker operating system is used (RHCOS on ROKS 4.21, Ubuntu 24 on IKS 1.36).
 * OpenShift 4.22 serves the control plane on port 443 through `<cluster>.api.<region-domain>` and related host names. A
   new 4.22 cluster in eu-de still had a NodePort `masterURL` (November 2026), but in the regions IBM names for the

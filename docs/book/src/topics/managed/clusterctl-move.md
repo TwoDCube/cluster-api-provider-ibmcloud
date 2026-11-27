@@ -131,3 +131,11 @@ CAPIBM then checks the cluster's name, resource group and distribution against t
 with the Secret's credential and binds; from then on it manages the cluster and the Secret, and **deleting the Cluster
 deletes that IBM cluster**. Do this only for a cluster that belongs to this Cluster. The control plane checks again
 within 15 minutes, or at once when you change it.
+
+**Before you create the Secret, check `spec.outboundTrafficProtection` of the control plane.** From the bind on, CAPIBM
+enforces a value that is set: if the cluster reports the other one (`ibmcloud ks cluster get --cluster
+<ibm-cluster-id> --output json` shows it as `outboundTrafficProtection`), CAPIBM changes the cluster, and `Enabled`
+cuts the public egress of the running workloads at once. The templates set the field (`OUTBOUND_TRAFFIC_PROTECTION`,
+default `Enabled`), so set it to the cluster's current value, or remove it: an omitted field is never enforced, and
+CAPIBM only reports IBM's value ([Outbound traffic protection](./creating-a-cluster.md#outbound-traffic-protection)).
+The settings IBM applies only at create (security groups, network plugin) are not compared and not changed.
