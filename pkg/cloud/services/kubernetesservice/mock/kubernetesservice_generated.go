@@ -57,17 +57,17 @@ func (m *MockKubernetesService) EXPECT() *MockKubernetesServiceMockRecorder {
 }
 
 // CreateCA mocks base method.
-func (m *MockKubernetesService) CreateCA(ctx context.Context, clusterID string) error {
+func (m *MockKubernetesService) CreateCA(ctx context.Context, clusterID, resourceGroupID string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "CreateCA", ctx, clusterID)
+	ret := m.ctrl.Call(m, "CreateCA", ctx, clusterID, resourceGroupID)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // CreateCA indicates an expected call of CreateCA.
-func (mr *MockKubernetesServiceMockRecorder) CreateCA(ctx, clusterID any) *gomock.Call {
+func (mr *MockKubernetesServiceMockRecorder) CreateCA(ctx, clusterID, resourceGroupID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateCA", reflect.TypeOf((*MockKubernetesService)(nil).CreateCA), ctx, clusterID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateCA", reflect.TypeOf((*MockKubernetesService)(nil).CreateCA), ctx, clusterID, resourceGroupID)
 }
 
 // CreateCluster mocks base method.
@@ -261,17 +261,17 @@ func (mr *MockKubernetesServiceMockRecorder) ResizeWorkerPool(ctx, clusterID, po
 }
 
 // RotateCACertificate mocks base method.
-func (m *MockKubernetesService) RotateCACertificate(ctx context.Context, clusterID string) error {
+func (m *MockKubernetesService) RotateCACertificate(ctx context.Context, clusterID, resourceGroupID string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "RotateCACertificate", ctx, clusterID)
+	ret := m.ctrl.Call(m, "RotateCACertificate", ctx, clusterID, resourceGroupID)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // RotateCACertificate indicates an expected call of RotateCACertificate.
-func (mr *MockKubernetesServiceMockRecorder) RotateCACertificate(ctx, clusterID any) *gomock.Call {
+func (mr *MockKubernetesServiceMockRecorder) RotateCACertificate(ctx, clusterID, resourceGroupID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RotateCACertificate", reflect.TypeOf((*MockKubernetesService)(nil).RotateCACertificate), ctx, clusterID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RotateCACertificate", reflect.TypeOf((*MockKubernetesService)(nil).RotateCACertificate), ctx, clusterID, resourceGroupID)
 }
 
 // SetOutboundTrafficProtection mocks base method.
