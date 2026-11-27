@@ -86,7 +86,53 @@ type Cluster struct {
 	PodSubnet string
 	// ServiceSubnet is the service CIDR, for example "172.21.0.0/16".
 	ServiceSubnet string
+	// OutboundTrafficProtection is IBM's outboundTrafficProtection: OutboundTrafficProtectionEnabled or
+	// OutboundTrafficProtectionDisabled as IBM reports it, or "" when IBM's answer does not carry the field (a cluster
+	// without IBM's secure-by-default networking). Observed on IBM Cloud in every captured answer since 2026-11-16, IKS
+	// and ROKS, in every state from deploying on. The pinned SDK does not model it; GetCluster decodes it from the raw
+	// answer.
+	OutboundTrafficProtection string
+	// SecureByDefault is IBM's secureByDefault, "enabled" in every captured answer (observed on IBM Cloud, IKS 1.36 and
+	// ROKS 4.21 and 4.22); "" when IBM's answer does not carry it. Informational: outbound traffic protection exists only
+	// on a secure-by-default cluster. Decoded from the raw answer like OutboundTrafficProtection.
+	SecureByDefault string
+	// NetworkPlugin is IBM's networkPlugin, the cluster's container network plugin as IBM names it: "Calico" in every
+	// captured answer (observed on IBM Cloud, IKS and ROKS), NetworkPluginOVNKubernetes for a ROKS cluster created with
+	// it; "" when IBM's answer does not carry it. Decoded from the raw answer like OutboundTrafficProtection.
+	NetworkPlugin string
 }
+
+// IBM's values of getCluster's outboundTrafficProtection, observed on IBM Cloud: "enabled" on every cluster created
+// without disableOutboundTrafficProtection (IKS 1.36, ROKS 4.21 and 4.22, 2026-11-16 to 2026-11-18), "disabled" on every
+// cluster created with disableOutboundTrafficProtection true (2026-11-25 and 2026-11-26) and within about 25 seconds of
+// an accepted POST /network/v2/outbound-traffic-protection disable-outbound-protection (13 harness runs, 2026-11-17 to
+// 2026-11-26).
+const (
+	// OutboundTrafficProtectionEnabled is the value of a cluster whose workers reach only IBM's own endpoints and the
+	// cluster's VPC: IBM blocks their public outbound traffic.
+	OutboundTrafficProtectionEnabled = "enabled"
+	// OutboundTrafficProtectionDisabled is the value of a cluster whose workers reach public destinations (through a
+	// public gateway of their subnet).
+	OutboundTrafficProtectionDisabled = "disabled"
+)
+
+// The container network plugins IBM accepts for createCluster's networkPlugin: IBM's CLI documents "Accepted values:
+// Calico, OVNKubernetes" for the same choice (`ibmcloud ks cluster create vpc-gen2 --cni`, cli-ks-plugin-v2.md, docs of
+// 2026-11-10), and OVN-Kubernetes needs OpenShift 4.20 or later with RHCOS workers (IBM docs openshift cni.md, last
+// updated 2026-11-10). IBM's getCluster answers networkPlugin "Calico" for clusters created without the field (observed on
+// IBM Cloud).
+const (
+	// NetworkPluginCalico is Calico, IBM's default.
+	NetworkPluginCalico = "Calico"
+	// NetworkPluginOVNKubernetes is OVN-Kubernetes (OpenShift 4.20 and later, RHCOS workers only).
+	NetworkPluginOVNKubernetes = "OVNKubernetes"
+)
+
+// MaxClusterSecurityGroups is how many security groups createCluster's securityGroupIDs may name: IBM applies at most
+// five security groups to a worker, its own kube-<clusterID> group included ("A total of five security groups can be
+// applied to your cluster", IBM docs vpc-security-group-manage.md, last updated 2026-07-27), and CAPIBM creates no pool
+// with security groups of its own.
+const MaxClusterSecurityGroups = 4
 
 // CreateClusterRequest is the input of CreateCluster. CreateCluster validates it before sending anything.
 type CreateClusterRequest struct {
@@ -109,6 +155,17 @@ type CreateClusterRequest struct {
 	COSInstanceCRN string
 	// DefaultWorkerPoolEntitlement is "" or "ocp_entitled" (ROKS with an OpenShift entitlement).
 	DefaultWorkerPoolEntitlement string
+	// OutboundTrafficProtectionDisabled creates the cluster without IBM's outbound traffic protection, so that its workers
+	// reach public destinations through the public gateways of their subnets. Always sent, as
+	// disableOutboundTrafficProtection true or false, so that the request says what happens, as DeleteCluster always
+	// sends deleteResources; false keeps IBM's default (protection on, IKS 1.30 and later, ROKS 4.15 and later).
+	OutboundTrafficProtectionDisabled bool
+	// SecurityGroupIDs are up to MaxClusterSecurityGroups IDs of VPC security groups that IBM applies to every worker of
+	// the cluster, next to its own kube-<clusterID> group. Sent only when set; IBM cannot change them after the create.
+	SecurityGroupIDs []string
+	// NetworkPlugin is the container network plugin of a ROKS cluster, NetworkPluginCalico or
+	// NetworkPluginOVNKubernetes; "" lets IBM choose its default (Calico). Sent only when set.
+	NetworkPlugin string
 	// WorkerPool is the cluster's initial worker pool. Required.
 	WorkerPool InitialWorkerPool
 }
@@ -150,6 +207,10 @@ type InitialWorkerPool struct {
 	WorkerCountPerZone int64
 	// Zones lists the zones and the subnet of each. Required, at least one, no zone twice.
 	Zones []ZoneSubnet
+	// OperatingSystem is the worker operating system as IBM names it, for example "UBUNTU_24_64" or "RHCOS"; "" lets
+	// IBM choose its default (observed on IBM Cloud: UBUNTU_24_64 on IKS 1.36, RHCOS on ROKS 4.21). Sent as
+	// workerPool.operatingSystem only when set.
+	OperatingSystem string
 }
 
 // ZoneSubnet pairs a zone with the VPC subnet the workers of that zone use.
@@ -348,6 +409,13 @@ func (r CreateClusterRequest) validate() error {
 	if r.DefaultWorkerPoolEntitlement != "" && r.DefaultWorkerPoolEntitlement != entitlementOCPEntitled {
 		problems = append(problems, fmt.Sprintf("DefaultWorkerPoolEntitlement %q is not supported; pass \"\" or %q", r.DefaultWorkerPoolEntitlement, entitlementOCPEntitled))
 	}
+	switch r.NetworkPlugin {
+	case "", NetworkPluginCalico, NetworkPluginOVNKubernetes:
+	default:
+		problems = append(problems, fmt.Sprintf("NetworkPlugin %q is not supported; pass \"\" (IBM's default), %q or %q",
+			r.NetworkPlugin, NetworkPluginCalico, NetworkPluginOVNKubernetes))
+	}
+	problems = append(problems, securityGroupProblems(r.SecurityGroupIDs)...)
 	problems = append(problems, r.WorkerPool.problems()...)
 	if len(problems) == 0 {
 		return nil

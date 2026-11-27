@@ -33,7 +33,9 @@ type KubernetesService interface {
 	GetCluster(ctx context.Context, idOrName, resourceGroupID string) (*Cluster, error)
 	// CreateCluster creates a VPC Gen2 cluster. Never retried by the client: a failed POST is reported once and the
 	// caller decides. A 201 may carry non-critical errors (observed on IBM Cloud), returned in the result, never as an
-	// error. SDK VpcCreateClusterWithContext (POST /v2/vpc/createCluster).
+	// error. The SDK request of VpcCreateClusterWithContext (POST /v2/vpc/createCluster) with the keys its options lack
+	// (outbound traffic protection, security groups, network plugin, worker operating system), sent as a compat request
+	// (CreateCluster in service.go).
 	CreateCluster(ctx context.Context, req CreateClusterRequest) (*CreateClusterResult, error)
 	// DeleteCluster deletes a cluster by ID. persistentStorage is the caller's explicit choice for the cluster's
 	// persistent storage, sent as deleteResources (RetainPersistentStorage false, DeletePersistentStorage true); any

@@ -197,6 +197,9 @@ func TestGetCluster(t *testing.T) {
 		VirtualPrivateEndpointURL: "https://iksclusterid00000001.vpe.private.eu-de.containers.cloud.ibm.com:30101",
 		PodSubnet:                 "172.17.0.0/18",
 		ServiceSubnet:             "172.21.0.0/16",
+		OutboundTrafficProtection: OutboundTrafficProtectionEnabled,
+		SecureByDefault:           "enabled",
+		NetworkPlugin:             NetworkPluginCalico,
 	}
 	roksNormal := Cluster{
 		ID:                        testROKSClusterID,
@@ -218,6 +221,9 @@ func TestGetCluster(t *testing.T) {
 		VirtualPrivateEndpointURL: "https://roksclusterid0000002.vpe.private.eu-de.containers.cloud.ibm.com:30102",
 		PodSubnet:                 "172.17.64.0/18",
 		ServiceSubnet:             "172.21.0.0/16",
+		OutboundTrafficProtection: OutboundTrafficProtectionEnabled,
+		SecureByDefault:           "enabled",
+		NetworkPlugin:             NetworkPluginCalico,
 	}
 	// roksCaMonBefore and roksCaMonAfter are the ROKS cluster in ca-mon before and right after IBM moved its master from
 	// a NodePort to port 443 on the update from 4.21 to 4.22: masterURL, both service endpoint URLs and the VPE URL
@@ -243,6 +249,10 @@ func TestGetCluster(t *testing.T) {
 		VirtualPrivateEndpointURL: "https://roksclusterid0000002.private.ca-mon.containers.cloud.ibm.com:30089",
 		PodSubnet:                 "172.17.0.0/18",
 		ServiceSubnet:             "172.21.0.0/16",
+		// The nep run created this cluster with disableOutboundTrafficProtection true.
+		OutboundTrafficProtection: OutboundTrafficProtectionDisabled,
+		SecureByDefault:           "enabled",
+		NetworkPlugin:             NetworkPluginCalico,
 	}
 	roksCaMonAfter := roksCaMonBefore
 	roksCaMonAfter.MasterKubeVersion, roksCaMonAfter.TargetVersion = "4.22.16_1526_openshift", "4.22.16_1526_openshift"
@@ -298,6 +308,55 @@ func TestGetCluster(t *testing.T) {
 		g.Expect(err).To(MatchError(ContainSubstring("kubernetesservice: GetCluster: decoding IBM's answer: ")))
 		g.Expect(err.Error()).To(ContainSubstring("virtualPrivateEndpointURL"))
 	})
+
+	// outboundTrafficProtection, secureByDefault and networkPlugin are outside the SDK model too. The captures carry
+	// "enabled" (clusters created with IBM's default) and "disabled" (clusters created with
+	// disableOutboundTrafficProtection true); an answer without the field, or with null, is "" (IBM does not report it).
+	outboundCases := []struct {
+		name          string
+		body          []byte
+		outbound      string
+		secure        string
+		networkPlugin string
+	}{
+		{name: "enabled (live IKS capture)", body: fixture(t, "iks-getCluster-normal.json"),
+			outbound: OutboundTrafficProtectionEnabled, secure: "enabled", networkPlugin: NetworkPluginCalico},
+		{name: "enabled (live ROKS capture)", body: fixture(t, "roks-getCluster-deploying.json"),
+			outbound: OutboundTrafficProtectionEnabled, secure: "enabled", networkPlugin: NetworkPluginCalico},
+		{name: "disabled (live IKS capture of a cluster created with it disabled)", body: fixture(t, "iks-getCluster-ca-none.json"),
+			outbound: OutboundTrafficProtectionDisabled, secure: "enabled", networkPlugin: NetworkPluginCalico},
+		{name: "disabled (live ROKS capture of a cluster created with it disabled)", body: fixture(t, "roks-getCluster-ca-none.json"),
+			outbound: OutboundTrafficProtectionDisabled, secure: "enabled", networkPlugin: NetworkPluginCalico},
+		{name: "absent", body: []byte(`{"id":"` + testIKSClusterID + `"}`)},
+		{name: "null", body: []byte(`{"id":"` + testIKSClusterID + `","outboundTrafficProtection":null,"secureByDefault":null,"networkPlugin":null}`)},
+		{name: "a value CAPIBM does not know is kept as IBM sent it", body: []byte(`{"id":"` + testIKSClusterID +
+			`","outboundTrafficProtection":"partial","secureByDefault":"disabled","networkPlugin":"OVNKubernetes"}`),
+			outbound: "partial", secure: "disabled", networkPlugin: NetworkPluginOVNKubernetes},
+	}
+	for _, tc := range outboundCases {
+		t.Run("outboundTrafficProtection, secureByDefault and networkPlugin: "+tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, reply(http.StatusOK, tc.body))
+			service, _ := newTestService(t, fake)
+			cluster, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(cluster.OutboundTrafficProtection).To(Equal(tc.outbound))
+			g.Expect(cluster.SecureByDefault).To(Equal(tc.secure))
+			g.Expect(cluster.NetworkPlugin).To(Equal(tc.networkPlugin))
+		})
+	}
+
+	for _, key := range []string{"outboundTrafficProtection", "secureByDefault", "networkPlugin"} {
+		t.Run(key+" of the wrong type is a decode error, not a cluster", func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, reply(http.StatusOK, []byte(`{"id":"`+testIKSClusterID+`","`+key+`":true}`)))
+			service, _ := newTestService(t, fake)
+			cluster, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+			g.Expect(cluster).To(BeNil())
+			g.Expect(err).To(MatchError(ContainSubstring("kubernetesservice: GetCluster: decoding IBM's answer: ")))
+			g.Expect(err.Error()).To(ContainSubstring(key))
+		})
+	}
 
 	t.Run("a model field of the wrong type is a decode error, as on the SDK path", func(t *testing.T) {
 		g := NewWithT(t)
@@ -469,6 +528,7 @@ func TestCreateCluster(t *testing.T) {
 			"kubeVersion": "1.36",
 			"provider": "vpc-gen2",
 			"disablePublicServiceEndpoint": false,
+			"disableOutboundTrafficProtection": false,
 			"workerPool": {
 				"name": "default",
 				"flavor": "bx2.4x16",
@@ -502,6 +562,7 @@ func TestCreateCluster(t *testing.T) {
 			"kubeVersion": "4.21_openshift",
 			"provider": "vpc-gen2",
 			"disablePublicServiceEndpoint": true,
+			"disableOutboundTrafficProtection": false,
 			"podSubnet": "172.17.64.0/18",
 			"serviceSubnet": "172.21.0.0/16",
 			"cosInstanceCRN": "` + testCOSCRN + `",
@@ -516,6 +577,18 @@ func TestCreateCluster(t *testing.T) {
 				]
 			}
 		}`))
+	})
+
+	t.Run("an answer CAPIBM cannot decode leaves the outcome unknown", func(t *testing.T) {
+		g := NewWithT(t)
+		fake := newFakeIKS(t, reply(http.StatusCreated, []byte(`{"clusterID":7}`)))
+		service, _ := newTestService(t, fake)
+		result, err := service.CreateCluster(context.Background(), iksCreateRequest())
+		g.Expect(result).To(BeNil())
+		g.Expect(err).To(MatchError(ContainSubstring("with a body CAPIBM cannot decode")))
+		g.Expect(err).To(MatchError(ContainSubstring("the outcome of this create attempt is unknown")))
+		g.Expect(Classify(OpCreateCluster, err)).To(Equal(ClassTransient))
+		g.Expect(fake.received()).To(HaveLen(1))
 	})
 
 	t.Run("createCluster 201 non-critical errors decoded", func(t *testing.T) {
@@ -590,6 +663,17 @@ func TestCreateCluster(t *testing.T) {
 		{name: "empty resource group", mutate: func(r *CreateClusterRequest) { r.ResourceGroupID = "" }, messages: []string{"ResourceGroupID is empty", "X-Auth-Resource-Group"}},
 		{name: "empty version", mutate: func(r *CreateClusterRequest) { r.KubeVersion = "" }, messages: []string{`KubeVersion is empty; pass a minor such as "1.36"`}},
 		{name: "unknown entitlement", mutate: func(r *CreateClusterRequest) { r.DefaultWorkerPoolEntitlement = "cloud_pak" }, messages: []string{`DefaultWorkerPoolEntitlement "cloud_pak" is not supported`}},
+		{name: "unknown network plugin", mutate: func(r *CreateClusterRequest) { r.NetworkPlugin = "ovn" },
+			messages: []string{`NetworkPlugin "ovn" is not supported; pass "" (IBM's default), "Calico" or "OVNKubernetes"`}},
+		{
+			name:     "five security groups",
+			mutate:   func(r *CreateClusterRequest) { r.SecurityGroupIDs = []string{"sg-1", "sg-2", "sg-3", "sg-4", "sg-5"} },
+			messages: []string{"SecurityGroupIDs lists 5 security groups; IBM applies at most 4 besides its own kube-<clusterID> group"},
+		},
+		{name: "empty security group ID", mutate: func(r *CreateClusterRequest) { r.SecurityGroupIDs = []string{"sg-1", ""} },
+			messages: []string{"SecurityGroupIDs[1] is empty"}},
+		{name: "security group listed twice", mutate: func(r *CreateClusterRequest) { r.SecurityGroupIDs = []string{"sg-1", "sg-1"} },
+			messages: []string{`SecurityGroupIDs[1] "sg-1" appears twice`}},
 		{name: "empty flavor", mutate: func(r *CreateClusterRequest) { r.WorkerPool.Flavor = "" }, messages: []string{"WorkerPool.Flavor is empty"}},
 		{name: "empty VPC", mutate: func(r *CreateClusterRequest) { r.WorkerPool.VPCID = "" }, messages: []string{"WorkerPool.VPCID is empty"}},
 		{name: "zero workers per zone", mutate: func(r *CreateClusterRequest) { r.WorkerPool.WorkerCountPerZone = 0 }, messages: []string{"WorkerPool.WorkerCountPerZone is 0; pass at least 1"}},
