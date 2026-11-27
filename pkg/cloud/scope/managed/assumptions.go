@@ -262,6 +262,33 @@ func MinWorkersPerZoneAtCreate(d controlplanev1.Distribution) int64 {
 	return 1
 }
 
+// COSServiceID is the Resource Controller resource_id (the global catalog ID) of the Cloud Object Storage service, which
+// every Cloud Object Storage instance carries. CAPIBM looks a spec.openShift.imageRegistry.cos.reference.name up among
+// the instances of this service only, and refuses a crn or id whose instance carries another one
+// (COSInstanceWrongService). Observed on IBM Cloud 2026-11-25 (night-nlr, eu-de, ROKS 4.22; instance created 23:47 UTC)
+// and 2026-11-27 (day-race, eu-de; instance created 19:17 UTC): the Resource Controller answered resource_id
+// dff97f5c-bc5e-4455-b470-411c3edbe49c for the standard Cloud Object Storage instances of the ROKS lanes, in which IBM
+// then created the registry buckets of their clusters. It equals resourcecontroller.CosResourceID, with which the PowerVS
+// code of this repository creates its instances (TestCOSInstanceAssumptions keeps the two equal).
+const COSServiceID = "dff97f5c-bc5e-4455-b470-411c3edbe49c"
+
+// cosInstanceActiveState is the Resource Controller state of an instance in which IBM can store a registry.
+// Observed on IBM Cloud 2026-11-25 and 2026-11-27 (see COSServiceID): the instances of the ROKS lanes reported state
+// active as soon as the Resource Controller had created them, and IBM created the registry buckets of the lanes'
+// clusters in them. Any other state stops the create (COSInstanceNotActive). It is the SDK's
+// ResourceInstanceStateActiveConst (TestCOSInstanceAssumptions).
+const cosInstanceActiveState = "active"
+
+// COSInstanceTransitionalStates returns the Resource Controller states of an instance that is still being created,
+// for which CAPIBM waits, checking every minute, instead of asking a human: provisioning and pre_provisioning (the
+// states the Resource Controller API documents before active). Not yet verified against IBM Cloud: that a Cloud Object
+// Storage instance passes through them at all (the instances of the ROKS lanes were active at once) and leaves them
+// within minutes; default: wait at the provisioning poll with COSInstanceNotActive; fallback: treat them like every
+// other inactive state (Terminal, checked again every 15 minutes), by returning no state here.
+func COSInstanceTransitionalStates() []string {
+	return []string{"provisioning", "pre_provisioning"}
+}
+
 // MinWorkersAtCreate returns the smallest total number of workers CAPIBM accepts for the initial worker pool of
 // createCluster, across all its zones: 1 for Kubernetes and 2 for OpenShift. An unknown distribution gets the stricter
 // 2. Confirmed by the IKS API team (2026-11-23): "2 total", which is an OpenShift requirement (OpenShift needs at least
