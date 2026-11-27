@@ -408,6 +408,10 @@ type CreateWorkerPoolRequest struct {
 	Zones []ZoneSubnet
 	// Entitlement is "" or "ocp_entitled" (ROKS with an OpenShift entitlement).
 	Entitlement string
+	// OperatingSystem is IBM's operating system for the pool's workers, for example "UBUNTU_24_64" or "RHCOS"
+	// (IBMCloudManagedMachinePool spec.operatingSystem). "" sends none, and IBM applies its default for the cluster
+	// version. IBM validates the value; CreateWorkerPool only checks its form (operatingSystemProblem).
+	OperatingSystem string
 }
 
 // WorkerPool is one worker pool as ListWorkerPools reports it.
@@ -428,7 +432,9 @@ type WorkerPool struct {
 	AutoscaleEnabled bool
 	// IsBalanced is IBM's balance flag.
 	IsBalanced bool
-	// OperatingSystem is informational, for example "UBUNTU_24_64" or "RHCOS".
+	// OperatingSystem is the operating system IBM records for the pool, for example "UBUNTU_24_64" or "RHCOS": the one
+	// IBM gives the pool's new and replaced workers (a replace with update=true moves a worker to it). It changes only
+	// when it is set (createWorkerPool, setWorkerPoolOperatingSystem), never with a cluster upgrade.
 	OperatingSystem string
 }
 
@@ -463,6 +469,13 @@ type Worker struct {
 	KubeVersionTarget string
 	// KubeVersionDesired is the version IBM provisions the worker with.
 	KubeVersionDesired string
+	// ActualOperatingSystem is lifecycle.actualOperatingSystem, the operating system the worker runs, for example
+	// "UBUNTU_24_64" or "RHCOS"; "" while IBM reports none (observed on IBM Cloud on ROKS workers that were still
+	// provision_pending). The pinned SDK does not model it; ListWorkers decodes it from the raw answer.
+	ActualOperatingSystem string
+	// DesiredOperatingSystem is lifecycle.desiredOperatingSystem, the operating system IBM provisions the worker with.
+	// The pinned SDK does not model it; ListWorkers decodes it from the raw answer.
+	DesiredOperatingSystem string
 }
 
 // entitlementOCPEntitled is the one worker-pool entitlement besides none: the customer brings its own OpenShift
@@ -520,6 +533,9 @@ func (r CreateWorkerPoolRequest) validate() error {
 	}
 	if r.Entitlement != "" && r.Entitlement != entitlementOCPEntitled {
 		problems = append(problems, fmt.Sprintf("Entitlement %q is not supported; pass \"\" or %q", r.Entitlement, entitlementOCPEntitled))
+	}
+	if problem := operatingSystemProblem("OperatingSystem", r.OperatingSystem, true); problem != "" {
+		problems = append(problems, problem)
 	}
 	problems = append(problems, zoneProblems("Zones", r.Zones)...)
 	if len(problems) == 0 {

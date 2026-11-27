@@ -408,20 +408,81 @@ func (s *Service) RemoveWorkerPool(ctx context.Context, clusterID, poolID string
 }
 
 // ListWorkers implements KubernetesService.
+//
+// COMPAT(container-services-go-sdk@61af133): the SDK's GetWorkerResponseLifecycle has no actualOperatingSystem and no
+// desiredOperatingSystem, although IBM's spec has both (swagger GetWorkerResponseLifecycle) and IBM's getWorkers answer
+// carries them (observed on IBM Cloud in every captured answer, IKS and ROKS, for example
+// testdata/iks-getWorkers-deployed.json), and VpcGetWorkersWithContext discards the raw answer. So ListWorkers sends
+// the SDK's own request (GET /v2/vpc/getWorkers with the SDK's headers and the cluster and showDeleted queries) through
+// the SDK client's BaseService.Request into raw JSON, decodes it with the SDK's own UnmarshalGetWorkerResponse, and
+// reads the two lifecycle fields from the same answer the way the SDK reads its other fields. Delete when
+// GetWorkerResponseLifecycle carries both fields: VpcGetWorkersWithContext then gives everything again; callers do not
+// change.
 func (s *Service) ListWorkers(ctx context.Context, clusterID string) ([]Worker, error) {
 	if clusterID == "" {
 		return nil, invalidRequest(OpListWorkers, "the cluster ID is empty; pass status.clusterID of the IBMCloudManagedControlPlane")
 	}
 	ctx, tracker := trackCall(ctx)
-	result, response, err := s.sdk.VpcGetWorkersWithContext(ctx, &kubernetesserviceapiv1.VpcGetWorkersOptions{
-		Cluster: core.StringPtr(clusterID),
-		// Deleted workers are listed so that a worker leaves providerIDList on IBM's "deleted" record (BuildProviderIDList).
-		ShowDeleted: core.StringPtr("true"),
-	})
+	builder := core.NewRequestBuilder(core.GET).WithContext(ctx)
+	builder.EnableGzipCompression = s.sdk.GetEnableGzipCompression()
+	if _, err := builder.ResolveRequestURL(s.sdk.Service.GetServiceURL(), "/v2/vpc/getWorkers", nil); err != nil {
+		return nil, fmt.Errorf("kubernetesservice: %s: building the request: %w", OpListWorkers, err)
+	}
+	for name, value := range common.GetSdkHeaders("kubernetes_service_api", "V1", "VpcGetWorkers") {
+		builder.AddHeader(name, value)
+	}
+	builder.AddHeader("Accept", "application/json")
+	builder.AddQuery("cluster", clusterID)
+	// Deleted workers are listed so that a worker leaves providerIDList on IBM's "deleted" record (BuildProviderIDList).
+	builder.AddQuery("showDeleted", "true")
+	request, err := builder.Build()
+	if err != nil {
+		return nil, fmt.Errorf("kubernetesservice: %s: building the request: %w", OpListWorkers, err)
+	}
+	var raw []json.RawMessage
+	response, err := s.sdk.Service.Request(request, &raw)
 	if err != nil {
 		return nil, callError(OpListWorkers, tracker, response, err)
 	}
-	return workersFromSDK(result), nil
+	var result []kubernetesserviceapiv1.GetWorkerResponse
+	if err := core.UnmarshalModel(raw, "", &result, kubernetesserviceapiv1.UnmarshalGetWorkerResponse); err != nil {
+		return nil, fmt.Errorf("kubernetesservice: %s: decoding IBM's answer: %w", OpListWorkers, err)
+	}
+	workers := workersFromSDK(result)
+	if len(workers) != len(raw) {
+		// UnmarshalModel decodes one model per element; a difference would pair the wrong operating systems.
+		return nil, fmt.Errorf("kubernetesservice: %s: decoding IBM's answer: %d workers from %d records", OpListWorkers, len(workers), len(raw))
+	}
+	for i, record := range raw {
+		actual, desired, err := workerOperatingSystems(record)
+		if err != nil {
+			return nil, fmt.Errorf("kubernetesservice: %s: decoding IBM's answer: worker %s: %w", OpListWorkers, workers[i].ID, err)
+		}
+		workers[i].ActualOperatingSystem, workers[i].DesiredOperatingSystem = actual, desired
+	}
+	return workers, nil
+}
+
+// workerOperatingSystems reads lifecycle.actualOperatingSystem and lifecycle.desiredOperatingSystem of one getWorkers
+// record with go-sdk-core's own decoder, as the SDK reads the lifecycle's other fields. A record without a lifecycle,
+// or a lifecycle without the fields, gives "". record is one element of IBM's answer.
+func workerOperatingSystems(record json.RawMessage) (actual, desired string, err error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(record, &fields); err != nil {
+		return "", "", err
+	}
+	var lifecycle map[string]json.RawMessage
+	if err := core.UnmarshalPrimitive(fields, "lifecycle", &lifecycle); err != nil || lifecycle == nil {
+		return "", "", err
+	}
+	var actualOS, desiredOS *string
+	if err := core.UnmarshalPrimitive(lifecycle, "actualOperatingSystem", &actualOS); err != nil {
+		return "", "", err
+	}
+	if err := core.UnmarshalPrimitive(lifecycle, "desiredOperatingSystem", &desiredOS); err != nil {
+		return "", "", err
+	}
+	return core.StringNilMapper(actualOS), core.StringNilMapper(desiredOS), nil
 }
 
 // ReplaceWorker implements KubernetesService.

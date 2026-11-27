@@ -21,7 +21,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
+	"os"
 	"testing"
 	"time"
 
@@ -1106,14 +1108,16 @@ func TestListWorkerPools(t *testing.T) {
 
 func TestListWorkers(t *testing.T) {
 	iksNormal := Worker{
-		ID:                 "kube-" + testIKSClusterID + "-exampletest-example-0000015f",
-		PoolID:             testIKSClusterID + "-00000a1",
-		Zone:               "eu-de-1",
-		ActualState:        "deployed",
-		HealthState:        "normal",
-		KubeVersionActual:  "1.36.5_1540",
-		KubeVersionTarget:  "1.36.5_1540",
-		KubeVersionDesired: "1.36.5_1540",
+		ID:                     "kube-" + testIKSClusterID + "-exampletest-example-0000015f",
+		PoolID:                 testIKSClusterID + "-00000a1",
+		Zone:                   "eu-de-1",
+		ActualState:            "deployed",
+		HealthState:            "normal",
+		KubeVersionActual:      "1.36.5_1540",
+		KubeVersionTarget:      "1.36.5_1540",
+		KubeVersionDesired:     "1.36.5_1540",
+		ActualOperatingSystem:  "UBUNTU_24_64",
+		DesiredOperatingSystem: "UBUNTU_24_64",
 	}
 	roksPending := func(suffix string) Worker {
 		return Worker{
@@ -1123,6 +1127,8 @@ func TestListWorkers(t *testing.T) {
 			ActualState:        "provision_pending",
 			KubeVersionTarget:  "4.21.40_1540_openshift",
 			KubeVersionDesired: "4.21.40_1540_openshift",
+			// IBM reported no actual operating system yet for these provision_pending workers (observed on IBM Cloud).
+			DesiredOperatingSystem: "RHCOS",
 		}
 	}
 	decodeCases := []struct {
@@ -1230,6 +1236,91 @@ func TestListWorkers(t *testing.T) {
 		g.Expect(workers).To(HaveLen(1))
 		g.Expect(workers[0].ActualState).To(Equal("deleted"))
 		g.Expect(workers[0].PendingOperation).To(Equal("deleting"))
+	})
+
+	// The COMPAT decode in ListWorkers must give exactly what the SDK's own VpcGetWorkersWithContext gives, plus the two
+	// operating systems the SDK model lacks: every captured getWorkers answer is decoded both ways.
+	t.Run("decodes every captured answer as the SDK does, plus the operating systems", func(t *testing.T) {
+		fixtures, err := fs.Glob(os.DirFS("testdata"), "*-getWorkers-*.json")
+		NewWithT(t).Expect(err).ToNot(HaveOccurred())
+		NewWithT(t).Expect(fixtures).ToNot(BeEmpty())
+		for _, name := range fixtures {
+			t.Run(name, func(t *testing.T) {
+				g := NewWithT(t)
+				body := fixture(t, name)
+				fake := newFakeIKS(t, servePath("/global/v2/vpc/getWorkers", http.StatusOK, body))
+				service, _ := newTestService(t, fake)
+				workers, err := service.ListWorkers(context.Background(), testIKSClusterID)
+				g.Expect(err).ToNot(HaveOccurred())
+
+				sdkResult, _, err := service.sdk.VpcGetWorkersWithContext(context.Background(), &kubernetesserviceapiv1.VpcGetWorkersOptions{
+					Cluster: core.StringPtr(testIKSClusterID), ShowDeleted: core.StringPtr("true")})
+				g.Expect(err).ToNot(HaveOccurred())
+				received := fake.received()
+				g.Expect(received).To(HaveLen(2))
+				g.Expect(received[0].Path).To(Equal(received[1].Path), "the same path as the SDK")
+				g.Expect(received[0].RawQuery).To(Equal(received[1].RawQuery), "the same query as the SDK")
+				for _, header := range []string{"Accept", "X-Ibmcloud-Sdk-Analytics", "Authorization", "User-Agent"} {
+					g.Expect(received[0].Header.Values(header)).To(Equal(received[1].Header.Values(header)), "header %s", header)
+				}
+
+				withoutOS := make([]Worker, len(workers))
+				for i, w := range workers {
+					w.ActualOperatingSystem, w.DesiredOperatingSystem = "", ""
+					withoutOS[i] = w
+				}
+				g.Expect(withoutOS).To(Equal(workersFromSDK(sdkResult)))
+
+				var records []struct {
+					Lifecycle struct {
+						Actual  string `json:"actualOperatingSystem"`
+						Desired string `json:"desiredOperatingSystem"`
+					} `json:"lifecycle"`
+				}
+				g.Expect(json.Unmarshal(body, &records)).To(Succeed())
+				g.Expect(workers).To(HaveLen(len(records)))
+				for i, record := range records {
+					g.Expect(workers[i].ActualOperatingSystem).To(Equal(record.Lifecycle.Actual), "worker %d", i)
+					g.Expect(workers[i].DesiredOperatingSystem).To(Equal(record.Lifecycle.Desired), "worker %d", i)
+				}
+			})
+		}
+	})
+
+	t.Run("a worker with another actual operating system than the desired one decodes both", func(t *testing.T) {
+		g := NewWithT(t)
+		body := []byte(`[{"id":"w1","poolID":"p1","lifecycle":{"actualState":"deployed","actualOperatingSystem":"UBUNTU_20_64",` +
+			`"desiredOperatingSystem":"UBUNTU_24_64"}},{"id":"w2","poolID":"p1"},` +
+			`{"id":"w3","poolID":"p1","lifecycle":{"actualState":"provisioning","actualOperatingSystem":null}}]`)
+		fake := newFakeIKS(t, reply(http.StatusOK, body))
+		service, _ := newTestService(t, fake)
+		workers, err := service.ListWorkers(context.Background(), testIKSClusterID)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(workers).To(Equal([]Worker{
+			{ID: "w1", PoolID: "p1", ActualState: "deployed", ActualOperatingSystem: "UBUNTU_20_64", DesiredOperatingSystem: "UBUNTU_24_64"},
+			{ID: "w2", PoolID: "p1"},
+			{ID: "w3", PoolID: "p1", ActualState: "provisioning"},
+		}))
+	})
+
+	t.Run("an operating system of the wrong type is a decode error, not a worker list", func(t *testing.T) {
+		g := NewWithT(t)
+		body := []byte(`[{"id":"w1","poolID":"p1","lifecycle":{"actualState":"deployed","actualOperatingSystem":7}}]`)
+		fake := newFakeIKS(t, reply(http.StatusOK, body))
+		service, _ := newTestService(t, fake)
+		workers, err := service.ListWorkers(context.Background(), testIKSClusterID)
+		g.Expect(workers).To(BeNil())
+		g.Expect(err).To(MatchError(ContainSubstring("kubernetesservice: ListWorkers: decoding IBM's answer: worker w1: ")))
+		g.Expect(err.Error()).To(ContainSubstring("actualOperatingSystem"))
+	})
+
+	t.Run("a model field of the wrong type is a decode error, as on the SDK path", func(t *testing.T) {
+		g := NewWithT(t)
+		fake := newFakeIKS(t, reply(http.StatusOK, []byte(`[{"id":7}]`)))
+		service, _ := newTestService(t, fake)
+		workers, err := service.ListWorkers(context.Background(), testIKSClusterID)
+		g.Expect(workers).To(BeNil())
+		g.Expect(err).To(MatchError(ContainSubstring("kubernetesservice: ListWorkers: decoding IBM's answer: ")))
 	})
 
 	t.Run("5xx is Transient", func(t *testing.T) {

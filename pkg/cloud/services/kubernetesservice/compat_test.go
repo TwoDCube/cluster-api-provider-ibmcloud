@@ -751,7 +751,7 @@ func iksCreateWorkerPoolRequest() CreateWorkerPoolRequest {
 func TestCreateWorkerPool(t *testing.T) {
 	created := []byte(`{"workerPoolID":"` + testIKSClusterID + `-0000001"}`)
 
-	t.Run("golden body with zones and subnets, no operatingSystem", func(t *testing.T) {
+	t.Run("golden body with zones and subnets, no operatingSystem when none is set", func(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, servePath("/global/v2/vpc/createWorkerPool", http.StatusCreated, created))
 		service, limiter := newTestService(t, fake)
@@ -779,6 +779,24 @@ func TestCreateWorkerPool(t *testing.T) {
 		g.Expect(json.Unmarshal(fake.last(t).Body, &body)).To(Succeed())
 		g.Expect(body).To(HaveKeyWithValue("entitlement", "ocp_entitled"))
 		g.Expect(body).ToNot(HaveKey("operatingSystem"))
+	})
+
+	t.Run("operatingSystem is sent when set, and the rest of the body stays the golden one", func(t *testing.T) {
+		for _, operatingSystem := range []string{"UBUNTU_24_64", "RHCOS", "RHEL_9_64"} {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, reply(http.StatusCreated, created))
+			service, _ := newTestService(t, fake)
+			req := iksCreateWorkerPoolRequest()
+			req.OperatingSystem = operatingSystem
+			_, err := service.CreateWorkerPool(context.Background(), req)
+			g.Expect(err).ToNot(HaveOccurred())
+			var body, golden map[string]any
+			g.Expect(json.Unmarshal(fake.last(t).Body, &body)).To(Succeed())
+			g.Expect(json.Unmarshal(fixture(t, "golden/createWorkerPool.json"), &golden)).To(Succeed())
+			g.Expect(body).To(HaveKeyWithValue("operatingSystem", operatingSystem))
+			delete(body, "operatingSystem")
+			g.Expect(body).To(Equal(golden))
+		}
 	})
 
 	errorCases := []struct {
@@ -826,6 +844,8 @@ func TestCreateWorkerPool(t *testing.T) {
 		{name: "unknown entitlement", mutate: func(r *CreateWorkerPoolRequest) { r.Entitlement = "x" }, messages: []string{`Entitlement "x" is not supported`}},
 		{name: "no zones", mutate: func(r *CreateWorkerPoolRequest) { r.Zones = nil }, messages: []string{"Zones is empty"}},
 		{name: "zone without subnet", mutate: func(r *CreateWorkerPoolRequest) { r.Zones[1].SubnetID = "" }, messages: []string{`Zones[1].SubnetID is empty; pass the ID of a VPC subnet in zone "eu-de-2"`}},
+		{name: "lower-case operating system", mutate: func(r *CreateWorkerPoolRequest) { r.OperatingSystem = "ubuntu_24_64" }, messages: []string{`OperatingSystem "ubuntu_24_64" is not an IBM operating system name`}},
+		{name: "operating system longer than the API allows", mutate: func(r *CreateWorkerPoolRequest) { r.OperatingSystem = strings.Repeat("A", 33) }, messages: []string{"is not an IBM operating system name; pass at most 32 upper-case letters"}},
 	}
 	for _, tc := range validationCases {
 		t.Run("refused before sending: "+tc.name, func(t *testing.T) {
