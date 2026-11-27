@@ -151,15 +151,16 @@ const (
 	// while a CA rotation is in progress."): IBM refuses a control plane update in every step of a CA rotation before
 	// rotation_complete (observed on IBM Cloud 2026-11-26, IKS 1.36 and ROKS 4.22). IBM took nothing, so it is never
 	// ClassVersionUpdateAlreadyRequested; the caller holds the update until the rotation completes. The same code on
-	// SetOutboundTrafficProtection and SetWorkerPoolOperatingSystem is classified alike (not yet verified against IBM
-	// Cloud: whether IBM answers those operations with it); the caller asks again after a wait.
+	// SetOutboundTrafficProtection, SetWorkerPoolOperatingSystem, CreateCA and RotateCACertificate is classified alike
+	// (not yet verified against IBM Cloud: whether IBM answers those operations with it); the caller asks again after a
+	// wait.
 	ClassCARotationInProgress ErrorClass = "CARotationInProgress"
 	// ClassControlPlaneNotDeployed is code Ef9cc on UpdateControlPlaneVersion (400, "The master must be in the deployed
 	// state to perform and update."): IBM refuses a control plane update while the control plane is not deployed, for
 	// example while IBM refreshes it (observed on IBM Cloud 2026-11-26: masterState updating during a CA rotation
 	// step). IBM took nothing; the caller requests the update again once IBM reports the control plane deployed. The
-	// same code on SetOutboundTrafficProtection and SetWorkerPoolOperatingSystem is classified alike (not yet verified
-	// against IBM Cloud); the caller asks again after a wait.
+	// same code on SetOutboundTrafficProtection, SetWorkerPoolOperatingSystem, CreateCA and RotateCACertificate is
+	// classified alike (not yet verified against IBM Cloud); the caller asks again after a wait.
 	ClassControlPlaneNotDeployed ErrorClass = "ControlPlaneNotDeployed"
 	// ClassOperatingSystemChangeRefused is a 403 on SetWorkerPoolOperatingSystem. IBM's swagger documents that answer
 	// as "The worker pool's operating system is not suitable for an upgrade this way" (for example RHEL to RHCOS on
