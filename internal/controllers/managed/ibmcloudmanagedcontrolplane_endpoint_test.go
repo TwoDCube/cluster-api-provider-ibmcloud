@@ -168,7 +168,7 @@ func TestControlPlaneEndpointChange(t *testing.T) {
 		prober.setAnswer(alwaysPassing("v1.35.8"))
 		gomock.InOrder(f.expectObserve(epCapture(t, "roks-ca-mon-getCluster-4.22-switched.json")),
 			// System roots pass for the new address, so no CA is fetched (ROKS, CATrustFor).
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, false), nil))
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, false), nil))
 
 		_, err := f.reconcile()
 
@@ -213,7 +213,7 @@ func TestControlPlaneEndpointChange(t *testing.T) {
 		f, prober, creds := epFixtureAt(t, epBeforePrivate, nil, nil)
 		prober.setAnswer(alwaysPassing("v1.35.8"))
 		gomock.InOrder(f.expectObserve(epROKSCluster(epAfterPrivate)),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, false), nil))
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, false), nil))
 
 		_, err := f.reconcile()
 
@@ -245,7 +245,7 @@ func TestControlPlaneEndpointChange(t *testing.T) {
 
 		f.clock.SetTime(cpTestStart.Add(38 * time.Minute))
 		gomock.InOrder(f.expectObserve(epCapture(t, "roks-ca-mon-getCluster-4.22-switched.json")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, false), nil))
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, false), nil))
 		_, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(f.controlPlane().Spec.ControlPlaneEndpoint).To(Equal(epAfterEndpoint))
@@ -318,7 +318,7 @@ func TestControlPlaneEndpointChange(t *testing.T) {
 			return workloadprobe.Result{}, probeFailure(workloadprobe.FailureUnauthorized, "SelfSubjectReview")
 		})
 		gomock.InOrder(f.expectObserve(epCapture(t, "roks-ca-mon-getCluster-updating.json")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, false), nil))
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, false), nil))
 		_, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneAvailableCondition, metav1.ConditionFalse,
@@ -377,7 +377,7 @@ func TestControlPlaneEndpointChange(t *testing.T) {
 			return workloadprobe.Result{}, probeFailure(workloadprobe.FailureUnreachable, "SelfSubjectReview")
 		})
 		f.expectObserve(moved())
-		f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, false), nil).AnyTimes()
+		f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, false), nil).AnyTimes()
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(f.controlPlane().Spec.ControlPlaneEndpoint).To(Equal(epAfterEndpoint), "the endpoint follows IBM's URL once the probe fails")
@@ -403,7 +403,7 @@ func TestControlPlaneEndpointChange(t *testing.T) {
 		f, prober, creds := epFixture(t, nil)
 		prober.setAnswer(epAnswerByServer(epBeforeServer))
 		gomock.InOrder(f.expectObserve(epCapture(t, "roks-ca-mon-getCluster-4.22-switched.json")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, false), nil))
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, false), nil))
 		before := f.kubeconfigSecret()
 
 		result, err := f.reconcile()
@@ -432,7 +432,7 @@ func TestControlPlaneEndpointChange(t *testing.T) {
 		f.clock.SetTime(cpTestStart.Add(30 * time.Second))
 		prober.setAnswer(epAnswerByServer(epAfterServer))
 		gomock.InOrder(f.expectObserve(epCapture(t, "roks-ca-mon-getCluster-4.22-switched.json")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, false), nil))
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, false), nil))
 
 		_, err = f.reconcile()
 
@@ -453,7 +453,7 @@ func TestControlPlaneEndpointChange(t *testing.T) {
 		f, prober, creds := epFixture(t, nil)
 		prober.setAnswer(epAnswerByServer())
 		gomock.InOrder(f.expectObserve(epCapture(t, "roks-ca-mon-getCluster-4.22-switched.json")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, false), nil))
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, false), nil))
 
 		result, err := f.reconcile()
 
@@ -474,7 +474,7 @@ func TestControlPlaneEndpointChange(t *testing.T) {
 			map[string]string{managedscope.KubeconfigServerChangeSeenAtAnnotation: seenAt}, nil)
 		prober.setAnswer(epAnswerByServer(epBeforeServer)) // for example a private address IBM still serves
 		gomock.InOrder(f.expectObserve(epCapture(t, "roks-ca-mon-getCluster-4.22-switched.json")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, false), nil))
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, false), nil))
 
 		result, err := f.reconcile()
 
@@ -503,7 +503,7 @@ func TestControlPlaneEndpointChange(t *testing.T) {
 		rateLimited := &kubernetesservice.APIError{Operation: kubernetesservice.OpGetAdminKubeconfig,
 			StatusCode: http.StatusTooManyRequests, RetryAfter: 2 * time.Minute}
 		gomock.InOrder(f.expectObserve(epCapture(t, "roks-ca-mon-getCluster-4.22-switched.json")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(nil, rateLimited))
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(nil, rateLimited))
 
 		result, err := f.reconcile()
 
@@ -522,7 +522,7 @@ func TestControlPlaneEndpointChange(t *testing.T) {
 		// time of the record, so CAPIBM keeps the record and tries again after 30 seconds.
 		f.clock.SetTime(cpTestStart.Add(2 * time.Minute))
 		gomock.InOrder(f.expectObserve(epCapture(t, "roks-ca-mon-getCluster-4.22-switched.json")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, false), nil))
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, false), nil))
 
 		result, err = f.reconcile()
 
@@ -568,7 +568,7 @@ func TestControlPlaneEndpointChange(t *testing.T) {
 			map[string]string{managedscope.KubeconfigServerChangeSeenAtAnnotation: "2099-01-01T00:00:00Z"}, nil)
 		prober.setAnswer(epAnswerByServer(epBeforeServer))
 		gomock.InOrder(f.expectObserve(epCapture(t, "roks-ca-mon-getCluster-4.22-switched.json")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, false), nil))
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, false), nil))
 
 		result, err := f.reconcile()
 
@@ -586,7 +586,7 @@ func TestControlPlaneEndpointChange(t *testing.T) {
 		})
 		prober.setAnswer(alwaysPassing("v1.35.8"))
 		gomock.InOrder(f.expectObserve(epCapture(t, "roks-ca-mon-getCluster-4.22-switched.json")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, false), nil))
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, false), nil))
 
 		_, err := f.reconcile()
 
@@ -695,5 +695,271 @@ func TestControlPlaneEndpointChange(t *testing.T) {
 
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(f.kubeconfigSecret().Annotations).NotTo(HaveKey(managedscope.KubeconfigServerChangeSeenAtAnnotation))
+	})
+}
+
+// The management endpoint tests run spec.endpoints.management through Reconcile: CAPIBM manages the cluster through
+// the URL the field selects, waits while IBM reports it as "" (the VPE and private service endpoint URLs are "" until
+// the master is deployed, observed on IBM Cloud), fetches IBM's admin kubeconfig for that endpoint (endpointType),
+// builds the Secret for the selected URL with the endpoint's trust first, and names the endpoint's network path when
+// the management cluster cannot reach it. The URLs have the shape of the eu-de captures (iks-getCluster-*.json): a
+// per-cluster .vpe. host and the shared private host on the master's port.
+
+const (
+	// mepVPEServer is the bound IKS cluster's virtual private endpoint URL.
+	mepVPEServer = "https://iksclusterid00000001.vpe.private.us-south.containers.cloud.ibm.com:30101"
+	// mepPrivateServer is the bound cluster's private service endpoint URL.
+	mepPrivateServer = "https://c111.private.us-south.containers.cloud.ibm.com:30101"
+)
+
+var (
+	// mepVPEEndpoint and mepPrivateEndpoint are the control plane endpoints of mepVPEServer and mepPrivateServer.
+	mepVPEEndpoint     = controlplanev1.APIEndpoint{Host: "iksclusterid00000001.vpe.private.us-south.containers.cloud.ibm.com", Port: 30101}
+	mepPrivateEndpoint = controlplanev1.APIEndpoint{Host: "c111.private.us-south.containers.cloud.ibm.com", Port: 30101}
+)
+
+// mepCluster returns the bound IKS cluster, master ready, with the private service endpoint and VPE URLs vpeURL and
+// privateURL ("" while IBM has not reported one). vpeURL and privateURL are the URLs.
+func mepCluster(vpeURL, privateURL string) *kubernetesservice.Cluster {
+	c := cpCluster("normal")
+	c.VirtualPrivateEndpointURL, c.PrivateServiceEndpointURL = vpeURL, privateURL
+	return c
+}
+
+// mepServers returns the servers of every kubeconfig the prober saw.
+func mepServers(prober *kubeconfigProber) []string {
+	calls := prober.calls()
+	servers := make([]string, 0, len(calls))
+	for _, call := range calls {
+		servers = append(servers, call.server)
+	}
+	return servers
+}
+
+func TestControlPlaneManagementEndpoint(t *testing.T) {
+	// The VPE URL is "" until the master is deployed (observed on IBM Cloud) and may appear after masterURL. CAPIBM
+	// waits for it, never uses masterURL instead, and then records the VPE as the control plane's endpoint and writes
+	// a Secret for it from IBM's kubeconfig for endpointType vpe.
+	t.Run("vpe_url_appearing_late_is_waited_for_then_used", func(t *testing.T) {
+		g := NewWithT(t)
+		f, prober := newKubeconfigFixture(t, func(objs *cpObjects) {
+			objs.cp.Spec.ControlPlaneEndpoint = controlplanev1.APIEndpoint{}
+			objs.cp.Spec.Endpoints.Management = controlplanev1.ManagementEndpointVirtualPrivateEndpoint
+		})
+		f.expectObserve(mepCluster("", mepPrivateServer)) // master ready at masterURL, no VPE URL yet
+
+		result, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		expectRequeue(g, result, time.Minute)
+		cp := f.controlPlane()
+		g.Expect(cp.Spec.ControlPlaneEndpoint).To(BeZero(), "never masterURL instead of the selected endpoint")
+		waiting := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition, metav1.ConditionFalse,
+			controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyWaitingForMasterReason)
+		g.Expect(waiting.Message).To(Equal("spec.endpoints.management VirtualPrivateEndpoint selects IBM's virtualPrivateEndpointURL, " +
+			"which IBM does not report for cluster " + cpIKSClusterID + " yet (IBM sets it once the master is deployed); CAPIBM writes " +
+			"spec.controlPlaneEndpoint and the kubeconfig Secret once IBM reports it"))
+		available := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneAvailableCondition, metav1.ConditionFalse,
+			controlplanev1.IBMCloudManagedControlPlaneAvailableWaitingForIBMClusterReason)
+		g.Expect(available.Message).To(ContainSubstring("manages the cluster only through that endpoint and waits for it"))
+		g.Expect(f.kubeconfigSecret()).To(BeNil())
+		g.Expect(prober.calls()).To(BeEmpty())
+
+		// IBM reports the VPE URL: the endpoint is recorded first, in a reconcile of its own.
+		f.clock.SetTime(cpTestStart.Add(time.Minute))
+		withVPE := mepCluster(mepVPEServer, mepPrivateServer)
+		f.expectObserve(withVPE)
+		_, err = f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(f.controlPlane().Spec.ControlPlaneEndpoint).To(Equal(mepVPEEndpoint))
+		g.Expect(f.kubeconfigSecret()).To(BeNil(), "the kubeconfig follows in the next reconcile")
+
+		// The kubeconfig: IBM's admin kubeconfig for endpointType vpe, built for the VPE URL with the cluster CA (IKS).
+		creds := newKubeconfigCredentials(t, time.Hour)
+		answer := adminAnswer(creds, true)
+		answer.Server = mepVPEServer
+		prober.setAnswer(func(p probedKubeconfig) (workloadprobe.Result, error) {
+			if p.server != mepVPEServer {
+				return workloadprobe.Result{}, probeFailure(workloadprobe.FailureUnreachable, "SelfSubjectReview")
+			}
+			return passing("v1.36.5+IKS"), nil
+		})
+		f.clock.SetTime(cpTestStart.Add(2 * time.Minute))
+		gomock.InOrder(f.expectObserve(withVPE),
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointVPE).Return(answer, nil),
+			f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil))
+		_, err = f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		cp = f.controlPlane()
+		expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition, metav1.ConditionTrue,
+			controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyReason)
+		expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneAvailableCondition, metav1.ConditionTrue,
+			controlplanev1.IBMCloudManagedControlPlaneAvailableReason)
+		g.Expect(cp.Status.Initialization.ControlPlaneInitialized).To(Equal(ptr.To(true)))
+		stored := f.kubeconfigSecret()
+		g.Expect(stored).NotTo(BeNil())
+		info := mustInspect(t, stored.Data["value"])
+		g.Expect(info.Server).To(Equal(mepVPEServer))
+		g.Expect(info.Trust).To(Equal(managedkubeconfig.ClusterCA), "IKS: the cluster CA first on every endpoint")
+		g.Expect(stored.Annotations).To(HaveKeyWithValue(managedscope.KubeconfigServerAnnotation, mepVPEServer))
+		g.Expect(mepServers(prober)).To(ConsistOf(mepVPEServer), "the credential goes only to the selected endpoint")
+		g.Expect(f.events()).NotTo(ContainElement(ContainSubstring(managedscope.EventReasonAdminKubeconfigServerDiffers)),
+			"IBM's kubeconfig names the VPE URL")
+	})
+
+	// ROKS's private service endpoint on IBM's shared c<NNN>.private host serves the cluster's own certificate (observed on
+	// IBM Cloud on a private-only ROKS cluster), so the cluster CA is tried first for that host. IBM's kubeconfig for
+	// endpointType private naming another server is reported once with a Warning, and the Secret is still built for the
+	// URL getCluster reports.
+	t.Run("roks_private_uses_the_cluster_ca_and_reports_a_differing_kubeconfig_server", func(t *testing.T) {
+		g := NewWithT(t)
+		f, prober := newKubeconfigFixture(t, func(objs *cpObjects) {
+			withOpenShift(objs)
+			objs.cp.Spec.ControlPlaneEndpoint = mepPrivateEndpoint
+			objs.cp.Spec.Endpoints.Management = controlplanev1.ManagementEndpointPrivate
+		})
+		c := roksCluster()
+		c.PrivateServiceEndpointURL = mepPrivateServer
+		creds := newKubeconfigCredentials(t, time.Hour)
+		answer := adminAnswer(creds, false) // ROKS: no CA data; the server names masterURL instead of the private URL
+		prober.setAnswer(func(p probedKubeconfig) (workloadprobe.Result, error) {
+			if p.server != mepPrivateServer || p.trust != managedkubeconfig.ClusterCA {
+				return workloadprobe.Result{}, probeFailure(workloadprobe.FailureTLS, "SelfSubjectReview")
+			}
+			return passing("v1.34.9"), nil
+		})
+		gomock.InOrder(f.expectObserve(c),
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointPrivate).Return(answer, nil),
+			f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil))
+
+		_, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		cp := f.controlPlane()
+		expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition, metav1.ConditionTrue,
+			controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyReason)
+		g.Expect(cp.Spec.ControlPlaneEndpoint).To(Equal(mepPrivateEndpoint), "the endpoint stays on the private URL")
+		info := mustInspect(t, f.kubeconfigSecret().Data["value"])
+		g.Expect(info.Server).To(Equal(mepPrivateServer))
+		g.Expect(info.Trust).To(Equal(managedkubeconfig.ClusterCA))
+		g.Expect(prober.calls()).To(HaveLen(1), "the private endpoint's trust passed first")
+		differs := []string{}
+		for _, event := range f.events() {
+			if strings.Contains(event, managedscope.EventReasonAdminKubeconfigServerDiffers) {
+				differs = append(differs, event)
+			}
+		}
+		g.Expect(differs).To(ConsistOf("Warning " + managedscope.EventReasonAdminKubeconfigServerDiffers + " IBM's admin kubeconfig for " +
+			"endpointType private of cluster " + cpIKSClusterID + " names server c111.us-south.containers.cloud.ibm.com:30101, but the URL " +
+			"IBM reports for spec.endpoints.management Private is c111.private.us-south.containers.cloud.ibm.com:30101; CAPIBM builds " +
+			"the kubeconfig for c111.private.us-south.containers.cloud.ibm.com:30101, the address spec.controlPlaneEndpoint records, " +
+			"and writes it only once it passes the probe"))
+	})
+
+	// A management cluster that cannot reach the VPE is told what the VPE needs, not that private-only clusters need
+	// private connectivity.
+	t.Run("unreachable_vpe_names_the_cluster_vpc_and_the_vpe_security_group", func(t *testing.T) {
+		g := NewWithT(t)
+		creds := newKubeconfigCredentials(t, time.Hour)
+		value := buildTestKubeconfig(t, mepVPEServer, managedkubeconfig.ClusterCA, creds)
+		f, prober := newKubeconfigFixture(t, func(objs *cpObjects) {
+			objs.cp.Spec.ControlPlaneEndpoint = mepVPEEndpoint
+			objs.cp.Spec.Endpoints.Management = controlplanev1.ManagementEndpointVirtualPrivateEndpoint
+			objs.extra = append(objs.extra, ownedKubeconfigSecret(t, value, cpTestStart.Add(-time.Hour), nil))
+		})
+		prober.setAnswer(func(probedKubeconfig) (workloadprobe.Result, error) {
+			return workloadprobe.Result{}, probeFailure(workloadprobe.FailureUnreachable, "SelfSubjectReview")
+		})
+		f.expectObserve(mepCluster(mepVPEServer, mepPrivateServer)) // no refresh: a credential does not fix the network
+
+		_, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		condition := expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition,
+			metav1.ConditionFalse, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyEndpointUnreachableReason)
+		g.Expect(condition.Message).To(Equal("The management cluster cannot reach " + mepVPEServer + " (SelfSubjectReview failed " +
+			"(Unreachable)); spec.endpoints.management VirtualPrivateEndpoint needs a management cluster in the cluster's VPC or in a " +
+			"network connected to it, admitted by the security group kube-vpegw-" + cpIKSClusterID + " of the cluster's VPE gateway"))
+		g.Expect(mepServers(prober)).To(ConsistOf(mepVPEServer))
+	})
+
+	// waitForManagementURL's second branch: an initialized control plane with a verified Secret whose selected URL IBM
+	// reports as "" (never observed on a deployed master). The verified Secret keeps KubeconfigReady as it was,
+	// Available goes False (WaitingForIBMCluster) because CAPIBM manages the cluster only through that endpoint, and
+	// nothing is probed, fetched or written while CAPIBM waits at the provisioning cadence.
+	t.Run("an_initialized_control_plane_whose_vpe_url_goes_empty_keeps_its_kubeconfig_and_waits", func(t *testing.T) {
+		g := NewWithT(t)
+		creds := newKubeconfigCredentials(t, time.Hour)
+		value := buildTestKubeconfig(t, mepVPEServer, managedkubeconfig.ClusterCA, creds)
+		f, prober := newKubeconfigFixture(t, func(objs *cpObjects) {
+			objs.cp.Spec.ControlPlaneEndpoint = mepVPEEndpoint
+			objs.cp.Spec.Endpoints.Management = controlplanev1.ManagementEndpointVirtualPrivateEndpoint
+			objs.cp.Status.Initialization.ControlPlaneInitialized = ptr.To(true)
+			objs.extra = append(objs.extra, ownedKubeconfigSecret(t, value, cpTestStart.Add(-time.Hour), nil))
+		})
+		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
+		f.expectObserve(mepCluster(mepVPEServer, mepPrivateServer)) // the stored Secret passes: no fetch
+		_, err := f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		ready := expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition,
+			metav1.ConditionTrue, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyReason)
+		expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneAvailableCondition, metav1.ConditionTrue,
+			controlplanev1.IBMCloudManagedControlPlaneAvailableReason)
+		probes := len(prober.calls())
+		secretBefore := f.kubeconfigSecret()
+
+		// IBM reports the VPE URL as "" while the master stays ready at masterURL: no GetAdminKubeconfig or
+		// GetCACertificate expectation, so gomock fails the test on a fetch.
+		f.clock.SetTime(cpTestStart.Add(time.Minute))
+		f.expectObserve(mepCluster("", mepPrivateServer))
+		result, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		expectRequeue(g, result, time.Minute)
+		cp := f.controlPlane()
+		kept := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition, metav1.ConditionTrue,
+			controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyReason)
+		g.Expect(kept.Message).To(Equal(ready.Message), "a verified Secret is not invalidated by the wait")
+		available := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneAvailableCondition, metav1.ConditionFalse,
+			controlplanev1.IBMCloudManagedControlPlaneAvailableWaitingForIBMClusterReason)
+		g.Expect(available.Message).To(Equal("The master of IBM cluster " + cpIKSClusterID + " is ready, but spec.endpoints.management " +
+			"VirtualPrivateEndpoint selects IBM's virtualPrivateEndpointURL, which IBM does not report for cluster " + cpIKSClusterID +
+			" yet (IBM sets it once the master is deployed); CAPIBM manages the cluster only through that endpoint and waits for it"))
+		g.Expect(prober.calls()).To(HaveLen(probes), "nothing is probed while the URL is not reported")
+		g.Expect(cp.Spec.ControlPlaneEndpoint).To(Equal(mepVPEEndpoint), "the endpoint is not written")
+		g.Expect(cp.Status.Initialization.ControlPlaneInitialized).To(Equal(ptr.To(true)))
+		g.Expect(f.kubeconfigSecret().Data).To(Equal(secretBefore.Data), "the Secret is not written")
+		g.Expect(f.kubeconfigSecret().Annotations).To(Equal(secretBefore.Annotations))
+	})
+
+	// IBM can move a master's URLs (confirmed by the IKS API team, 2026-11-23); the private service endpoint URL moved
+	// host and port with masterURL in ca-mon (observed on IBM Cloud 2026-11-26). The endpoint follows the selected URL,
+	// not masterURL.
+	t.Run("the_endpoint_follows_the_selected_url_when_ibm_moves_it", func(t *testing.T) {
+		g := NewWithT(t)
+		creds := newKubeconfigCredentials(t, time.Hour)
+		value := buildTestKubeconfig(t, mepPrivateServer, managedkubeconfig.ClusterCA, creds)
+		f, prober := newKubeconfigFixture(t, func(objs *cpObjects) {
+			objs.cp.Spec.ControlPlaneEndpoint = mepPrivateEndpoint
+			objs.cp.Spec.Endpoints.Management = controlplanev1.ManagementEndpointPrivate
+			objs.extra = append(objs.extra, ownedKubeconfigSecret(t, value, cpTestStart.Add(-time.Hour), nil))
+		})
+		const movedPrivate = "https://iksclusterid00000001.api.private.us-south.containers.cloud.ibm.com:443"
+		moved := mepCluster(mepVPEServer, movedPrivate)
+		answer := adminAnswer(creds, true)
+		answer.Server = movedPrivate
+		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
+		gomock.InOrder(f.expectObserve(moved),
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointPrivate).Return(answer, nil),
+			f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil))
+
+		_, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(f.controlPlane().Spec.ControlPlaneEndpoint).To(Equal(controlplanev1.APIEndpoint{
+			Host: "iksclusterid00000001.api.private.us-south.containers.cloud.ibm.com", Port: 443}))
+		g.Expect(mustInspect(t, f.kubeconfigSecret().Data["value"]).Server).To(Equal(movedPrivate))
+		g.Expect(endpointChangedEvents(f.events())).To(HaveLen(1))
 	})
 }

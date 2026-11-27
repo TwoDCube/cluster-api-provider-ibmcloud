@@ -54,6 +54,12 @@ import (
 // (managedkubeconfig.Build); this file gathers their inputs, makes the IBM calls and the probes they ask for, and writes
 // the results.
 //
+// Management endpoint: "IBM's master URL" below means the URL of the master endpoint that spec.endpoints.management
+// selects (ManagementServerURL): masterURL by default, or the private service endpoint or the virtual private endpoint.
+// The endpoint, the kubeconfig's server, the trust tried first (CATrustFor), the endpoint type of IBM's admin kubeconfig
+// (AdminKubeconfigEndpoint) and the probe all follow that one URL, and CAPIBM never falls back to another endpoint: the
+// user chose the network path. A selected URL IBM has not reported yet is waited for (waitForManagementURL).
+//
 // Endpoint changes: IBM never gives a master URL to another cluster but can change a cluster's own (confirmed by the IKS
 // API team, 2026-11-23: for example from a NodePort to port 443 when an OpenShift master goes from 4.21 to 4.22 in some
 // regions). CAPIBM then moves spec.controlPlaneEndpoint to the new URL at once (followEndpoint), and the Secret once a
@@ -84,7 +90,8 @@ const (
 	// KubeconfigAccountIDAnnotation is the IBM Cloud account of the cluster, read from the cluster CRN, never from the
 	// credentials CAPIBM runs with; the IBMClusterNotVisible message names it.
 	KubeconfigAccountIDAnnotation = controlplanev1.KubeconfigAnnotationPrefix + "account-id"
-	// KubeconfigServerAnnotation is the API server URL of the stored kubeconfig; it follows IBM's master URL.
+	// KubeconfigServerAnnotation is the API server URL of the stored kubeconfig; it follows IBM's master URL, or the URL
+	// spec.endpoints.management selects (ManagementServerURL).
 	KubeconfigServerAnnotation = controlplanev1.KubeconfigAnnotationPrefix + "server"
 	// KubeconfigCredentialTypeAnnotation names the credential type; always KubeconfigCredentialTypeClientCertificate.
 	KubeconfigCredentialTypeAnnotation = controlplanev1.KubeconfigAnnotationPrefix + "credential-type"
@@ -158,8 +165,42 @@ const EventReasonAdminCertificateExpiring = "AdminCertificateExpiring"
 // expire, the KubeconfigReady note does not.
 const EventReasonControlPlaneEndpointChanged = "ControlPlaneEndpointChanged"
 
+// EventReasonAdminKubeconfigServerDiffers is the Warning event of a fetch of IBM's admin kubeconfig for a Private or
+// VirtualPrivateEndpoint management endpoint whose server names another address than the URL getCluster reports for
+// that endpoint (AdminKubeconfigServerNote). CAPIBM builds its kubeconfig for getCluster's URL, the address
+// spec.controlPlaneEndpoint records, and writes it only once it passed the probe, so the event reports a disagreement
+// of IBM's two answers rather than a failure. It is an event, not a KubeconfigReady note, because the admin kubeconfig
+// is fetched only on a refresh and a note recomputed from it on every reconcile would come and go. Default keeps the
+// behaviour it had before the management endpoint choice: IBM's default kubeconfig names masterURL (observed on IBM
+// Cloud) and its server is not compared.
+const EventReasonAdminKubeconfigServerDiffers = "AdminKubeconfigServerDiffers"
+
 // controlPlaneKind is the kind of the control plane, for the kubeconfig Secret's controller owner reference.
 const controlPlaneKind = "IBMCloudManagedControlPlane"
+
+// effectiveManagementEndpoint returns spec.endpoints.management with an omitted value read as Default, the value the
+// spec-level CEL rule compares as well. m is the field's value.
+func effectiveManagementEndpoint(m controlplanev1.ManagementEndpoint) controlplanev1.ManagementEndpoint {
+	if m == "" {
+		return controlplanev1.ManagementEndpointDefault
+	}
+	return m
+}
+
+// ManagementURLNotReportedError is ManagementServerURL's error when IBM reports the URL that spec.endpoints.management
+// selects as "" (IBM sets it once the master is deployed). The caller waits for it and never uses another URL instead.
+type ManagementURLNotReportedError struct {
+	// ClusterID is the IBM cluster.
+	ClusterID string
+	// Field is the name of getCluster's field that is empty: masterURL, privateServiceEndpointURL or
+	// virtualPrivateEndpointURL.
+	Field string
+}
+
+// Error says which URL IBM has not reported for which cluster.
+func (e *ManagementURLNotReportedError) Error() string {
+	return fmt.Sprintf("IBM reports no %s for cluster %s yet; it is set once the master is deployed", e.Field, e.ClusterID)
+}
 
 // EndpointFromServerURL returns spec.controlPlaneEndpoint for an API server URL that ManagementServerURL selected: its
 // host and its port. Cluster API copies only an endpoint with a host and a non-zero port, so a URL without one of them
@@ -253,7 +294,11 @@ func (s *ControlPlaneScope) reconcileAccess(ctx context.Context, c *kubernetesse
 		s.waitForMasterKubeconfig(c)
 		return s.reportMaster(c)
 	}
-	server, err := ManagementServerURL(s.ControlPlane.Spec.Distribution, c)
+	server, err := ManagementServerURL(s.ControlPlane.Spec.Distribution, s.ControlPlane.Spec.Endpoints.Management, c)
+	var notReported *ManagementURLNotReportedError
+	if errors.As(err, &notReported) {
+		return s.waitForManagementURL(c, notReported)
+	}
 	if err != nil {
 		// A master URL CAPIBM cannot use (for example one that is not https) writes neither the endpoint nor a kubeconfig,
 		// and the probe of the stored kubeconfig does not run. It goes through report, not notProvisioned: IBM reports
@@ -450,6 +495,30 @@ func (s *ControlPlaneScope) waitForMasterKubeconfig(c *kubernetesservice.Cluster
 	}
 	s.setKubeconfigReady(metav1.ConditionFalse, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyWaitingForMasterReason,
 		fmt.Sprintf("The master of IBM cluster %s is not ready yet; CAPIBM writes the kubeconfig Secret once it is", c.ID))
+}
+
+// waitForManagementURL reports a master that IBM reports ready while the URL that spec.endpoints.management selects is
+// still "": IBM sets the private service endpoint and VPE URLs once the master is deployed (observed on IBM Cloud; see
+// ManagementServerURL), so the access steps wait for it rather than take another URL, which the management cluster may
+// not reach or may reach only over a network the user did not choose. KubeconfigReady is WaitingForMaster unless a
+// verified Secret is already reported (as waitForMasterKubeconfig), Available is WaitingForIBMCluster, and the next
+// reconcile comes at the provisioning cadence. Neither the endpoint nor a kubeconfig is written.
+//
+// Parameters:
+//   - c is the cluster, master ready or updated in service.
+//   - notReported is ManagementServerURL's error, naming the empty field.
+func (s *ControlPlaneScope) waitForManagementURL(c *kubernetesservice.Cluster, notReported *ManagementURLNotReportedError) Outcome {
+	selected := fmt.Sprintf("spec.endpoints.management %s selects IBM's %s, which IBM does not report for cluster %s yet "+
+		"(IBM sets it once the master is deployed)", effectiveManagementEndpoint(s.ControlPlane.Spec.Endpoints.Management),
+		notReported.Field, notReported.ClusterID)
+	if !conditions.IsTrue(s.ControlPlane, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition) {
+		s.setKubeconfigReady(metav1.ConditionFalse, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyWaitingForMasterReason,
+			fmt.Sprintf("%s; CAPIBM writes spec.controlPlaneEndpoint and the kubeconfig Secret once IBM reports it", selected))
+	}
+	reason := controlplanev1.IBMCloudManagedControlPlaneAvailableWaitingForIBMClusterReason
+	s.setAvailable(reason, fmt.Sprintf("The master of IBM cluster %s is ready, but %s; CAPIBM manages the cluster only through "+
+		"that endpoint and waits for it", c.ID, selected))
+	return NotDone(IntervalClusterProvisioning, reason)
 }
 
 // reconcileKubeconfig reads the Cluster's <cluster>-kubeconfig Secret and reconciles it as a CAPIBM-owned or a
@@ -1512,8 +1581,8 @@ func (s *ControlPlaneScope) storedProbeMessage(server string, access controlPlan
 		return fmt.Sprintf("No verified kubeconfig of %s is stored in Secret %s yet; CAPIBM fetches IBM's admin credential and "+
 			"writes it once it passed the probe", server, s.kubeconfigSecretName())
 	case workloadprobe.ReasonOf(access.failure) == workloadprobe.FailureUnreachable:
-		return fmt.Sprintf("The management cluster cannot reach %s (%s); private-only clusters need private connectivity",
-			server, probeFailureText(access.failure))
+		return fmt.Sprintf("The management cluster cannot reach %s (%s); %s", server, probeFailureText(access.failure),
+			ReachabilityHint(s.ControlPlane.Spec.Endpoints.Management, s.ControlPlane.Status.ClusterID))
 	case workloadprobe.ReasonOf(access.failure) == workloadprobe.FailureUnauthorized:
 		return fmt.Sprintf("The API server at %s rejects the credential stored in Secret %s (%s); CAPIBM fetches IBM's admin "+
 			"credential again, with a backoff of 1 to 10 minutes", server, s.kubeconfigSecretName(), probeFailureText(access.failure))
@@ -1528,6 +1597,31 @@ func (s *ControlPlaneScope) storedProbeMessage(server string, access controlPlan
 		// credential nor another trust mode is the remedy (workloadprobe), so CAPIBM only probes again.
 		return fmt.Sprintf("The kubeconfig stored in Secret %s did not pass the probe against %s: %s; CAPIBM keeps it and "+
 			"probes it again at the next poll", s.kubeconfigSecretName(), server, probeFailureText(access.failure))
+	}
+}
+
+// ReachabilityHint says what network path the management endpoint needs, for the message of a probe that could not
+// reach the API server (EndpointUnreachable): Default keeps its sentence about private-only clusters, Private names
+// IBM's private service network and the ways to reach it, and VirtualPrivateEndpoint names the cluster's VPC and the
+// security group IBM manages for the cluster's VPE gateway. CAPIBM never falls back to another endpoint, so the hint
+// is the remedy.
+//
+// Parameters:
+//   - management: spec.endpoints.management; "" means Default.
+//   - clusterID: the IBM cluster ID, for the VPE gateway's security group name; "" names it generically.
+func ReachabilityHint(management controlplanev1.ManagementEndpoint, clusterID string) string {
+	switch effectiveManagementEndpoint(management) {
+	case controlplanev1.ManagementEndpointPrivate:
+		return "spec.endpoints.management Private needs a management cluster that reaches IBM's private service network: " +
+			"one that runs in IBM Cloud, or connects through a Transit Gateway, a VPN or Direct Link"
+	case controlplanev1.ManagementEndpointVirtualPrivateEndpoint:
+		if clusterID == "" {
+			clusterID = "<clusterID>"
+		}
+		return fmt.Sprintf("spec.endpoints.management VirtualPrivateEndpoint needs a management cluster in the cluster's VPC "+
+			"or in a network connected to it, admitted by the security group kube-vpegw-%s of the cluster's VPE gateway", clusterID)
+	default:
+		return "private-only clusters need private connectivity"
 	}
 }
 
@@ -1702,7 +1796,7 @@ func (s *ControlPlaneScope) refreshOwnedKubeconfig(ctx context.Context, c *kuber
 //   - decision is Decide's answer.
 func (s *ControlPlaneScope) attemptRefresh(ctx context.Context, clients *controlPlaneClients, c *kubernetesservice.Cluster, server string,
 	stored storedKubeconfig, probe probeOutcome, decision managedkubeconfig.Decision) (*kubeconfigParts, kubeconfigCandidate, *kubeconfigReport) {
-	parts, report := s.fetchKubeconfigParts(ctx, clients, c, stored, decision)
+	parts, report := s.fetchKubeconfigParts(ctx, clients, c, server, stored, decision)
 	if report != nil {
 		return nil, kubeconfigCandidate{}, report
 	}
@@ -1714,14 +1808,21 @@ func (s *ControlPlaneScope) attemptRefresh(ctx context.Context, clients *control
 // refresh, otherwise the stored credential with a new CA. The CA itself is fetched by caFor, only for a trust mode that
 // embeds one. The returned report is non-nil when a fetch failed.
 //
+// The admin kubeconfig is asked for the endpoint spec.endpoints.management selects (AdminKubeconfigEndpoint), so that
+// IBM's kubeconfig and the URL CAPIBM builds for describe the same endpoint. CAPIBM takes only the credential and the
+// CA from it and builds the kubeconfig for server; for Private and VirtualPrivateEndpoint, a server of IBM's answer
+// that names another address is reported with the Warning event AdminKubeconfigServerDiffers and logged
+// (AdminKubeconfigServerNote), and the probe decides whether the kubeconfig for server works.
+//
 // Parameters:
 //   - ctx is the reconcile context.
 //   - clients are this reconcile's IBM clients.
 //   - c is the bound cluster.
+//   - server is ManagementServerURL's answer.
 //   - stored is what the Secret holds.
 //   - decision is Decide's answer.
 func (s *ControlPlaneScope) fetchKubeconfigParts(ctx context.Context, clients *controlPlaneClients, c *kubernetesservice.Cluster,
-	stored storedKubeconfig, decision managedkubeconfig.Decision) (*kubeconfigParts, *kubeconfigReport) {
+	server string, stored storedKubeconfig, decision managedkubeconfig.Decision) (*kubeconfigParts, *kubeconfigReport) {
 	parts := &kubeconfigParts{fetchCA: decision.RefreshCA}
 	if !decision.Refresh {
 		credential, err := managedkubeconfig.ExtractClientCredential(stored.value)
@@ -1734,14 +1835,51 @@ func (s *ControlPlaneScope) fetchKubeconfigParts(ctx context.Context, clients *c
 		parts.credential = credential
 		return parts, nil
 	}
-	admin, err := clients.kubernetes.GetAdminKubeconfig(ctx, c.ID)
+	management := s.ControlPlane.Spec.Endpoints.Management
+	admin, err := clients.kubernetes.GetAdminKubeconfig(ctx, c.ID, AdminKubeconfigEndpoint(management))
 	if err != nil {
 		return nil, s.fetchFailed(ctx, clients, kubernetesservice.OpGetAdminKubeconfig, "fetching the admin kubeconfig of IBM cluster "+c.ID, err)
+	}
+	if note := AdminKubeconfigServerNote(c.ID, management, admin.Server, server); note != "" {
+		ctrl.LoggerFrom(ctx).Info("IBM's admin kubeconfig names another server than the selected management endpoint",
+			"ibmCluster", c.ID, "kubeconfigServer", admin.Server, "server", server)
+		s.params.Recorder.Event(s.ControlPlane, corev1.EventTypeWarning, EventReasonAdminKubeconfigServerDiffers, note)
 	}
 	parts.credential = managedkubeconfig.ClientCredential{CertificatePEM: admin.CertificatePEM, KeyPEM: admin.KeyPEM}
 	parts.credentialFetched = true
 	parts.kubeconfigCA = admin.CertificateAuthorityPEM
 	return parts, nil
+}
+
+// AdminKubeconfigServerNote returns the text of the AdminKubeconfigServerDiffers event when IBM's admin kubeconfig,
+// fetched for a Private or VirtualPrivateEndpoint management endpoint, names a server that is not the address of the URL
+// getCluster reports for that endpoint (hosts without case, 443 for a URL without a port), and "" otherwise: for
+// Default, whose kubeconfig server is not compared (IBM names masterURL there, observed on IBM Cloud), for the same
+// address, and for a server that is not an https URL with a host (the kubeconfig is built for server anyway). The text
+// carries no credential: only the two addresses as host:port.
+//
+// Parameters:
+//   - clusterID: the IBM cluster.
+//   - management: spec.endpoints.management; "" means Default.
+//   - kubeconfigServer: the server of IBM's admin kubeconfig.
+//   - server: ManagementServerURL's answer, the URL CAPIBM builds the kubeconfig for.
+func AdminKubeconfigServerNote(clusterID string, management controlplanev1.ManagementEndpoint, kubeconfigServer, server string) string {
+	effective := effectiveManagementEndpoint(management)
+	if effective == controlplanev1.ManagementEndpointDefault {
+		return ""
+	}
+	ibmAddress, ok := bindingURLHostPort(kubeconfigServer)
+	if !ok {
+		return ""
+	}
+	address, ok := bindingURLHostPort(server)
+	if !ok || address == ibmAddress {
+		return ""
+	}
+	return fmt.Sprintf("IBM's admin kubeconfig for endpointType %s of cluster %s names server %s, but the URL IBM reports for "+
+		"spec.endpoints.management %s is %s; CAPIBM builds the kubeconfig for %s, the address spec.controlPlaneEndpoint "+
+		"records, and writes it only once it passes the probe", AdminKubeconfigEndpoint(effective), clusterID, ibmAddress,
+		effective, address, address)
 }
 
 // caFor returns the CA data of a trust mode: none for SystemRoots, whose CA data would replace the system roots; for
@@ -1789,10 +1927,11 @@ func samePEM(a, b []byte) bool {
 	return errA == nil && errB == nil && infoA.Fingerprint == infoB.Fingerprint
 }
 
-// verifyKubeconfig builds the new kubeconfig with the flavor's trust mode (CATrustFor) and, after a TLS failure, with
-// the other one (a changed masterURL may need it; see CATrustFor), and returns the first one that passes the probe
-// (verify before write). A kubeconfig equal to the stored one is not probed again: the stored probe of this reconcile
-// is its answer. The returned report is non-nil when none passed or a part could not be used.
+// verifyKubeconfig builds the new kubeconfig with the trust mode of the flavor, the management endpoint and the host of
+// server (CATrustFor) and, after a TLS failure, with the other one (a changed URL may need it; see CATrustFor), and
+// returns the first one that passes the probe (verify before write). A kubeconfig equal to the stored one is not probed
+// again: the stored probe of this reconcile is its answer. The returned report is non-nil when none passed or a part
+// could not be used.
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -1804,7 +1943,7 @@ func samePEM(a, b []byte) bool {
 //   - parts are the pieces.
 func (s *ControlPlaneScope) verifyKubeconfig(ctx context.Context, clients *controlPlaneClients, c *kubernetesservice.Cluster, server string,
 	stored storedKubeconfig, storedProbe probeOutcome, parts *kubeconfigParts) (kubeconfigCandidate, *kubeconfigReport) {
-	primary := CATrustFor(s.ControlPlane.Spec.Distribution)
+	primary := CATrustFor(s.ControlPlane.Spec.Distribution, s.ControlPlane.Spec.Endpoints.Management, server)
 	var failure error
 	for _, trust := range []managedkubeconfig.CATrust{primary, primary.Other()} {
 		ca, report := s.caFor(ctx, clients, c, trust, parts)

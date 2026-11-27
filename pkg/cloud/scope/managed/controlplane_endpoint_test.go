@@ -91,7 +91,7 @@ func TestMasterURLMovesWhenTheUpdateEnds(t *testing.T) {
 			g.Expect(IsMasterReady(c)).To(Equal(tc.ready))
 			g.Expect(IsMasterUpdatePending(c)).To(Equal(tc.pending))
 			g.Expect(c.State).To(Equal(tc.state))
-			server, err := ManagementServerURL(controlplanev1.DistributionOpenShift, c)
+			server, err := ManagementServerURL(controlplanev1.DistributionOpenShift, "", c)
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(server).To(Equal(tc.server))
 		})
