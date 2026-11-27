@@ -341,8 +341,13 @@ protection as IBM reports it, and setting the field is what makes CAPIBM change 
 * **`UnparsableMasterVersion`** (`MasterVersionUpToDate=Unknown`): IBM reports a master version CAPIBM cannot parse,
   and the message quotes it; no master update is requested until IBM reports a version CAPIBM can parse. If it stays,
   see [Upgrades](./upgrades.md#when-ibm-does-not-take-the-update).
-* **`BlockedByWorkerSkew`**: some workers are too many minors behind; let the workers catch up (they follow the master
-  minor automatically; see `WaitingForCapacity` below).
+* **`BlockedByWorkerSkew`**: some workers are too many minors behind, and CAPIBM never forces the update. The message
+  names, pool by pool, what brings them onto the master's minor: on a `Manual` pool (the default) nothing does until you
+  set its `spec.rollout.after` (or switch it to `Automatic`); an `Automatic` pool replaces them itself, unless a check
+  holds it (see `WaitingForCapacity` below); workers of an IBM pool that no `IBMCloudManagedMachinePool` manages are
+  yours to replace (`ibmcloud ks worker replace --update`). A `Manual` ROKS pool needs a rollout before every second
+  master minor upgrade, a `Manual` IKS pool before every third
+  ([worker skew](./upgrades.md#worker-skew-and-the-manual-policy)).
 * **`BlockedByCARotation`**: IBM holds master updates until a CA rotation reaches `rotation_complete`. While IBM creates
   the new CA or rotates to it, wait (30 to 50 minutes each). While IBM waits for the workers (`ready_for_rotation`),
   CAPIBM replaces them and rotates when `spec.certificateAuthority.rotateAfter` asks for it; for a rotation started
@@ -423,7 +428,10 @@ held, until `rotateAfter` is set again.
 * **`WaitingForCapacity`**: the cluster is too small to remove a worker. Scale the `MachinePool` to the count the message
   names (one more worker per zone of the pool), then back down after the rollout
   ([Upgrades](./upgrades.md#capacity-the-1-worker-a-rollout-needs)).
-* **`PatchUpdateAvailable`**: not an error; the `Manual` policy waits for `spec.rollout.after`.
+* **`MinorUpdateAvailable`**, **`PatchUpdateAvailable`**: not an error; the `Manual` policy holds the master's minor and
+  new fix packs alike until `spec.rollout.after` (or `Automatic`). When the message says that `spec.rollout.after` has
+  passed, the waiting workers joined after it: set a later time. A pool that "runs several minors" grew after a master
+  minor upgrade (IBM adds workers on the master's minor); CAPIBM leaves it so until you roll it.
 * **`DrainBlocked`** (`Draining` condition): a PodDisruptionBudget refuses an eviction; the message lists the pods and
   budgets. Add capacity, fix the budget, or set `nodeDrainTimeoutSeconds` on the `MachinePool`. CAPIBM never forces.
 * **`WaitingForVolumeDetach`** (`Draining` condition): the drained Nodes still have volumes attached; the message lists
