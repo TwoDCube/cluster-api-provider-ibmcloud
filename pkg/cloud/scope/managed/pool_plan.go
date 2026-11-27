@@ -133,11 +133,13 @@ func (r PoolGuardResult) Blocked() bool {
 	return r.Reason != ""
 }
 
-// VersionIgnoredMessage is PoolGuardResult.VersionMessage, the message of the VersionIgnored reason: the control plane
-// minor drives the workers' minor and IBM chooses the fix pack, so the MachinePool's version has no effect on either
-// flavor.
-const VersionIgnoredMessage = "VersionIgnored: MachinePool spec.template.spec.version is ignored: workers follow the " +
-	"control plane minor; fix packs follow spec.workerUpdates"
+// VersionIgnoredMessage is PoolGuardResult.VersionMessage, the VersionIgnored note on WorkersUpToDate (a note in the
+// message, not a reason): IBM chooses the worker version, and the pool's spec.workerUpdates.policy and
+// spec.rollout.after decide when a worker moves to the control plane minor and to a newer fix pack, so the MachinePool's
+// version has no effect on either flavor.
+const VersionIgnoredMessage = "VersionIgnored: MachinePool spec.template.spec.version is ignored: IBM chooses the " +
+	"worker version; spec.workerUpdates and spec.rollout.after decide when workers take the control plane minor and " +
+	"newer fix packs"
 
 // FailureDomainsIgnoredMessage is PoolGuardResult.FailureDomainsMessage: IBM places a pool's workers in the zones of
 // the IBM pool, which CAPIBM creates from IBMCloudManagedMachinePool spec.zones.

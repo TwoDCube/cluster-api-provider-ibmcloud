@@ -1408,9 +1408,14 @@ func PoolNameReleasedStates() []string {
 // and differs from kubeVersion.actual within the same minor, so a replace with update=true would install it
 // (PatchAvailable). A worker without an actual version (still provisioning), with a version that does not parse, or
 // with a target on another minor has none here: a minor behind the control plane is decided from the control plane's
-// minor (MinorBehind). Not yet verified against IBM Cloud: the live probes showed kubeVersion{desired, actual, target}
-// with target equal to actual on steady workers, and worker fix packs independent of the control plane's; how target
-// moves when IBM publishes a fix pack is open; fallback: compare actual with the newest fix pack of getVersions.
+// minor (MinorBehind). Observed on IBM Cloud 2026-11-27 (eu-de, IKS 1.36 workers under a 1.37 control plane): on a
+// worker below the control plane's minor, target names the control plane's minor with IBM's newest worker fix pack
+// (1.37.1_1521 on workers of 1.36.5_1540, not the control plane's own 1.37.1_1517 and not a fix pack of the worker's
+// minor), while desired and actual keep the worker's version, and target moved only in the listing that showed the
+// control plane update deployed, not while it was requested or ran; such a worker is MinorBehind, never PatchAvailable.
+// Not yet verified against IBM Cloud: the live probes showed kubeVersion{desired, actual, target} with target equal to
+// actual on steady workers, and worker fix packs independent of the control plane's; how target moves when IBM
+// publishes a fix pack is open; fallback: compare actual with the newest fix pack of getVersions.
 //
 // Parameters:
 //   - w: the worker as ListWorkers returned it.
