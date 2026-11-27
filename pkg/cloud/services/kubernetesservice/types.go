@@ -73,6 +73,11 @@ type Cluster struct {
 	// c<N>.private.eu-de host), and a kubeconfig for the VPE gateway names it. The pinned SDK does not model it;
 	// GetCluster decodes it from the raw answer.
 	VirtualPrivateEndpointURL string
+	// VPCIDs are getCluster's vpcs: the IDs of the VPCs the cluster's workers attach to. Observed on IBM Cloud in every
+	// captured answer of a VPC cluster, IKS and ROKS, from the first answer while the control plane deploys: one ID,
+	// the VPC of the create request. The binding (row 6) checks it before it adopts a same-named cluster. nil when IBM
+	// sends none. The pinned SDK does not model it; GetCluster decodes it from the raw answer.
+	VPCIDs []string
 	// CARotationStatus is caCertRotationStatus.status, the step of the cluster's CA rotation: create_in_progress,
 	// ready_for_rotation, rotating or rotation_complete (the values and their meaning are in
 	// pkg/cloud/scope/managed/assumptions.go); "" when no CA rotation was ever started, and on IBM's error path.

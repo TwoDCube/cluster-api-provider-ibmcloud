@@ -24,8 +24,12 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 
 	"github.com/IBM-Cloud/container-services-go-sdk/kubernetesserviceapiv1"
 	"github.com/IBM/go-sdk-core/v5/core"
@@ -197,6 +201,7 @@ func TestGetCluster(t *testing.T) {
 		PublicServiceEndpointURL:  "https://c111.eu-de.containers.cloud.ibm.com:30101",
 		PrivateServiceEndpointURL: "https://c111.private.eu-de.containers.cloud.ibm.com:30101",
 		VirtualPrivateEndpointURL: "https://iksclusterid00000001.vpe.private.eu-de.containers.cloud.ibm.com:30101",
+		VPCIDs:                    []string{testVPCID},
 		PodSubnet:                 "172.17.0.0/18",
 		ServiceSubnet:             "172.21.0.0/16",
 		OutboundTrafficProtection: OutboundTrafficProtectionEnabled,
@@ -221,6 +226,7 @@ func TestGetCluster(t *testing.T) {
 		PublicServiceEndpointURL:  "https://c113-e.eu-de.containers.cloud.ibm.com:30102",
 		PrivateServiceEndpointURL: "https://c113.private.eu-de.containers.cloud.ibm.com:30102",
 		VirtualPrivateEndpointURL: "https://roksclusterid0000002.vpe.private.eu-de.containers.cloud.ibm.com:30102",
+		VPCIDs:                    []string{testVPCID},
 		PodSubnet:                 "172.17.64.0/18",
 		ServiceSubnet:             "172.21.0.0/16",
 		OutboundTrafficProtection: OutboundTrafficProtectionEnabled,
@@ -250,6 +256,7 @@ func TestGetCluster(t *testing.T) {
 		PublicServiceEndpointURL:  "https://roksclusterid0000002.api.ca-mon.containers.cloud.ibm.com:30089",
 		PrivateServiceEndpointURL: "https://roksclusterid0000002.private.ca-mon.containers.cloud.ibm.com:30089",
 		VirtualPrivateEndpointURL: "https://roksclusterid0000002.private.ca-mon.containers.cloud.ibm.com:30089",
+		VPCIDs:                    []string{testVPCID},
 		PodSubnet:                 "172.17.0.0/18",
 		ServiceSubnet:             "172.21.0.0/16",
 		// The nep run created this cluster with disableOutboundTrafficProtection true.
@@ -360,6 +367,99 @@ func TestGetCluster(t *testing.T) {
 			g.Expect(err.Error()).To(ContainSubstring(key))
 		})
 	}
+
+	// vpcs is outside the SDK model and outside IBM's swagger too (the COMPAT decode in GetCluster). Every captured
+	// getCluster answer carries it, also while the control plane deploys: the binding's row 6 relies on that.
+	t.Run("vpcs of every captured answer decodes to the VPC of the create request", func(t *testing.T) {
+		names, err := filepath.Glob(filepath.Join("testdata", "*getCluster*.json"))
+		g := NewWithT(t)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(names).NotTo(BeEmpty())
+		for _, name := range names {
+			fake := newFakeIKS(t, reply(http.StatusOK, fixture(t, filepath.Base(name))))
+			service, _ := newTestService(t, fake)
+			cluster, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+			g.Expect(err).ToNot(HaveOccurred(), name)
+			g.Expect(cluster.VPCIDs).To(Equal([]string{testVPCID}), name)
+		}
+	})
+
+	t.Run("vpcs absent, null or empty decodes as no VPC", func(t *testing.T) {
+		for _, body := range []string{
+			`{"id":"` + testIKSClusterID + `"}`,
+			`{"id":"` + testIKSClusterID + `","vpcs":null}`,
+			`{"id":"` + testIKSClusterID + `","vpcs":[]}`,
+		} {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, reply(http.StatusOK, []byte(body)))
+			service, _ := newTestService(t, fake)
+			cluster, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+			g.Expect(err).ToNot(HaveOccurred(), body)
+			g.Expect(cluster.VPCIDs).To(BeEmpty(), body)
+		}
+	})
+
+	t.Run("several vpcs keep IBM's order", func(t *testing.T) {
+		g := NewWithT(t)
+		body := `{"id":"` + testIKSClusterID + `","vpcs":["r010-a","` + testVPCID + `"]}`
+		fake := newFakeIKS(t, reply(http.StatusOK, []byte(body)))
+		service, _ := newTestService(t, fake)
+		cluster, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(cluster.VPCIDs).To(Equal([]string{"r010-a", testVPCID}))
+	})
+
+	// vpcs is documented nowhere, so a change of its shape must not fail every GetCluster (every Cluster would retry
+	// forever without a usable condition): the cluster is returned without VPCs, which binding row 6 treats as no
+	// match, and the first such answer per Service is logged with the JSON type IBM sent.
+	t.Run("vpcs of another shape is read as no VPC and logged once", func(t *testing.T) {
+		for _, tc := range []struct {
+			body, jsonType string
+		}{
+			{body: `{"id":"` + testIKSClusterID + `","vpcs":"` + testVPCID + `"}`, jsonType: "string"},
+			{body: `{"id":"` + testIKSClusterID + `","vpcs":[7]}`, jsonType: "array"},
+			{body: `{"id":"` + testIKSClusterID + `","vpcs":[{"id":"` + testVPCID + `"}]}`, jsonType: "array"},
+			{body: `{"id":"` + testIKSClusterID + `","vpcs":{"id":"` + testVPCID + `"}}`, jsonType: "object"},
+			{body: `{"id":"` + testIKSClusterID + `","vpcs":true}`, jsonType: "boolean"},
+		} {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, reply(http.StatusOK, []byte(tc.body)))
+			service, _ := newTestService(t, fake)
+			var logged []string
+			ctx := logr.NewContext(context.Background(), funcr.New(func(_, args string) {
+				logged = append(logged, args)
+			}, funcr.Options{}))
+			for range 2 {
+				cluster, err := service.GetCluster(ctx, testIKSClusterID, "")
+				g.Expect(err).ToNot(HaveOccurred(), tc.body)
+				g.Expect(cluster.ID).To(Equal(testIKSClusterID), tc.body)
+				g.Expect(cluster.VPCIDs).To(BeNil(), tc.body)
+			}
+			g.Expect(logged).To(HaveLen(1), "logged once per Service: %s", tc.body)
+			g.Expect(logged[0]).To(ContainSubstring(`"msg"="IBM's getCluster answer carries vpcs in a shape CAPIBM cannot read`), tc.body)
+			g.Expect(logged[0]).To(ContainSubstring(`"ibmCluster"="`+testIKSClusterID+`"`), tc.body)
+			g.Expect(logged[0]).To(ContainSubstring(`"jsonType"="`+tc.jsonType+`"`), tc.body)
+		}
+	})
+
+	t.Run("vpcs of another shape without a logger in the context", func(t *testing.T) {
+		g := NewWithT(t)
+		fake := newFakeIKS(t, reply(http.StatusOK, []byte(`{"id":"`+testIKSClusterID+`","vpcs":7}`)))
+		service, _ := newTestService(t, fake)
+		cluster, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(cluster.VPCIDs).To(BeNil())
+	})
+
+	t.Run("the log line names the JSON type IBM sent", func(t *testing.T) {
+		g := NewWithT(t)
+		for raw, want := range map[string]string{
+			``: "absent", ` `: "absent", `{"a":1}`: "object", ` [1]`: "array", `"r010-x"`: "string", `true`: "boolean",
+			`false`: "boolean", `null`: "null", `7`: "number", `-1.5`: "number",
+		} {
+			g.Expect(jsonType(json.RawMessage(raw))).To(Equal(want), raw)
+		}
+	})
 
 	t.Run("a model field of the wrong type is a decode error, as on the SDK path", func(t *testing.T) {
 		g := NewWithT(t)
