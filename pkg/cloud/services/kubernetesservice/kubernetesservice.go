@@ -105,6 +105,13 @@ type KubernetesService interface {
 	// RemoveWorkerPool removes a pool and its workers. IBM refuses to remove the only pool with E1437 (observed on IBM
 	// Cloud). SDK RemoveWorkerPool1WithContext (POST /v2/removeWorkerPool).
 	RemoveWorkerPool(ctx context.Context, clusterID, poolID string) error
+	// SetWorkerPoolOperatingSystem sets the operating system IBM gives the pool's new and replaced workers; IBM changes
+	// no running worker, which keeps its operating system until it is replaced with update=true (IBM's CLI reference:
+	// "After you set the operating system, you must update your workers"). Never retried by the client. IBM answers 202
+	// (swagger); a 400 Ef9cc or an E27fd is a busy master (ClassMasterNotDeployed, ClassCARotationInProgress), another
+	// 400 for example an operating system IBM does not offer (ClassBadRequest), a 403 one IBM does not change this way
+	// or a missing role (ClassOperatingSystemChangeRefused). A compat function (POST /v2/setWorkerPoolOperatingSystem).
+	SetWorkerPoolOperatingSystem(ctx context.Context, clusterID, poolID, operatingSystem string) error
 
 	// ListWorkers returns every worker of the cluster, including deleted ones (showDeleted=true), so that a worker
 	// leaves providerIDList on IBM's "deleted" record rather than on its absence from one listing: dropping a live

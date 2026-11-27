@@ -64,6 +64,8 @@ const (
 	OpRemoveWorkerPool Operation = "RemoveWorkerPool"
 	// OpResizeWorkerPool is KubernetesService.ResizeWorkerPool.
 	OpResizeWorkerPool Operation = "ResizeWorkerPool"
+	// OpSetWorkerPoolOperatingSystem is KubernetesService.SetWorkerPoolOperatingSystem.
+	OpSetWorkerPoolOperatingSystem Operation = "SetWorkerPoolOperatingSystem"
 	// OpUpdateMaster is KubernetesService.UpdateMaster.
 	OpUpdateMaster Operation = "UpdateMaster"
 	// OpSetOutboundTrafficProtection is KubernetesService.SetOutboundTrafficProtection.
@@ -148,15 +150,22 @@ const (
 	// rotation is in progress."): IBM refuses a master update in every step of a CA rotation before rotation_complete
 	// (observed on IBM Cloud 2026-11-26, IKS 1.36 and ROKS 4.22). IBM took nothing, so it is never
 	// ClassMasterUpdateAlreadyRequested; the caller holds the update until the rotation completes. The same code on
-	// SetOutboundTrafficProtection is classified alike (not yet verified against IBM Cloud: whether IBM answers that
-	// operation with it); the caller asks again after a wait.
+	// SetOutboundTrafficProtection and SetWorkerPoolOperatingSystem is classified alike (not yet verified against IBM
+	// Cloud: whether IBM answers those operations with it); the caller asks again after a wait.
 	ClassCARotationInProgress ErrorClass = "CARotationInProgress"
 	// ClassMasterNotDeployed is code Ef9cc on UpdateMaster (400, "The master must be in the deployed state to perform and
 	// update."): IBM refuses a master update while the master is not deployed, for example while IBM refreshes it
 	// (observed on IBM Cloud 2026-11-26: masterState updating during a CA rotation step). IBM took nothing; the caller
-	// requests the update again once IBM reports the master deployed. The same code on SetOutboundTrafficProtection is
-	// classified alike (not yet verified against IBM Cloud); the caller asks again after a wait.
+	// requests the update again once IBM reports the master deployed. The same code on SetOutboundTrafficProtection and
+	// SetWorkerPoolOperatingSystem is classified alike (not yet verified against IBM Cloud); the caller asks again after
+	// a wait.
 	ClassMasterNotDeployed ErrorClass = "MasterNotDeployed"
+	// ClassOperatingSystemChangeRefused is a 403 on SetWorkerPoolOperatingSystem. IBM's swagger documents that answer
+	// as "The worker pool's operating system is not suitable for an upgrade this way" (for example RHEL to RHCOS on
+	// OpenShift, for which IBM's procedure is a new pool), and the same status also means a missing Operator role on
+	// Kubernetes Service; no IBM code that tells the two apart is known (not yet verified against IBM Cloud). The caller
+	// reports IBM's description, which names the cause, and asks again an hour later or after the spec changed.
+	ClassOperatingSystemChangeRefused ErrorClass = "OperatingSystemChangeRefused"
 )
 
 // IBM error codes Classify matches. The error bodies of most operations are not yet verified against IBM Cloud; the
@@ -332,6 +341,8 @@ func classifyOperation(op Operation, apiErr *APIError) ErrorClass {
 		return classifyUpdateMaster(apiErr, versionSkipRefusalCodes)
 	case OpSetOutboundTrafficProtection:
 		return classifySetOutboundTrafficProtection(apiErr)
+	case OpSetWorkerPoolOperatingSystem:
+		return classifySetWorkerPoolOperatingSystem(apiErr)
 	default:
 		return ClassUnknown
 	}
@@ -420,6 +431,30 @@ func classifyCreateWorkerPool(apiErr *APIError) ErrorClass {
 	case apiErr.StatusCode == http.StatusConflict:
 		// Matched by operation and status, because the code of "create may already be in progress" was never observed.
 		return ClassOperationInProgress
+	default:
+		return ClassUnknown
+	}
+}
+
+// classifySetWorkerPoolOperatingSystem applies the SetWorkerPoolOperatingSystem rows to apiErr. The two codes IBM was
+// observed on IBM Cloud 2026-11-26 to answer while the master is busy come first, whatever the status, because they say
+// nothing about the request: Ef9cc (400, the master is not deployed, for example while IBM refreshes it in a CA rotation
+// step) is ClassMasterNotDeployed and E27fd (409, a CA rotation is in progress) ClassCARotationInProgress, so that such a
+// 400 is never taken for a refusal of the operating system. Both were observed on updateMaster; that IBM answers them for
+// setWorkerPoolOperatingSystem too is not yet verified against IBM Cloud (default: matched by code here as well, since an
+// IBM code names one condition across its operations; fallback: should IBM answer another code, it is a 400, which the
+// caller asks again an hour later). Then IBM's swagger documents the 403 as a pool whose operating system IBM does not
+// change this way, matched by operation and status because no code of that refusal is known. Every other answer is left
+// to classifyStatus: another 400 (for example an operating system IBM does not offer) is ClassBadRequest, a 404 (the
+// pool is gone) ClassNotFound.
+func classifySetWorkerPoolOperatingSystem(apiErr *APIError) ErrorClass {
+	switch {
+	case apiErr.Code == codeMasterNotDeployed:
+		return ClassMasterNotDeployed
+	case apiErr.Code == codeCARotationInProgress:
+		return ClassCARotationInProgress
+	case apiErr.StatusCode == http.StatusForbidden:
+		return ClassOperatingSystemChangeRefused
 	default:
 		return ClassUnknown
 	}

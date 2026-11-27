@@ -340,6 +340,7 @@ func TestIBMCloudManagedMachinePoolReconcileRollout(t *testing.T) {
 	t.Run("a paused Cluster stops a replace in flight", testRolloutPaused)
 	t.Run("an autoscaled pool reports ExternallyAutoscaled on WorkersUpToDate", testRolloutAutoscaled)
 	t.Run("a 403 to ReplaceWorker reports IBMAPIError on WorkersUpToDate", testRolloutReplaceForbidden)
+	t.Run("a change of spec.operatingSystem is sent once, then the workers are replaced one at a time", testRolloutOperatingSystemChange)
 }
 
 // testRolloutOnePerSettledCluster follows the replace of w0 through Reconcile while the spare pool's workers are due
@@ -867,4 +868,106 @@ func TestIBMCloudManagedMachinePoolRolloutEnvtest(t *testing.T) {
 	g.Expect(upToDate.Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason))
 	g.Expect(upToDate.Message).To(Equal("replaced 1 of 4; the next worker starts once the cluster has settled"))
 	g.Expect(podsOn("10.0.8.2")).To(HaveLen(1), "the other workers' pods were never touched")
+}
+
+// testRolloutOperatingSystemChange follows a change of spec.operatingSystem through Reconcile: the request is persisted
+// in status.operatingSystemUpdate before setWorkerPoolOperatingSystem goes out, it goes out once (no second call while
+// IBM's pool does not show it yet), and once IBM's pool shows the new operating system the workers are replaced one at a
+// time, drained, with update=true, while the spare pool, whose workers run its own operating system, replaces nothing.
+// Then IBM's replacement of w0 comes back on the old operating system: the replace of w0 ends, and no other worker is
+// drained or replaced for its operating system (ReplaceWorker is expected exactly once), with
+// OperatingSystemNotApplied on WorkersUpToDate.
+func testRolloutOperatingSystemChange(t *testing.T) {
+	g := NewWithT(t)
+	f := newMachinePoolFixture(t)
+	workload := f.rollingPool(t)
+	r := f.reconciler()
+	f.addSparePool(t)
+	// Only the pool "workers" asks for another operating system; the spare pool has no opinion.
+	workers := f.stored()
+	workers.Spec.OperatingSystem = "UBUNTU_24_64"
+	g.Expect(f.mgmt.Update(context.Background(), workers)).To(Succeed())
+	ibm := newRoIBM(f)
+	ibm.mu.Lock()
+	for i := range ibm.pools {
+		ibm.pools[i].OperatingSystem = "UBUNTU_20_64"
+	}
+	ibm.mu.Unlock()
+	ibm.update(func(w *kubernetesservice.Worker) {
+		w.ActualOperatingSystem, w.DesiredOperatingSystem = "UBUNTU_20_64", "UBUNTU_20_64"
+	})
+	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), mpTestClusterID, mpTestPoolID, "UBUNTU_24_64").DoAndReturn(
+		func(context.Context, string, string, string) error {
+			persisted := f.stored().Status.OperatingSystemUpdate
+			g.Expect(persisted.OperatingSystem).To(Equal("UBUNTU_24_64"), "persisted before the call")
+			g.Expect(persisted.LastRequestTime.Time).To(BeTemporally("==", mpTestNow))
+			g.Expect(persisted.Attempts).To(Equal(int32(1)))
+			return nil
+		}).Times(1)
+
+	f.reconcileNamed(r, "workers")
+	g.Expect(f.upToDate("workers").Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason))
+	g.Expect(f.drainEvents()).To(ContainElement("Normal OperatingSystemChangeRequested asked IBM to change the operating " +
+		"system of pool workers from UBUNTU_20_64 to UBUNTU_24_64"))
+	g.Expect(workload.cordoned(t)).To(BeEmpty())
+
+	// IBM's pool does not show it yet: no second request, nothing cordoned.
+	f.clock.Step(30 * time.Second)
+	f.reconcileNamed(r, "workers")
+	g.Expect(f.upToDate("workers").Message).To(ContainSubstring("IBM's pool does not show it yet"))
+	g.Expect(workload.cordoned(t)).To(BeEmpty())
+
+	// IBM's pool shows it: the workers of the pool are due, one is drained and replaced with update=true.
+	ibm.mu.Lock()
+	ibm.pools[0].OperatingSystem = "UBUNTU_24_64"
+	ibm.mu.Unlock()
+	f.ibm.EXPECT().ReplaceWorker(gomock.Any(), mpTestClusterID, "w0", true).Return(nil).Times(1)
+	phases := make([]infrav1.WorkerDisruptionPhase, 0, 3)
+	for _, step := range []time.Duration{30 * time.Second, 20 * time.Second, 20 * time.Second} {
+		f.clock.Step(step)
+		f.reconcileNamed(r, "workers")
+		phases = append(phases, f.stored().Status.Disruption.Phase)
+		f.reconcileNamed(r, "spare")
+		g.Expect(f.storedNamed("spare").Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}), "the spare pool replaces nothing")
+	}
+	g.Expect(phases).To(Equal([]infrav1.WorkerDisruptionPhase{infrav1.WorkerDisruptionPhaseDraining,
+		infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach, infrav1.WorkerDisruptionPhaseWaitingForRemoval}))
+	g.Expect(workload.cordoned(t)).To(Equal([]string{"10.0.0.1"}), "one worker at a time")
+	g.Expect(f.drainEvents()).To(ContainElement("Normal WorkerReplaceRequested asked IBM to replace worker w0 of pool workers " +
+		"with update=true (OperatingSystemChanged)"))
+	g.Expect(f.upToDate("workers").Message).To(HavePrefix("replaced 0 of 4 (4 workers still run another operating system " +
+		"than the pool's UBUNTU_24_64); worker w0 (OperatingSystemChanged): "))
+	g.Expect(f.upToDate("spare").Status).To(Equal(metav1.ConditionTrue), "the spare pool's workers run its operating system")
+	stored := f.stored()
+	g.Expect(stored.Status.OperatingSystem).To(Equal("UBUNTU_24_64"))
+	g.Expect(stored.Status.WorkerOperatingSystems).To(Equal([]infrav1.WorkerOperatingSystemCount{{OperatingSystem: "UBUNTU_20_64", Count: 4}}))
+	g.Expect(stored.Status.OperatingSystemUpdate.Attempts).To(Equal(int32(1)), "sent once")
+	g.Expect(stored.Status.OperatingSystemObservedTime.Time).To(BeTemporally("==", mpTestNow.Add(time.Minute)),
+		"the reconcile that first saw IBM's pool on UBUNTU_24_64")
+
+	// IBM removes w0 and its Node; its replacement w4 joins after the change but runs the old operating system.
+	ibm.setState("w0", "deleted")
+	w4 := roWorker("w4", mpTestPoolID, "us-south-1")
+	w4.ActualOperatingSystem, w4.DesiredOperatingSystem = "UBUNTU_20_64", "UBUNTU_24_64"
+	ibm.mu.Lock()
+	ibm.workers = append(ibm.workers, w4)
+	ibm.mu.Unlock()
+	g.Expect(workload.client.Delete(context.Background(), &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: roNodeName("w0")}})).To(Succeed())
+	g.Expect(workload.client.Create(context.Background(), roNode("w4", f.clock.Now()))).To(Succeed())
+	for range 3 {
+		f.clock.Step(30 * time.Second)
+		f.reconcileNamed(r, "workers")
+	}
+	g.Expect(f.stored().Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}), "the replace of w0 has ended")
+
+	// Long after the cluster has settled: no worker is drained or replaced for its operating system any more.
+	f.clock.Step(managedscope.DisruptionSettleDelay + time.Minute)
+	f.reconcileNamed(r, "workers")
+	g.Expect(workload.cordoned(t)).To(BeEmpty())
+	g.Expect(f.stored().Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
+	upToDate := f.upToDate("workers")
+	g.Expect(upToDate.Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemNotAppliedReason))
+	g.Expect(upToDate.Message).To(HavePrefix("worker w4 joined after IBM's pool workers showed UBUNTU_24_64 (" +
+		mpTestNow.Add(time.Minute).Format(time.RFC3339) + ") and still runs another operating system: "))
+	g.Expect(f.stored().Status.WorkerOperatingSystems).To(Equal([]infrav1.WorkerOperatingSystemCount{{OperatingSystem: "UBUNTU_20_64", Count: 4}}))
 }

@@ -763,10 +763,12 @@ func (s *MachinePoolScope) masterMinor() ibmversion.Minor {
 }
 
 // reconcileSize sizes the pool and makes at most one disruptive step per reconcile, in this priority: a removal in
-// flight, then the scale-down, then a worker rollout (machinepool_rollout.go). A scale-down in flight runs before
-// anything else, also when it is to be given up because spec.replicas went back up, so that its cordons are reverted
-// before the pool grows; so does a removal whose status was lost, which this pool's drain-owner markers on its Nodes
-// reveal, unless the marked Node is the one worker a lost replace was draining (workerRollout.chooseVictim). An
+// flight, then the scale-down, then a worker rollout (machinepool_rollout.go). While no removal is in flight, a change
+// of the pool's operating system (spec.operatingSystem, machinepool_os.go) is requested first and ends the reconcile,
+// and IBM's refusal of it holds every other new mutation of the pool, as a failing guard does. A scale-down in flight
+// runs before anything else, also when it is to be given up because spec.replicas went back up, so that its cordons are
+// reverted before the pool grows; so does a removal whose status was lost, which this pool's drain-owner markers on its
+// Nodes reveal, unless the marked Node is the one worker a lost replace was draining (workerRollout.chooseVictim). An
 // autoscaled pool is never resized, while a replace in flight on it runs on and a new one waits in its
 // ExternallyAutoscaled gate. Growth is requested at once (it removes nothing, so it is not disruptive); a replace in
 // flight runs on in the same reconcile (workerRollout.growWhileReplacing), so that a growth IBM refuses or the cluster
@@ -795,6 +797,13 @@ func (s *MachinePoolScope) reconcileSize(ctx context.Context, clients *poolClien
 	}
 	inFlight := s.Pool.Status.Disruption.Operation
 	replacing := inFlight == infrav1.WorkerDisruptionOperationReplace || rollout.resumed
+	if inFlight == "" && len(input.marked) == 0 {
+		// The operating system goes first while no removal of the pool is in flight: a growth then already comes on the
+		// new operating system, and the replacements the change makes due follow in the rollout (machinepool_os.go).
+		if outcome, done := s.reconcileOperatingSystem(ctx, input, rollout); done {
+			return outcome
+		}
+	}
 	switch {
 	case inFlight == infrav1.WorkerDisruptionOperationScaleDown || (inFlight == "" && len(input.marked) > 0 && !rollout.resumed):
 		rollout.reportHeldByScaleDown()

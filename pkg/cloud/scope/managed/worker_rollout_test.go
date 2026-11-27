@@ -41,15 +41,29 @@ func TestClassifyWorkerUpdate(t *testing.T) {
 	olderNode, newerNode := now.Add(-48*time.Hour), now.Add(-time.Hour)
 	passed, future := now.Add(-2*time.Hour), now.Add(time.Hour)
 	manual, automatic := infrav1.WorkerUpdatePolicyManual, infrav1.WorkerUpdatePolicyAutomatic
+	// The captured worker runs UBUNTU_24_64, its pool's operating system; otherOS runs the one before.
+	poolOS := "UBUNTU_24_64"
+	withOS := func(w kubernetesservice.Worker, operatingSystem string) kubernetesservice.Worker {
+		w.ActualOperatingSystem = operatingSystem
+		return w
+	}
+	otherOS := withOS(upToDate, "UBUNTU_20_64")
+	// IBM's pool was first seen on poolOS a day ago: olderNode joined before, newerNode after.
+	osSince := now.Add(-24 * time.Hour)
 
 	testCases := []struct {
-		name         string
-		worker       kubernetesservice.Worker
-		policy       infrav1.WorkerUpdatePolicy
-		rolloutAfter time.Time
-		caCutoff     time.Time
-		nodeCreated  time.Time
-		want         WorkerUpdateDecision
+		name   string
+		worker kubernetesservice.Worker
+		// noPoolOS makes IBM report no operating system for the pool; otherwise the pool runs poolOS.
+		noPoolOS bool
+		// osNotReplaced is an OperatingSystemRollout that does not replace (spec.operatingSystem omitted, or a worker
+		// IBM created since the change runs another operating system); otherwise it replaces workers older than osSince.
+		osNotReplaced bool
+		policy        infrav1.WorkerUpdatePolicy
+		rolloutAfter  time.Time
+		caCutoff      time.Time
+		nodeCreated   time.Time
+		want          WorkerUpdateDecision
 	}{
 		{
 			name:   "worker minor below the master's is MinorBehind and due under Manual",
@@ -144,6 +158,91 @@ func TestClassifyWorkerUpdate(t *testing.T) {
 			want: WorkerUpdateDecision{Class: WorkerUpdateUpToDate},
 		},
 		{
+			name:   "a worker on another operating system than its pool is OperatingSystemChanged and due under Manual",
+			worker: otherOS, policy: manual, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdateOperatingSystemChanged},
+		},
+		{
+			name:   "a worker on another operating system than its pool is due under Automatic",
+			worker: otherOS, policy: automatic, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdateOperatingSystemChanged},
+		},
+		{
+			name:   "a minor behind goes before another operating system",
+			worker: withOS(minorBehind, "UBUNTU_20_64"), policy: manual, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateMinorBehind, Due: true, DueBecause: WorkerUpdateMinorBehind},
+		},
+		{
+			name:   "another operating system goes before a newer fix pack, also under Automatic",
+			worker: withOS(patch, "UBUNTU_20_64"), policy: automatic, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdateOperatingSystemChanged},
+		},
+		{
+			name:   "another operating system makes a Manual patch worker due",
+			worker: withOS(patch, "UBUNTU_20_64"), policy: manual, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdateOperatingSystemChanged},
+		},
+		{
+			name:   "another operating system goes before a passed rollout.after",
+			worker: otherOS, policy: manual, rolloutAfter: passed, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdateOperatingSystemChanged},
+		},
+		{
+			name:   "another operating system in another letter case is the same",
+			worker: withOS(upToDate, "ubuntu_24_64"), policy: manual, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateUpToDate},
+		},
+		{
+			name:   "a worker that reports no operating system yet is not due for it",
+			worker: withOS(upToDate, ""), policy: manual, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateUpToDate},
+		},
+		{
+			name:   "a pool for which IBM reports no operating system makes no worker due for it",
+			worker: otherOS, noPoolOS: true, policy: manual, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateUpToDate},
+		},
+		{
+			name:   "a worker on another operating system that the rollout does not replace is reported, never due for it",
+			worker: otherOS, osNotReplaced: true, policy: automatic, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged},
+		},
+		{
+			name:   "a worker whose Node joined after IBM's pool showed its operating system is never due for it",
+			worker: otherOS, policy: automatic, nodeCreated: newerNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged},
+		},
+		{
+			name:   "a worker whose Node joined just when IBM's pool showed its operating system is never due for it",
+			worker: otherOS, policy: automatic, nodeCreated: now.Add(-24 * time.Hour),
+			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged},
+		},
+		{
+			name:   "a worker without a Node is never due for its operating system",
+			worker: otherOS, policy: automatic,
+			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged},
+		},
+		{
+			name:   "a worker the rollout does not replace for its operating system is due for a newer fix pack under Automatic",
+			worker: withOS(patch, "UBUNTU_20_64"), osNotReplaced: true, policy: automatic, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdatePatchAvailable},
+		},
+		{
+			name:   "a worker the rollout does not replace for its operating system is due for a passed rollout.after",
+			worker: otherOS, osNotReplaced: true, policy: manual, rolloutAfter: passed, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdateRolloutRequested},
+		},
+		{
+			name: "a deleted worker on another operating system is never due",
+			worker: func() kubernetesservice.Worker {
+				w := otherOS
+				w.ActualState = WorkerStateDeleted
+				return w
+			}(),
+			policy: manual, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateUpToDate},
+		},
+		{
 			name:   "an up-to-date worker without rollout.after is not due",
 			worker: upToDate, policy: automatic, nodeCreated: olderNode,
 			want: WorkerUpdateDecision{Class: WorkerUpdateUpToDate},
@@ -200,13 +299,93 @@ func TestClassifyWorkerUpdate(t *testing.T) {
 			policy: manual, caCutoff: newerNode, nodeCreated: olderNode,
 			want: WorkerUpdateDecision{Class: WorkerUpdateUpToDate},
 		},
+		// A CA rotation and a change of the pool's operating system at once: the operating system goes first, and one
+		// replacement (update=true) serves both; a worker whose operating system is not replaced still goes for the CA.
+		{
+			name:   "a worker on another operating system and older than the CA cutoff is due for its operating system",
+			worker: otherOS, policy: manual, caCutoff: newerNode, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdateOperatingSystemChanged},
+		},
+		{
+			name:   "a worker on another operating system that is not replaced for it is due for the CA rotation",
+			worker: otherOS, osNotReplaced: true, policy: manual, caCutoff: newerNode, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdateCARotationRequested},
+		},
+		{
+			name:   "a worker on another operating system that joined after the change is due for the CA rotation",
+			worker: otherOS, policy: manual, caCutoff: now.Add(-time.Minute), nodeCreated: newerNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdateCARotationRequested},
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-			got, err := ClassifyWorkerUpdate(tc.worker, master, tc.policy, tc.rolloutAfter, tc.caCutoff, tc.nodeCreated, now)
+			plan := OperatingSystemRollout{Pool: poolOS, Replace: !tc.osNotReplaced, Since: osSince}
+			if tc.noPoolOS {
+				plan.Pool = ""
+			}
+			got, err := ClassifyWorkerUpdate(tc.worker, master, plan, tc.policy, tc.rolloutAfter, tc.caCutoff, tc.nodeCreated, now)
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(got).To(Equal(tc.want))
+		})
+	}
+}
+
+func TestPlanOperatingSystemRollout(t *testing.T) {
+	now := rolloutNow()
+	since := now.Add(-24 * time.Hour)
+	before, after := since.Add(-time.Hour), since.Add(time.Hour)
+	worker := func(id, operatingSystem string) kubernetesservice.Worker {
+		w := rolloutWorker(id, "z1", "1.36.5_1540")
+		w.ActualOperatingSystem = operatingSystem
+		return w
+	}
+	removing := worker("w3", "UBUNTU_20_64")
+	removing.PendingOperation = "delete"
+	otherPool := worker("o1", "UBUNTU_20_64")
+	otherPool.PoolID = "p2"
+	workers := []kubernetesservice.Worker{worker("w1", "UBUNTU_20_64"), worker("w2", "UBUNTU_24_64"), removing, otherPool,
+		worker("w4", "UBUNTU_20_64")}
+	for _, tc := range []struct {
+		name    string
+		desired string
+		pool    string
+		since   time.Time
+		created map[string]time.Time
+		want    OperatingSystemRollout
+	}{
+		{name: "spec.operatingSystem names the pool's and every worker on another one joined before: replaced",
+			desired: "UBUNTU_24_64", pool: "UBUNTU_24_64", since: since,
+			created: map[string]time.Time{"w1": before, "w2": after, "w3": after, "o1": after},
+			want:    OperatingSystemRollout{Pool: "UBUNTU_24_64", Replace: true, Since: since}},
+		{name: "letter case aside", desired: "ubuntu_24_64", pool: "UBUNTU_24_64", since: since,
+			created: map[string]time.Time{"w1": before},
+			want:    OperatingSystemRollout{Pool: "UBUNTU_24_64", Replace: true, Since: since}},
+		{name: "a worker on another operating system that joined after the change: NotApplied, nothing replaced",
+			desired: "UBUNTU_24_64", pool: "UBUNTU_24_64", since: since,
+			created: map[string]time.Time{"w1": before, "w4": after},
+			want:    OperatingSystemRollout{Pool: "UBUNTU_24_64", Since: since, NotApplied: []string{"w4"}}},
+		{name: "one that joined just at the change counts as after it", desired: "UBUNTU_24_64", pool: "UBUNTU_24_64", since: since,
+			created: map[string]time.Time{"w1": since, "w4": since},
+			want:    OperatingSystemRollout{Pool: "UBUNTU_24_64", Since: since, NotApplied: []string{"w1", "w4"}}},
+		{name: "workers IBM removes and workers of other pools are no evidence", desired: "UBUNTU_24_64", pool: "UBUNTU_24_64",
+			since: since, created: map[string]time.Time{"w3": after, "o1": after},
+			want: OperatingSystemRollout{Pool: "UBUNTU_24_64", Replace: true, Since: since}},
+		{name: "omitted spec.operatingSystem: no opinion, nothing replaced and no evidence collected", pool: "UBUNTU_24_64",
+			since: since, created: map[string]time.Time{"w4": after},
+			want: OperatingSystemRollout{Pool: "UBUNTU_24_64", Since: since}},
+		{name: "IBM's pool does not show spec.operatingSystem yet: nothing replaced", desired: "UBUNTU_26_64", pool: "UBUNTU_24_64",
+			since: since, created: map[string]time.Time{"w1": before},
+			want: OperatingSystemRollout{Pool: "UBUNTU_24_64", Since: since}},
+		{name: "no time of the change recorded: nothing replaced", desired: "UBUNTU_24_64", pool: "UBUNTU_24_64",
+			created: map[string]time.Time{"w1": before},
+			want:    OperatingSystemRollout{Pool: "UBUNTU_24_64"}},
+		{name: "IBM reports no operating system for the pool: nothing", desired: "UBUNTU_24_64", since: since,
+			want: OperatingSystemRollout{Since: since}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			NewWithT(t).Expect(PlanOperatingSystemRollout(OperatingSystemRolloutInput{Workers: workers, PoolID: "p1",
+				Desired: tc.desired, Pool: tc.pool, Since: tc.since, NodeCreated: tc.created})).To(Equal(tc.want))
 		})
 	}
 }
@@ -214,9 +393,11 @@ func TestClassifyWorkerUpdate(t *testing.T) {
 func TestClassifyWorkerUpdateRejects(t *testing.T) {
 	g := NewWithT(t)
 	w := loadWorkers(t, "iks-getWorkers-normal.json")[0]
-	_, err := ClassifyWorkerUpdate(w, mustMinor(t, "1.36"), "Sometimes", time.Time{}, time.Time{}, time.Time{}, rolloutNow())
+	_, err := ClassifyWorkerUpdate(w, mustMinor(t, "1.36"), OperatingSystemRollout{Pool: "UBUNTU_24_64"}, "Sometimes", time.Time{},
+		time.Time{}, time.Time{}, rolloutNow())
 	g.Expect(err).To(MatchError(ContainSubstring(`spec.workerUpdates.policy is "Sometimes"; want "Manual" (also when omitted) or "Automatic"`)))
-	_, err = ClassifyWorkerUpdate(w, mustMinor(t, "1.36"), infrav1.WorkerUpdatePolicyManual, time.Time{}, time.Time{}, time.Time{}, time.Time{})
+	_, err = ClassifyWorkerUpdate(w, mustMinor(t, "1.36"), OperatingSystemRollout{Pool: "UBUNTU_24_64"}, infrav1.WorkerUpdatePolicyManual,
+		time.Time{}, time.Time{}, time.Time{}, time.Time{})
 	g.Expect(err).To(MatchError(ContainSubstring("now is not set")))
 }
 
@@ -233,6 +414,15 @@ func TestPickReplacement(t *testing.T) {
 	withState := func(w kubernetesservice.Worker, state, pending string) kubernetesservice.Worker {
 		w.ActualState, w.PendingOperation = state, pending
 		return w
+	}
+	onOS := func(w kubernetesservice.Worker, operatingSystem string) kubernetesservice.Worker {
+		w.ActualOperatingSystem = operatingSystem
+		return w
+	}
+	// replacing is the OperatingSystemRollout of a pool whose spec.operatingSystem names pool, first seen on it a day ago;
+	// unless a row sets NodeCreated, every Node joined two days ago.
+	replacing := func(pool string) OperatingSystemRollout {
+		return OperatingSystemRollout{Pool: pool, Replace: true, Since: now.Add(-24 * time.Hour)}
 	}
 	testCases := []struct {
 		name       string
@@ -343,6 +533,106 @@ func TestPickReplacement(t *testing.T) {
 			wantFound: true, wantID: "w1", wantReason: WorkerUpdateRolloutRequested,
 		},
 		{
+			name: "MinorBehind goes before a worker on another operating system",
+			modify: func(in *ReplacementCandidates) {
+				in.OperatingSystem = replacing("UBUNTU_24_64")
+				in.Workers = []kubernetesservice.Worker{
+					onOS(rolloutWorker("w1", "z1", "1.36.5_1540"), "UBUNTU_20_64"),
+					onOS(rolloutWorker("w2", "z2", "1.35.9_1530"), "UBUNTU_24_64"),
+				}
+			},
+			wantFound: true, wantID: "w2", wantReason: WorkerUpdateMinorBehind,
+		},
+		{
+			// w1 runs the older fix pack, which the version rule alone would pick first; the operating system change goes
+			// before it.
+			name: "a worker on another operating system goes before an older fix pack",
+			modify: func(in *ReplacementCandidates) {
+				in.OperatingSystem = replacing("UBUNTU_24_64")
+				in.Policy = infrav1.WorkerUpdatePolicyAutomatic
+				in.Workers = []kubernetesservice.Worker{
+					onOS(versioned(rolloutWorker("w1", "z1", ""), "1.36.5_1537", "1.36.5_1545"), "UBUNTU_24_64"),
+					onOS(rolloutWorker("w2", "z2", "1.36.5_1545"), "UBUNTU_20_64"),
+				}
+			},
+			wantFound: true, wantID: "w2", wantReason: WorkerUpdateOperatingSystemChanged,
+		},
+		{
+			name: "a worker on another operating system goes before a RolloutRequested worker",
+			modify: func(in *ReplacementCandidates) {
+				in.OperatingSystem = replacing("UBUNTU_24_64")
+				in.RolloutAfter = now.Add(-time.Hour)
+				in.Workers = []kubernetesservice.Worker{
+					onOS(rolloutWorker("w1", "z1", "1.36.5_1540"), "UBUNTU_24_64"),
+					onOS(rolloutWorker("w2", "z2", "1.36.5_1540"), "UBUNTU_20_64"),
+				}
+				in.NodeCreated = map[string]time.Time{"w1": now.Add(-48 * time.Hour), "w2": now.Add(-48 * time.Hour)}
+			},
+			wantFound: true, wantID: "w2", wantReason: WorkerUpdateOperatingSystemChanged,
+		},
+		{
+			name: "an unhealthy worker still goes before a worker on another operating system",
+			modify: func(in *ReplacementCandidates) {
+				in.OperatingSystem = replacing("UBUNTU_24_64")
+				in.Policy = infrav1.WorkerUpdatePolicyAutomatic
+				in.Workers = []kubernetesservice.Worker{
+					onOS(rolloutWorker("w1", "z1", "1.36.5_1540"), "UBUNTU_20_64"),
+					unhealthy(onOS(versioned(rolloutWorker("w2", "z2", ""), "1.36.5_1540", "1.36.5_1545"), "UBUNTU_24_64")),
+				}
+			},
+			wantFound: true, wantID: "w2", wantReason: WorkerUpdatePatchAvailable,
+		},
+		{
+			name: "workers on another operating system are replaced one by one, by zone and ID, whatever the policy",
+			modify: func(in *ReplacementCandidates) {
+				in.OperatingSystem = replacing("UBUNTU_24_64")
+				in.Workers = []kubernetesservice.Worker{
+					onOS(rolloutWorker("w2", "z2", "1.36.5_1540"), "UBUNTU_20_64"),
+					onOS(rolloutWorker("w1", "z1", "1.36.5_1540"), "UBUNTU_24_64"),
+					onOS(rolloutWorker("w3", "z1", "1.36.5_1540"), "UBUNTU_20_64"),
+				}
+			},
+			wantFound: true, wantID: "w3", wantReason: WorkerUpdateOperatingSystemChanged,
+		},
+		{
+			name: "a worker that reports no operating system yet is not picked for it",
+			modify: func(in *ReplacementCandidates) {
+				in.OperatingSystem = replacing("RHCOS")
+				in.Workers = []kubernetesservice.Worker{onOS(rolloutWorker("w1", "z1", "4.21.40_1540_openshift"), "")}
+				in.MasterMinor = ibmversion.Minor{Major: 4, Minor: 21}
+			},
+		},
+		{
+			name: "a worker on another operating system is not picked for it while the rollout does not replace it",
+			modify: func(in *ReplacementCandidates) {
+				in.OperatingSystem = OperatingSystemRollout{Pool: "UBUNTU_24_64", Since: now.Add(-24 * time.Hour)}
+				in.Policy = infrav1.WorkerUpdatePolicyAutomatic
+				in.Workers = []kubernetesservice.Worker{onOS(rolloutWorker("w1", "z1", "1.36.5_1540"), "UBUNTU_20_64")}
+			},
+		},
+		{
+			name: "a worker on another operating system whose Node joined after the change is not picked for it",
+			modify: func(in *ReplacementCandidates) {
+				in.OperatingSystem = replacing("UBUNTU_24_64")
+				in.Workers = []kubernetesservice.Worker{onOS(rolloutWorker("w1", "z1", "1.36.5_1540"), "UBUNTU_20_64")}
+				in.NodeCreated = map[string]time.Time{"w1": now.Add(-time.Hour)}
+			},
+		},
+		{
+			// w1 runs another operating system, which the rollout does not replace, and is due for its fix pack like w2;
+			// it ranks by that reason, so w2's older version goes first.
+			name: "a worker due for another reason than its operating system ranks by that reason",
+			modify: func(in *ReplacementCandidates) {
+				in.OperatingSystem = OperatingSystemRollout{Pool: "UBUNTU_24_64", Since: now.Add(-24 * time.Hour)}
+				in.Policy = infrav1.WorkerUpdatePolicyAutomatic
+				in.Workers = []kubernetesservice.Worker{
+					onOS(versioned(rolloutWorker("w1", "z1", ""), "1.36.5_1540", "1.36.5_1545"), "UBUNTU_20_64"),
+					onOS(versioned(rolloutWorker("w2", "z2", ""), "1.36.5_1537", "1.36.5_1545"), "UBUNTU_24_64"),
+				}
+			},
+			wantFound: true, wantID: "w2", wantReason: WorkerUpdatePatchAvailable,
+		},
+		{
 			name: "workers IBM is removing or changing, deleted workers and other pools are never picked",
 			modify: func(in *ReplacementCandidates) {
 				other := rolloutWorker("w0", "z1", "1.35.9_1530")
@@ -367,6 +657,12 @@ func TestPickReplacement(t *testing.T) {
 			g := NewWithT(t)
 			in := ReplacementCandidates{PoolID: "p1", MasterMinor: master, Policy: infrav1.WorkerUpdatePolicyManual, Now: now}
 			tc.modify(&in)
+			if in.NodeCreated == nil {
+				in.NodeCreated = map[string]time.Time{}
+				for _, w := range in.Workers {
+					in.NodeCreated[w.ID] = now.Add(-48 * time.Hour)
+				}
+			}
 			pick, found, err := PickReplacement(in)
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(found).To(Equal(tc.wantFound))

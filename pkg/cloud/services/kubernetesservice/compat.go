@@ -471,3 +471,55 @@ func rawText(raw json.RawMessage) string {
 	}
 	return string(trimmed)
 }
+
+// setWorkerPoolOperatingSystemBody is the body of POST /v2/setWorkerPoolOperatingSystem (swagger
+// SetWorkerPoolOperatingSystem).
+type setWorkerPoolOperatingSystemBody struct {
+	Cluster         string `json:"cluster"`
+	WorkerPool      string `json:"workerPool"`
+	OperatingSystem string `json:"operatingSystem"`
+}
+
+// SetWorkerPoolOperatingSystem implements KubernetesService. It validates its arguments and sends nothing when one is
+// invalid.
+//
+// COMPAT(container-services-go-sdk@61af133): the SDK has no setWorkerPoolOperatingSystem operation, although IBM's
+// swagger has it (v2SetWorkerPoolOperatingSystem) and IBM's CLI offers it (ibmcloud ks worker-pool operating-system
+// set). Delete when the SDK adds the operation; callers do not change.
+//
+// IBM's answer has no body CAPIBM reads (swagger: 202 without a schema), so the request goes through
+// BaseService.Request with no result, like the SDK's own POSTs without an answer body (V2ResizeWorkerPool). Not yet
+// verified against IBM Cloud (no live change of a pool's operating system was made): default, the swagger's 202 and its
+// documented 400, 403 and 404; fallback, Classify maps any 403 to ClassOperatingSystemChangeRefused and the caller
+// reports IBM's text, so an answer of another shape still reaches the operator.
+func (s *Service) SetWorkerPoolOperatingSystem(ctx context.Context, clusterID, poolID, operatingSystem string) error {
+	switch {
+	case clusterID == "":
+		return invalidRequest(OpSetWorkerPoolOperatingSystem, "the cluster ID is empty; pass status.clusterID of the IBMCloudManagedControlPlane")
+	case poolID == "":
+		return invalidRequest(OpSetWorkerPoolOperatingSystem, "the pool ID is empty; pass the ID of a pool that ListWorkerPools returned")
+	}
+	if problem := operatingSystemProblem("the operating system", operatingSystem, false); problem != "" {
+		return invalidRequest(OpSetWorkerPoolOperatingSystem, problem)
+	}
+	ctx, tracker := trackCall(ctx)
+	builder := core.NewRequestBuilder(core.POST).WithContext(ctx)
+	if _, err := builder.ResolveRequestURL(s.sdk.Service.GetServiceURL(), "/v2/setWorkerPoolOperatingSystem", nil); err != nil {
+		return fmt.Errorf("kubernetesservice: %s: building the request: %w", OpSetWorkerPoolOperatingSystem, err)
+	}
+	builder.AddHeader("Accept", "application/json")
+	builder.AddHeader("Content-Type", "application/json")
+	body := setWorkerPoolOperatingSystemBody{Cluster: clusterID, WorkerPool: poolID, OperatingSystem: operatingSystem}
+	if _, err := builder.SetBodyContentJSON(body); err != nil {
+		return fmt.Errorf("kubernetesservice: %s: encoding the body: %w", OpSetWorkerPoolOperatingSystem, err)
+	}
+	request, err := builder.Build()
+	if err != nil {
+		return fmt.Errorf("kubernetesservice: %s: building the request: %w", OpSetWorkerPoolOperatingSystem, err)
+	}
+	response, err := s.sdk.Service.Request(request, nil)
+	if err != nil {
+		return callError(OpSetWorkerPoolOperatingSystem, tracker, response, err)
+	}
+	return nil
+}

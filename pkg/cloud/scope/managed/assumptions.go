@@ -1271,6 +1271,10 @@ const (
 	PoolOperationReplace PoolOperation = "Replace"
 	// PoolOperationRemove removes a pool. Confirmed by the IKS API team (see PoolMutationAllowed).
 	PoolOperationRemove PoolOperation = "Remove"
+	// PoolOperationSetOperatingSystem sets the operating system of a pool (setWorkerPoolOperatingSystem). It is a worker
+	// operation like the others: IBM applies it to the pool's new and replaced workers. Confirmed by the IKS API team (see
+	// PoolMutationAllowed).
+	PoolOperationSetOperatingSystem PoolOperation = "SetOperatingSystem"
 )
 
 // The cluster states that limit pool mutations and master updates. IBM documents them
@@ -1305,7 +1309,8 @@ const (
 //   - op: the operation.
 func PoolMutationAllowed(state string, op PoolOperation) bool {
 	switch op {
-	case PoolOperationCreate, PoolOperationGrow, PoolOperationShrink, PoolOperationReplace, PoolOperationRemove:
+	case PoolOperationCreate, PoolOperationGrow, PoolOperationShrink, PoolOperationReplace, PoolOperationRemove,
+		PoolOperationSetOperatingSystem:
 	default:
 		return false
 	}
@@ -1570,3 +1575,54 @@ const IBMReplaceDrainForcesAfter = 60 * time.Second
 // workers and changed nothing afterwards. Not yet verified against IBM Cloud: whether a growth creates its workers on a
 // newer fix pack than the old workers run (none was offered during the test); default false; fallback: keep surge off.
 const SurgeSupported = false
+
+// Operating system changes.
+
+// WorkerRunsOtherOperatingSystem reports whether a worker runs another operating system than IBM records for its pool:
+// its lifecycle.actualOperatingSystem is set and differs from the pool's operatingSystem (letter case aside), so a
+// replace with update=true would move it to the pool's (WorkerUpdateOperatingSystemChanged). A worker IBM lists as
+// deleted, a worker that reports no operating system yet, and any worker of a pool for which IBM reports none, does not:
+// a decision that removes a worker must never rest on a value IBM did not give. Observed on IBM Cloud (every captured
+// getWorkers and getWorkerPools answer in the testdata of kubernetesservice, IKS 1.36 and ROKS 4.21, 2026-11-16 to
+// 2026-11-26): steady workers report the pool's operatingSystem as both actualOperatingSystem and
+// desiredOperatingSystem (UBUNTU_24_64, RHCOS), and ROKS workers that were still provision_pending reported an empty
+// actualOperatingSystem. Not yet verified against IBM Cloud: that setWorkerPoolOperatingSystem (202, swagger) changes
+// the pool's operatingSystem and no running worker, and that a replace with update=true brings the worker back on it;
+// default: IBM's documented procedure (cloud.ibm.com/docs/containers?topic=containers-ubuntu-migrate, 2026-11-05: set
+// the pool's operating system, then `ibmcloud ks worker replace --update` each worker; the CLI reference of
+// `worker replace --update`: "Also updates the operating system if the worker pool operating system has been
+// updated"); fallback: should IBM move running workers itself, none differs and none is replaced; should a replacement
+// not come back on the pool's operating system (update=true does not move it, or IBM names the pool's and the worker's
+// operating system differently; only UBUNTU_24_64 and RHCOS were captured, on pools and on workers alike), that
+// replacement joined after IBM's pool showed the operating system, so it is never replaced for it again, and it stops
+// the replacements of the pool's other workers for their operating system (PlanOperatingSystemRollout,
+// OperatingSystemNotApplied on WorkersUpToDate): CAPIBM replaces each worker at most once for one operating system.
+//
+// Parameters:
+//   - w: the worker as ListWorkers returned it.
+//   - poolOperatingSystem: the operating system IBM records for the worker's pool (ListWorkerPools).
+func WorkerRunsOtherOperatingSystem(w kubernetesservice.Worker, poolOperatingSystem string) bool {
+	if w.ActualState == WorkerStateDeleted || w.ActualOperatingSystem == "" || poolOperatingSystem == "" {
+		return false
+	}
+	return !strings.EqualFold(w.ActualOperatingSystem, poolOperatingSystem)
+}
+
+// OperatingSystemUpdatePendingGrace is how long after a setWorkerPoolOperatingSystem request CAPIBM waits for IBM's
+// pool listing to show the new operating system before it sends the request again: a request whose answer was lost, or
+// a listing that lags, must not make CAPIBM send it on every reconcile, and sending it again is harmless (it sets the
+// same value). Not yet verified against IBM Cloud: how long after its 202 getWorkerPools reports the new
+// operatingSystem; default 15 minutes, CAPIBM's choice (the controllers' recheck interval for a condition that needs a
+// human); fallback: longer, should IBM take longer.
+const OperatingSystemUpdatePendingGrace = 15 * time.Minute
+
+// OperatingSystemUpdateResendAfter is how long after a setWorkerPoolOperatingSystem request that IBM refused (HTTP 400 or
+// 403) CAPIBM sends it again, unless spec.operatingSystem changes first: a role granted later takes effect without a
+// spec change, and a 400 that was not about the value (IBM answers 400 for more than an operating system it does not
+// offer, for example Ef9cc while the master is not deployed, observed on IBM Cloud 2026-11-26 for updateMaster) never
+// freezes the pool for good, while IBM is asked at most once an hour, as for updateMaster's 403
+// (MasterUpdateResendAfter). Not yet verified against IBM Cloud: IBM's 400 and 403 on setWorkerPoolOperatingSystem, whose
+// swagger documents the 403 as "The worker pool's operating system is not suitable for an upgrade this way", and whether
+// an IBM code tells that refusal apart from a missing Operator role; default: an hour, CAPIBM's choice; fallback: hold
+// until the spec changes, should a code identify a refusal that a resend cannot change.
+const OperatingSystemUpdateResendAfter = time.Hour
