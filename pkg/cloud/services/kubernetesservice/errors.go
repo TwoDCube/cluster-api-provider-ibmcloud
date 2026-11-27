@@ -123,8 +123,9 @@ const (
 	ClassPoolNameExists ErrorClass = "PoolNameExists"
 	// ClassOperationInProgress is any other 409 on CreateWorkerPool ("worker pool create may already be in
 	// progress"; its code is not yet verified against IBM Cloud). The caller retries after a minute and adopts by name.
-	// On SetOutboundTrafficProtection it is any 409 without a more specific code: IBM's spec documents no 409 there, and
-	// a conflict means the cluster is busy, not that the change is refused; the caller asks again after a wait.
+	// On SetOutboundTrafficProtection, CreateCA and RotateCACertificate it is any 409 without a more specific code:
+	// IBM's spec documents no 409 there, and a conflict means the cluster is busy, not that the request is refused; the
+	// caller asks again after a wait.
 	ClassOperationInProgress ErrorClass = "OperationInProgress"
 	// ClassClusterMinimum is code E1437 on a pool removal or resize: the change would take the cluster below IBM's
 	// minimum (IKS 1, ROKS 2 workers). Synchronous and side-effect free (observed on IBM Cloud); the caller waits, never
@@ -322,12 +323,12 @@ func Classify(op Operation, err error) ErrorClass {
 // matches. op is the operation, apiErr its answer.
 func classifyOperation(op Operation, apiErr *APIError) ErrorClass {
 	switch op {
-	case OpRotateCACertificate:
-		// CreateCA has no row of its own: a 404 G0004 for a cluster IBM does not know (observed on IBM Cloud 2026-11-26)
-		// is ClassNotFound like every 404, which the control plane's next GetCluster reports. IBM's answer to a createCA
-		// while a rotation runs is not yet verified against IBM Cloud; CAPIBM sends createCA only for a cluster without
-		// a rotation or after rotation_complete, and classifies any refusal by its status.
-		return classifyRotateCACertificate(apiErr)
+	case OpCreateCA, OpRotateCACertificate:
+		// A 404 G0004 for a cluster IBM does not know (observed on IBM Cloud 2026-11-26) is ClassNotFound like every 404,
+		// which the control plane's next GetCluster reports. IBM's answer to a createCA while a rotation runs is not yet
+		// verified against IBM Cloud; CAPIBM sends createCA only for a cluster without a rotation or after
+		// rotation_complete, and classifies any refusal by its status after the rows of classifyCARequest.
+		return classifyCARequest(op, apiErr)
 	case OpCreateCluster:
 		return classifyCreateCluster(apiErr)
 	case OpRemoveWorker:
@@ -479,14 +480,36 @@ func classifyCreateCluster(apiErr *APIError) ErrorClass {
 	}
 }
 
-// classifyRotateCACertificate applies the RotateCACertificate rows to apiErr: code Effc1, whatever the status (IBM
-// answered 400), is ClassWorkersNotReplaced, never the terminal ClassBadRequest a 400 would otherwise be. Every other
-// answer is left to the status rows.
-func classifyRotateCACertificate(apiErr *APIError) ErrorClass {
-	if apiErr.Code == codeWorkersNotReplaced {
+// classifyCARequest applies the CreateCA and RotateCACertificate rows to apiErr. On the rotate, code Effc1, whatever
+// the status (IBM answered 400), is ClassWorkersNotReplaced, never the terminal ClassBadRequest a 400 would otherwise be.
+// Then, on both, the answers that mean the cluster is busy, so that IBM took nothing and the request must wait rather
+// than be reported as refused for an hour: IBM's codes for a master that is not deployed (Ef9cc, a 400) and for a CA
+// rotation step in progress (E27fd, a 409) come first, whatever the status, as on UpdateMaster, where they were
+// observed on IBM Cloud 2026-11-26, and on SetOutboundTrafficProtection and SetWorkerPoolOperatingSystem; any other 409
+// means a conflicting operation. They matter because CAPIBM now sends three kinds of day-2 requests to the same master
+// (a master update, an outbound traffic protection change and a CA request), and IBM refreshes the master for some of
+// them (masterState updating), during which a CA request can meet one of these answers although the cluster looked
+// ready a moment before. Not yet verified against IBM Cloud: that IBM answers a CA request with these codes (default:
+// matched by code, since an IBM code names one condition across its operations; fallback: any other answer goes to the
+// status rows, where a 400 is a refusal that CAPIBM asks again an hour later). Every other answer is left to the status
+// rows.
+//
+// Parameters:
+//   - op is OpCreateCA or OpRotateCACertificate.
+//   - apiErr is the operation's answer.
+func classifyCARequest(op Operation, apiErr *APIError) ErrorClass {
+	switch {
+	case op == OpRotateCACertificate && apiErr.Code == codeWorkersNotReplaced:
 		return ClassWorkersNotReplaced
+	case apiErr.Code == codeMasterNotDeployed:
+		return ClassMasterNotDeployed
+	case apiErr.Code == codeCARotationInProgress:
+		return ClassCARotationInProgress
+	case apiErr.StatusCode == http.StatusConflict:
+		return ClassOperationInProgress
+	default:
+		return ClassUnknown
 	}
-	return ClassUnknown
 }
 
 // classifyStatus applies the status-code rows that hold for every operation to apiErr.

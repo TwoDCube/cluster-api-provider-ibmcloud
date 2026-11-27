@@ -115,6 +115,14 @@ type OutboundTrafficProtectionInput struct {
 	Busy bool
 	// MasterUpdateRequested is status.masterUpdate.lastRequestTime: CAPIBM's latest updateMaster request; zero when none.
 	MasterUpdateRequested time.Time
+	// CARotationRequested is the reason of the CertificateAuthorityUpToDate condition as the CA rotation step of this
+	// reconcile left it, when that reason says that a CA step CAPIBM asked for is in flight: CreatingCertificateAuthority
+	// or RotatingCertificateAuthority (CAPIBM sent createCA or rotateCACert, in this reconcile or earlier, and IBM works on
+	// the step or does not show it yet); "" otherwise. IBM's getCluster answer of this reconcile predates a request the
+	// CA step has just sent, so without it the change would go out right after a createCA or rotateCACert, into a
+	// master IBM is about to refresh (IBM refuses a master update in every CA step: 409 E27fd, observed on IBM Cloud
+	// 2026-11-26). An answer IBM refused, held as busy or answered with Effc1 is no step in flight.
+	CARotationRequested string
 	// Now is the time of the decision, at the precision of the API.
 	Now time.Time
 }
@@ -157,7 +165,10 @@ type OutboundTrafficProtectionAction struct {
 // a backup, and enforcing IBM's default there would cut the public egress of running workloads that nobody asked to
 // cut. "For it" means a request for the desired value; a request for the other value (the spec changed back) counts as
 // none. Rows 4 and 5 wait for IBM to show a request that may have arrived, so that no request is sent twice in a row
-// blindly; row 3 waits out a refusal (an hour) or a busy answer (the backoff of a lost answer).
+// blindly; row 3 waits out a refusal (an hour) or a busy answer (the backoff of a lost answer). Row 6 waits while IBM's
+// cluster is not ready for the change (OutboundTrafficProtectionChangeBlocker), while IBM may not show a master update
+// CAPIBM requested yet (MasterUpdatePendingGrace), and while a CA step CAPIBM asked for is in flight
+// (CARotationRequested), so that the change never goes out into a master IBM is about to refresh for another request.
 //
 // Parameters:
 //   - in: the decision's inputs; in.Cluster may be nil, which row 1 reports.
@@ -219,6 +230,11 @@ func DecideOutboundTrafficProtection(in OutboundTrafficProtectionInput) Outbound
 		blocker = fmt.Sprintf("IBM shows the master update CAPIBM requested at %s, or %s after it", bindingTime(in.MasterUpdateRequested),
 			MasterUpdatePendingGrace)
 		blockedUntil = graceEnd
+	}
+	if blocker == "" && in.CARotationRequested != "" {
+		// No recheck time: the CA step looks at IBM every minute while its request is in flight (IntervalCARotation).
+		blocker = fmt.Sprintf("IBM has finished the step of the CA rotation that CAPIBM asked for (CertificateAuthorityUpToDate "+
+			"is %s)", in.CARotationRequested)
 	}
 	if blocker != "" {
 		// Row 6: an expired request for the desired value stays on record, so the next request counts on from it.
@@ -321,16 +337,16 @@ func earlier(a, b time.Time) time.Time {
 
 // reconcileOutboundTrafficProtection runs the outbound traffic protection step for a bound IBM cluster that exists,
 // and keeps its outcome and recheck time for the controller (OutboundTrafficProtectionOutcome,
-// OutboundTrafficProtectionRequeueAfter). It does nothing when IBM answered a call of this reconcile with 429 (flow, or
-// the master version step): IBM's Retry-After holds this step's call too, and the next reconcile decides from the
-// persisted status and IBM's state.
+// OutboundTrafficProtectionRequeueAfter). It does nothing when IBM answered a call of this reconcile with 429 (flow, the
+// master version step or the CA rotation step): IBM's Retry-After holds this step's call too, and the next reconcile
+// decides from the persisted status and IBM's state.
 //
 // Parameters:
 //   - ctx is the reconcile context.
 //   - c is this reconcile's GetCluster answer.
 //   - flow is the outcome of the access steps of this reconcile (reconcileAccess).
 func (s *ControlPlaneScope) reconcileOutboundTrafficProtection(ctx context.Context, c *kubernetesservice.Cluster, flow Outcome) {
-	if flow.Kind == OutcomeRateLimited || s.masterStep.outcome.Kind == OutcomeRateLimited {
+	if flow.Kind == OutcomeRateLimited || s.masterStep.outcome.Kind == OutcomeRateLimited || s.caStep.outcome.Kind == OutcomeRateLimited {
 		return
 	}
 	s.outboundStep = s.outboundTrafficProtection(ctx, c)
@@ -357,6 +373,7 @@ func (s *ControlPlaneScope) outboundTrafficProtection(ctx context.Context, c *ku
 			answer == controlplanev1.IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDatePermissionDeniedReason,
 		Busy:                  answer == controlplanev1.IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateWaitingForClusterReason,
 		MasterUpdateRequested: cp.Status.MasterUpdate.LastRequestTime.Time,
+		CARotationRequested:   caStepInFlight(cp),
 		Now:                   s.now().Time,
 	}
 	action := DecideOutboundTrafficProtection(in)
@@ -365,6 +382,25 @@ func (s *ControlPlaneScope) outboundTrafficProtection(ctx context.Context, c *ku
 	}
 	s.applyOutboundAction(action)
 	return outboundStep{outcome: outboundOutcome(action), recheckAt: action.RecheckAt}
+}
+
+// caStepInFlight returns the reason of the control plane's CertificateAuthorityUpToDate condition when it says that a CA
+// step CAPIBM asked IBM for is in flight (CreatingCertificateAuthority or RotatingCertificateAuthority, both False), ""
+// otherwise (OutboundTrafficProtectionInput.CARotationRequested). The CA rotation step runs before the outbound traffic
+// protection step in the same reconcile, so the condition already holds its decision and IBM's answer to a request it
+// has just sent. cp is the control plane.
+func caStepInFlight(cp *controlplanev1.IBMCloudManagedControlPlane) string {
+	current := conditions.Get(cp, controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition)
+	if current == nil || current.Status != metav1.ConditionFalse {
+		return ""
+	}
+	switch current.Reason {
+	case controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCreatingCertificateAuthorityReason,
+		controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotatingCertificateAuthorityReason:
+		return current.Reason
+	default:
+		return ""
+	}
 }
 
 // applyOutboundAction writes a decision into status: the request record and, unless the decision keeps it, the
@@ -523,16 +559,24 @@ func (s *ControlPlaneScope) afterOutboundRequest(ctx context.Context, clients *c
 //   - retryAt is when CAPIBM asks again.
 func outboundBusyMessage(label string, value controlplanev1.OutboundTrafficProtectionPolicy, class kubernetesservice.ErrorClass,
 	err error, retryAt time.Time) string {
-	meaning := "another operation on the cluster is in progress"
-	switch class {
-	case kubernetesservice.ClassCARotationInProgress:
-		meaning = "a step of a CA rotation of the cluster is in progress"
-	case kubernetesservice.ClassMasterNotDeployed:
-		meaning = "the master is not in the deployed state, for example while IBM refreshes it"
-	}
 	return fmt.Sprintf("IBM Cloud answered CAPIBM's request to %s outbound traffic protection of %s with HTTP %d%s: %s, so IBM "+
 		"took nothing; CAPIBM asks again at %s, once IBM reports the cluster ready for the change", outboundVerb(value), label,
-		cpIBMStatus(err), cpIBMCode(err), meaning, bindingTime(retryAt))
+		cpIBMStatus(err), cpIBMCode(err), busyAnswerMeaning(class), bindingTime(retryAt))
+}
+
+// busyAnswerMeaning says what one of IBM's busy answers means, for the messages of the day-2 requests that IBM answers
+// as busy (the outbound traffic protection change and the CA requests): ClassCARotationInProgress (E27fd),
+// ClassMasterNotDeployed (Ef9cc), and any other class, which callers pass only for ClassOperationInProgress (a 409).
+// class is the busy class of IBM's answer.
+func busyAnswerMeaning(class kubernetesservice.ErrorClass) string {
+	switch class {
+	case kubernetesservice.ClassCARotationInProgress:
+		return "a step of a CA rotation of the cluster is in progress"
+	case kubernetesservice.ClassMasterNotDeployed:
+		return "the master is not in the deployed state, for example while IBM refreshes it"
+	default:
+		return "another operation on the cluster is in progress"
+	}
 }
 
 // EventReasonOutboundTrafficProtectionChanged is the Normal event of an outbound traffic protection change IBM accepted.
