@@ -99,6 +99,12 @@ const (
 	extraPoolName = "extra"
 	// extraPoolReplicas is the extra pool's size: 1 worker in each of the 3 zones.
 	extraPoolReplicas int32 = 3
+	// extraPoolOperatingSystem is the extra pool's spec.operatingSystem: IBM's default for IKS 1.36, set explicitly, so
+	// that the lane covers the operatingSystem of CAPIBM's createWorkerPool request and the operating system status
+	// (status.operatingSystem, status.workerOperatingSystems) at no extra time. A live change of a pool's operating
+	// system is not part of the lanes: IKS 1.36 offers one operating system, and on ROKS a change costs over an hour; it
+	// is covered by the unit and controller tests and documented as not yet verified against IBM Cloud.
+	extraPoolOperatingSystem = "UBUNTU_24_64"
 	// scaledDownReplicas is the initial pool's size after the scale-down: 1 worker in each of the 3 zones.
 	// TestIKSWorkerRolloutWaitCoversEveryReplacement (managedtools/config_test.go) counts on the upgrade replacing
 	// scaledDownReplicas + extraPoolReplicas workers; change it with them.
@@ -1006,13 +1012,15 @@ func (l *managedLane) scaleDownInitialPool(specCtx SpecContext) {
 	deletePinnedPods(ctx, workload, l.intervals("wait-probe")...)
 }
 
-// addPool adds a pool of 1 worker per zone with the initial pool's flavor and zones.
+// addPool adds a pool of 1 worker per zone with the initial pool's flavor and zones and an explicit
+// spec.operatingSystem, and checks that IBM reports that operating system for the pool and its workers.
 func (l *managedLane) addPool(specCtx SpecContext) {
 	l.addExtraPool(l.stepContext(specCtx), extraPoolReplicas)
 }
 
-// addExtraPool adds the pool extraPoolName of replicas workers with the initial pool's flavor and zones, and waits
-// until it is settled and its Nodes and its MachinePool's Nodes exist.
+// addExtraPool adds the pool extraPoolName of replicas workers with the initial pool's flavor and zones and
+// spec.operatingSystem extraPoolOperatingSystem, and waits until it is settled, IBM reports that operating system for
+// the pool and its workers, and its Nodes and its MachinePool's Nodes exist.
 //
 // Parameters:
 //   - ctx is the step's context.
@@ -1030,13 +1038,16 @@ func (l *managedLane) addExtraPool(ctx context.Context, replicas int32) {
 
 	waitForPoolSettled(ctx, c, l.poolKey(extraPoolName), int(replicas), l.intervals("wait-pool-change")...)
 	waitForPoolNodes(ctx, workload, extraPoolName, int(replicas), l.intervals("wait-pool-change")...)
+	waitForPoolOperatingSystem(ctx, c, l.poolKey(extraPoolName), extraPoolOperatingSystem, replicas,
+		l.intervals("wait-pool-change")...)
 	framework.WaitForMachinePoolNodesToExist(ctx, framework.WaitForMachinePoolNodesToExistInput{
 		Getter: c, MachinePool: machinePool,
 	}, l.intervals("wait-worker-nodes")...)
 }
 
 // extraPoolObjects returns the MachinePool and IBMCloudManagedMachinePool of the added pool: the template pool's
-// flavor and zones, created after the cluster (it carries no initial-pool marker), fix packs only on request.
+// flavor and zones, created after the cluster (it carries no initial-pool marker), on extraPoolOperatingSystem, fix
+// packs only on request.
 //
 // Parameters:
 //   - cluster is the CAPI Cluster.
@@ -1050,11 +1061,12 @@ func extraPoolObjects(cluster *clusterv1.Cluster, template *infrav1.IBMCloudMana
 	infraPool := &infrav1.IBMCloudManagedMachinePool{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: cluster.Namespace, Labels: labels},
 		Spec: infrav1.IBMCloudManagedMachinePoolSpec{
-			PoolName:      extraPoolName,
-			Creation:      infrav1.PoolCreationAfterCluster,
-			Flavor:        template.Spec.Flavor,
-			Zones:         slices.Clone(template.Spec.Zones),
-			WorkerUpdates: infrav1.WorkerUpdatesSpec{Policy: infrav1.WorkerUpdatePolicyManual},
+			PoolName:        extraPoolName,
+			Creation:        infrav1.PoolCreationAfterCluster,
+			Flavor:          template.Spec.Flavor,
+			Zones:           slices.Clone(template.Spec.Zones),
+			OperatingSystem: extraPoolOperatingSystem,
+			WorkerUpdates:   infrav1.WorkerUpdatesSpec{Policy: infrav1.WorkerUpdatePolicyManual},
 		},
 	}
 	machinePool := &clusterv1.MachinePool{
