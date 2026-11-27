@@ -55,8 +55,9 @@ func (e *ConfigurationError) Error() string {
 // BuildCreateClusterRequest builds the createCluster request of a control plane: the effective name; provider vpc-gen2
 // (kubernetesservice adds it); kubeVersion CreateVersion(distribution, version), which IBM resolves to the
 // newest patch (observed on IBM Cloud); the InfraCluster's resource group; the public service endpoint switch; the pod
-// and service subnets of Cluster.spec.clusterNetwork (ValidateClusterNetwork); for OpenShift the COS instance CRN,
-// which IBM requires for a ROKS cluster on VPC, and ocp_entitled when the initial pool is entitled; and the initial
+// and service subnets of Cluster.spec.clusterNetwork (ValidateClusterNetwork); for OpenShift the CRN of the Cloud Object
+// Storage instance that spec.openShift.imageRegistry.cos resolved to (cosInstanceCRN), which IBM requires for a ROKS
+// cluster on VPC, and ocp_entitled when the initial pool is entitled; and the initial
 // worker pool, named by the pool's own spec.poolName (IBM honours a custom pool name, observed on IBM Cloud), with its
 // flavor, the VPC, the workers per zone (replicas / zones: IBM's workerCount is per zone) and each zone's subnet from
 // the InfraCluster status; disableOutboundTrafficProtection from spec.outboundTrafficProtection, always sent (true only
@@ -68,7 +69,7 @@ func (e *ConfigurationError) Error() string {
 // Guards: the pool has a name; the replicas must divide by the zones; each zone gets at least MinWorkersPerZoneAtCreate
 // workers, and the pool at least MinWorkersAtCreate in total (2 on OpenShift, in total and not per zone, as the IKS API
 // team confirmed); the pool's zones must be InfraCluster zones; an entitlement only for OpenShift;
-// the COS CRN exactly for OpenShift; a network plugin only for OpenShift, OVNKubernetes from 4.20 on and with no zone
+// a COS reference and its resolved CRN exactly for OpenShift; a network plugin only for OpenShift, OVNKubernetes from 4.20 on and with no zone
 // subnet in the ranges OVN-Kubernetes uses (createRequestNetworkPlugin). Which pool is the initial one is the caller's
 // choice (withClusterPools: the pool marked spec.creation WithCluster); as a programming-error guard, a pool without
 // spec.creation WithCluster is refused (createRequestInputs), so that no caller can send a pool the user did not mark
@@ -81,11 +82,15 @@ func (e *ConfigurationError) Error() string {
 //   - pool: the IBMCloudManagedMachinePool of the Cluster that is created together with the IBM cluster (the one pool
 //     with spec.creation WithCluster).
 //   - mp: the MachinePool that owns pool; its spec.replicas is the pool's total size.
+//   - cosInstanceCRN: for OpenShift, the CRN that the control plane scope resolved spec.openShift.imageRegistry.cos to
+//     in this reconcile (resolveCOSInstance); "" for Kubernetes. It is an argument, not read from status.cosInstance, so
+//     that the request never carries a CRN of an earlier resolution.
 //
 // It returns a *ConfigurationError listing every problem the user must fix, or another error when an input is missing
 // or the InfraCluster has not resolved the VPC, a zone of the pool or its security groups yet.
 func BuildCreateClusterRequest(cp *controlplanev1.IBMCloudManagedControlPlane, cluster *clusterv1.Cluster,
 	infra *infrav1.IBMCloudManagedCluster, pool *infrav1.IBMCloudManagedMachinePool, mp *clusterv1.MachinePool,
+	cosInstanceCRN string,
 ) (kubernetesservice.CreateClusterRequest, error) {
 	if err := createRequestInputs(cp, cluster, infra, pool, mp); err != nil {
 		return kubernetesservice.CreateClusterRequest{}, err
@@ -101,7 +106,10 @@ func BuildCreateClusterRequest(cp *controlplanev1.IBMCloudManagedControlPlane, c
 	d := cp.Spec.Distribution
 	kubeVersion, versionProblems := createRequestKubeVersion(cp)
 	problems = append(problems, versionProblems...)
-	cos, cosProblems := createRequestCOS(cp)
+	cos, cosProblems, err := createRequestCOS(cp, cosInstanceCRN)
+	if err != nil {
+		return kubernetesservice.CreateClusterRequest{}, err
+	}
 	problems = append(problems, cosProblems...)
 	entitlement, entitlementProblems := createRequestEntitlement(d, pool)
 	problems = append(problems, entitlementProblems...)
@@ -278,23 +286,42 @@ func createRequestKubeVersion(cp *controlplanev1.IBMCloudManagedControlPlane) (s
 }
 
 // createRequestCOS returns the COS instance CRN of the request: required for OpenShift, because IBM refuses a ROKS
-// create on VPC without it (HTTP 400 E7278, observed on IBM Cloud), and never sent for Kubernetes. CEL enforces both;
-// the guard keeps a request IBM would refuse from being sent.
+// create on VPC without it (HTTP 400 E7278, observed on IBM Cloud), and never sent for Kubernetes. CEL enforces the
+// reference for both; the guard keeps a request IBM would refuse from being sent. A spec without a reference, or a
+// Kubernetes spec with one, is the user's to fix (a problem); a resolved CRN that does not fit the spec is the caller's
+// error.
 //
 // Parameters:
 //   - cp: the control plane.
-func createRequestCOS(cp *controlplanev1.IBMCloudManagedControlPlane) (string, []string) {
-	crn := cp.Spec.OpenShift.ImageRegistry.COS.InstanceCRN
+//   - cosInstanceCRN: the CRN the caller resolved spec.openShift.imageRegistry.cos to; "" for Kubernetes.
+func createRequestCOS(cp *controlplanev1.IBMCloudManagedControlPlane, cosInstanceCRN string) (string, []string, error) {
+	openShift := cp.Spec.Distribution == controlplanev1.DistributionOpenShift
+	referenced := hasCOSReference(cp.Spec.OpenShift.ImageRegistry.COS)
 	switch {
-	case cp.Spec.Distribution == controlplanev1.DistributionOpenShift && crn == "":
-		return "", []string{fmt.Sprintf("IBMCloudManagedControlPlane %s has no spec.openShift.imageRegistry.cos.instanceCRN; "+
-			"IBM needs a standard Cloud Object Storage instance for the OpenShift registry (E7278)", cp.Name)}
-	case cp.Spec.Distribution != controlplanev1.DistributionOpenShift && crn != "":
+	case openShift && !referenced:
+		return "", []string{fmt.Sprintf("IBMCloudManagedControlPlane %s has no spec.openShift.imageRegistry.cos.reference; "+
+			"IBM needs a standard Cloud Object Storage instance for the OpenShift registry (E7278): set its crn, id or name", cp.Name)}, nil
+	case !openShift && referenced:
 		return "", []string{fmt.Sprintf("IBMCloudManagedControlPlane %s sets spec.openShift, which only distribution %s "+
-			"accepts", cp.Name, controlplanev1.DistributionOpenShift)}
+			"accepts", cp.Name, controlplanev1.DistributionOpenShift)}, nil
+	case openShift && cosInstanceCRN == "":
+		return "", nil, fmt.Errorf("BuildCreateClusterRequest needs the CRN that spec.openShift.imageRegistry.cos of "+
+			"IBMCloudManagedControlPlane %s resolved to; got none (programming error)", cp.Name)
+	case !openShift && cosInstanceCRN != "":
+		return "", nil, fmt.Errorf("BuildCreateClusterRequest got the COS instance CRN %s for IBMCloudManagedControlPlane %s of "+
+			"distribution %q, which has no registry instance (programming error)", cosInstanceCRN, cp.Name, cp.Spec.Distribution)
 	default:
-		return crn, nil
+		return cosInstanceCRN, nil, nil
 	}
+}
+
+// hasCOSReference reports whether a COS source names an instance by any of its identifiers.
+//
+// Parameters:
+//   - source: spec.openShift.imageRegistry.cos of the control plane.
+func hasCOSReference(source controlplanev1.COSInstanceSource) bool {
+	reference := source.Reference
+	return reference.CRN != "" || reference.ID != "" || reference.Name != ""
 }
 
 // createRequestEntitlement returns the defaultWorkerPoolEntitlement of the request: ocp_entitled for an entitled

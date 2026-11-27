@@ -2080,7 +2080,7 @@ func TestControlPlaneCreate(t *testing.T) {
 			wantReason:  controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedInvalidConfigurationReason,
 			wantRequeue: 15 * time.Minute,
 			wantMessage: "IBM Cloud refused to create cluster dev because an OpenShift cluster on VPC needs a standard Cloud Object " +
-				"Storage instance for its registry (IBM code E7278); set spec.openShift.imageRegistry.cos.instanceCRN",
+				"Storage instance for its registry (IBM code E7278); set spec.openShift.imageRegistry.cos",
 			wantEvent: "Warning IBMCreateRefused IBM Cloud refused to create cluster dev with HTTP 400 (IBM code E7278): IBM sent no " +
 				"description",
 		},
@@ -3351,7 +3351,9 @@ const cpTestCOSCRN = "crn:v1:bluemix:public:cloud-object-storage:global:a/a1b2c3
 // take effect within seconds. A write of the MachinePool's status alone must not wake the control plane, because Cluster
 // API writes that status often and every reconcile before the create asks IBM for the cluster by name. The manager
 // watches only the test's namespace and the Cluster is paused at cleanup, so that neither this manager nor one of a
-// later test acts on another test's objects.
+// later test acts on another test's objects. The control plane references its registry instance by name, so the test
+// also proves the lookup end to end: every create decision resolves the name through the Resource Controller (without a
+// hot loop either), the status.cosInstance it writes passes the API server's schema, and the create carries its CRN.
 func TestControlPlaneEnvtestMachinePoolScaleWakesTheControlPlane(t *testing.T) {
 	g := NewWithT(t)
 	namespace := newTestNamespace(t, "cp-scale")
@@ -3369,7 +3371,8 @@ func TestControlPlaneEnvtestMachinePoolScaleWakesTheControlPlane(t *testing.T) {
 		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
 	}
 
-	var lookups, creates, sentPerZone atomic.Int64
+	var lookups, creates, sentPerZone, cosListings atomic.Int64
+	var sentCOS atomic.Value
 	kube := ksmock.NewMockKubernetesService(gomock.NewController(t))
 	kube.EXPECT().GetCluster(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, idOrName, _ string) (*kubernetesservice.Cluster, error) {
@@ -3388,6 +3391,7 @@ func TestControlPlaneEnvtestMachinePoolScaleWakesTheControlPlane(t *testing.T) {
 		func(_ context.Context, req kubernetesservice.CreateClusterRequest) (*kubernetesservice.CreateClusterResult, error) {
 			creates.Add(1)
 			sentPerZone.Store(req.WorkerPool.WorkerCountPerZone)
+			sentCOS.Store(req.COSInstanceCRN)
 			return &kubernetesservice.CreateClusterResult{ClusterID: cpIKSClusterID}, nil
 		}).AnyTimes()
 	// One worker over two zones is no valid initial pool (ROKS needs 2 workers in total, and the size must divide by the
@@ -3396,7 +3400,9 @@ func TestControlPlaneEnvtestMachinePoolScaleWakesTheControlPlane(t *testing.T) {
 		machinePool.Spec.Replicas = ptr.To[int32](1)
 		return testEnv.Update(ctx, machinePool)
 	})
-	startControlPlaneManager(t, namespace, kube)
+	// The registry instance dev-registry of the test resource group, as the Resource Controller lists it by name.
+	rc := cpListingResourceController(t, &cosListings)
+	startControlPlaneManagerWith(t, namespace, &stubClientBuilder{kubernetes: kube, resourceController: rc})
 	cp := &controlplanev1.IBMCloudManagedControlPlane{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: namespace, Name: "dev", Labels: map[string]string{clusterv1.ClusterNameLabel: cluster.Name},
@@ -3409,7 +3415,8 @@ func TestControlPlaneEnvtestMachinePoolScaleWakesTheControlPlane(t *testing.T) {
 			Version:             "4.21",
 			IBMCloudClusterName: "dev",
 			OpenShift: controlplanev1.OpenShiftSpec{ImageRegistry: controlplanev1.ImageRegistrySpec{
-				COS: controlplanev1.COSInstanceReference{InstanceCRN: cpTestCOSCRN},
+				COS: controlplanev1.COSInstanceSource{Type: controlplanev1.SourceTypeReference,
+					Reference: controlplanev1.COSInstanceIdentifier{Name: cpTestCOSName}},
 			}},
 		},
 	}
@@ -3421,6 +3428,9 @@ func TestControlPlaneEnvtestMachinePoolScaleWakesTheControlPlane(t *testing.T) {
 			metav1.ConditionFalse, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedInvalidConfigurationReason)
 		g.Expect(condition.Message).To(ContainSubstring("spec.replicas=1 is not a positive multiple of the 2 zone(s)"))
 	}, 30*time.Second, 100*time.Millisecond).Should(Succeed())
+	// The name resolved before the pool's problem was found: the instance is on record, through the real status schema.
+	g.Expect(getEnvtestControlPlane(t, key).Status.COSInstance).To(Equal(controlplanev1.ResolvedCOSInstance{
+		CRN: cpTestCOSCRN, ID: cpTestCOSGUID, Name: cpTestCOSName}))
 	// Settled: the control plane's own status write brings at most one more reconcile, and then nothing moves.
 	settled := int64(-1)
 	g.Eventually(func() bool {
@@ -3429,6 +3439,7 @@ func TestControlPlaneEnvtestMachinePoolScaleWakesTheControlPlane(t *testing.T) {
 		settled = n
 		return stable
 	}, 10*time.Second, 500*time.Millisecond).Should(BeTrue(), "binding lookups keep growing")
+	settledListings := cosListings.Load()
 
 	// Cluster API's status writes do not change spec.replicas and wake nothing.
 	editMachinePool(func(machinePool *clusterv1.MachinePool) error {
@@ -3439,6 +3450,7 @@ func TestControlPlaneEnvtestMachinePoolScaleWakesTheControlPlane(t *testing.T) {
 	g.Consistently(func(g Gomega) {
 		g.Expect(creates.Load()).To(BeZero(), "no create with an invalid spec.replicas")
 		g.Expect(lookups.Load()).To(Equal(settled), "binding lookups after a MachinePool status write")
+		g.Expect(cosListings.Load()).To(Equal(settledListings), "registry instance lookups after a MachinePool status write")
 	}, noHotLoopWindow, 100*time.Millisecond).Should(Succeed())
 
 	// The user's fix: two workers in each of the 2 zones.
@@ -3453,4 +3465,5 @@ func TestControlPlaneEnvtestMachinePoolScaleWakesTheControlPlane(t *testing.T) {
 		g.Expect(getEnvtestControlPlane(t, key).Status.ClusterID).To(Equal(cpIKSClusterID))
 	}, 20*time.Second, 100*time.Millisecond).Should(Succeed())
 	g.Expect(sentPerZone.Load()).To(Equal(int64(2)), "4 replicas over 2 zones")
+	g.Expect(sentCOS.Load()).To(Equal(cpTestCOSCRN), "the create carries the CRN the name resolved to")
 }

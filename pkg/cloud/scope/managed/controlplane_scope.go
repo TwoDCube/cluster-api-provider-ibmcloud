@@ -961,10 +961,12 @@ const (
 )
 
 // createCluster creates the IBM cluster of the control plane. A create hold that still holds (createHeld) stops it
-// first, before anything is read or written. The configuration is checked next (the initial pool,
-// BuildCreateClusterRequest, the offered versions), so a configuration IBM would refuse records nothing and sends no
-// create. Then the attempt is persisted in status.createIntent, and only after that write succeeded is the request
-// sent: a lost response can then be told apart from a foreign same-named cluster (DecideBinding rows 3, 6, 9).
+// first, before anything is read or written. The configuration is checked next (the initial pool, for OpenShift the
+// Cloud Object Storage instance of the registry, which the Resource Controller resolves (resolveCOSInstance),
+// BuildCreateClusterRequest, the offered versions), so a configuration IBM would refuse records nothing but its
+// condition (and status.cosInstance) and sends no create. Then the attempt is persisted in status.createIntent, together
+// with status.cosInstance, and only after that write succeeded is the request sent: a lost response can then be told
+// apart from a foreign same-named cluster (DecideBinding rows 3, 6, 9).
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -979,13 +981,19 @@ func (s *ControlPlaneScope) createCluster(ctx context.Context, name string) Outc
 	if !ok {
 		return outcome
 	}
-	request, err := BuildCreateClusterRequest(s.ControlPlane, s.Cluster, s.InfraCluster, pool, mp)
-	if err != nil {
-		return s.createRequestProblem(err)
-	}
 	clients, err := s.ibm(ctx)
 	if err != nil {
 		return s.clientsProblem(ctx, err)
+	}
+	// The registry instance is resolved before the request is built, because the request carries its CRN; the lookup
+	// only reads, and a failure sends nothing (resolveCOSInstance).
+	cosInstanceCRN, outcome, ok := s.resolveCOSInstance(ctx, clients)
+	if !ok {
+		return outcome
+	}
+	request, err := BuildCreateClusterRequest(s.ControlPlane, s.Cluster, s.InfraCluster, pool, mp, cosInstanceCRN)
+	if err != nil {
+		return s.createRequestProblem(err)
 	}
 	if outcome, ok := s.checkVersionOffered(ctx, clients); !ok {
 		return outcome
@@ -1282,8 +1290,17 @@ func (s *ControlPlaneScope) createRefusedMessage(name string, initial *infrav1.I
 		return fmt.Sprintf("IBM Cloud refused to create cluster %s because a subnet of the request does not exist%s; check the "+
 			"subnets of IBMCloudManagedCluster %s (status.zones)", name, reference, s.InfraCluster.Name)
 	case cpCodeCOSInstanceRequired:
-		return fmt.Sprintf("IBM Cloud refused to create cluster %s because an OpenShift cluster on VPC needs a standard Cloud "+
-			"Object Storage instance for its registry%s; set spec.openShift.imageRegistry.cos.instanceCRN", name, reference)
+		needs := fmt.Sprintf("IBM Cloud refused to create cluster %s because an OpenShift cluster on VPC needs a standard Cloud "+
+			"Object Storage instance for its registry%s", name, reference)
+		sent := s.ControlPlane.Status.COSInstance.CRN
+		if sent == "" {
+			return needs + "; set spec.openShift.imageRegistry.cos"
+		}
+		// CAPIBM sends only an instance that resolved to an active Cloud Object Storage instance (resolveCOSInstance), so
+		// IBM refusing it most likely means an instance IBM cannot use, for example one that is not of the standard plan.
+		return fmt.Sprintf("%s; CAPIBM sent the instance %s (status.cosInstance, resolved from spec.openShift.imageRegistry.cos): "+
+			"check that it is a standard-plan instance that IBM can use, or reference another one in a new control plane "+
+			"(imageRegistry is immutable)", needs, sent)
 	default:
 		return fmt.Sprintf("IBM Cloud refused to create cluster %s with HTTP %d%s; the %s event and the controller log have IBM's "+
 			"description of the configuration to fix%s", name, apiErr.StatusCode, reference, EventReasonIBMCreateRefused,

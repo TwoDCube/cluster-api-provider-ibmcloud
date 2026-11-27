@@ -43,11 +43,13 @@ type createRequestObjects struct {
 	infra   *infrav1.IBMCloudManagedCluster
 	pool    *infrav1.IBMCloudManagedMachinePool
 	mp      *clusterv1.MachinePool
+	// cosInstanceCRN is the CRN the scope resolved spec.openShift.imageRegistry.cos to; "" for Kubernetes.
+	cosInstanceCRN string
 }
 
 // build calls BuildCreateClusterRequest with the objects.
 func (o createRequestObjects) build() (kubernetesservice.CreateClusterRequest, error) {
-	return BuildCreateClusterRequest(o.cp, o.cluster, o.infra, o.pool, o.mp)
+	return BuildCreateClusterRequest(o.cp, o.cluster, o.infra, o.pool, o.mp, o.cosInstanceCRN)
 }
 
 // createRequestIKS returns the objects of the HA IKS template (3 zones x 2 workers) without clusterNetwork, so that IBM
@@ -83,15 +85,22 @@ func createRequestIKS() createRequestObjects {
 	}
 }
 
-// createRequestROKS returns the objects of a private-only ROKS cluster with a chosen name and custom ranges.
+// createRequestROKSCOSCRN is the CRN that createRequestROKS's registry reference resolves to.
+const createRequestROKSCOSCRN = "crn:v1:bluemix:public:cloud-object-storage:global:a/a1b2c3d4e5f60718293a4b5c6d7e8f90:" +
+	"00000000-0000-0000-0000-000000000c05::"
+
+// createRequestROKS returns the objects of a private-only ROKS cluster with a chosen name and custom ranges, whose
+// registry instance is referenced by name and resolved to createRequestROKSCOSCRN: the request carries the resolved
+// CRN, whichever identifier the reference uses.
 func createRequestROKS() createRequestObjects {
 	o := createRequestIKS()
+	o.cosInstanceCRN = createRequestROKSCOSCRN
 	o.cp.Spec = controlplanev1.IBMCloudManagedControlPlaneSpec{
 		Distribution:        controlplanev1.DistributionOpenShift,
 		Version:             "4.21",
 		IBMCloudClusterName: "team-a-dev-roks",
-		OpenShift: controlplanev1.OpenShiftSpec{ImageRegistry: controlplanev1.ImageRegistrySpec{COS: controlplanev1.COSInstanceReference{
-			InstanceCRN: "crn:v1:bluemix:public:cloud-object-storage:global:a/a1b2c3d4e5f60718293a4b5c6d7e8f90:00000000-0000-0000-0000-000000000c05::",
+		OpenShift: controlplanev1.OpenShiftSpec{ImageRegistry: controlplanev1.ImageRegistrySpec{COS: controlplanev1.COSInstanceSource{
+			Type: controlplanev1.SourceTypeReference, Reference: controlplanev1.COSInstanceIdentifier{Name: "team-a-registry"},
 		}}},
 		Endpoints: controlplanev1.EndpointsSpec{PublicServiceEndpoint: controlplanev1.PublicServiceEndpointDisabled},
 	}
@@ -274,7 +283,7 @@ func TestBuildCreateClusterRequestGuards(t *testing.T) {
 			want:   []string{`has spec.entitlement "Other"`}},
 		{name: "OpenShift without COS", objs: createRequestROKS,
 			mutate: func(o createRequestObjects) { o.cp.Spec.OpenShift = controlplanev1.OpenShiftSpec{} },
-			want:   []string{"has no spec.openShift.imageRegistry.cos.instanceCRN", "E7278"}},
+			want:   []string{"has no spec.openShift.imageRegistry.cos.reference", "E7278", "set its crn, id or name"}},
 		{name: "Kubernetes with COS", objs: createRequestIKS,
 			mutate: func(o createRequestObjects) { o.cp.Spec.OpenShift = createRequestROKS().cp.Spec.OpenShift },
 			want:   []string{"sets spec.openShift, which only distribution OpenShift accepts"}},
@@ -343,7 +352,7 @@ func TestBuildCreateClusterRequestGuards(t *testing.T) {
 				o.cp.Spec.OpenShift = controlplanev1.OpenShiftSpec{}
 				o.cluster.Spec.ClusterNetwork.Services.CIDRBlocks = []string{"10.0.0.0/16"}
 			},
-			want: []string{"spec.replicas=5", "cos.instanceCRN", "services.cidrBlocks[0] \"10.0.0.0/16\" is outside the ranges"}, count: 3},
+			want: []string{"spec.replicas=5", "cos.reference", "services.cidrBlocks[0] \"10.0.0.0/16\" is outside the ranges"}, count: 3},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -399,6 +408,14 @@ func TestBuildCreateClusterRequestInputs(t *testing.T) {
 			o.infra.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{Name: "allow-registry"}}
 			o.infra.Status.SecurityGroups = []infrav1.ResolvedResource{{Name: "allow-registry"}}
 		}, want: "has no ID for status.securityGroups[0] yet"},
+		// The scope resolves the registry instance before it builds the request (resolveCOSInstance) and passes its CRN; a
+		// CRN that does not fit the distribution is the caller's bug, never sent.
+		{name: "OpenShift without a resolved COS instance", mutate: func(o *createRequestObjects) {
+			*o = createRequestROKS()
+			o.cosInstanceCRN = ""
+		}, want: "needs the CRN that spec.openShift.imageRegistry.cos of IBMCloudManagedControlPlane dev-iks resolved to; got none"},
+		{name: "a resolved COS instance for Kubernetes", mutate: func(o *createRequestObjects) { o.cosInstanceCRN = createRequestROKSCOSCRN },
+			want: "got the COS instance CRN " + createRequestROKSCOSCRN + " for IBMCloudManagedControlPlane dev-iks of distribution \"Kubernetes\""},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
