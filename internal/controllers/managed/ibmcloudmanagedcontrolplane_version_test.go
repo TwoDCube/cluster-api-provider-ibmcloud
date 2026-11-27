@@ -710,7 +710,7 @@ func TestControlPlaneMasterVersionCallBudget(t *testing.T) {
 			RetryAfter: 10 * time.Minute}
 		// No ListVersions, no ListWorkers and no UpdateMaster inside IBM's wait: gomock fails the test on any of them.
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(nil, rateLimited))
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(nil, rateLimited))
 
 		result, err := f.reconcile()
 
