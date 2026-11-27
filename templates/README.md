@@ -103,7 +103,7 @@ IBMCLOUD_REGION=us-south \
 IBMCLOUD_RESOURCE_GROUP_ID=<resource-group-id> \
 IBMCLOUD_VPC_NAME=<vpc-name> \
 IBMCLOUD_ZONE_1=us-south-1 IBMCLOUD_SUBNET_NAME_1=<subnet-in-us-south-1> \
-COS_INSTANCE_CRN=<cloud-object-storage-instance-crn> \
+COS_INSTANCE=<cloud-object-storage-instance-name> \
 clusterctl generate cluster my-roks \
 --target-namespace default \
 --worker-machine-count=2 \
@@ -111,8 +111,10 @@ clusterctl generate cluster my-roks \
 ```
 
 `--flavor <flavor>` instead of `--from` reads the same template from a CAPIBM release. The other two flavors take the
-same variables: `managed-roks` those of `managed-iks` plus `COS_INSTANCE_CRN` and `DELETION_REGISTRY_BUCKET`,
-`managed-iks-single-zone` those of `managed-roks-single-zone` without them.
+same variables: `managed-roks` those of `managed-iks` plus `COS_INSTANCE`, `COS_INSTANCE_REFERENCE` and
+`DELETION_REGISTRY_BUCKET`, `managed-iks-single-zone` those of `managed-roks-single-zone` without them. The example
+names the Cloud Object Storage instance by its name in the resource group; for its CRN or GUID add
+`COS_INSTANCE_REFERENCE=crn` or `COS_INSTANCE_REFERENCE=id`.
 
 ### Variables
 
@@ -130,13 +132,14 @@ same variables: `managed-roks` those of `managed-iks` plus `COS_INSTANCE_CRN` an
 | `IBMCLOUD_SUBNET_NAME_3` | required | `managed-iks`, `managed-roks` | Existing subnet in `IBMCLOUD_ZONE_3`. |
 | `IKS_VERSION` | `1.36` | `managed-iks`, `managed-iks-single-zone` | Kubernetes version as MAJOR.MINOR; IBM applies the newest patch. |
 | `ROKS_VERSION` | `4.21` | `managed-roks`, `managed-roks-single-zone` | OpenShift version as MAJOR.MINOR; IBM applies the newest patch. |
-| `COS_INSTANCE_CRN` | required | `managed-roks`, `managed-roks-single-zone` | CRN of an existing Cloud Object Storage instance for the internal image registry; IBM rejects a ROKS cluster on VPC without it. |
+| `COS_INSTANCE` | required | `managed-roks`, `managed-roks-single-zone` | The existing standard Cloud Object Storage instance for the internal image registry, which IBM rejects a ROKS cluster on VPC without: its name (the default), its CRN or its GUID, as `COS_INSTANCE_REFERENCE` says. CAPIBM looks it up when it creates the cluster and sends its CRN to IBM; it never creates or deletes the instance. A name is looked up among the active and provisioning Cloud Object Storage instances of `IBMCLOUD_RESOURCE_GROUP_ID`, and a name that several of them have is refused. |
+| `COS_INSTANCE_REFERENCE` | `name` | `managed-roks`, `managed-roks-single-zone` | Which field of `spec.openShift.imageRegistry.cos.reference` `COS_INSTANCE` sets: `name` (an instance of the cluster's resource group), `crn` (for example `crn:v1:bluemix:public:cloud-object-storage:global:a/<account ID>:<GUID>::`, the ID that `ibmcloud resource service-instance` shows) or `id` (the instance GUID); for an instance of another resource group use `crn` or `id`. Any other value makes the API server refuse the control plane as an unknown field. |
 | `WORKER_MACHINE_COUNT` | `6` (HA flavors), `2` (single-zone flavors) | all | Total number of workers of the initial pool, a multiple of the zone count; set with `--worker-machine-count` (see below). |
 | `IBMCLOUD_WORKER_FLAVOR` | `cx2.2x4` (IKS), `bx2.4x16` (ROKS) | all | VPC worker flavor; ROKS needs at least 4 vCPU and 16 GB. Immutable: to change it, add a new pool and delete the old one. |
 | `WORKER_UPDATE_POLICY` | `Manual` | all | `Manual`: workers with a newer fix pack are replaced only after `spec.rollout.after` of the pool; `Automatic`: as soon as IBM offers the fix pack. |
 | `OUTBOUND_TRAFFIC_PROTECTION` | `Enabled` | all | IBM's outbound traffic protection of the workers, `spec.outboundTrafficProtection` of the control plane: `Enabled` (IBM's default) blocks their public outbound traffic, so they reach IBM's own services but no public registry; `Disabled` lets them reach public destinations through the public gateways of their subnets. Mutable: CAPIBM changes the cluster when the field changes. |
 | `DELETION_PERSISTENT_STORAGE` | `Retain` | all | What CAPIBM asks IBM to do with the persistent storage of the cluster, such as the VPC Block volumes, VPC File shares and VPC Block snapshots of its persistent volumes, when the Cluster is deleted: `Retain` asks IBM to keep it; `Delete` asks IBM to delete it, and deleted data cannot be recovered; IBM was then observed to delete only the volumes and file shares of storage classes with `reclaimPolicy: Delete` and to keep storage of `reclaimPolicy: Retain` storage classes and VPC Block snapshots, and statically provisioned storage is not the cluster's, so it remains too: check for them after the deletion and delete those you no longer need. Sets `spec.deletion.persistentStorage` of the control plane, which can still be changed before the Cluster is deleted. It does not decide about the ROKS registry bucket: `DELETION_REGISTRY_BUCKET` does. |
-| `DELETION_REGISTRY_BUCKET` | `Retain` | `managed-roks`, `managed-roks-single-zone` | What CAPIBM asks IBM to do with the bucket of the cluster's internal image registry, which IBM created in the COS instance `COS_INSTANCE_CRN` and named `roks-<cluster ID>-<suffix>`, when the Cluster is deleted: `Retain` asks IBM to keep the bucket, its images and its service key; `Delete` asks IBM to delete them, and deleted images cannot be recovered. Sets `spec.deletion.registryBucket` of the control plane, which can still be changed before the Cluster is deleted; the IKS flavors have no registry bucket and do not set it. |
+| `DELETION_REGISTRY_BUCKET` | `Retain` | `managed-roks`, `managed-roks-single-zone` | What CAPIBM asks IBM to do with the bucket of the cluster's internal image registry, which IBM created in the COS instance `COS_INSTANCE` and named `roks-<cluster ID>-<suffix>`, when the Cluster is deleted: `Retain` asks IBM to keep the bucket, its images and its service key; `Delete` asks IBM to delete them, and deleted images cannot be recovered. Sets `spec.deletion.registryBucket` of the control plane, which can still be changed before the Cluster is deleted; the IKS flavors have no registry bucket and do not set it. |
 
 ### Notes
 

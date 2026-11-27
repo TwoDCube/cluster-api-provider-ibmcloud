@@ -57,8 +57,14 @@ spec:
   outboundTrafficProtection: "${OUTBOUND_TRAFFIC_PROTECTION:=Enabled}"
   openShift:
     imageRegistry:
-      cos:                                    # required: IBM rejects a ROKS cluster on VPC without it
-        instanceCRN: "${COS_INSTANCE_CRN}"
+      # Required: IBM rejects a ROKS cluster on VPC without a Cloud Object Storage instance for its registry. An existing
+      # standard instance, which CAPIBM never creates or deletes: COS_INSTANCE_REFERENCE selects how COS_INSTANCE names
+      # it, by name in the resource group above (the default), by crn or by id (its GUID). Immutable. See
+      # https://cluster-api-ibmcloud.sigs.k8s.io/topics/managed/creating-a-cluster.html#the-registry-instance-openshift
+      cos:
+        type: Reference
+        reference:
+          ${COS_INSTANCE_REFERENCE:=name}: "${COS_INSTANCE}"
   # The IBM cluster is named after the Cluster, with an admission warning. To choose the name, see
   # https://cluster-api-ibmcloud.sigs.k8s.io/topics/managed/creating-a-cluster.html#naming-the-ibm-cluster
   # What CAPIBM asks IBM to do with the persistent storage of the cluster when the cluster is deleted: Retain to keep

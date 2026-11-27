@@ -68,7 +68,7 @@ roles and are not narrowed by experiments.
 | Kubernetes Service (`containers-kubernetes`) | **Administrator** platform role and **Manager** service role | the resource group of the clusters | create, delete and update clusters, pools and workers; the admin kubeconfig needs Administrator |
 | VPC Infrastructure Services | **Administrator** platform role | the resource group, or the VPC resources | IBM's prerequisite for creating a cluster (IKS orders workers, VPE gateways and load balancers with the stored infrastructure key); CAPIBM itself only reads the VPC and subnets |
 | Container Registry | **Administrator** platform role | the account (IBM: do not limit it to the resource group) | cluster creation sets up image pull access; without it IBM still creates the cluster but reports the non-critical error `E49df` |
-| Cloud Object Storage | **Administrator** platform role | the COS instance named in the control plane | ROKS only: IBM creates the internal registry bucket and a service key for it in that instance, and deletes both with [`spec.deletion.registryBucket: Delete`](./deleting.md#registry-bucket); CAPIBM itself never calls Cloud Object Storage |
+| Cloud Object Storage | **Administrator** platform role | the COS instance named in the control plane | ROKS only: IBM creates the internal registry bucket and a service key for it in that instance, and deletes both with [`spec.deletion.registryBucket: Delete`](./deleting.md#registry-bucket). CAPIBM itself never calls Cloud Object Storage: it only looks the instance up through the Resource Controller before it creates the cluster, which needs the Viewer platform role on the instance, part of Administrator ([The registry instance](./creating-a-cluster.md#the-registry-instance-openshift)) |
 | Resource group | **Viewer** | the resource group of the clusters | creating clusters outside the default group; CAPIBM's resource group check |
 | IAM Identity Service | **Service ID creator**, **User API key creator**, **Viewer**, **Operator** | account, or the resource group of the clusters | IKS creates the infrastructure "cluster API key" for the region and resource group; without these roles IBM refuses the create with `A0656`, unless an account administrator pre-set that key (below) |
 | Global Tagging | none | | not needed |
@@ -169,8 +169,9 @@ CAPIBM creates none of these; they must exist before you create a cluster.
   [Managing outbound traffic protection in VPC clusters](https://cloud.ibm.com/docs/containers?topic=containers-sbd-allow-outbound)
   ([ROKS](https://cloud.ibm.com/docs/openshift?topic=openshift-sbd-allow-outbound)).
 * For **ROKS**: a standard **Cloud Object Storage** instance for the internal image registry. IBM rejects a ROKS cluster
-  on VPC without one (`E7278`), so `spec.openShift.imageRegistry.cos.instanceCRN` is required. IBM creates a bucket in
-  it, `roks-<clusterID>-<suffix>`; when the cluster is deleted, IBM keeps the bucket or deletes it as
+  on VPC without one (`E7278`), so `spec.openShift.imageRegistry.cos` is required: a reference to the instance by its
+  name, its CRN or its GUID ([The registry instance](./creating-a-cluster.md#the-registry-instance-openshift)). IBM
+  creates a bucket in it, `roks-<clusterID>-<suffix>`; when the cluster is deleted, IBM keeps the bucket or deletes it as
   [`spec.deletion.registryBucket`](./deleting.md#registry-bucket) says (`Retain` when omitted).
 * Enough VPC quota and free addresses in each subnet for the workers (`NetworkReady` mentions subnets with fewer than 16
   free addresses).

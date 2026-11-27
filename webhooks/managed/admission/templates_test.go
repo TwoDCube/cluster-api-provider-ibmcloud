@@ -58,6 +58,13 @@ const (
 	// resource type, no resource), which is not valid YAML unless the template quotes it.
 	testCOSInstanceCRN = "crn:v1:bluemix:public:cloud-object-storage:global:a/placeholder-account:placeholder-instance::"
 
+	// testCOSInstanceName is a synthetic Cloud Object Storage instance name made of digits only: unquoted, YAML would read
+	// it as a number, which the CRD refuses for a name.
+	testCOSInstanceName = "20261127"
+
+	// testCOSInstanceGUID is a synthetic Cloud Object Storage instance GUID.
+	testCOSInstanceGUID = "00000000-0000-4000-8000-000000000c05"
+
 	// testNumericResourceGroupID is a valid resource group ID made of digits only: unquoted, YAML would read it as a
 	// number.
 	testNumericResourceGroupID = "01234567890123456789012345678901"
@@ -139,6 +146,9 @@ type templateRendering struct {
 	// outboundTrafficProtection is the control plane's spec.outboundTrafficProtection: Enabled, IBM's default, unless the
 	// rendering asks for Disabled.
 	outboundTrafficProtection controlplanev1.OutboundTrafficProtectionPolicy
+	// cosReference is spec.openShift.imageRegistry.cos.reference of the ROKS flavors: the name COS_INSTANCE gives unless the
+	// rendering sets COS_INSTANCE_REFERENCE; unused by the IKS flavors.
+	cosReference controlplanev1.COSInstanceIdentifier
 	// registryBucket is the control plane's spec.deletion.registryBucket: Retain in the ROKS flavors unless the rendering
 	// asks for Delete, so that a cluster from an unmodified template never loses its registry's images, and never set in
 	// the IKS flavors, whose clusters have no registry bucket (the API refuses the field there).
@@ -159,7 +169,7 @@ func newTemplateRendering(flavor managedTemplateFlavor, clusterName string, setO
 			"IBMCLOUD_REGION":            "us-south",
 			"IBMCLOUD_RESOURCE_GROUP_ID": testResourceGroupID,
 			"IBMCLOUD_VPC_NAME":          "test-vpc",
-			"COS_INSTANCE_CRN":           testCOSInstanceCRN,
+			"COS_INSTANCE":               testCOSInstanceName,
 		},
 		clusterName:               clusterName,
 		resourceGroupID:           testResourceGroupID,
@@ -170,6 +180,7 @@ func newTemplateRendering(flavor managedTemplateFlavor, clusterName string, setO
 		updatePolicy:              infrav1.WorkerUpdatePolicyManual,
 		persistentStorage:         controlplanev1.PersistentStorageRetain,
 		outboundTrafficProtection: controlplanev1.OutboundTrafficProtectionEnabled,
+		cosReference:              controlplanev1.COSInstanceIdentifier{Name: testCOSInstanceName},
 	}
 	if flavor.distribution == controlplanev1.DistributionOpenShift {
 		r.registryBucket = controlplanev1.RegistryBucketRetain
@@ -202,6 +213,11 @@ func newTemplateRendering(flavor managedTemplateFlavor, clusterName string, setO
 	r.variables["OUTBOUND_TRAFFIC_PROTECTION"] = string(r.outboundTrafficProtection)
 	// Set for every flavor, so that the IKS flavors are seen to ignore it.
 	r.variables["DELETION_REGISTRY_BUCKET"] = string(controlplanev1.RegistryBucketDelete)
+	// The CRN ends in "::", which only a quoted value survives; set for every flavor, so that the IKS flavors are seen to
+	// ignore it.
+	r.variables["COS_INSTANCE_REFERENCE"] = "crn"
+	r.variables["COS_INSTANCE"] = testCOSInstanceCRN
+	r.cosReference = controlplanev1.COSInstanceIdentifier{CRN: testCOSInstanceCRN}
 	if flavor.distribution == controlplanev1.DistributionOpenShift {
 		r.registryBucket = controlplanev1.RegistryBucketDelete
 	}
@@ -258,6 +274,61 @@ func TestManagedTemplates(t *testing.T) {
 	t.Run("every_variable_is_documented_in_templates_README", func(t *testing.T) {
 		expectManagedTemplateVariablesDocumented(t)
 	})
+}
+
+// TestManagedTemplatesCOSReference renders the two ROKS flavors with each field COS_INSTANCE_REFERENCE can select (name,
+// the default, crn and id), checks the reference each one renders and that the API server admits it, and checks that a
+// value that names no field is refused when the objects are created (field validation Strict, as kubectl apply
+// defaults to), so that a typo never yields a control plane without its registry instance.
+func TestManagedTemplatesCOSReference(t *testing.T) {
+	for _, flavor := range managedTemplateFlavors {
+		if flavor.distribution != controlplanev1.DistributionOpenShift {
+			continue
+		}
+		raw := readManagedTemplate(t, flavor.name)
+		for _, tc := range []struct {
+			field     string
+			value     string
+			reference controlplanev1.COSInstanceIdentifier
+		}{
+			{field: "name", value: "team-registry", reference: controlplanev1.COSInstanceIdentifier{Name: "team-registry"}},
+			{field: "crn", value: testCOSInstanceCRN, reference: controlplanev1.COSInstanceIdentifier{CRN: testCOSInstanceCRN}},
+			{field: "id", value: testCOSInstanceGUID, reference: controlplanev1.COSInstanceIdentifier{ID: testCOSInstanceGUID}},
+		} {
+			t.Run(flavor.name+"_by_"+tc.field, func(t *testing.T) {
+				g := NewWithT(t)
+				want := newTemplateRendering(flavor, "cos-"+tc.field, false)
+				want.variables["COS_INSTANCE_REFERENCE"] = tc.field
+				want.variables["COS_INSTANCE"] = tc.value
+				want.cosReference = tc.reference
+
+				objects := renderManagedTemplate(g, raw, want.variables)
+				rendered := decodeManagedTemplate(g, objects)
+				g.Expect(rendered.controlPlane.Spec.OpenShift.ImageRegistry.COS).To(Equal(controlplanev1.COSInstanceSource{
+					Type: controlplanev1.SourceTypeReference, Reference: tc.reference}))
+				expectManagedTemplateTopology(g, flavor, want, rendered)
+				expectManagedTemplateAdmitted(t, want, objects)
+			})
+		}
+		t.Run(flavor.name+"_by_an_unknown_field_is_refused", func(t *testing.T) {
+			g := NewWithT(t)
+			want := newTemplateRendering(flavor, "cos-guid", false)
+			want.variables["COS_INSTANCE_REFERENCE"] = "guid"
+			objects := renderManagedTemplate(g, raw, want.variables)
+			namespace := newTestNamespace(t, "managed-template-cos")
+			c, _ := newWarningClient(g)
+			var refused error
+			for _, obj := range objects {
+				obj = obj.DeepCopy()
+				obj.SetNamespace(namespace)
+				if err := c.Create(ctx, obj, client.FieldValidation(metav1.FieldValidationStrict)); err != nil {
+					g.Expect(obj.GetKind()).To(Equal("IBMCloudManagedControlPlane"), "only the control plane carries the reference")
+					refused = err
+				}
+			}
+			g.Expect(refused).To(MatchError(ContainSubstring(`unknown field "spec.openShift.imageRegistry.cos.reference.guid"`)))
+		})
+	}
 }
 
 // sharedManagedTemplateDocument is a document that several managed flavor templates carry byte for byte. The
@@ -715,7 +786,7 @@ func expectManagedTemplateTopology(g *WithT, flavor managedTemplateFlavor, want 
 	}
 	if flavor.distribution == controlplanev1.DistributionOpenShift {
 		wantControlPlane.OpenShift = controlplanev1.OpenShiftSpec{ImageRegistry: controlplanev1.ImageRegistrySpec{
-			COS: controlplanev1.COSInstanceReference{InstanceCRN: testCOSInstanceCRN},
+			COS: controlplanev1.COSInstanceSource{Type: controlplanev1.SourceTypeReference, Reference: want.cosReference},
 		}}
 	}
 	g.Expect(r.controlPlane.Name).To(Equal(controlPlaneNameFor(name)))
