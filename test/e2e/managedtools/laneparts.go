@@ -25,9 +25,9 @@ import (
 	"time"
 )
 
-// The opt-in split mode of the IKS lane. The IKS lane is one Ordered container of ten specs on one cluster, about
-// 3 h 20 min end to end, because every spec builds on what the earlier ones left (the pool sizes, the added pool, the
-// PodDisruptionBudget probe, the moved management cluster). That is right for CI, which runs one lane per account
+// The opt-in split mode of the IKS lane. The IKS lane is one Ordered container of eleven specs on one cluster, about
+// 3 h end to end, because every spec builds on what the earlier ones left (the pool sizes, the added pool, the
+// PodDisruptionBudget probe, the upgraded master, the moved management cluster). That is right for CI, which runs one lane per account
 // under a Boskos lease, but slow for a local feedback loop that may run several clusters at once. In the split mode,
 // E2E_MANAGED_LANE_PART selects one independent part of the lane: it creates its own cluster, runs only its specs, and
 // deletes the cluster, so that several suite processes can run the parts side by side. Without the variable the suite
@@ -61,8 +61,12 @@ const (
 	// StepSpreadProbe starts the PodDisruptionBudget spread probe. Only a part runs it: in the whole lane, the
 	// scale-down starts the probe that the later drain steps rely on.
 	StepSpreadProbe LaneStep = "spread-probe"
-	// StepUpgrade upgrades the master by one minor; the workers of both pools follow, drained.
+	// StepUpgrade upgrades the master by one minor; the workers of the initial pool, set to the Automatic policy for
+	// the step, follow, drained, and the extra pool, on the Manual policy, keeps its workers.
 	StepUpgrade LaneStep = "upgrade"
+	// StepManualHold checks, after the master minor upgrade, that the extra pool, on the Manual policy, keeps every
+	// worker on the previous minor and reports MinorUpdateAvailable (expectManualPoolHeld).
+	StepManualHold LaneStep = "manual-hold"
 	// StepRolloutAfter holds a replacement while a PodDisruptionBudget blocks the drain, then recycles the extra pool
 	// after spec.rollout.after.
 	StepRolloutAfter LaneStep = "rollout-after"
@@ -90,6 +94,10 @@ const (
 	// factRolloutAfterDone: the extra pool, which was created after the cluster, has its spec.rollout.after set and
 	// fulfilled: every one of its workers was replaced after that time.
 	factRolloutAfterDone laneFact = "the extra pool's fulfilled spec.rollout.after (" + laneFact(StepRolloutAfter) + ")"
+	// factManualPoolBehind: the master runs the next minor, and the extra pool, on the Manual policy, still has the
+	// workers that the upgrade step recorded before it raised spec.version (managedLane.manualPoolBefore).
+	factManualPoolBehind laneFact = "the master minor upgrade with the Manual extra pool's workers recorded (" +
+		laneFact(StepUpgrade) + ")"
 )
 
 // laneStepRule is what a step needs and what it leaves.
@@ -134,9 +142,13 @@ var laneStepRules = map[LaneStep]laneStepRule{
 	// the initial pool at scaledDownReplicas Nodes and the extra pool at extraPoolReplicas).
 	StepSpreadProbe: {estimate: 2 * time.Minute, needs: []laneFact{factCluster, factInitialPool, factExtraPool},
 		provides: []laneFact{factSpreadProbe}, needsInitialPerZone: 1, partOnly: true},
-	// The master upgrade (19, measured from 1.35 to 1.36), 2 until the pools see it, and 6 replacements.
-	StepUpgrade: {estimate: 82 * time.Minute, needs: []laneFact{factCluster, factInitialPool, factExtraPool, factSpreadProbe},
-		needsInitialPerZone: 1},
+	// The master upgrade (19, measured from 1.35 to 1.36), 2 until the pools see it, and 3 replacements: only the
+	// initial pool, which the step sets to the Automatic policy, follows the master; the extra pool stays on Manual.
+	StepUpgrade: {estimate: 52 * time.Minute, needs: []laneFact{factCluster, factInitialPool, factExtraPool, factSpreadProbe},
+		provides: []laneFact{factManualPoolBehind}, needsInitialPerZone: 1},
+	// The hold of manualHold (7, test/e2e/managed_test.go): DisruptionSettleDelay plus two pool polls. It checks the
+	// workers that the upgrade step recorded, so it needs that step before it.
+	StepManualHold: {estimate: 7 * time.Minute, needs: []laneFact{factCluster, factExtraPool, factManualPoolBehind}},
 	// The blocked-drain check and hold (6) and 3 replacements.
 	StepRolloutAfter: {estimate: 37 * time.Minute, needs: []laneFact{factCluster, factInitialPool, factExtraPool,
 		factSpreadProbe}, provides: []laneFact{factRolloutAfterDone}, needsInitialPerZone: 1},
@@ -161,7 +173,7 @@ const iksLaneWorkersPerZone = 2
 // returns a new slice.
 func IKSLaneSteps() []LaneStep {
 	return []LaneStep{StepCreate, StepHATopology, StepContract, StepScaleDown, StepAddPool, StepUpgrade,
-		StepRolloutAfter, StepDeleteInitialPool, StepMove, StepDelete}
+		StepManualHold, StepRolloutAfter, StepDeleteInitialPool, StepMove, StepDelete}
 }
 
 // LanePartName is a value of LanePartVariable.
@@ -170,7 +182,8 @@ type LanePartName string
 const (
 	// PartCore creates the HA cluster and checks its topology and the CAPI contracts.
 	PartCore LanePartName = "core"
-	// PartUpgrade upgrades the master by one minor with the workers of two pools following.
+	// PartUpgrade upgrades the master by one minor with the workers of the Automatic pool following and those of the
+	// Manual pool held on their minor.
 	PartUpgrade LanePartName = "upgrade"
 	// PartPools exercises the pool changes, scale-down, a new pool, rollout.after with a blocked drain and pool
 	// deletion, and then moves the cluster with clusterctl, as the whole lane does after them.
@@ -210,7 +223,7 @@ const LanePartLabel = "lane-part"
 
 const (
 	// minimumPartSlack is the least time a lane's or a part's hard timeout must leave beyond its estimate, for a
-	// slower IBM: the whole IKS lane leaves about 39 minutes of its 4 h beyond the 201 minutes of laneStepRules.
+	// slower IBM: the whole IKS lane leaves about 62 minutes of its 4 h beyond the 178 minutes of laneStepRules.
 	minimumPartSlack = 30 * time.Minute
 	// iksLaneZones is the number of zones of the managed-iks flavor that the parts use.
 	iksLaneZones = 3
@@ -222,12 +235,15 @@ var clusterNameCodePattern = regexp.MustCompile(`^[a-z0-9]{1,3}$`)
 // IKSLaneParts returns the parts of the IKS lane, in the order of their first step of the whole lane. Each call
 // returns new values. The split follows the steps' durations and dependencies (ValidateLaneParts): the upgrade, the
 // longest step, gets a part of its own on a cluster that starts at 1 worker per zone and adds the extra pool, so it
-// needs no scale-down; the pool changes keep the lane's order, because the rollout.after recycle and the pool
-// deletion need both pools; and the move ends the pool changes, as it ends the whole lane, because what it proves
-// needs the pool created after the cluster with its spec.rollout.after fulfilled (laneStepRules). The pools part then
-// takes about 117 minutes, still less than the upgrade part's 131, so the move costs no wall time and no cluster of
-// its own. What the move still does not find in a part is a master and workers upgraded by a minor before it, which
-// only the whole lane gives it.
+// needs no scale-down, and the Manual pool's hold after it, which checks the workers the upgrade recorded; the pool
+// changes keep the lane's order, because the rollout.after recycle and the pool deletion need both pools; and the move
+// ends the pool changes, as it ends the whole lane, because what it proves needs the pool created after the cluster
+// with its spec.rollout.after fulfilled (laneStepRules). The pools part then takes about 117 minutes and the upgrade
+// part about 108 (since only the Automatic pool follows the upgrade), so the move costs about 9 minutes of wall time
+// and no cluster of its own. What the move still does not find in a part is a master and workers upgraded by a minor
+// before it, which only the whole lane gives it; and in the pools part the rollout.after recycle replaces workers that
+// already run the master's minor, while in the whole lane it brings the Manual pool, a minor behind since the upgrade,
+// onto the master's minor.
 func IKSLaneParts() []LanePart {
 	return []LanePart{
 		{Name: PartCore, ClusterNameCode: "cor", WorkersPerZone: 2, Timeout: 2 * time.Hour,
@@ -236,7 +252,7 @@ func IKSLaneParts() []LanePart {
 			Steps: []LaneStep{StepCreate, StepScaleDown, StepAddPool, StepRolloutAfter, StepDeleteInitialPool, StepMove,
 				StepDelete}},
 		{Name: PartUpgrade, ClusterNameCode: "upg", WorkersPerZone: 1, Timeout: 4 * time.Hour,
-			Steps: []LaneStep{StepCreate, StepAddPool, StepSpreadProbe, StepUpgrade, StepDelete}},
+			Steps: []LaneStep{StepCreate, StepAddPool, StepSpreadProbe, StepUpgrade, StepManualHold, StepDelete}},
 	}
 }
 

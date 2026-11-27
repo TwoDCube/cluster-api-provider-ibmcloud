@@ -58,6 +58,9 @@ limitations under the License.
 //   - The pinned check (pins.go): the worker-by-worker proof of a drain. A drain step pins a probe pod to every worker
 //     it may remove; the pod of each removed worker must have been evicted through the Eviction API and the pod of
 //     each kept worker left alone, wherever the scheduler put the spread probe's pods.
+//   - The replace requests (replacements.go): the CA rotation lane's record of CAPIBM's WorkerReplaceRequested events,
+//     read on every poll of its wait because the management cluster keeps an event for one hour only, and the check that
+//     each replaced worker of a Manual pool was replaced with update=false.
 //   - The timeout limit (timeouts.go): it lowers every wait's timeout to the time left until the lane's hard timeout,
 //     because the CAPI framework helpers the lanes call poll without a context.
 //   - The lease check (lease.go): in CI only the Boskos lease keeps a second managed run out of the account, so the

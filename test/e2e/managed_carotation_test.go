@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	controlplanev1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/controlplane/v1alpha1"
+	infrav1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/v1alpha1"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/scope/managed"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/test/e2e/managedtools"
 
@@ -100,7 +101,10 @@ var _ = Describe("Managed CA rotation", Label("managed", "ca-rotation"), func() 
 //     create step began at or after rotateAfter (the record's startTime, within CARotationStartSkew);
 //   - every worker that existed before the rotation was replaced (none of their provider IDs is left in either pool),
 //     each drained through the Eviction API: a probe pod pinned to every worker must have been evicted, without a
-//     PodDisruptionBudget violation (pinProbePods, stopAndExpectDrained);
+//     PodDisruptionBudget violation (pinProbePods, stopAndExpectDrained), and, both pools keeping the Manual policy,
+//     each was replaced with update=false, which keeps the worker's minor (the pools' WorkerReplaceRequested events,
+//     recorded on every poll of the wait for the rotate, so that none expires before it is read: managedtools
+//     ReplaceRequests);
 //   - the kubeconfig Secret works afterwards and holds another admin certificate than before, while the certificate of
 //     the old CA no longer reaches the API server;
 //   - a spec.version raise while IBM waits for the workers is held (MasterVersionUpToDate BlockedByCARotation), and
@@ -123,6 +127,13 @@ func (l *managedLane) rotateCA(specCtx SpecContext) {
 		before = append(before, current.Spec.ProviderIDList...)
 	}
 	Expect(before).To(HaveLen(int(caInitialWorkers) + int(caExtraPoolReplicas)))
+	replaced := make([]string, 0, len(before))
+	for _, providerID := range before {
+		worker, err := managedtools.WorkerIDOfProviderID(providerID)
+		Expect(err).NotTo(HaveOccurred())
+		replaced = append(replaced, worker)
+	}
+	requests := managedtools.ReplaceRequests{}
 	waitForDrainableZones(ctx, workload, l.intervals("wait-contract")...)
 	l.deployProbe(ctx, workloadProxy, workload)
 	pins := l.pinProbePods(ctx, workloadProxy, workload, caRollingPools...)
@@ -157,8 +168,10 @@ func (l *managedLane) rotateCA(specCtx SpecContext) {
 	l.expectMasterUpdateHeld(ctx, c)
 
 	// CAPIBM asks IBM to rotate only once every worker was replaced; stop the drain proof right then, while the old
-	// certificate of the probe's client still works.
+	// certificate of the probe's client still works. Every poll records the WorkerReplaceRequested events first: the
+	// replacements can take longer than the hour the management cluster keeps an event.
 	eventually(ctx, func(g Gomega) {
+		l.recordReplaceRequests(ctx, g, c, requests, replaced)
 		current, err := getControlPlane(ctx, c, l.cluster())
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(current.Status.CertificateAuthority.Rotation.RotateRequestTime.IsZero()).To(BeFalse(),
@@ -172,6 +185,7 @@ func (l *managedLane) rotateCA(specCtx SpecContext) {
 		}
 	}
 	probe.stopAndExpectDrained(ctx, workload, "CA rotation", pins, len(before))
+	l.expectReplacedWithoutUpdate(ctx, c, requests, replaced)
 	l.expectControlPlaneEvent(ctx, c, managed.EventCARotationRotateRequested)
 
 	eventually(ctx, func(g Gomega) {
@@ -283,6 +297,54 @@ func caConditionText(cp *controlplanev1.IBMCloudManagedControlPlane) string {
 		return "not set"
 	}
 	return fmt.Sprintf("%s %s: %s", condition.Status, condition.Reason, condition.Message)
+}
+
+// recordReplaceRequests reads the namespace's WorkerReplaceRequested events once and records each message that names
+// one of the workers in requests (managedtools ReplaceRequests.Record). The CA rotation calls it on every poll of its
+// wait for the rotate: the kind management cluster keeps events for one hour only, and the replacements of the lane's
+// workers can take longer, so a reading at the end could miss the first ones.
+//
+// Parameters:
+//   - ctx bounds the request.
+//   - g is the Gomega of the enclosing Eventually.
+//   - c is a management cluster client.
+//   - requests is the record the step keeps.
+//   - workers are the IBM worker IDs the rotation replaces.
+func (l *managedLane) recordReplaceRequests(ctx context.Context, g Gomega, c client.Client, requests managedtools.ReplaceRequests,
+	workers []string) {
+	events := &corev1.EventList{}
+	g.Expect(c.List(ctx, events, client.InNamespace(l.namespace.Name))).To(Succeed())
+	var messages []string
+	for _, event := range events.Items {
+		if event.Reason == managed.EventWorkerReplaceRequested {
+			messages = append(messages, event.Message)
+		}
+	}
+	requests.Record(messages, workers)
+}
+
+// expectReplacedWithoutUpdate checks that the CA rotation replaced the workers of the lane's pools, which keep the
+// Manual policy, with update=false: every WorkerReplaceRequested message recorded for them names update=false and the
+// reason CARotationRequested, and each replaced worker has one. It reads the events once more first, for a request that
+// the last poll of the wait did not see yet.
+//
+// Parameters:
+//   - ctx bounds the requests.
+//   - c is a management cluster client.
+//   - requests is the record of the wait for the rotate (recordReplaceRequests).
+//   - workers are the IBM worker IDs of the workers the rotation replaced.
+func (l *managedLane) expectReplacedWithoutUpdate(ctx context.Context, c client.Client, requests managedtools.ReplaceRequests,
+	workers []string) {
+	for _, pool := range caRollingPools {
+		current, err := getPool(ctx, c, l.poolKey(pool.name))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(current.Spec.WorkerUpdates.Policy).To(Equal(infrav1.WorkerUpdatePolicyManual), "pool %s keeps the Manual policy", current.Name)
+	}
+	eventually(ctx, func(g Gomega) {
+		l.recordReplaceRequests(ctx, g, c, requests, workers)
+		g.Expect(requests.Check(workers, "with update=false (CARotationRequested)")).To(Succeed(),
+			"a CA rotation keeps the minor of a Manual pool's workers, one WorkerReplaceRequested event per replaced worker")
+	}, l.intervals("wait-contract")).Should(Succeed())
 }
 
 // expectControlPlaneEvent waits until the control plane of the lane has an Event with the reason. The CA rotation lane
