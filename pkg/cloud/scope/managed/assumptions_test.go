@@ -940,8 +940,10 @@ type workersFixture []struct {
 	PoolID    string `json:"poolID"`
 	Location  string `json:"location"`
 	Lifecycle struct {
-		ActualState      string `json:"actualState"`
-		PendingOperation string `json:"pendingOperation"`
+		ActualState            string `json:"actualState"`
+		PendingOperation       string `json:"pendingOperation"`
+		ActualOperatingSystem  string `json:"actualOperatingSystem"`
+		DesiredOperatingSystem string `json:"desiredOperatingSystem"`
 	} `json:"lifecycle"`
 	Health struct {
 		State string `json:"state"`
@@ -967,15 +969,17 @@ func loadWorkers(t *testing.T, name string) []kubernetesservice.Worker {
 	workers := make([]kubernetesservice.Worker, 0, len(f))
 	for _, w := range f {
 		workers = append(workers, kubernetesservice.Worker{
-			ID:                 w.ID,
-			PoolID:             w.PoolID,
-			Zone:               w.Location,
-			ActualState:        w.Lifecycle.ActualState,
-			PendingOperation:   w.Lifecycle.PendingOperation,
-			HealthState:        w.Health.State,
-			KubeVersionActual:  w.KubeVersion.Actual,
-			KubeVersionTarget:  w.KubeVersion.Target,
-			KubeVersionDesired: w.KubeVersion.Desired,
+			ID:                     w.ID,
+			PoolID:                 w.PoolID,
+			Zone:                   w.Location,
+			ActualState:            w.Lifecycle.ActualState,
+			PendingOperation:       w.Lifecycle.PendingOperation,
+			HealthState:            w.Health.State,
+			KubeVersionActual:      w.KubeVersion.Actual,
+			KubeVersionTarget:      w.KubeVersion.Target,
+			KubeVersionDesired:     w.KubeVersion.Desired,
+			ActualOperatingSystem:  w.Lifecycle.ActualOperatingSystem,
+			DesiredOperatingSystem: w.Lifecycle.DesiredOperatingSystem,
 		})
 	}
 	return workers

@@ -18,9 +18,13 @@ package managed
 
 import (
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	. "github.com/onsi/gomega"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/v1alpha1"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
@@ -169,7 +173,7 @@ func TestSummarizeWorkerVersions(t *testing.T) {
 		{
 			name: "more versions than status allows keeps the oldest",
 			workers: func() []kubernetesservice.Worker {
-				var workers []kubernetesservice.Worker
+				workers := make([]kubernetesservice.Worker, 0, 10)
 				for build := 1500; build < 1500+maxWorkerVersions+2; build++ {
 					v := "1.36.5_" + strconv.Itoa(build)
 					workers = append(workers, summaryWorker("w"+strconv.Itoa(build), "p1", v, v))
@@ -234,4 +238,115 @@ func TestCompareIBMVersions(t *testing.T) {
 	g.Expect(compareBool(false, true)).To(Equal(-1))
 	g.Expect(compareBool(true, false)).To(Equal(1))
 	g.Expect(compareBool(true, true)).To(Equal(0))
+}
+
+func TestSummarizeWorkerOperatingSystems(t *testing.T) {
+	osWorker := func(id, poolID, state, operatingSystem string) kubernetesservice.Worker {
+		return kubernetesservice.Worker{ID: id, PoolID: poolID, ActualState: state, ActualOperatingSystem: operatingSystem}
+	}
+	testCases := []struct {
+		name    string
+		workers []kubernetesservice.Worker
+		poolID  string
+		want    []infrav1.WorkerOperatingSystemCount
+	}{
+		{
+			name: "IKS live capture", poolID: "iksclusterid00000001-00000a1", workers: loadWorkers(t, "iks-getWorkers-normal.json"),
+			want: []infrav1.WorkerOperatingSystemCount{{OperatingSystem: "UBUNTU_24_64", Count: 1}},
+		},
+		{
+			name: "ROKS live capture", poolID: "roksclusterid0000002-00000b2", workers: loadWorkers(t, "roks-getWorkers-normal.json"),
+			want: []infrav1.WorkerOperatingSystemCount{{OperatingSystem: "RHCOS", Count: 2}},
+		},
+		{
+			// Observed on IBM Cloud: ROKS workers that were still provision_pending reported no actual operating system.
+			name: "ROKS workers that report no operating system yet are not counted", poolID: "roksclusterid0000002-00000b2",
+			workers: loadWorkers(t, "roks-getWorkers-deployed.json"),
+		},
+		{
+			name:   "counted per operating system, sorted, deleted workers and other pools left out",
+			poolID: "p1",
+			workers: []kubernetesservice.Worker{
+				osWorker("w1", "p1", WorkerStateDeployed, "UBUNTU_24_64"),
+				osWorker("w2", "p1", WorkerStateDeployed, "UBUNTU_20_64"),
+				osWorker("w3", "p1", WorkerStateDeployed, "UBUNTU_24_64"),
+				osWorker("w4", "p1", WorkerStateDeleted, "UBUNTU_18_64"),
+				osWorker("o1", "p2", WorkerStateDeployed, "RHCOS"),
+			},
+			want: []infrav1.WorkerOperatingSystemCount{{OperatingSystem: "UBUNTU_20_64", Count: 1}, {OperatingSystem: "UBUNTU_24_64", Count: 2}},
+		},
+		{
+			name:   "a name longer than the status field allows is left out",
+			poolID: "p1",
+			workers: []kubernetesservice.Worker{
+				osWorker("w1", "p1", WorkerStateDeployed, strings.Repeat("A", 65)),
+				osWorker("w2", "p1", WorkerStateDeployed, strings.Repeat("B", 64)),
+			},
+			want: []infrav1.WorkerOperatingSystemCount{{OperatingSystem: strings.Repeat("B", 64), Count: 1}},
+		},
+		{
+			name:   "more operating systems than the status list allows keeps the first ones by name",
+			poolID: "p1",
+			workers: func() []kubernetesservice.Worker {
+				workers := make([]kubernetesservice.Worker, 0, 10)
+				for i := range 10 {
+					workers = append(workers, osWorker("w"+strconv.Itoa(i), "p1", WorkerStateDeployed, "OS_"+strconv.Itoa(i)))
+				}
+				return workers
+			}(),
+			want: func() []infrav1.WorkerOperatingSystemCount {
+				want := make([]infrav1.WorkerOperatingSystemCount, 0, 8)
+				for i := range 8 {
+					want = append(want, infrav1.WorkerOperatingSystemCount{OperatingSystem: "OS_" + strconv.Itoa(i), Count: 1})
+				}
+				return want
+			}(),
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			got, err := SummarizeWorkerOperatingSystems(tc.workers, tc.poolID)
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(got).To(Equal(tc.want))
+		})
+	}
+	t.Run("an empty pool ID is rejected", func(t *testing.T) {
+		_, err := SummarizeWorkerOperatingSystems(nil, "")
+		NewWithT(t).Expect(err).To(MatchError(ContainSubstring("pass the IBMCloudManagedMachinePool's status.poolID")))
+	})
+}
+
+func TestPoolOperatingSystemStatus(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect(poolOperatingSystemStatus("UBUNTU_24_64")).To(Equal("UBUNTU_24_64"))
+	g.Expect(poolOperatingSystemStatus("")).To(BeEmpty())
+	g.Expect(poolOperatingSystemStatus(strings.Repeat("A", 64))).To(Equal(strings.Repeat("A", 64)))
+	g.Expect(poolOperatingSystemStatus(strings.Repeat("A", 65))).To(BeEmpty(), "longer than status.operatingSystem allows")
+}
+
+func TestOperatingSystemObservedTime(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	earlier := metav1.NewTime(now.Add(-48 * time.Hour))
+	for _, tc := range []struct {
+		name          string
+		recorded      string
+		recordedSince metav1.Time
+		observed      string
+		want          metav1.Time
+	}{
+		{name: "first observation: now", observed: "UBUNTU_24_64", want: metav1.NewTime(now)},
+		{name: "the same operating system keeps the time", recorded: "UBUNTU_24_64", recordedSince: earlier,
+			observed: "UBUNTU_24_64", want: earlier},
+		{name: "letter case is no change", recorded: "UBUNTU_24_64", recordedSince: earlier, observed: "ubuntu_24_64", want: earlier},
+		{name: "another operating system: now", recorded: "UBUNTU_20_64", recordedSince: earlier, observed: "UBUNTU_24_64",
+			want: metav1.NewTime(now)},
+		{name: "a recorded operating system without a time (a status written before the field existed): now",
+			recorded: "UBUNTU_24_64", observed: "UBUNTU_24_64", want: metav1.NewTime(now)},
+		{name: "IBM reports none: omitted", recorded: "UBUNTU_24_64", recordedSince: earlier},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			NewWithT(t).Expect(operatingSystemObservedTime(tc.recorded, tc.recordedSince, tc.observed, now)).To(Equal(tc.want))
+		})
+	}
 }
