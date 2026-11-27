@@ -26,8 +26,9 @@ the zone count): without the flag or a `WORKER_MACHINE_COUNT` variable, `cluster
 `InvalidConfiguration` ("MachinePool \<name\> spec.replicas=0 is not a positive multiple of the 3 zone(s) ...") before
 any IBM call.
 
-For ROKS use `--flavor managed-roks`, `ROKS_VERSION` (for example `4.21`) and
-`COS_INSTANCE_CRN=<crn-of-your-cos-instance>`.
+For ROKS use `--flavor managed-roks`, `ROKS_VERSION` (for example `4.21`) and `COS_INSTANCE=<name-of-your-cos-instance>`
+in the resource group, or `COS_INSTANCE_REFERENCE=crn` with its CRN, or `COS_INSTANCE_REFERENCE=id` with its GUID
+([The registry instance](#the-registry-instance-openshift)).
 
 > **Working from the main branch?** Replace `--flavor managed-iks` with
 > `--from ./templates/cluster-template-managed-iks.yaml` (see [Troubleshooting](../../user/troubleshooting.md)).
@@ -55,9 +56,11 @@ with a shorter name.
    VPC and lies in that zone) and the security groups of `spec.securityGroups`, if any, before anything is billed, and
    sets `NetworkReady=True`. Nothing is created in your VPC.
 2. The control plane finds the cluster's initial worker pool (the one pool with `spec.creation: WithCluster`, below),
-   checks that IBM offers `spec.version`, records the create attempt in its status and sends one
-   `createCluster` request, which carries the initial pool and the create-only settings: outbound traffic protection,
-   security groups and, on OpenShift, the network plugin (below). Event `SuccessfulCreateIBMCluster`.
+   on OpenShift looks up the registry instance of `spec.openShift.imageRegistry.cos` and records it in
+   `status.cosInstance` ([The registry instance](#the-registry-instance-openshift)), checks that IBM offers
+   `spec.version`, records the create attempt in its status and sends one `createCluster` request, which carries the
+   initial pool and the create-only settings: outbound traffic protection, security groups and, on OpenShift, the
+   registry instance's CRN and the network plugin (below). Event `SuccessfulCreateIBMCluster`.
 3. IBM provisions the control plane. The endpoint and the kubeconfig become available 16 to 25 minutes after the
    request; the control plane then sets `spec.controlPlaneEndpoint`, writes the `<cluster>-kubeconfig` Secret after
    verifying it, and sets `status.initialization.controlPlaneInitialized`. Cluster API copies the endpoint into the
@@ -290,6 +293,56 @@ initial pool (IBM's default on ROKS is RHCOS) or set it to `RHCOS`. `status.netw
 reports. See IBM's
 [Selecting a container network interface](https://cloud.ibm.com/docs/openshift?topic=openshift-cni).
 
+## The registry instance (OpenShift)
+
+IBM keeps the internal image registry of an OpenShift cluster on VPC in a bucket of a standard Cloud Object Storage
+instance, and refuses a ROKS create without one (`E7278`). `spec.openShift.imageRegistry.cos` references an existing
+instance; CAPIBM never creates, changes or deletes it. Like the VPC of the `IBMCloudManagedCluster`, the reference has a
+`type`, today only `Reference`, and names the instance by exactly one of:
+
+* `name`: the instance's name in the IBM cluster's resource group (`spec.resourceGroup` of the
+  `IBMCloudManagedCluster`). IBM keeps instance names unique neither in an account nor in a resource group, so a name
+  that several Cloud Object Storage instances of the resource group have is refused (`COSInstanceNameAmbiguous`, whose
+  message lists their CRNs); use `crn` or `id` then. Only active and provisioning instances are found by name.
+* `crn`: the instance CRN, `crn:v1:bluemix:public:cloud-object-storage:global:a/<account ID>:<GUID>::`, which
+  `ibmcloud resource service-instance <name>` shows as `ID`. A bucket CRN or the CRN of another service is refused when
+  the control plane is created.
+* `id`: the instance GUID, which `ibmcloud resource service-instance <name>` shows as `GUID`.
+
+An instance of another resource group is referenced by `crn` or `id`. The templates set the reference from
+`COS_INSTANCE` and `COS_INSTANCE_REFERENCE` (`name` when omitted):
+
+```yaml
+openShift:
+  imageRegistry:
+    cos:
+      type: Reference
+      reference:
+        name: team-registry          # or crn: ..., or id: ...
+```
+
+CAPIBM looks the reference up through the IBM Cloud Resource Controller when it is about to create the cluster, before
+it builds the create request: it checks that the reference names one Cloud Object Storage instance that is `active`,
+records it in `status.cosInstance` (CRN, GUID and name) and sends its CRN to IBM. The lookup only reads, and needs the
+Viewer platform role on the instance, which the Administrator role IBM's registry needs on it includes
+([IAM permissions](./prerequisites.md#iam-permissions)). When the reference does not resolve, `IBMClusterProvisioned`
+is `False`, `status.cosInstance` is cleared, and nothing is created:
+
+| Reason | When | CAPIBM checks again |
+|---|---|---|
+| `COSInstanceNotFound` | no instance has the CRN or GUID, or no active or provisioning instance of the resource group has the name, or the credentials cannot see it | every 15 minutes |
+| `COSInstanceNameAmbiguous` | several instances of the resource group have the name | every 15 minutes |
+| `COSInstanceWrongService` | the CRN or GUID names an instance of another service | every 15 minutes |
+| `COSInstanceNotActive` | the instance is `provisioning` or `pre_provisioning` (waited for), or in another state than `active`, for example `inactive` or `pending_reclamation` (a deleted instance, which `ibmcloud resource reclamation-restore` restores during IBM's reclamation period) | every minute while it provisions, else every 15 minutes |
+| `PermissionDenied` | IBM answered 403: the credentials need the Viewer role on the instance (`status.cosInstance` is kept) | every 15 minutes |
+
+`imageRegistry` is immutable, because IBM attaches the instance only when it creates the cluster: fix the instance in
+IBM Cloud (create, rename or restore it, or grant the role), or delete the control plane and its Cluster, which is safe
+while no create was sent, and create them with another reference. Once the cluster exists CAPIBM never looks the
+reference up again, so renaming the instance later changes nothing in CAPIBM; IBM's registry needs the instance for the
+life of the cluster. `status.cosInstance` stays empty for a control plane that bound an existing cluster and after
+`clusterctl move`.
+
 ## Private-only clusters
 
 `spec.endpoints.publicServiceEndpoint: Disabled` creates a cluster without a public control plane endpoint. The
@@ -320,8 +373,9 @@ management cluster's network, which certificate it serves, and what is verified.
 
 ## ROKS specifics
 
-* `spec.openShift.imageRegistry.cos.instanceCRN` is required and immutable (IBM rejects a ROKS cluster on VPC without
-  it, `E7278`). The CAPIBM service ID needs the Cloud Object Storage Administrator role on the instance.
+* `spec.openShift.imageRegistry.cos` is required and immutable (IBM rejects a ROKS cluster on VPC without it, `E7278`):
+  a reference by name, CRN or GUID ([The registry instance](#the-registry-instance-openshift)). The CAPIBM service ID
+  needs the Cloud Object Storage Administrator role on the instance.
 * Worker flavors need at least 4 vCPU and 16 GB memory (for example `bx2.4x16`; some regions offer only newer flavor
   families, Montreal for example `bxf.4x16`).
 * `entitlement: OCPEntitled` on a pool marks it as covered by an existing OpenShift entitlement (Cloud Pak); it is

@@ -91,7 +91,8 @@ None of these makes an IBM call. Once the IBM cluster exists the marker is ignor
 The message names the field and the fix: an invalid cluster name, pod or service ranges outside IBM's rules, an initial
 pool whose replicas are not a multiple of its zones or below the create minimum (at least 1 worker per zone, and 2
 workers in total on ROKS), a zone that is not in the `IBMCloudManagedCluster`, `entitlement` on IKS, or an IBM 400 or
-422 answer such as `P4102` (subnet not found) or `E7278` (ROKS without a Cloud Object Storage instance). For any other
+422 answer such as `P4102` (subnet not found) or `E7278` (IBM cannot use the Cloud Object Storage instance CAPIBM sent,
+which the message names from `status.cosInstance`; check that it is a standard-plan instance). For any other
 IBM 400 or 422 answer the message names IBM's code and the `IBMCreateRefused` event carries IBM's description, and it
 names the settings IBM checks only at create that the request carried, such as the initial pool's `spec.operatingSystem`
 (an operating system IBM does not offer for the version is refused this way). A request with
@@ -113,6 +114,34 @@ tell the `Cluster` whose name is the default, for example because the control pl
 CAPIBM sends nothing to IBM with that name. Neither name can change (`spec.ibmCloudClusterName` cannot be added after
 creation), so delete the `Cluster` and create it again with `spec.ibmCloudClusterName` set to a valid name, or with a
 `Cluster` name that follows the rule.
+
+### COSInstanceNotFound, COSInstanceNameAmbiguous, COSInstanceWrongService or COSInstanceNotActive
+
+On OpenShift the control plane looks up `spec.openShift.imageRegistry.cos` through the Resource Controller before it
+sends the create, and sends none while the reference does not name one active Cloud Object Storage instance
+([The registry instance](./creating-a-cluster.md#the-registry-instance-openshift)). Compare the reference with what IBM
+lists:
+
+```console
+ibmcloud resource service-instances --service-name cloud-object-storage --long   # names, GUIDs, CRNs, resource groups
+ibmcloud resource service-instance <name-or-GUID>                                  # state and resource group of one
+```
+
+* `COSInstanceNotFound` by name: a name is looked up only in the IBM cluster's resource group (`spec.resourceGroup` of
+  the `IBMCloudManagedCluster`), only among active and provisioning instances, and only among instances the credentials
+  can see (Viewer platform role or higher on the instance). An instance of another resource group needs `crn` or `id`.
+* `COSInstanceNotFound` by CRN: the CRN must be the instance's own, with its account; a GUID taken from another CRN does
+  not match.
+* `COSInstanceNameAmbiguous`: rename or delete all but one of the instances the message lists, or reference one by
+  `crn` or `id`.
+* `COSInstanceWrongService`: the GUID or CRN belongs to another service; reference the Cloud Object Storage instance.
+* `COSInstanceNotActive`: an instance `pending_reclamation` was deleted and can be restored during IBM's reclamation
+  period (`ibmcloud resource reclamations`, then `ibmcloud resource reclamation-restore <reclamation ID>`);
+  `provisioning` and `pre_provisioning` end on their own.
+
+`imageRegistry` is immutable: when the reference itself is wrong, delete the control plane with its Cluster (no IBM
+cluster exists yet) and create them with the right one. CAPIBM checks again every 15 minutes, every minute while the
+instance provisions; `kubectl annotate` or any other change of the control plane brings the check forward.
 
 ### PermissionDenied on create
 

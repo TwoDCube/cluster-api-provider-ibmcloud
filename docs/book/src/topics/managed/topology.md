@@ -31,7 +31,8 @@ each one creates a `Cluster`, an `IBMCloudManagedCluster`, an `IBMCloudManagedCo
 | `IBMCLOUD_ZONE_2`, `IBMCLOUD_SUBNET_NAME_2`, `IBMCLOUD_ZONE_3`, `IBMCLOUD_SUBNET_NAME_3` | HA flavors | second and third zone and their subnets |
 | `IKS_VERSION` | IKS flavors | Kubernetes minor, `MAJOR.MINOR` only (default `1.36`) |
 | `ROKS_VERSION` | ROKS flavors | OpenShift minor, `MAJOR.MINOR` only (default `4.21`) |
-| `COS_INSTANCE_CRN` | ROKS flavors | CRN of the standard Cloud Object Storage instance for the internal registry (required) |
+| `COS_INSTANCE` | ROKS flavors | the existing standard Cloud Object Storage instance for the internal registry (required): its name in the resource group (default), its CRN or its GUID, as `COS_INSTANCE_REFERENCE` says ([The registry instance](./creating-a-cluster.md#the-registry-instance-openshift)) |
+| `COS_INSTANCE_REFERENCE` | ROKS flavors | which field of `spec.openShift.imageRegistry.cos.reference` `COS_INSTANCE` sets: `name` (default), `crn` or `id` |
 | `WORKER_MACHINE_COUNT` | all | total workers of the initial pool across its zones; pass it as `--worker-machine-count` (6 for the HA flavors, 2 for the single-zone flavors). `clusterctl generate cluster` sets it to 0 when neither the flag nor the variable is given, so the template default (6 or 2) applies only to other renderers such as `envsubst` |
 | `IBMCLOUD_WORKER_FLAVOR` | all | VPC worker flavor (default `cx2.2x4` for IKS, `bx2.4x16` for ROKS; ROKS needs at least 4 vCPU and 16 GB) |
 | `WORKER_UPDATE_POLICY` | all | `Manual` (default) or `Automatic` fix-pack updates ([Upgrades](./upgrades.md#worker-fix-packs-and-the-update-policy)) |
