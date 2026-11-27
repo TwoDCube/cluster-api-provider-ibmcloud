@@ -18,6 +18,7 @@ package managed
 
 import (
 	"encoding/json"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -411,10 +412,254 @@ func TestDeleteDecisionPoints(t *testing.T) {
 func TestAdminKubeconfigAndTrust(t *testing.T) {
 	g := NewWithT(t)
 	g.Expect(AdminKubeconfigFormat).To(Equal("json"))
-	g.Expect(CATrustFor(controlplanev1.DistributionKubernetes)).To(Equal(managedkubeconfig.ClusterCA), "IKS needs the cluster CA: the cluster CA issues the API server certificate")
-	g.Expect(CATrustFor(controlplanev1.DistributionOpenShift)).To(Equal(managedkubeconfig.SystemRoots),
-		"ROKS's -e masterURL serves a publicly trusted certificate, on the public control plane and on a private-only one alike")
-	g.Expect(CATrustFor("Other")).To(Equal(managedkubeconfig.ClusterCA), "an unknown distribution gets the narrower trust")
+	g.Expect(CATrustFor(controlplanev1.DistributionKubernetes, "", "https://c111.eu-de.containers.cloud.ibm.com:30101")).
+		To(Equal(managedkubeconfig.ClusterCA), "IKS needs the cluster CA: the cluster CA issues the API server certificate")
+	g.Expect(CATrustFor(controlplanev1.DistributionOpenShift, "", "https://c113-e.eu-de.containers.cloud.ibm.com:30102")).
+		To(Equal(managedkubeconfig.SystemRoots),
+			"ROKS's -e masterURL serves a publicly trusted certificate, on the public control plane and on a private-only one alike")
+	g.Expect(CATrustFor("Other", "", "https://c111.eu-de.containers.cloud.ibm.com:30101")).To(Equal(managedkubeconfig.ClusterCA),
+		"an unknown distribution gets the narrower trust")
+}
+
+// TestCATrustForManagementEndpoint pins the first trust mode per distribution, management endpoint and host. IBM's
+// front end picks the certificate by host name, so the host decides for OpenShift's Private and VPE: on a private-only
+// ROKS 4.22 cluster (observed on IBM Cloud 2026-11-26 from inside its VPC) the shared private front end host c<NNN>.private
+// served the cluster's own certificate, while masterURL's "-e" host and the per-cluster VPE host served the publicly
+// trusted *.private.<region> certificate. The callers still try the other mode after a TLS failure, so a wrong first
+// mode costs one handshake.
+func TestCATrustForManagementEndpoint(t *testing.T) {
+	const (
+		iksControlPlane     = "https://c111.eu-de.containers.cloud.ibm.com:30101"
+		iksPrivate          = "https://c111.private.eu-de.containers.cloud.ibm.com:30101"
+		iksVPE              = "https://iksclusterid00000001.vpe.private.eu-de.containers.cloud.ibm.com:30101"
+		roksControlPlane    = "https://c113-e.eu-de.containers.cloud.ibm.com:30102"
+		roksPrivate         = "https://c113.private.eu-de.containers.cloud.ibm.com:30102"
+		roksVPE             = "https://roksclusterid0000002.vpe.private.eu-de.containers.cloud.ibm.com:30102"
+		caMonBefore         = "https://roksclusterid0000002.private.ca-mon.containers.cloud.ibm.com:30089"
+		caMonAfter          = "https://roksclusterid0000002.api.private.ca-mon.containers.cloud.ibm.com:443"
+		prvROKSControlPlane = "https://c100-e.private.eu-de.containers.cloud.ibm.com:32352"
+		prvROKSPrivate      = "https://C100.PRIVATE.eu-de.containers.cloud.ibm.com:32352"
+	)
+	testCases := []struct {
+		name         string
+		distribution controlplanev1.Distribution
+		management   controlplanev1.ManagementEndpoint
+		server       string
+		want         managedkubeconfig.CATrust
+	}{
+		{name: "IKS omitted is Default", distribution: controlplanev1.DistributionKubernetes, server: iksControlPlane, want: managedkubeconfig.ClusterCA},
+		{name: "IKS Default", distribution: controlplanev1.DistributionKubernetes, management: controlplanev1.ManagementEndpointDefault,
+			server: iksControlPlane, want: managedkubeconfig.ClusterCA},
+		{name: "IKS Private (observed on a private-only cluster, whose masterURL is the private service endpoint)", distribution: controlplanev1.DistributionKubernetes,
+			management: controlplanev1.ManagementEndpointPrivate, server: iksPrivate, want: managedkubeconfig.ClusterCA},
+		{name: "IKS VPE (not yet verified: the cluster CA, as on every IKS endpoint observed)", distribution: controlplanev1.DistributionKubernetes,
+			management: controlplanev1.ManagementEndpointVirtualPrivateEndpoint, server: iksVPE, want: managedkubeconfig.ClusterCA},
+		{name: "ROKS omitted is Default", distribution: controlplanev1.DistributionOpenShift, server: roksControlPlane, want: managedkubeconfig.SystemRoots},
+		{name: "ROKS Default", distribution: controlplanev1.DistributionOpenShift, management: controlplanev1.ManagementEndpointDefault,
+			server: roksControlPlane, want: managedkubeconfig.SystemRoots},
+		{name: "ROKS Default on the private -e host of a private-only cluster", distribution: controlplanev1.DistributionOpenShift,
+			server: prvROKSControlPlane, want: managedkubeconfig.SystemRoots},
+		{name: "ROKS Private on the shared private host serves the cluster's own certificate", distribution: controlplanev1.DistributionOpenShift,
+			management: controlplanev1.ManagementEndpointPrivate, server: roksPrivate, want: managedkubeconfig.ClusterCA},
+		{name: "ROKS Private on the shared private host, any case", distribution: controlplanev1.DistributionOpenShift,
+			management: controlplanev1.ManagementEndpointPrivate, server: prvROKSPrivate, want: managedkubeconfig.ClusterCA},
+		{name: "ROKS VPE serves the publicly trusted certificate", distribution: controlplanev1.DistributionOpenShift,
+			management: controlplanev1.ManagementEndpointVirtualPrivateEndpoint, server: roksVPE, want: managedkubeconfig.SystemRoots},
+		// In ca-mon IBM names one per-cluster host for both endpoints: one host serves one certificate, so both get the
+		// same first trust, the system roots of the publicly trusted certificate whose names cover *.private.<region> and
+		// *.api.private.<region> (not yet verified for these hosts; the fallback is the cluster CA).
+		{name: "ROKS ca-mon Private before the move", distribution: controlplanev1.DistributionOpenShift,
+			management: controlplanev1.ManagementEndpointPrivate, server: caMonBefore, want: managedkubeconfig.SystemRoots},
+		{name: "ROKS ca-mon VPE before the move", distribution: controlplanev1.DistributionOpenShift,
+			management: controlplanev1.ManagementEndpointVirtualPrivateEndpoint, server: caMonBefore, want: managedkubeconfig.SystemRoots},
+		{name: "ROKS ca-mon Private after the move to 443", distribution: controlplanev1.DistributionOpenShift,
+			management: controlplanev1.ManagementEndpointPrivate, server: caMonAfter, want: managedkubeconfig.SystemRoots},
+		{name: "ROKS ca-mon VPE after the move to 443", distribution: controlplanev1.DistributionOpenShift,
+			management: controlplanev1.ManagementEndpointVirtualPrivateEndpoint, server: caMonAfter, want: managedkubeconfig.SystemRoots},
+		// Hosts that only look like the shared front end are per-cluster hosts.
+		{name: "ROKS Private on a host whose first label is c and letters", distribution: controlplanev1.DistributionOpenShift,
+			management: controlplanev1.ManagementEndpointPrivate, server: "https://cluster1.private.eu-de.containers.cloud.ibm.com:443",
+			want: managedkubeconfig.SystemRoots},
+		{name: "ROKS Private on a -e host", distribution: controlplanev1.DistributionOpenShift,
+			management: controlplanev1.ManagementEndpointPrivate, server: prvROKSControlPlane, want: managedkubeconfig.SystemRoots},
+		{name: "ROKS Private on c<NNN> without .private", distribution: controlplanev1.DistributionOpenShift,
+			management: controlplanev1.ManagementEndpointPrivate, server: "https://c113.eu-de.containers.cloud.ibm.com:30102",
+			want: managedkubeconfig.SystemRoots},
+		{name: "ROKS Private on a server that is not a URL gets the narrower trust", distribution: controlplanev1.DistributionOpenShift,
+			management: controlplanev1.ManagementEndpointPrivate, server: "", want: managedkubeconfig.ClusterCA},
+		{name: "unknown endpoint gets the narrower trust", distribution: controlplanev1.DistributionOpenShift, management: "Link",
+			server: roksVPE, want: managedkubeconfig.ClusterCA},
+		{name: "unknown distribution on the VPE gets the narrower trust", distribution: "Other",
+			management: controlplanev1.ManagementEndpointVirtualPrivateEndpoint, server: roksVPE, want: managedkubeconfig.ClusterCA},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			got := CATrustFor(tc.distribution, tc.management, tc.server)
+			g.Expect(got).To(Equal(tc.want))
+			g.Expect(got.Validate()).To(Succeed(), "a mode the kubeconfig library accepts")
+		})
+	}
+}
+
+// TestCATrustForOneHostOneTrust checks on every getCluster capture that two management endpoints selecting the same URL
+// get the same first trust: IBM's front end picks the certificate by host, so a trust chosen by the endpoint's name
+// alone would be wrong for one of them wherever IBM names one host for both (the ca-mon captures, where the VPE URL
+// equals the private service endpoint URL).
+func TestCATrustForOneHostOneTrust(t *testing.T) {
+	names, err := filepath.Glob(fixturePath("*getCluster*.json"))
+	g := NewWithT(t)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(names).NotTo(BeEmpty())
+	endpoints := []controlplanev1.ManagementEndpoint{controlplanev1.ManagementEndpointDefault, controlplanev1.ManagementEndpointPrivate,
+		controlplanev1.ManagementEndpointVirtualPrivateEndpoint}
+	shared := 0
+	for _, name := range names {
+		c := bindingCluster(t, filepath.Base(name))
+		d := controlplanev1.DistributionKubernetes
+		if c.Type == "openshift" {
+			d = controlplanev1.DistributionOpenShift
+		}
+		for i, a := range endpoints {
+			for _, b := range endpoints[i+1:] {
+				serverA, errA := ManagementServerURL(d, a, c)
+				serverB, errB := ManagementServerURL(d, b, c)
+				if errA != nil || errB != nil || serverA != serverB || a == controlplanev1.ManagementEndpointDefault {
+					// Default keeps its observed trust whatever the host; no capture names masterURL for another endpoint
+					// on OpenShift.
+					continue
+				}
+				shared++
+				g.Expect(CATrustFor(d, a, serverA)).To(Equal(CATrustFor(d, b, serverB)), "%s: %s and %s select %s", name, a, b, serverA)
+			}
+		}
+	}
+	g.Expect(shared).To(BeNumerically(">", 0), "the ca-mon captures name one URL for Private and VirtualPrivateEndpoint")
+}
+
+// TestAdminKubeconfigEndpoint pins the endpointType of IBM's admin kubeconfig per management endpoint: none for Default,
+// so the default request stays the one observed on IBM Cloud, and the swagger's private and vpe otherwise.
+func TestAdminKubeconfigEndpoint(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect(AdminKubeconfigEndpoint("")).To(Equal(kubernetesservice.KubeconfigEndpointDefault))
+	g.Expect(AdminKubeconfigEndpoint(controlplanev1.ManagementEndpointDefault)).To(Equal(kubernetesservice.KubeconfigEndpointDefault))
+	g.Expect(AdminKubeconfigEndpoint(controlplanev1.ManagementEndpointPrivate)).To(Equal(kubernetesservice.KubeconfigEndpointPrivate))
+	g.Expect(AdminKubeconfigEndpoint(controlplanev1.ManagementEndpointVirtualPrivateEndpoint)).To(Equal(kubernetesservice.KubeconfigEndpointVPE))
+	g.Expect(AdminKubeconfigEndpoint("Link")).To(Equal(kubernetesservice.KubeconfigEndpointDefault),
+		"ManagementServerURL refuses an unknown endpoint before any kubeconfig is fetched")
+}
+
+// TestManagementServerURLByEndpoint selects the URL per management endpoint on the scrubbed getCluster captures: eu-de
+// IKS and ROKS (2026-11-16), the ca-mon ROKS cluster after IBM moved its control plane to port 443 (2026-11-26), and
+// the private-only URLs observed on IBM Cloud for IKS 1.36 (2026-11-17) and ROKS 4.22 (2026-11-26).
+func TestManagementServerURLByEndpoint(t *testing.T) {
+	iks := bindingCluster(t, "iks-getCluster-normal.json")
+	roks := bindingCluster(t, "roks-getCluster-normal.json")
+	caMon := bindingCluster(t, "roks-ca-mon-getCluster-4.22-switched.json")
+	// deploying is the IKS capture while the control plane deploys: every URL is "".
+	deploying := bindingCluster(t, "iks-getCluster-deploying.json")
+	privateOnly := func(base *kubernetesservice.Cluster, controlPlaneURL, privateURL, vpeURL string) *kubernetesservice.Cluster {
+		c := *base
+		c.ControlPlaneURL, c.PublicServiceEndpointURL, c.PrivateServiceEndpointURL, c.VirtualPrivateEndpointURL = controlPlaneURL, "", privateURL, vpeURL
+		return &c
+	}
+	with := func(base *kubernetesservice.Cluster, mutate func(c *kubernetesservice.Cluster)) *kubernetesservice.Cluster {
+		c := *base
+		mutate(&c)
+		return &c
+	}
+	const (
+		prvROKSControlPlane = "https://c100-e.private.eu-de.containers.cloud.ibm.com:32352"
+		prvROKSSE           = "https://c100.private.eu-de.containers.cloud.ibm.com:32352"
+		prvROKSVPE          = "https://roksclusterid0000002.vpe.private.eu-de.containers.cloud.ibm.com:32352"
+		prvIKSSE            = "https://c106.private.eu-de.containers.cloud.ibm.com:31328"
+	)
+	testCases := []struct {
+		name         string
+		distribution controlplanev1.Distribution
+		management   controlplanev1.ManagementEndpoint
+		cluster      *kubernetesservice.Cluster
+		want         string
+		wantPending  string
+		wantErr      string
+	}{
+		{name: "IKS Default is masterURL", distribution: controlplanev1.DistributionKubernetes, management: controlplanev1.ManagementEndpointDefault,
+			cluster: iks, want: "https://c111.eu-de.containers.cloud.ibm.com:30101"},
+		{name: "IKS Private is the private service endpoint", distribution: controlplanev1.DistributionKubernetes,
+			management: controlplanev1.ManagementEndpointPrivate, cluster: iks, want: "https://c111.private.eu-de.containers.cloud.ibm.com:30101"},
+		{name: "IKS VPE is the per-cluster VPE host", distribution: controlplanev1.DistributionKubernetes,
+			management: controlplanev1.ManagementEndpointVirtualPrivateEndpoint, cluster: iks,
+			want: "https://iksclusterid00000001.vpe.private.eu-de.containers.cloud.ibm.com:30101"},
+		{name: "ROKS Private is the non -e private host", distribution: controlplanev1.DistributionOpenShift,
+			management: controlplanev1.ManagementEndpointPrivate, cluster: roks, want: "https://c113.private.eu-de.containers.cloud.ibm.com:30102"},
+		{name: "ROKS VPE", distribution: controlplanev1.DistributionOpenShift, management: controlplanev1.ManagementEndpointVirtualPrivateEndpoint,
+			cluster: roks, want: "https://roksclusterid0000002.vpe.private.eu-de.containers.cloud.ibm.com:30102"},
+		// In ca-mon after the move to port 443, the VPE URL equals the private service endpoint URL.
+		{name: "ROKS ca-mon VPE after the move to 443", distribution: controlplanev1.DistributionOpenShift,
+			management: controlplanev1.ManagementEndpointVirtualPrivateEndpoint, cluster: caMon,
+			want: "https://roksclusterid0000002.api.private.ca-mon.containers.cloud.ibm.com:443"},
+		{name: "ROKS ca-mon Private after the move to 443", distribution: controlplanev1.DistributionOpenShift,
+			management: controlplanev1.ManagementEndpointPrivate, cluster: caMon,
+			want: "https://roksclusterid0000002.api.private.ca-mon.containers.cloud.ibm.com:443"},
+		// On a private-only IKS cluster, Default and Private are the same address.
+		{name: "private-only IKS Private equals Default", distribution: controlplanev1.DistributionKubernetes,
+			management: controlplanev1.ManagementEndpointPrivate, cluster: privateOnly(iks, prvIKSSE, prvIKSSE, ""), want: prvIKSSE},
+		// On a private-only ROKS cluster they are two hosts: Private is the private service endpoint on purpose.
+		{name: "private-only ROKS Default is the private -e host", distribution: controlplanev1.DistributionOpenShift,
+			cluster: privateOnly(roks, prvROKSControlPlane, prvROKSSE, prvROKSVPE), want: prvROKSControlPlane},
+		{name: "private-only ROKS Private is the private service endpoint, not masterURL", distribution: controlplanev1.DistributionOpenShift,
+			management: controlplanev1.ManagementEndpointPrivate, cluster: privateOnly(roks, prvROKSControlPlane, prvROKSSE, prvROKSVPE), want: prvROKSSE},
+		{name: "private-only ROKS VPE", distribution: controlplanev1.DistributionOpenShift, management: controlplanev1.ManagementEndpointVirtualPrivateEndpoint,
+			cluster: privateOnly(roks, prvROKSControlPlane, prvROKSSE, prvROKSVPE), want: prvROKSVPE},
+		// A URL IBM has not reported yet is waited for, never replaced by another one.
+		{name: "VPE not reported while masterURL is set waits", distribution: controlplanev1.DistributionKubernetes,
+			management: controlplanev1.ManagementEndpointVirtualPrivateEndpoint,
+			cluster:    with(iks, func(c *kubernetesservice.Cluster) { c.VirtualPrivateEndpointURL = "" }), wantPending: "virtualPrivateEndpointURL"},
+		{name: "Private not reported waits", distribution: controlplanev1.DistributionOpenShift, management: controlplanev1.ManagementEndpointPrivate,
+			cluster: with(roks, func(c *kubernetesservice.Cluster) { c.PrivateServiceEndpointURL = "" }), wantPending: "privateServiceEndpointURL"},
+		{name: "deploying capture: VPE not reported", distribution: controlplanev1.DistributionKubernetes,
+			management: controlplanev1.ManagementEndpointVirtualPrivateEndpoint, cluster: deploying, wantPending: "virtualPrivateEndpointURL"},
+		{name: "deploying capture: Default not reported", distribution: controlplanev1.DistributionKubernetes, cluster: deploying, wantPending: "masterURL"},
+		// The selected URL gets the masterURL checks, named by its field.
+		{name: "VPE URL over http is refused", distribution: controlplanev1.DistributionKubernetes,
+			management: controlplanev1.ManagementEndpointVirtualPrivateEndpoint,
+			cluster: with(iks, func(c *kubernetesservice.Cluster) {
+				c.VirtualPrivateEndpointURL = "http://x.vpe.private.eu-de.containers.cloud.ibm.com:1"
+			}),
+			wantErr: `IBM virtualPrivateEndpointURL "http://x.vpe.private.eu-de.containers.cloud.ibm.com:1" of cluster iksclusterid00000001 uses scheme "http"`},
+		{name: "Private URL without a port gets 443", distribution: controlplanev1.DistributionKubernetes, management: controlplanev1.ManagementEndpointPrivate,
+			cluster: with(iks, func(c *kubernetesservice.Cluster) {
+				c.PrivateServiceEndpointURL = "https://c111.private.eu-de.containers.cloud.ibm.com"
+			}),
+			want: "https://c111.private.eu-de.containers.cloud.ibm.com:443"},
+		{name: "unknown management endpoint", distribution: controlplanev1.DistributionKubernetes, management: "Link", cluster: iks,
+			wantErr: `unknown spec.endpoints.management "Link"`},
+		{name: "unknown distribution before the endpoint", distribution: "Other", management: controlplanev1.ManagementEndpointVirtualPrivateEndpoint,
+			cluster: iks, wantErr: `unknown distribution "Other"`},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			got, err := ManagementServerURL(tc.distribution, tc.management, tc.cluster)
+			var notReported *ManagementURLNotReportedError
+			switch {
+			case tc.wantPending != "":
+				g.Expect(errors.As(err, &notReported)).To(BeTrue(), "a URL not reported yet is waited for")
+				g.Expect(notReported.Field).To(Equal(tc.wantPending))
+				g.Expect(notReported.ClusterID).To(Equal(tc.cluster.ID))
+				g.Expect(err.Error()).To(Equal("IBM reports no " + tc.wantPending + " for cluster " + tc.cluster.ID +
+					" yet; it is set once the control plane is deployed"))
+				g.Expect(got).To(BeEmpty())
+			case tc.wantErr != "":
+				g.Expect(err).To(MatchError(ContainSubstring(tc.wantErr)))
+				g.Expect(errors.As(err, &notReported)).To(BeFalse(), "a URL CAPIBM cannot use is terminal, not waited for")
+				g.Expect(got).To(BeEmpty())
+			default:
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(got).To(Equal(tc.want))
+			}
+		})
+	}
 }
 
 func TestKubeconfigPolicy(t *testing.T) {
@@ -518,7 +763,7 @@ func TestManagementServerURL(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-			got, err := ManagementServerURL(tc.distribution, tc.cluster)
+			got, err := ManagementServerURL(tc.distribution, "", tc.cluster)
 			if tc.wantErr != "" {
 				g.Expect(err).To(MatchError(ContainSubstring(tc.wantErr)))
 				g.Expect(got).To(BeEmpty())

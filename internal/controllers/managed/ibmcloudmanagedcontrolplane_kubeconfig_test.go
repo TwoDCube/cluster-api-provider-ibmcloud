@@ -429,7 +429,7 @@ func TestControlPlaneKubeconfigEndpoint(t *testing.T) {
 		f, prober := newKubeconfigFixture(t, nil)
 		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, true), nil),
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, true), nil),
 			f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil))
 		_, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
@@ -481,7 +481,7 @@ func TestControlPlaneKubeconfigEndpoint(t *testing.T) {
 			f, prober := newKubeconfigFixture(t, nil)
 			prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
 			gomock.InOrder(f.expectObserve(cpCluster("normal")),
-				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, true), nil),
+				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, true), nil),
 				f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil))
 			_, err := f.reconcile()
 			g.Expect(err).NotTo(HaveOccurred())
@@ -579,7 +579,7 @@ func TestControlPlaneKubeconfigInitialization(t *testing.T) {
 
 		// The next one reads the endpoint from the API server, writes a verified Secret with cluster-id and initializes.
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, true), nil),
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, true), nil),
 			f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil))
 		result, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
@@ -619,7 +619,7 @@ func TestControlPlaneKubeconfigInitialization(t *testing.T) {
 	t.Run("no_initialization_without_a_verified_secret", func(t *testing.T) {
 		g := NewWithT(t)
 		f, prober := newKubeconfigFixture(t, nil)
-		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).
+		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).
 			Return(nil, ibmError(kubernetesservice.OpGetAdminKubeconfig, http.StatusInternalServerError, "E0004")))
 
 		_, err := f.reconcile()
@@ -649,7 +649,7 @@ func TestControlPlaneKubeconfigInitialization(t *testing.T) {
 		f, prober := newKubeconfigFixture(t, nil)
 		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, true), nil),
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, true), nil),
 			f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil))
 		_, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
@@ -689,7 +689,7 @@ func TestControlPlaneKubeconfigSecretContract(t *testing.T) {
 		f, prober := newKubeconfigFixture(t, nil)
 		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, true), nil),
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, true), nil),
 			f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil))
 
 		_, err := f.reconcile()
@@ -814,7 +814,7 @@ func TestControlPlaneKubeconfigVerifyBeforeWrite(t *testing.T) {
 			return workloadprobe.Result{}, probeFailure(workloadprobe.FailureUnauthorized, "SelfSubjectReview")
 		})
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(fresh, true), nil).Times(1))
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(fresh, true), nil).Times(1))
 
 		result, err := f.reconcile()
 
@@ -857,7 +857,7 @@ func TestControlPlaneKubeconfigVerifyBeforeWrite(t *testing.T) {
 		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
 		f.clock.SetTime(cpTestStart.Add(24 * time.Hour))
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(fresh, true), nil),
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(fresh, true), nil),
 			f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: stored.ca.pem}, nil))
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
@@ -877,7 +877,7 @@ func TestControlPlaneKubeconfigVerifyBeforeWrite(t *testing.T) {
 			return passing("v1.36.5+IKS"), nil
 		})
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, true), nil),
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, true), nil),
 			f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil))
 
 		_, err := f.reconcile()
@@ -902,7 +902,7 @@ func TestControlPlaneKubeconfigVerifyBeforeWrite(t *testing.T) {
 			return passing("v1.34.9"), nil
 		})
 		gomock.InOrder(f.expectObserve(roksCluster()),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, false), nil),
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, false), nil),
 			f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil))
 
 		_, err := f.reconcile()
@@ -920,7 +920,7 @@ func TestControlPlaneKubeconfigVerifyBeforeWrite(t *testing.T) {
 		f, prober := newKubeconfigFixture(t, withOpenShift)
 		prober.setAnswer(alwaysPassing("v1.34.9"))
 		gomock.InOrder(f.expectObserve(roksCluster()),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, false), nil))
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, false), nil))
 
 		_, err := f.reconcile()
 
@@ -982,7 +982,7 @@ func TestControlPlaneKubeconfigRefresh(t *testing.T) {
 		})
 		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, true), nil).Times(1))
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, true), nil).Times(1))
 		before := f.kubeconfigSecret()
 
 		_, err := f.reconcile()
@@ -1014,7 +1014,7 @@ func TestControlPlaneKubeconfigRefresh(t *testing.T) {
 		moved := cpCluster("normal")
 		moved.ControlPlaneURL = "https://c111-e.us-south.containers.cloud.ibm.com"
 		gomock.InOrder(f.expectObserve(moved),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, true), nil),
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, true), nil),
 			f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil))
 
 		_, err := f.reconcile()
@@ -1046,7 +1046,7 @@ func TestControlPlaneKubeconfigRefresh(t *testing.T) {
 		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
 		c := withCARotation(cpCluster("normal"), "rotation_complete", "2026-11-16T02:50:00+0000", "2026-11-16T03:00:00+0000")
 		gomock.InOrder(f.expectObserve(c),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(rotated, true), nil),
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(rotated, true), nil),
 			f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: rotatedCA.pem}, nil))
 
 		result, err := f.reconcile()
@@ -1100,7 +1100,7 @@ func TestControlPlaneKubeconfigRefresh(t *testing.T) {
 			})
 			prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
 			gomock.InOrder(f.expectObserve(withLiveControlPlane(t, cpCluster("normal"), tc.requested)),
-				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, true), nil),
+				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, true), nil),
 				f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil))
 
 			result, err := f.reconcile()
@@ -1213,7 +1213,7 @@ func TestControlPlaneKubeconfigRefresh(t *testing.T) {
 		forbidden := ibmError(kubernetesservice.OpGetAdminKubeconfig, http.StatusForbidden, "")
 		rotating := withLiveControlPlane(t, cpCluster("normal"), "iks-getCluster-ca-rotating-control_plane_updating.json")
 		attempt := func() {
-			gomock.InOrder(f.expectObserve(rotating), f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(nil, forbidden))
+			gomock.InOrder(f.expectObserve(rotating), f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(nil, forbidden))
 		}
 
 		_, err := f.reconcileAt(0, attempt)
@@ -1243,7 +1243,7 @@ func TestControlPlaneKubeconfigRefresh(t *testing.T) {
 		forbidden := ibmError(kubernetesservice.OpGetAdminKubeconfig, http.StatusForbidden, "")
 		rotating := withLiveControlPlane(t, cpCluster("normal"), "iks-getCluster-ca-rotating-control_plane_updating.json")
 		gomock.InOrder(f.expectObserve(rotating),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(nil, forbidden))
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(nil, forbidden))
 
 		_, err := f.reconcile()
 
@@ -1260,7 +1260,7 @@ func TestControlPlaneKubeconfigRefresh(t *testing.T) {
 		// After the step (rotation_complete), the next attempt fails the same way and is False.
 		_, err = f.reconcileAt(time.Hour, func() {
 			gomock.InOrder(f.expectObserve(withLiveControlPlane(t, cpCluster("normal"), "iks-getCluster-ca-rotation_complete.json")),
-				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(nil, forbidden))
+				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(nil, forbidden))
 		})
 		g.Expect(err).NotTo(HaveOccurred())
 		condition := expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition,
@@ -1285,7 +1285,7 @@ func TestControlPlaneKubeconfigRefresh(t *testing.T) {
 		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
 		c := withCARotation(cpCluster("normal"), "ready_for_rotation", "2026-11-16T02:50:00+0000", "2026-11-16T02:56:00+0000")
 		gomock.InOrder(f.expectObserve(c),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(reissued, true), nil),
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(reissued, true), nil),
 			f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: newCA.pem}, nil))
 
 		_, err := f.reconcile()
@@ -1363,7 +1363,7 @@ func TestControlPlaneKubeconfigRefresh(t *testing.T) {
 				answer = kubeconfigCredentials{ca: creds.ca, admin: creds.ca.issueAdmin(t, cpTestAdminCN, cpTestStart, cpTestStart.AddDate(2, 0, 0))}
 			}
 			gomock.InOrder(f.expectObserve(withCARotation(cpCluster("normal"), "", "", "")),
-				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(answer, true), nil))
+				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(answer, true), nil))
 
 			_, err := f.reconcile()
 
@@ -1481,7 +1481,7 @@ func TestControlPlaneKubeconfigUnauthorizedRun(t *testing.T) {
 		g := NewWithT(t)
 		f, prober, creds := newUnauthorizedFixture(t, nil)
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, true), nil))
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, true), nil))
 
 		result, err := f.reconcile()
 
@@ -1555,7 +1555,7 @@ func TestControlPlaneKubeconfigUnauthorizedRun(t *testing.T) {
 			})
 			f.expectObserve(cpCluster("normal"))
 			if tc.wantFetch {
-				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, true), nil)
+				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, true), nil)
 			}
 
 			result, err := f.reconcile()
@@ -1631,7 +1631,7 @@ func TestControlPlaneKubeconfigProbeHygiene(t *testing.T) {
 				})
 				fresh := newKubeconfigCredentials(t, 0)
 				gomock.InOrder(f.expectObserve(cpCluster("normal")),
-					f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(fresh, true), nil))
+					f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(fresh, true), nil))
 			},
 			wantInCondition: "SelfSubjectReview failed (Unauthorized)",
 		},
@@ -1682,7 +1682,7 @@ func TestControlPlaneKubeconfigProbeHygiene(t *testing.T) {
 					return markedUser(), nil
 				})
 				gomock.InOrder(f.expectObserve(cpCluster("normal")),
-					f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, true), nil),
+					f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, true), nil),
 					f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil))
 			},
 		},
@@ -1739,7 +1739,7 @@ func TestControlPlaneKubeconfigVersions(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				g := NewWithT(t)
 				creds := newKubeconfigCredentials(t, time.Hour)
-				trust := managedscope.CATrustFor(controlplanev1.DistributionKubernetes)
+				trust := managedscope.CATrustFor(controlplanev1.DistributionKubernetes, "", cpTestServer)
 				if tc.setup != nil {
 					trust = managedkubeconfig.SystemRoots
 				}
@@ -1874,7 +1874,7 @@ func TestControlPlaneEnvtestKubeconfigSecret(t *testing.T) {
 	c.Name = "dev"
 	gomock.InOrder(
 		kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(c, nil),
-		kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, true), nil),
+		kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, true), nil),
 		kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil),
 		kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(c, nil),
 	)
@@ -1919,7 +1919,7 @@ func TestControlPlaneKubeconfigFailures(t *testing.T) {
 		answer.KeyPEM = other.admin.KeyPEM
 		f, prober := newKubeconfigFixture(t, nil)
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(answer, nil),
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(answer, nil),
 			f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil))
 
 		result, err := f.reconcile()
@@ -1955,7 +1955,7 @@ func TestControlPlaneKubeconfigFailures(t *testing.T) {
 			g := NewWithT(t)
 			f, prober := newKubeconfigFixture(t, nil)
 			gomock.InOrder(f.expectObserve(cpCluster("normal")),
-				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(nil, tc.err))
+				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(nil, tc.err))
 
 			result, err := f.reconcile()
 
@@ -1986,7 +1986,7 @@ func TestControlPlaneKubeconfigFailures(t *testing.T) {
 			},
 		})
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, true), nil),
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, true), nil),
 			f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil))
 
 		_, err := f.reconcile()
@@ -2041,7 +2041,7 @@ func TestControlPlaneKubeconfigRefreshBackoff(t *testing.T) {
 		forbidden := ibmError(kubernetesservice.OpGetAdminKubeconfig, http.StatusForbidden, "")
 		attempt := func() {
 			gomock.InOrder(f.expectObserve(roksCluster()),
-				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(nil, forbidden))
+				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(nil, forbidden))
 		}
 		observeOnly := func() { f.expectObserve(roksCluster()) }
 
@@ -2084,7 +2084,7 @@ func TestControlPlaneKubeconfigRefreshBackoff(t *testing.T) {
 			RetryAfter: 10 * time.Minute}
 		limited := func() {
 			gomock.InOrder(f.expectObserve(cpCluster("normal")),
-				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(nil, rateLimited))
+				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(nil, rateLimited))
 		}
 
 		for _, after := range []time.Duration{0, 10 * time.Minute} {
@@ -2103,7 +2103,7 @@ func TestControlPlaneKubeconfigRefreshBackoff(t *testing.T) {
 		// The third attempt, Retry-After later again, succeeds.
 		_, err := f.reconcileAt(20*time.Minute, func() {
 			gomock.InOrder(f.expectObserve(cpCluster("normal")),
-				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, true), nil),
+				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, true), nil),
 				f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil))
 		})
 		g.Expect(err).NotTo(HaveOccurred())
@@ -2119,7 +2119,7 @@ func TestControlPlaneKubeconfigRefreshBackoff(t *testing.T) {
 
 		result, err := f.reconcileAt(0, func() {
 			gomock.InOrder(f.expectObserve(roksCluster()),
-				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(nil, rateLimited))
+				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(nil, rateLimited))
 		})
 
 		g.Expect(err).NotTo(HaveOccurred())
@@ -2144,7 +2144,7 @@ func TestControlPlaneKubeconfigRefreshBackoff(t *testing.T) {
 		})
 		attempt := func() {
 			gomock.InOrder(f.expectObserve(cpCluster("normal")),
-				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID).Return(adminAnswer(creds, true), nil),
+				f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(adminAnswer(creds, true), nil),
 				f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil))
 		}
 

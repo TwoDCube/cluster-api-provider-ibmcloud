@@ -145,6 +145,79 @@ func TestEndpointFromServerURL(t *testing.T) {
 	}
 }
 
+// TestAdminKubeconfigServerNote decides when a fetched admin kubeconfig's server is reported as differing from the URL
+// of the selected management endpoint: only for Private and VirtualPrivateEndpoint, only for another host:port, and
+// never with anything from the kubeconfig but the address.
+func TestAdminKubeconfigServerNote(t *testing.T) {
+	const (
+		vpe          = "https://iksclusterid00000001.vpe.private.eu-de.containers.cloud.ibm.com:30101"
+		private      = "https://c111.private.eu-de.containers.cloud.ibm.com:30101"
+		controlPlane = "https://c111.eu-de.containers.cloud.ibm.com:30101"
+	)
+	testCases := []struct {
+		name       string
+		management controlplanev1.ManagementEndpoint
+		kubeconfig string
+		server     string
+		want       string
+	}{
+		{name: "Default is never compared", kubeconfig: private, server: controlPlane},
+		{name: "explicit Default is never compared", management: controlplanev1.ManagementEndpointDefault, kubeconfig: private, server: controlPlane},
+		{name: "VPE agreeing", management: controlplanev1.ManagementEndpointVirtualPrivateEndpoint, kubeconfig: vpe, server: vpe},
+		{name: "VPE agreeing without case and with an implied 443", management: controlplanev1.ManagementEndpointVirtualPrivateEndpoint,
+			kubeconfig: "https://IKSCLUSTERID00000001.vpe.private.eu-de.containers.cloud.ibm.com", server: "https://iksclusterid00000001.vpe.private.eu-de.containers.cloud.ibm.com:443"},
+		{name: "VPE kubeconfig names the control plane URL", management: controlplanev1.ManagementEndpointVirtualPrivateEndpoint, kubeconfig: controlPlane, server: vpe,
+			want: "IBM's admin kubeconfig for endpointType vpe of cluster iksclusterid00000001 names server c111.eu-de.containers.cloud.ibm.com:30101, " +
+				"but the URL IBM reports for spec.endpoints.management VirtualPrivateEndpoint is " +
+				"iksclusterid00000001.vpe.private.eu-de.containers.cloud.ibm.com:30101; CAPIBM builds the kubeconfig for " +
+				"iksclusterid00000001.vpe.private.eu-de.containers.cloud.ibm.com:30101, the address spec.controlPlaneEndpoint records, " +
+				"and writes it only once it passes the probe"},
+		{name: "Private kubeconfig names another host", management: controlplanev1.ManagementEndpointPrivate, kubeconfig: controlPlane, server: private,
+			want: "IBM's admin kubeconfig for endpointType private of cluster iksclusterid00000001 names server c111.eu-de.containers.cloud.ibm.com:30101"},
+		{name: "a server that is no https URL is not compared", management: controlplanev1.ManagementEndpointPrivate,
+			kubeconfig: "http://c111.eu-de.containers.cloud.ibm.com:30101", server: private},
+		{name: "no server is not compared", management: controlplanev1.ManagementEndpointPrivate, server: private},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			got := AdminKubeconfigServerNote("iksclusterid00000001", tc.management, tc.kubeconfig, tc.server)
+			if tc.want == "" {
+				g.Expect(got).To(BeEmpty())
+				return
+			}
+			g.Expect(got).To(HavePrefix(tc.want))
+			g.Expect(got).NotTo(ContainSubstring("https://"), "addresses as host:port only")
+		})
+	}
+}
+
+// TestReachabilityHint pins the remedy an unreachable API server names per management endpoint: Default keeps its
+// sentence, Private names IBM's private service network, and the VPE names the cluster's VPC and the VPE gateway's
+// security group.
+func TestReachabilityHint(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect(ReachabilityHint("", "c1")).To(Equal("private-only clusters need private connectivity"))
+	g.Expect(ReachabilityHint(controlplanev1.ManagementEndpointDefault, "c1")).To(Equal("private-only clusters need private connectivity"))
+	g.Expect(ReachabilityHint(controlplanev1.ManagementEndpointPrivate, "c1")).To(Equal("spec.endpoints.management Private needs a " +
+		"management cluster that reaches IBM's private service network: one that runs in IBM Cloud, or connects through a " +
+		"Transit Gateway, a VPN or Direct Link"))
+	g.Expect(ReachabilityHint(controlplanev1.ManagementEndpointVirtualPrivateEndpoint, "c1")).To(Equal("spec.endpoints.management " +
+		"VirtualPrivateEndpoint needs a management cluster in the cluster's VPC or in a network connected to it, admitted by the " +
+		"security group kube-vpegw-c1 of the cluster's VPE gateway"))
+	g.Expect(ReachabilityHint(controlplanev1.ManagementEndpointVirtualPrivateEndpoint, "")).To(ContainSubstring("kube-vpegw-<clusterID>"))
+}
+
+// TestEffectiveManagementEndpoint reads an omitted spec.endpoints.management as Default, like the CEL rule.
+func TestEffectiveManagementEndpoint(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect(effectiveManagementEndpoint("")).To(Equal(controlplanev1.ManagementEndpointDefault))
+	for _, m := range []controlplanev1.ManagementEndpoint{controlplanev1.ManagementEndpointDefault, controlplanev1.ManagementEndpointPrivate,
+		controlplanev1.ManagementEndpointVirtualPrivateEndpoint} {
+		g.Expect(effectiveManagementEndpoint(m)).To(Equal(m))
+	}
+}
+
 func TestUserProvidedSecretProblem(t *testing.T) {
 	labelled := map[string]string{clusterv1.ClusterNameLabel: "dev"}
 	testCases := []struct {

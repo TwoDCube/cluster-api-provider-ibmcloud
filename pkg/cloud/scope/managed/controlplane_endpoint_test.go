@@ -92,7 +92,7 @@ func TestControlPlaneURLMovesWhenTheUpdateEnds(t *testing.T) {
 			g.Expect(IsControlPlaneReady(c)).To(Equal(tc.ready))
 			g.Expect(IsVersionUpdatePending(c)).To(Equal(tc.pending))
 			g.Expect(c.State).To(Equal(tc.state))
-			server, err := ManagementServerURL(controlplanev1.DistributionOpenShift, c)
+			server, err := ManagementServerURL(controlplanev1.DistributionOpenShift, "", c)
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(server).To(Equal(tc.server))
 		})

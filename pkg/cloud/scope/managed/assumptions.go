@@ -411,30 +411,96 @@ func RegistryBucketOnDelete(d controlplanev1.Distribution, policy controlplanev1
 // cluster CA. kubernetesservice sends this value; the constant records the decision with the other live facts.
 const AdminKubeconfigFormat = "json"
 
-// CATrustFor returns how the API server certificate of a distribution's control plane is verified at its masterURL
-// (ManagementServerURL).
-// Observed on IBM Cloud: IKS serves a certificate of the cluster CA, so the system roots fail and ClusterCA is used,
-// on the public control plane and on the private service endpoint of a private-only cluster alike; ROKS's "-e" public
-// control plane serves a publicly trusted certificate that getCACert's CA does not validate, so SystemRoots is used.
-// Observed on IBM Cloud 2026-11-26 (ca-mon, ROKS 4.21->4.22): the per-cluster <cluster>.api.<region-domain> control
-// plane serves a publicly trusted certificate too, the same one on its NodePort before and on port 443 after IBM moved
-// the control plane, and IBM's admin kubeconfig carries no CA data before or after, so a move needs no other trust.
-// Observed on IBM Cloud 2026-11-26 (ROKS 4.22, eu-de, private-only): masterURL is the private "-e" host
-// (c<NNN>-e.private.<region>.containers.cloud.ibm.com), which serves a publicly trusted certificate for
-// *.private.<region>.containers.cloud.ibm.com; from inside the cluster's VPC it verified with the system roots and not
-// with getCACert's CA, so SystemRoots holds for a private-only ROKS control plane too. IBM's front end picks the
-// certificate by host name: the same cluster's private service endpoint URL (c<NNN>.private...), which CAPIBM does not
-// use, served the cluster's own certificate, which only getCACert's CA verified. That, and a masterURL that can change
-// (confirmed by the IKS API team, 2026-11-23), is why the callers still try the other mode after a TLS failure and
-// record the winner. An unknown distribution gets ClusterCA, the narrower trust.
+// CATrustFor returns how the API server certificate of a distribution's control plane is first verified at the URL that
+// the management endpoint selects (ManagementServerURL). IBM's front end picks the certificate by the host name the
+// client asks for (SNI), so the trust depends on the host as well as on the distribution: for OpenShift's Private and
+// VirtualPrivateEndpoint it is read from the selected URL's host (sharedPrivateFrontEndHost), not from the endpoint's
+// name, because IBM names the same per-cluster host for both in some regions (in ca-mon the VPE URL equals the private
+// service endpoint URL), and one host serves one certificate. The callers try the other mode after a TLS failure and
+// record the winner, so a default that turns out wrong costs one failed handshake, never a connection without
+// verification; that, and a URL that can change (confirmed by the IKS API team, 2026-11-23), is why the fallback stays.
+//
+// Default (masterURL). Observed on IBM Cloud: IKS serves a certificate of the cluster CA, so the system roots fail and
+// ClusterCA is used, on the public control plane and on the private service endpoint of a private-only cluster alike;
+// ROKS's "-e" public control plane serves a publicly trusted certificate that getCACert's CA does not validate, so
+// SystemRoots is used. Observed on IBM Cloud 2026-11-26 (ca-mon, ROKS 4.21->4.22): the per-cluster
+// <cluster>.api.<region-domain> control plane serves a publicly trusted certificate too, the same one on its NodePort
+// before and on port 443 after IBM moved the control plane, and IBM's admin kubeconfig carries no CA data before or
+// after, so a move needs no other trust. Observed on IBM Cloud 2026-11-26 (ROKS 4.22, eu-de, private-only): masterURL
+// is the private "-e" host (c<NNN>-e.private.<region>.containers.cloud.ibm.com), which serves a publicly trusted
+// certificate for *.private.<region>.containers.cloud.ibm.com; from inside the cluster's VPC it verified with the
+// system roots and not with getCACert's CA, so SystemRoots holds for a private-only ROKS control plane too. Default
+// keeps these values whatever the host.
+//
+// Private (privateServiceEndpointURL) and VirtualPrivateEndpoint (virtualPrivateEndpointURL) on Kubernetes: ClusterCA.
+// Observed on IBM Cloud 2026-11-17 (private-only IKS 1.36, managed by CAPIBM from inside its VPC): masterURL is the
+// private service endpoint URL and serves a certificate of the cluster CA. Not yet verified against IBM Cloud: the
+// private service endpoint of an IKS cluster that also has a public one, the VPE of an IKS control plane, and CAPIBM's
+// kubeconfig flow through either; default ClusterCA, whose certificate IKS served on every endpoint observed, fallback
+// SystemRoots.
+//
+// Private and VirtualPrivateEndpoint on OpenShift: ClusterCA on IBM's shared private front end host c<NNN>.private.
+// <region-domain>, SystemRoots on every other host. Observed on IBM Cloud 2026-11-26 (ROKS 4.22, eu-de, private-only,
+// TLS checks from a pod in the cluster's VPC): the private service endpoint URL c<NNN>.private... (not masterURL's "-e"
+// host, same addresses) served the cluster's own certificate (CN=kubernetes, issued by the CA getCACert returns), which
+// only getCACert's CA verified and the system roots did not; the VPE URL <cluster>.vpe.private.<region-domain> served the
+// publicly trusted *.private.<region> certificate, whose names also cover *.vpe.private.<region>,
+// *.api.private.<region> and *.oauth.private.<region>, and verified with the system roots and not with getCACert's
+// CA. Not yet verified against IBM Cloud: the certificate of the per-cluster private hosts of the regions where IBM moved
+// OpenShift control planes to port 443 (in ca-mon both URLs were <cluster>.private.<region-domain> on the NodePort
+// before and <cluster>.api.private.<region-domain>:443 after the move, observed on IBM Cloud 2026-11-26), the private
+// service endpoint of an OpenShift cluster that also has a public one, and CAPIBM's kubeconfig flow through either;
+// default SystemRoots for a per-cluster host, the trust of the publicly trusted certificate whose names cover those
+// hosts, and ClusterCA for a c<NNN>.private host, fallback the other mode. A ClusterCA first try needs getCACert, so a
+// host that is not observed to need the cluster CA is not given it first.
+//
+// An unknown distribution or management endpoint gets ClusterCA, the narrower trust.
 //
 // Parameters:
 //   - d: the control plane's spec.distribution.
-func CATrustFor(d controlplanev1.Distribution) managedkubeconfig.CATrust {
-	if d == controlplanev1.DistributionOpenShift {
-		return managedkubeconfig.SystemRoots
+//   - m: the control plane's spec.endpoints.management; "" means Default.
+//   - server: ManagementServerURL's answer for d and m, the URL the trust is for.
+func CATrustFor(d controlplanev1.Distribution, m controlplanev1.ManagementEndpoint, server string) managedkubeconfig.CATrust {
+	if d != controlplanev1.DistributionOpenShift {
+		// Kubernetes on every endpoint, and an unknown distribution.
+		return managedkubeconfig.ClusterCA
 	}
-	return managedkubeconfig.ClusterCA
+	switch effectiveManagementEndpoint(m) {
+	case controlplanev1.ManagementEndpointDefault:
+		return managedkubeconfig.SystemRoots
+	case controlplanev1.ManagementEndpointPrivate, controlplanev1.ManagementEndpointVirtualPrivateEndpoint:
+		if sharedPrivateFrontEndHost(server) {
+			return managedkubeconfig.ClusterCA
+		}
+		return managedkubeconfig.SystemRoots
+	default:
+		return managedkubeconfig.ClusterCA
+	}
+}
+
+// sharedPrivateFrontEndHost reports whether server's host is one of IBM's shared private front end hosts,
+// c<NNN>.private.<region-domain> (the first label "c" and digits, the second "private"; case is ignored), which serve
+// each cluster's own certificate by SNI on the cluster's port. Observed on IBM Cloud 2026-11-26 (ROKS 4.22, eu-de,
+// private-only, from a pod in the cluster's VPC): c100.private.eu-de.containers.cloud.ibm.com:32352 served the cluster's
+// certificate issued by getCACert's CA, while c100-e.private (masterURL) and the per-cluster .vpe. host, on the same
+// addresses or in the same VPC, served the publicly trusted *.private.eu-de certificate. Every privateServiceEndpointURL
+// of the eu-de captures has this form (c106, c111, c113, c114), the ca-mon captures name per-cluster hosts instead
+// (<cluster>.private. and <cluster>.api.private.), and no VPE URL captured has it. A server that is not a URL with a
+// host returns true, so CATrustFor gives it the narrower trust (ManagementServerURL never returns one).
+//
+// Parameters:
+//   - server: an https URL as ManagementServerURL returns it.
+func sharedPrivateFrontEndHost(server string) bool {
+	u, err := url.Parse(server)
+	if err != nil || u.Hostname() == "" {
+		return true
+	}
+	labels := strings.Split(strings.ToLower(u.Hostname()), ".")
+	if len(labels) < 3 || labels[1] != "private" || len(labels[0]) < 2 || labels[0][0] != 'c' {
+		return false
+	}
+	_, err = strconv.ParseUint(labels[0][1:], 10, 32)
+	return err == nil
 }
 
 // KubeconfigPolicy returns the refresh timings of the admin kubeconfig (managedkubeconfig.Decide).
@@ -510,9 +576,14 @@ const MovedControlPlaneRetryInterval = 30 * time.Second
 // a switch between the two spellings is no change).
 const defaultControlPlanePort = "443"
 
-// ManagementServerURL returns the API server URL CAPIBM uses for a cluster: IBM's masterURL, which is also the server
-// of IBM's admin kubeconfig, normalised to https://<host>:<port> with the port always present. The port is 443 when IBM
-// gives none, because Go's url.Port returns "" then and Cluster API copies only an endpoint with a non-zero port.
+// ManagementServerURL returns the API server URL CAPIBM uses for a cluster: the URL of the IBM control plane endpoint
+// that spec.endpoints.management selects, normalised to https://<host>:<port> with the port always present. Default
+// (and an omitted value) selects IBM's masterURL, which is also the server of IBM's default admin kubeconfig; Private
+// selects serviceEndpoints.privateServiceEndpointURL; VirtualPrivateEndpoint selects virtualPrivateEndpointURL. The
+// port is 443 when IBM gives none, because Go's url.Port returns "" then and Cluster API copies only an endpoint with a
+// non-zero port. CAPIBM never falls back from the selected URL to another one: the user chose the network path, and
+// another URL may not be reachable from the management cluster or may be reachable only over a network the user did
+// not choose.
 // Observed on IBM Cloud: masterURL equals the kubeconfig server on both flavors, with ports such as 30101 and 30102,
 // and on a private-only IKS cluster masterURL is the private service endpoint URL with its port. Confirmed by the IKS
 // API team (2026-11-23): masterURL is never reused by another cluster but can change during the cluster's life (for
@@ -529,31 +600,56 @@ const defaultControlPlanePort = "443"
 // host, the private "-e" front end with the same port (https://c100-e.private.eu-de.containers.cloud.ibm.com:32352 next
 // to the private service endpoint https://c100.private.eu-de.containers.cloud.ibm.com:32352), and it serves the
 // certificate that CATrustFor expects for OpenShift, while the private service endpoint serves one that the system
-// roots do not verify. So both distributions use masterURL, public or private-only, and never fall back to getCluster's
-// privateServiceEndpointURL field, which on private-only ROKS names a host that serves the cluster's own certificate.
+// roots do not verify. So Default uses masterURL on both distributions, public or private-only, and never falls back to
+// getCluster's privateServiceEndpointURL field, which on private-only ROKS names a host that serves the cluster's own
+// certificate; Private selects that field on purpose, and CATrustFor gives it the trust that verifies that certificate.
+// Observed on IBM Cloud in every captured getCluster answer (IKS and ROKS, eu-de and ca-mon, public and private-only):
+// privateServiceEndpointURL and virtualPrivateEndpointURL are "" while the control plane deploys and set once it is
+// deployed, like masterURL; the VPE URL names a per-cluster host (<cluster>.vpe.private.<region-domain>) in eu-de and
+// equals the private service endpoint URL in ca-mon. A selected URL that IBM has not reported yet is a
+// *ManagementURLNotReportedError, on which the caller waits; it never takes another URL instead.
+// Confirmed by the IKS API team (2026-11-23): a URL of a cluster can change during its life, and observed on IBM Cloud
+// 2026-11-26 (ca-mon) the private service endpoint URL changed host and port with masterURL, so the caller follows the
+// selected URL on every reconcile whichever endpoint it is.
 //
 // Parameters:
-//   - d: the control plane's spec.distribution; both distributions use masterURL, so it only rejects an unknown one.
+//   - d: the control plane's spec.distribution; every endpoint has a URL on both distributions, so it only rejects an
+//     unknown one.
+//   - m: the control plane's spec.endpoints.management; "" means Default.
 //   - c: the cluster as GetCluster returned it.
 //
-// It returns an error naming the URL and what is wrong when the distribution is unknown, c is nil, masterURL is empty
-// or does not parse, is not https, carries user information, a path, a query or a fragment, or has a port outside
-// 1-65535. The caller treats the error as terminal for the endpoint and writes nothing.
-func ManagementServerURL(d controlplanev1.Distribution, c *kubernetesservice.Cluster) (string, error) {
+// It returns a *ManagementURLNotReportedError when IBM reports the selected URL as "" (the caller waits), and another
+// error naming the URL and what is wrong when the distribution or the management endpoint is unknown, c is nil, or
+// the URL does not parse, is not https, carries user information, a path, a query or a fragment, or has a port outside
+// 1-65535; the caller treats such an error as terminal for the endpoint and writes nothing.
+func ManagementServerURL(d controlplanev1.Distribution, m controlplanev1.ManagementEndpoint, c *kubernetesservice.Cluster) (string, error) {
 	switch {
 	case d != controlplanev1.DistributionKubernetes && d != controlplanev1.DistributionOpenShift:
 		return "", fmt.Errorf("unknown distribution %q; want %q or %q", d, controlplanev1.DistributionKubernetes, controlplanev1.DistributionOpenShift)
 	case c == nil:
 		return "", errors.New("no IBM cluster to take the control plane URL from")
-	case c.ControlPlaneURL == "":
-		return "", fmt.Errorf("IBM reports no masterURL for cluster %s yet; it is set once the control plane is deployed", c.ID)
 	}
-	u, err := url.Parse(c.ControlPlaneURL)
+	var field, raw string
+	switch effectiveManagementEndpoint(m) {
+	case controlplanev1.ManagementEndpointDefault:
+		field, raw = "masterURL", c.ControlPlaneURL
+	case controlplanev1.ManagementEndpointPrivate:
+		field, raw = "privateServiceEndpointURL", c.PrivateServiceEndpointURL
+	case controlplanev1.ManagementEndpointVirtualPrivateEndpoint:
+		field, raw = "virtualPrivateEndpointURL", c.VirtualPrivateEndpointURL
+	default:
+		return "", fmt.Errorf("unknown spec.endpoints.management %q; want %q, %q or %q", m, controlplanev1.ManagementEndpointDefault,
+			controlplanev1.ManagementEndpointPrivate, controlplanev1.ManagementEndpointVirtualPrivateEndpoint)
+	}
+	if raw == "" {
+		return "", &ManagementURLNotReportedError{ClusterID: c.ID, Field: field}
+	}
+	u, err := url.Parse(raw)
 	if err != nil {
-		return "", fmt.Errorf("IBM masterURL %q of cluster %s is not a URL: %w", c.ControlPlaneURL, c.ID, err)
+		return "", fmt.Errorf("IBM %s %q of cluster %s is not a URL: %w", field, raw, c.ID, err)
 	}
 	if problem := controlPlaneURLProblem(u); problem != "" {
-		return "", fmt.Errorf("IBM masterURL %q of cluster %s %s", c.ControlPlaneURL, c.ID, problem)
+		return "", fmt.Errorf("IBM %s %q of cluster %s %s", field, raw, c.ID, problem)
 	}
 	port := u.Port()
 	if port == "" {
@@ -584,6 +680,31 @@ func controlPlaneURLProblem(u *url.URL) string {
 		}
 	}
 	return ""
+}
+
+// AdminKubeconfigEndpoint returns the endpointType CAPIBM asks IBM's admin kubeconfig for, so that IBM's kubeconfig
+// names the endpoint that spec.endpoints.management selects: none for Default (IBM's default, whose server is masterURL,
+// observed on IBM Cloud on both flavors), private for Private and vpe for VirtualPrivateEndpoint, the values IBM's
+// swagger (2026-11-17) documents for getKubeconfig's endpointType. Not yet verified against IBM Cloud: that IBM's
+// kubeconfig for private and vpe names privateServiceEndpointURL and virtualPrivateEndpointURL as its server, and that
+// its credential is the same admin client certificate as the default one. Default: send endpointType as documented.
+// Fallback: none needed in the code, because CAPIBM builds the kubeconfig for ManagementServerURL's URL from the
+// admin kubeconfig's credential and CA only and verifies it with the probe; a server that names another address is
+// reported (EventReasonAdminKubeconfigServerDiffers), and if IBM refused endpointType, the one-line change is to
+// return KubeconfigEndpointDefault here.
+//
+// Parameters:
+//   - m: the control plane's spec.endpoints.management; "" means Default, and an unknown value gets the default, which
+//     ManagementServerURL has already refused before any kubeconfig is fetched.
+func AdminKubeconfigEndpoint(m controlplanev1.ManagementEndpoint) kubernetesservice.KubeconfigEndpoint {
+	switch effectiveManagementEndpoint(m) {
+	case controlplanev1.ManagementEndpointPrivate:
+		return kubernetesservice.KubeconfigEndpointPrivate
+	case controlplanev1.ManagementEndpointVirtualPrivateEndpoint:
+		return kubernetesservice.KubeconfigEndpointVPE
+	default:
+		return kubernetesservice.KubeconfigEndpointDefault
+	}
 }
 
 // CA rotation: IBM's caCertRotationStatus, which holds control plane updates and moves the kubeconfig refresh, and the
