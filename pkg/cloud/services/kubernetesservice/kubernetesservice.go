@@ -94,9 +94,9 @@ type KubernetesService interface {
 	// (GetCombinedWorkerPoolResponse; the same zone schema as the VPC answer), which is stable (confirmed by the IKS API
 	// team) and served the pool controller of the e2e lanes (observed on IBM Cloud). SDK GetWorkerPools1WithContext.
 	ListWorkerPools(ctx context.Context, clusterID string) ([]WorkerPool, error)
-	// CreateWorkerPool creates a pool with its zones and subnets in one call and returns the new pool's ID. Never
-	// retried by the client. A compat function (POST /v2/vpc/createWorkerPool), observed on IBM Cloud to provision the
-	// workers in every zone of the pool.
+	// CreateWorkerPool creates a pool with its zones and subnets, and its operating system when the request names one,
+	// in one call and returns the new pool's ID. Never retried by the client. A compat function
+	// (POST /v2/vpc/createWorkerPool), observed on IBM Cloud to provision the workers in every zone of the pool.
 	CreateWorkerPool(ctx context.Context, req CreateWorkerPoolRequest) (string, error)
 	// ResizeWorkerPool sets the workers per zone of a pool; IBM picks the workers it removes when shrinking.
 	// allowSingleOpenShiftWorker is never sent. IBM refuses a size below the cluster minimum with E1437 (observed on IBM
@@ -108,9 +108,13 @@ type KubernetesService interface {
 
 	// ListWorkers returns every worker of the cluster, including deleted ones (showDeleted=true), so that a worker
 	// leaves providerIDList on IBM's "deleted" record rather than on its absence from one listing: dropping a live
-	// worker's ID would make Cluster API delete its Node. SDK VpcGetWorkersWithContext (GET /v2/vpc/getWorkers).
+	// worker's ID would make Cluster API delete its Node. Each worker carries the operating system it runs and the one IBM
+	// provisions it with (lifecycle.actualOperatingSystem, desiredOperatingSystem). The SDK's VpcGetWorkers request
+	// (GET /v2/vpc/getWorkers), decoded from the raw answer because the SDK's model lacks the two operating systems
+	// (compat, service.go).
 	ListWorkers(ctx context.Context, clusterID string) ([]Worker, error)
-	// ReplaceWorker replaces one worker; CAPIBM always sends update=true (newest fix pack of the master minor).
+	// ReplaceWorker replaces one worker; CAPIBM always sends update=true (newest fix pack of the master minor, and the
+	// pool's operating system when it changed: IBM's CLI reference for worker replace --update).
 	// POST /v2/vpc/replaceWorker {cluster, update, workerID}; IBM answers 204 (observed on IBM Cloud). SDK
 	// VpcReplaceWorkerWithContext.
 	ReplaceWorker(ctx context.Context, clusterID, workerID string, update bool) error

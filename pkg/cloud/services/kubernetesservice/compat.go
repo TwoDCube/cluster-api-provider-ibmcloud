@@ -295,16 +295,22 @@ func decodeCACert(encoded string) ([]byte, error) {
 	return decoded, nil
 }
 
-// createWorkerPoolBody is the body of POST /v2/vpc/createWorkerPool as CAPIBM sends it. It has no operatingSystem:
-// IBM's defaults are right for both flavors (observed on IBM Cloud: UBUNTU_24_64 on IKS, RHCOS on ROKS).
+// createWorkerPoolBody is the body of POST /v2/vpc/createWorkerPool as CAPIBM sends it. operatingSystem is sent only
+// when IBMCloudManagedMachinePool spec.operatingSystem is set; without it IBM applies its default for the cluster
+// version (observed on IBM Cloud: UBUNTU_24_64 on IKS 1.36, RHCOS on ROKS 4.21). IBM's swagger
+// (v2VPCCreateWorkerPoolRequest) documents the field; the pinned SDK's VpcCreateWorkerPoolOptions has none, one more
+// reason this body is the compat function's own. Not yet verified against IBM Cloud with an explicit value: default, the
+// field as the swagger documents it (the IKS e2e lane sends UBUNTU_24_64); fallback, IBM's 400 is reported with
+// spec.operatingSystem among the fields to check.
 type createWorkerPoolBody struct {
-	Cluster     string                 `json:"cluster"`
-	Name        string                 `json:"name"`
-	Flavor      string                 `json:"flavor"`
-	VPCID       string                 `json:"vpcID"`
-	WorkerCount int64                  `json:"workerCount"`
-	Zones       []createWorkerPoolZone `json:"zones"`
-	Entitlement string                 `json:"entitlement,omitempty"`
+	Cluster         string                 `json:"cluster"`
+	Name            string                 `json:"name"`
+	Flavor          string                 `json:"flavor"`
+	VPCID           string                 `json:"vpcID"`
+	WorkerCount     int64                  `json:"workerCount"`
+	Zones           []createWorkerPoolZone `json:"zones"`
+	Entitlement     string                 `json:"entitlement,omitempty"`
+	OperatingSystem string                 `json:"operatingSystem,omitempty"`
 }
 
 // createWorkerPoolZone is one zone of createWorkerPoolBody, with the subnet the SDK's Zone model lacks.
@@ -321,8 +327,8 @@ type createWorkerPoolResponse struct {
 // CreateWorkerPool implements KubernetesService. It validates req and sends nothing when req is invalid.
 //
 // COMPAT(container-services-go-sdk@61af133): the Zone of VpcCreateWorkerPool has no subnetID, so the SDK cannot
-// create a pool with its zones and subnets in one call. Delete when VpcCreateWorkerPool zones carry subnetID; callers
-// do not change.
+// create a pool with its zones and subnets in one call, and VpcCreateWorkerPoolOptions has no operatingSystem. Delete
+// when VpcCreateWorkerPool zones carry subnetID and its options carry operatingSystem; callers do not change.
 //
 // The one call creates the pool in every zone and IBM provisions its workers there: observed on IBM Cloud 2026-11-17 and
 // 2026-11-18 in the add-pool step of the IKS e2e lane, and a path under /v2 does not change (confirmed by the IKS API
@@ -365,13 +371,14 @@ func createWorkerPoolBodyFrom(req CreateWorkerPoolRequest) createWorkerPoolBody 
 		zones = append(zones, createWorkerPoolZone{ID: zone.Zone, SubnetID: zone.SubnetID})
 	}
 	return createWorkerPoolBody{
-		Cluster:     req.ClusterID,
-		Name:        req.Name,
-		Flavor:      req.Flavor,
-		VPCID:       req.VPCID,
-		WorkerCount: req.WorkerCountPerZone,
-		Zones:       zones,
-		Entitlement: req.Entitlement,
+		Cluster:         req.ClusterID,
+		Name:            req.Name,
+		Flavor:          req.Flavor,
+		VPCID:           req.VPCID,
+		WorkerCount:     req.WorkerCountPerZone,
+		Zones:           zones,
+		Entitlement:     req.Entitlement,
+		OperatingSystem: req.OperatingSystem,
 	}
 }
 
