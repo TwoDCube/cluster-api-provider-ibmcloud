@@ -645,3 +645,28 @@ func expectNoWorkerDisruption(ctx context.Context, g Gomega, c client.Client, na
 func eventually(ctx context.Context, f interface{}, intervals []interface{}) AsyncAssertion {
 	return Eventually(ctx, append([]interface{}{f}, intervals...)...)
 }
+
+// waitForPoolOperatingSystem waits until IBM reports operatingSystem for a pool (status.operatingSystem) and every one
+// of its replicas workers runs it (status.workerOperatingSystems), so the pool's spec.operatingSystem reached IBM's
+// createWorkerPool request and the operating system status is published.
+//
+// Parameters:
+//   - ctx bounds the wait.
+//   - c is a management cluster client with managedScheme.
+//   - key names the IBMCloudManagedMachinePool.
+//   - operatingSystem is IBM's name of the operating system the pool asks for, for example UBUNTU_24_64.
+//   - replicas is the number of workers of the pool.
+//   - intervals are the Eventually timeout and polling interval.
+func waitForPoolOperatingSystem(ctx context.Context, c client.Client, key client.ObjectKey, operatingSystem string, replicas int32,
+	intervals ...interface{}) {
+	By(fmt.Sprintf("Waiting for pool %s and its %d workers to report operating system %s", key.Name, replicas, operatingSystem))
+	eventually(ctx, func(g Gomega) {
+		pool, err := getPool(ctx, c, key)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(pool.Status.OperatingSystem).To(Equal(operatingSystem), "status.operatingSystem")
+		g.Expect(pool.Status.WorkerOperatingSystems).To(Equal([]infrav1.WorkerOperatingSystemCount{
+			{OperatingSystem: operatingSystem, Count: replicas}}), "status.workerOperatingSystems")
+		g.Expect(pool.Status.OperatingSystemUpdate).To(Equal(infrav1.OperatingSystemUpdateRequest{}),
+			"no change requested: the pool was created on its operating system")
+	}, intervals).Should(Succeed())
+}
