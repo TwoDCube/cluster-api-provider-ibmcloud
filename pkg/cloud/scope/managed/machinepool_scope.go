@@ -539,9 +539,10 @@ func (s *MachinePoolScope) createPool(ctx context.Context, clients *poolClients,
 	}
 }
 
-// createRequest builds the CreateWorkerPool request from the pool, the control plane and the subnets the
-// IBMCloudManagedCluster resolved. It returns a message instead when the IBMCloudManagedCluster has not published the
-// VPC or a zone's subnet yet. desired is the workers per zone (PoolGuardResult.DesiredSizePerZone).
+// createRequest builds the CreateWorkerPool request from the pool (its spec.operatingSystem included, when set), the
+// control plane and the subnets the IBMCloudManagedCluster resolved. It returns a message instead when the
+// IBMCloudManagedCluster has not published the VPC or a zone's subnet yet. desired is the workers per zone
+// (PoolGuardResult.DesiredSizePerZone).
 func (s *MachinePoolScope) createRequest(desired int64) (kubernetesservice.CreateWorkerPoolRequest, string) {
 	infra := s.InfraCluster
 	req := kubernetesservice.CreateWorkerPoolRequest{
@@ -569,6 +570,8 @@ func (s *MachinePoolScope) createRequest(desired int64) (kubernetesservice.Creat
 	if s.Pool.Spec.Entitlement == infrav1.EntitlementOCPEntitled {
 		req.Entitlement = createRequestOCPEntitled
 	}
+	// "" sends none, and IBM applies its default for the cluster version.
+	req.OperatingSystem = s.Pool.Spec.OperatingSystem
 	return req, ""
 }
 
@@ -673,11 +676,12 @@ func (s *MachinePoolScope) recordListing(workers []kubernetesservice.Worker) {
 	s.listedWorkers, s.workersListed = workers, true
 }
 
-// publishPool writes the pool facts and the worker versions into status and sets the sticky ready and provisioned
-// flags: the IBM pool exists (CAPI v1.14 reads status.ready, later releases initialization.provisioned; neither is
-// ever set back to false, not even when a worker fails). An empty lastDisruptionTime becomes now, so that no
-// disruptive call starts inside IBM's reflection lag of a disruption that a lost status recorded (a new object,
-// clusterctl move, a restore).
+// publishPool writes the pool facts, the worker versions and the operating systems of the pool and its workers into
+// status, with the time CAPIBM first observed the pool's operating system (operatingSystemObservedTime), and sets the
+// sticky ready and provisioned flags: the IBM pool exists (CAPI v1.14 reads status.ready, later
+// releases initialization.provisioned; neither is ever set back to false, not even when a worker fails). An empty
+// lastDisruptionTime becomes now, so that no disruptive call starts inside IBM's reflection lag of a disruption that a
+// lost status recorded (a new object, clusterctl move, a restore).
 //
 // Parameters:
 //   - pool is the IBM pool of this object.
@@ -696,6 +700,14 @@ func (s *MachinePoolScope) publishPool(pool *kubernetesservice.WorkerPool, worke
 	// patch; it is never written as a value.
 	status.TargetWorkerVersion = summary.TargetWorkerVersion
 	status.WorkersWithUpdateAvailable = ptr.To(summary.WorkersWithUpdateAvailable)
+	if status.WorkerOperatingSystems, err = SummarizeWorkerOperatingSystems(workers, pool.ID); err != nil {
+		return err
+	}
+	// "" when IBM reports none: the omitempty JSON tag leaves it out of the patch (MinLength=1).
+	observed := poolOperatingSystemStatus(pool.OperatingSystem)
+	status.OperatingSystemObservedTime = operatingSystemObservedTime(status.OperatingSystem, status.OperatingSystemObservedTime,
+		observed, s.params.Clock.Now())
+	status.OperatingSystem = observed
 	status.Ready = ptr.To(true)
 	status.Initialization.Provisioned = ptr.To(true)
 	if status.LastDisruptionTime.IsZero() {
@@ -950,8 +962,8 @@ func (s *MachinePoolScope) ibmProblemOn(report func(reason, message string), cli
 		report(reason, message)
 		return Terminal(reason, message)
 	case kubernetesservice.ClassBadRequest:
-		message := fmt.Sprintf("IBM Cloud refused the request (%s) while %s; check spec.flavor and spec.zones of %s; the "+
-			"controller log has IBM's description", answer, action, s.objectName())
+		message := fmt.Sprintf("IBM Cloud refused the request (%s) while %s; check %s of %s; the controller log has "+
+			"IBM's description", answer, action, s.checkedSpecFields(), s.objectName())
 		report(reason, message)
 		return Terminal(reason, message)
 	case kubernetesservice.ClassNotFound:
@@ -1098,4 +1110,14 @@ func listZones(zones []string) string {
 		return "zone " + zones[0]
 	}
 	return "zones " + strings.Join(zones, ", ")
+}
+
+// checkedSpecFields names the spec fields of the pool that a 400 answer asks to check: spec.flavor and spec.zones, and
+// spec.operatingSystem when it is set, because IBM validates the operating system too (CAPIBM does not list IBM's
+// values).
+func (s *MachinePoolScope) checkedSpecFields() string {
+	if s.Pool.Spec.OperatingSystem != "" {
+		return "spec.flavor, spec.zones and spec.operatingSystem"
+	}
+	return "spec.flavor and spec.zones"
 }

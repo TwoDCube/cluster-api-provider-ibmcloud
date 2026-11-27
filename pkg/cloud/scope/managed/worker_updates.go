@@ -19,7 +19,12 @@ package managed
 import (
 	"cmp"
 	"errors"
+	"maps"
 	"slices"
+	"strings"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/v1alpha1"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
@@ -27,12 +32,13 @@ import (
 )
 
 // This file reports which IBM updates the workers of a pool can take: the worker version status of the pool
-// (status.workerVersions, targetWorkerVersion, workersWithUpdateAvailable) whatever the update policy. Control plane
-// and workers are linked only at the minor: IBM's worker fix packs are independent of its control plane patches
-// (observed on IBM Cloud: IKS workers on 1.36.5_1540 under a 1.36.5_1537 control plane, ROKS workers on
-// 4.21.40_1540_openshift under a 4.21.35_1537_openshift control plane), so a worker is compared with the control
-// plane's minor and with its own kubeVersion.target, never with the control plane's fix pack. A worker rollout decides
-// from the same classes which worker it replaces, and when.
+// (status.workerVersions, targetWorkerVersion, workersWithUpdateAvailable) whatever the update policy, and the
+// operating systems the pool and its workers run (status.operatingSystem, workerOperatingSystems). Control plane and
+// workers are linked only at the minor: IBM's worker fix packs are independent of its control plane patches (observed
+// on IBM Cloud: IKS workers on 1.36.5_1540 under a 1.36.5_1537 control plane, ROKS workers on 4.21.40_1540_openshift
+// under a 4.21.35_1537_openshift control plane), so a worker is compared with the control plane's minor and with its
+// own kubeVersion.target, never with the control plane's fix pack. A worker rollout decides from the same classes which
+// worker it replaces, and when.
 
 // WorkerUpdateClass is what a worker would gain from a replace with update=true.
 type WorkerUpdateClass string
@@ -177,5 +183,85 @@ func compareBool(a, b bool) int {
 		return -1
 	default:
 		return 1
+	}
+}
+
+// maxWorkerOperatingSystems is the MaxItems of status.workerOperatingSystems, and maxOperatingSystemStatusLength the
+// MaxLength of an operating system in status: a longer list or name would make the API server reject the whole status
+// patch.
+const (
+	maxWorkerOperatingSystems      = 8
+	maxOperatingSystemStatusLength = 64
+)
+
+// SummarizeWorkerOperatingSystems returns status.workerOperatingSystems of a pool: the number of the pool's workers per
+// operating system they run (IBM's lifecycle.actualOperatingSystem), sorted by operating system. It is pure.
+//
+// Workers that IBM lists as deleted are not counted, nor are workers that report no operating system yet (IBM was
+// observed on IBM Cloud to report none for ROKS workers that were still provision_pending), so the counts are about the
+// operating systems that run. A name longer than the status field allows is left out, so status never carries a value
+// the API server refuses, and if a pool ever runs more than maxWorkerOperatingSystems operating systems, the first ones
+// by name are kept.
+//
+// Parameters:
+//   - workers: every worker of the cluster from one ListWorkers call (all pools).
+//   - poolID: the IBM pool ID (status.poolID); only its workers count.
+//
+// It returns an error when poolID is empty.
+func SummarizeWorkerOperatingSystems(workers []kubernetesservice.Worker, poolID string) ([]infrav1.WorkerOperatingSystemCount, error) {
+	if poolID == "" {
+		return nil, errors.New("SummarizeWorkerOperatingSystems needs the pool ID; pass the IBMCloudManagedMachinePool's " +
+			"status.poolID")
+	}
+	counts := map[string]int32{}
+	for _, w := range workers {
+		if w.PoolID != poolID || w.ActualState == WorkerStateDeleted || w.ActualOperatingSystem == "" ||
+			len(w.ActualOperatingSystem) > maxOperatingSystemStatusLength {
+			continue
+		}
+		counts[w.ActualOperatingSystem]++
+	}
+	names := slices.Sorted(maps.Keys(counts))
+	var summary []infrav1.WorkerOperatingSystemCount
+	for _, name := range names[:min(len(names), maxWorkerOperatingSystems)] {
+		summary = append(summary, infrav1.WorkerOperatingSystemCount{OperatingSystem: name, Count: counts[name]})
+	}
+	return summary, nil
+}
+
+// poolOperatingSystemStatus returns status.operatingSystem for IBM's pool operating system: the value itself, or "" (the
+// field is omitted) when IBM reports none or a name longer than the status field allows, so that status never carries
+// a value the API server refuses.
+//
+// Parameters:
+//   - operatingSystem: IBM's pool operatingSystem (kubernetesservice.WorkerPool.OperatingSystem).
+func poolOperatingSystemStatus(operatingSystem string) string {
+	if len(operatingSystem) > maxOperatingSystemStatusLength {
+		return ""
+	}
+	return operatingSystem
+}
+
+// operatingSystemObservedTime returns status.operatingSystemObservedTime for this observation of IBM's pool: the time
+// CAPIBM first observed the pool with its current operating system, after which IBM gives the workers it creates that
+// operating system. It keeps the recorded time while the pool shows the operating system status.operatingSystem already
+// names (letter case aside: a cosmetic difference is no change), takes now when the pool shows another one or none was
+// recorded yet, and is zero (the field is omitted) while IBM reports none. Taking now never makes a worker that IBM
+// created before the change count as created after it; a status lost on move only makes the workers that exist then
+// count as older than the change.
+//
+// Parameters:
+//   - recorded: status.operatingSystem as the previous reconcile left it; "" when none.
+//   - recordedSince: status.operatingSystemObservedTime as the previous reconcile left it.
+//   - observed: status.operatingSystem of this observation (poolOperatingSystemStatus); "" when IBM reports none.
+//   - now: the controller's clock reading.
+func operatingSystemObservedTime(recorded string, recordedSince metav1.Time, observed string, now time.Time) metav1.Time {
+	switch {
+	case observed == "":
+		return metav1.Time{}
+	case recordedSince.IsZero() || !strings.EqualFold(recorded, observed):
+		return metav1.NewTime(now)
+	default:
+		return recordedSince
 	}
 }

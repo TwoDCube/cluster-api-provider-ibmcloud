@@ -699,6 +699,29 @@ func TestMachinePoolScopeCreatesThePool(t *testing.T) {
 			g.Expect(f.pool.Status.PoolID).To(BeEmpty())
 		})
 	}
+	t.Run("spec.operatingSystem goes into the create request", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newPoolFixture(t)
+		f.pool.Spec.OperatingSystem = "UBUNTU_24_64"
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(nil, nil)
+		f.ibm.EXPECT().CreateWorkerPool(gomock.Any(), kubernetesservice.CreateWorkerPoolRequest{
+			ClusterID: poolTestClusterID, Name: "workers", Flavor: poolTestFlavor, VPCID: testVPCID, WorkerCountPerZone: 2,
+			Zones:           []kubernetesservice.ZoneSubnet{{Zone: "us-south-1", SubnetID: "sn-1"}, {Zone: "us-south-2", SubnetID: "sn-2"}},
+			OperatingSystem: "UBUNTU_24_64",
+		}).Return(poolTestPoolID, nil)
+		g.Expect(f.scope().ReconcileNormal(context.Background())).
+			To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCreatingReason)))
+	})
+	t.Run("a refused request with spec.operatingSystem asks to check it too", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newPoolFixture(t)
+		f.pool.Spec.OperatingSystem = "UBUNTU_18_64"
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(nil, nil)
+		f.ibm.EXPECT().CreateWorkerPool(gomock.Any(), gomock.Any()).Return("", apiError(kubernetesservice.OpCreateWorkerPool, http.StatusBadRequest, "E0001"))
+		g.Expect(f.scope().ReconcileNormal(context.Background()).Kind).To(Equal(OutcomeTerminal))
+		g.Expect(condition(f.pool, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCondition).Message).
+			To(ContainSubstring("check spec.flavor, spec.zones and spec.operatingSystem of IBMCloudManagedMachinePool/workers"))
+	})
 	t.Run("a refused request needs a human", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newPoolFixture(t)
@@ -708,6 +731,8 @@ func TestMachinePoolScopeCreatesThePool(t *testing.T) {
 		g.Expect(outcome.Kind).To(Equal(OutcomeTerminal))
 		g.Expect(condition(f.pool, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCondition).Message).
 			To(ContainSubstring("(HTTP 400, code E0001) while creating worker pool workers in IBM cluster " + poolTestClusterID))
+		g.Expect(condition(f.pool, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCondition).Message).
+			To(ContainSubstring("check spec.flavor and spec.zones of IBMCloudManagedMachinePool/workers"))
 	})
 	// Before the control plane is initialized every pool IBM does not list waits, with no IBM mutation; only the
 	// message depends on spec.creation, and it names the pool's own spec.poolName.
@@ -1031,6 +1056,47 @@ func TestMachinePoolScopeObserves(t *testing.T) {
 		g.Expect(status.WorkerVersions).To(Equal([]infrav1.WorkerVersionCount{{Version: "1.35.9_1530", Count: 1}, {Version: "1.36.5_1540", Count: 3}}))
 		g.Expect(status.TargetWorkerVersion).To(Equal("1.36.5_1545"))
 		g.Expect(status.WorkersWithUpdateAvailable).To(Equal(ptr.To[int32](2)), "one newer fix pack, one minor behind")
+	})
+	t.Run("the operating systems of the pool and its workers", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newPoolFixture(t)
+		pool := ibmPool("workers", 2, "us-south-1", "us-south-2")
+		pool.OperatingSystem = "UBUNTU_24_64"
+		workers := readyWorkers(4)
+		for i := range workers {
+			workers[i].ActualOperatingSystem, workers[i].DesiredOperatingSystem = "UBUNTU_24_64", "UBUNTU_24_64"
+		}
+		workers[1].ActualOperatingSystem = "UBUNTU_20_64"
+		workers[3].ActualOperatingSystem = "" // still provisioning: not counted
+		f.expectObservation([]kubernetesservice.WorkerPool{pool}, workers)
+		f.scope().ReconcileNormal(context.Background())
+		g.Expect(f.pool.Status.OperatingSystem).To(Equal("UBUNTU_24_64"))
+		g.Expect(f.pool.Status.OperatingSystemObservedTime).To(Equal(metav1.NewTime(poolTestNow)), "first observed now")
+		g.Expect(f.pool.Status.WorkerOperatingSystems).To(Equal([]infrav1.WorkerOperatingSystemCount{
+			{OperatingSystem: "UBUNTU_20_64", Count: 1}, {OperatingSystem: "UBUNTU_24_64", Count: 2}}))
+
+		// The next observation of the same operating system keeps the time; another one starts it again.
+		f.clock.Step(time.Hour)
+		f.expectObservation([]kubernetesservice.WorkerPool{pool}, workers)
+		f.scope().ReconcileNormal(context.Background())
+		g.Expect(f.pool.Status.OperatingSystemObservedTime).To(Equal(metav1.NewTime(poolTestNow)), "kept")
+		pool.OperatingSystem = "UBUNTU_26_64"
+		f.clock.Step(time.Hour)
+		f.expectObservation([]kubernetesservice.WorkerPool{pool}, workers)
+		f.scope().ReconcileNormal(context.Background())
+		g.Expect(f.pool.Status.OperatingSystem).To(Equal("UBUNTU_26_64"))
+		g.Expect(f.pool.Status.OperatingSystemObservedTime).To(Equal(metav1.NewTime(poolTestNow.Add(2*time.Hour))), "a change starts it again")
+	})
+	t.Run("an operating system IBM does not report is omitted", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newPoolFixture(t)
+		f.pool.Status.OperatingSystem = "UBUNTU_24_64"
+		f.pool.Status.OperatingSystemObservedTime = metav1.NewTime(poolTestNow.Add(-time.Hour))
+		f.expectObservation(pools, readyWorkers(4))
+		f.scope().ReconcileNormal(context.Background())
+		g.Expect(f.pool.Status.OperatingSystem).To(BeEmpty())
+		g.Expect(f.pool.Status.OperatingSystemObservedTime.IsZero()).To(BeTrue(), "omitted with the operating system")
+		g.Expect(f.pool.Status.WorkerOperatingSystems).To(BeEmpty())
 	})
 	t.Run("no update is published as zero and no target as omitted", func(t *testing.T) {
 		g := NewWithT(t)
