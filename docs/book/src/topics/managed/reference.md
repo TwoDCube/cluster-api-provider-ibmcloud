@@ -21,9 +21,9 @@ CAPIBM makes no IBM call and writes nothing to the workload cluster.
 | | False | `WorkloadAPIUnreachable` | the probe with the stored kubeconfig fails (network, TLS, or a 401 while the credential is refreshed) |
 | | False | `Deleting` | the control plane is being deleted |
 | `IBMClusterProvisioned` | True | `Provisioned` | the IBM cluster exists and is bound to this object; lists non-critical create error codes, if any ("IBM created the cluster with non-critical errors E49df (see the IBMCreateWarnings events)") |
-| | False | `WaitingForInfrastructure` | the `IBMCloudManagedCluster` has not resolved the VPC and subnets yet |
+| | False | `WaitingForInfrastructure` | the `IBMCloudManagedCluster` has not resolved the VPC, the subnets and the security groups yet |
 | | False | `WaitingForInitialWorkerPool` | no pool of the Cluster has `spec.creation: WithCluster`, or the marked pool is not linked to its `MachinePool` yet; no IBM call |
-| | False | `InvalidConfiguration` | a name that breaks IBM's cluster name rule (1 to 32 characters, a letter first, then letters, digits, `-`, `_` and `.`; checked before any IBM call), invalid pod or service ranges, or initial pool (including several pools with `spec.creation: WithCluster`); IBM 400 and 422 answers by code (`P4102`, `E7278`) |
+| | False | `InvalidConfiguration` | a name that breaks IBM's cluster name rule (1 to 32 characters, a letter first, then letters, digits, `-`, `_` and `.`; checked before any IBM call), invalid pod or service ranges, or initial pool (including several pools with `spec.creation: WithCluster`); IBM 400 and 422 answers by code (`P4102`, `E7278`), and any other IBM 400 or 422 answer with IBM's code, whose description the `IBMCreateRefused` event carries (the message names the create-only settings the request carried, OVN-Kubernetes and the security groups); with `spec.openShift.networkPlugin: OVNKubernetes`, a zone subnet that overlaps 100.64.0.0/16, 100.88.0.0/16 or 169.254.64.0/18 |
 | | False | `VersionNotAvailable` | IBM does not offer `spec.version`; the message lists the offered minors |
 | | False | `ClusterNameConflict` | an IBM cluster with the name exists and CAPIBM cannot prove it created it for this Cluster; nothing is created, changed or deleted |
 | | False | `BindingMismatch` | `status.clusterID` names an IBM cluster whose name, resource group, distribution or provider differ; nothing is changed |
@@ -76,6 +76,13 @@ CAPIBM makes no IBM call and writes nothing to the workload cluster.
 | | Unknown | `UnknownRotationStatus` | IBM reports a CA rotation status CAPIBM does not know, an empty status after it reported a step (its answer when it cannot read its own dates), or a date CAPIBM cannot read; CAPIBM sends no CA request (fail safe) |
 | `RollingOut` (contract; aggregated into the Cluster's `RollingOut`) | True | `MasterUpdateInProgress` | IBM updates the master, for a requested minor or for a patch IBM applies on its own ("IBM is applying master patch \<target\>") |
 | | False | `NotRollingOut` | no master update in progress |
+| `OutboundTrafficProtectionUpToDate` | True | `UpToDate` | IBM reports the outbound traffic protection `spec.outboundTrafficProtection` asks for: "IBM reports outbound traffic protection \<value\> for IBM cluster \<id\>" ([Outbound traffic protection](./creating-a-cluster.md#outbound-traffic-protection)) |
+| | True | `NotManaged` | `spec.outboundTrafficProtection` is omitted, so CAPIBM changes nothing on day 2 (the create got IBM's default): "spec.outboundTrafficProtection is not set, so CAPIBM does not change the outbound traffic protection; IBM reports outbound traffic protection \<value\> for IBM cluster \<id\>; set the field to Enabled or Disabled to have CAPIBM keep the cluster at that value" |
+| | False | `Changing` | CAPIBM asked IBM for the value and IBM does not report it yet: "CAPIBM asked IBM to \<enable or disable\> outbound traffic protection of IBM cluster \<id\> at \<time\> (request \<n\>), and IBM accepted it; IBM still reports \<value\>; CAPIBM reads the cluster every 1m0s and asks again at \<time\> if IBM still reports \<value\> then" (15 minutes after an accepted request; after a request IBM did not confirm, "and IBM did not confirm it (no answer, a rate limit or a server error)", 1, 2, 4, 8 and then 15 minutes after it) |
+| | False | `WaitingForCluster` | the value differs, and IBM's cluster is not in a state in which CAPIBM changes it: "... CAPIBM changes it once IBM reports the master deployed (masterState is updating)" (or the cluster normal or warning, a CA rotation step finished, a pending master update finished, or the master update CAPIBM has just requested shown by IBM); or IBM answered a request as busy and took nothing: "IBM Cloud answered CAPIBM's request to \<enable or disable\> outbound traffic protection of IBM cluster \<id\> with HTTP \<status\> (IBM code \<c\>): \<a step of a CA rotation of the cluster is in progress, the master is not in the deployed state, or another operation on the cluster is in progress\>, so IBM took nothing; CAPIBM asks again at \<time\>, once IBM reports the cluster ready for the change" (HTTP 409, `E27fd` or `Ef9cc`; 1, 2, 4, 8 and then 15 minutes after the request, no event) |
+| | False | `ChangeRefused` | IBM refused the change with an HTTP 4xx other than 401, 403, 409 and 429 and other than IBM's busy codes: "IBM Cloud refused to \<enable or disable\> outbound traffic protection of IBM cluster \<id\> with HTTP \<status\> (IBM code \<c\>); the OutboundTrafficProtectionChangeRefused event has IBM's description; CAPIBM asks again at \<time\>" (an hour after the refused request) |
+| | False | `PermissionDenied` | IBM refused the change with 403 (the message names the Kubernetes Service roles) or 401, or the IAM token service refused the API key; CAPIBM asks again an hour after the refused request |
+| | Unknown | `NotReported` | IBM does not report the cluster's outbound traffic protection, or reports a value CAPIBM does not know: CAPIBM can neither confirm nor change it and sends nothing |
 | `Deleting` | False | `NotDeleting` | not being deleted |
 | | True | `WaitingForWorkersDeletion` | `MachinePool`s of the Cluster still exist; nothing is deleted yet |
 | | True | `WaitingForInfrastructure` | the `IBMCloudManagedCluster` is gone while an IBM cluster may exist; the finalizer is kept |
@@ -89,7 +96,11 @@ CAPIBM makes no IBM call and writes nothing to the workload cluster.
 | | True | `PermissionDenied` | IBM answered a call of the deletion with 401, or the IAM token service refused the API key before the call was sent: IBM does not accept the credentials ("IBM Cloud rejected the credentials of the CAPIBM controller identity with HTTP 401 while \<action\>; ..." or "The IAM token service of IBM Cloud rejected the credentials of the CAPIBM controller identity with HTTP \<status\> while \<action\>, so the request was not sent; ...", where the status is IAM's answer, 400 for a deleted or unknown API key); no role is missing: check or replace the API key; checked again after about 5 minutes |
 | `Paused` | | | `util/paused` |
 
-Events: `SuccessfulCreateIBMCluster` (Normal); `ControlPlaneEndpointChanged` (Normal, `spec.controlPlaneEndpoint` held
+Events: `SuccessfulCreateIBMCluster` (Normal); `IBMCreateRefused` (Warning, IBM refused a create request as invalid,
+HTTP 400 or 422: IBM's status, code and description, which the `InvalidConfiguration` message leaves out);
+`OutboundTrafficProtectionChanged` (Normal, IBM accepted CAPIBM's request to enable or disable the outbound traffic
+protection, with the value IBM reported before); `OutboundTrafficProtectionChangeRefused` (Warning, IBM refused that
+request, with IBM's code and description); `ControlPlaneEndpointChanged` (Normal, `spec.controlPlaneEndpoint` held
 another address than IBM's master URL and CAPIBM set it to that URL: "IBM moved the API server of cluster \<id\> from
 \<old\> to \<new\>; ..." when CAPIBM's own kubeconfig Secret still names the old address, "spec.controlPlaneEndpoint was
 \<old\>, which is not the master URL IBM reports for cluster \<id\>; that URL is still \<new\>, ... so CAPIBM set the
@@ -115,16 +126,25 @@ IBMCloudManagedMachinePool manages, whose workers IBM wants replaced before the 
 
 | Condition | Status | Reason | Meaning |
 |---|---|---|---|
-| `Ready` | summary | | of `NetworkReady` (informational messages: no public gateway, fewer than 16 free addresses in a subnet) |
-| `NetworkReady` | True | `Ready` | the resource group, the VPC and every zone's subnet resolved and match |
+| `Ready` | summary | | of `NetworkReady` (informational messages: no public gateway, fewer than 16 free addresses in a subnet, a security group that no longer resolves after it resolved once) |
+| `NetworkReady` | True | `Ready` | the resource group, the VPC, every zone's subnet and the security groups of `spec.securityGroups` resolved and match |
 | | False | `ResourceGroupNotFound` | no resource group with `spec.resourceGroup.id` is visible |
 | | False | `VPCNotFound` | no such VPC in the region |
 | | False | `SubnetNotFound` | a zone's subnet does not exist |
 | | False | `SubnetNotInVPC` | a zone's subnet belongs to another VPC |
 | | False | `SubnetZoneMismatch` | a zone's subnet lies in another zone |
 | | False | `SubnetNameAmbiguous` | a subnet name matches several subnets; give its ID |
+| | False | `SecurityGroupNotFound` | a security group of `spec.securityGroups` does not exist (by ID), or no group of the VPC has its name |
+| | False | `SecurityGroupNotInVPC` | a security group of `spec.securityGroups` belongs to another VPC; IBM applies only groups of the cluster's VPC |
+| | False | `SecurityGroupNameAmbiguous` | a security group name matches several groups of the VPC; give its ID |
+| | False | `SecurityGroupListedTwice` | two entries of `spec.securityGroups`, one by ID and one by name, name the same group |
 | | False | `IBMAPIError` | any other classified IBM error, or credentials CAPIBM cannot resolve; the message names the call and, when IBM answered it, the HTTP status. When the IAM token service rejected the credentials before the call was sent, the message says so and has neither an HTTP status nor an IBM code ([what to do](./troubleshooting.md#the-network-check-fails-ibmcloudmanagedcluster)) |
 | `Paused` | | | `util/paused` |
+
+`IBMCloudManagedCluster.status.securityGroups` lists the security groups of `spec.securityGroups`, resolved (`id` and
+`name`, in spec order); the control plane sends their IDs when it creates the IBM cluster. Once every group resolved,
+the list stays: a later lookup that fails (a group renamed, deleted or moved) keeps `NetworkReady` `True` with a note,
+because IBM applies the groups only at create; a later lookup that succeeds updates the list.
 
 The `IBMCloudManagedCluster` has no finalizer and no events; a stand-alone delete is guarded by its webhook.
 
@@ -141,6 +161,7 @@ The `IBMCloudManagedCluster` has no finalizer and no events; a stand-alone delet
 | | False | `ReplicasNotDivisibleByZones` | "replicas=4 is not a multiple of 3 zones; use 3 or 6 (IBM sizes worker pools per zone)" |
 | | False | `ZeroReplicasNotSupported` | `replicas: 0` (whether IBM creates a pool with 0 workers is not verified yet) |
 | | False | `InvalidForDistribution` | a setting the distribution does not support, such as `entitlement` on IKS |
+| | False | `SubnetOverlapsNetworkPlugin` | the cluster uses OVN-Kubernetes and the subnet of a zone of the pool overlaps 100.64.0.0/16, 100.88.0.0/16 or 169.254.64.0/18, which OVN-Kubernetes uses on IBM Cloud; CAPIBM does not create the pool (pod networking would fail), and since zones and subnets cannot change, the fix is a pool in other zones |
 | | False | `PoolNameConflict` | another pool object of the Cluster uses the same `poolName`; set on every claimant, none creates, sizes or publishes the IBM pool; a claimant's deletion leaves it alone only while another claimant that is not being deleted itself remains |
 | | False | `PoolConflict` | the IBM pool with that name has another flavor; not CAPIBM's: nothing published, changed or removed |
 | | False | `WaitingForClusterState` | IBM's cluster state does not allow worker operations: `scaled_down` or `unsupported` (every other state does, `unavailable` included) |
@@ -215,6 +236,9 @@ Events: `WorkerPoolAdopted`, `DrainStarted`, `DrainCompleted`, `NodeUncordoned`,
 | `masterUpdate` | the last master minor update CAPIBM requested: `version`, `lastRequestTime`, `attempts`, and `acceptedTime`, when CAPIBM first saw IBM take it (a master back on the old minor after that is a failed update, never requested again) |
 | `deletionRequestTime` | when CAPIBM last sent `DELETE` |
 | `certificateAuthority.rotation` | the CA rotation CAPIBM drives or last drove: `requestedAfter` (the `spec.certificateAuthority.rotateAfter` it serves), `startTime` (when IBM's create step began), `createRequestTime` and `createAttempts`, `replaceWorkersCreatedBefore` (the worker cutoff, the end of IBM's create step), `rotateRequestTime`, `completionTime` and `step` (IBM's last status) |
+| `outboundTrafficProtection` | the outbound traffic protection IBM reports, `Enabled` or `Disabled` (the `Outbound` column of `kubectl get ibmcmcp -o wide`); omitted while IBM reports none |
+| `outboundTrafficProtectionChange` | the latest change of the outbound traffic protection CAPIBM requested, written before the request is sent: `value`, `lastRequestTime`, `attempts`, and `acceptedTime` when IBM answered 202; cleared once IBM reports the value |
+| `networkPlugin` | the container network plugin IBM reports, for example `Calico` |
 
 `IBMCloudManagedMachinePool.status`:
 

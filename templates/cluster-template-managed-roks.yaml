@@ -52,6 +52,9 @@ metadata:
 spec:
   distribution: OpenShift
   version: "${ROKS_VERSION:=4.21}"  # MAJOR.MINOR only; IBM applies the newest patch
+  # Enabled (IBM's default) blocks the workers' public egress, Disabled allows it through public gateways; mutable. See
+  # https://cluster-api-ibmcloud.sigs.k8s.io/topics/managed/creating-a-cluster.html#outbound-traffic-protection
+  outboundTrafficProtection: "${OUTBOUND_TRAFFIC_PROTECTION:=Enabled}"
   openShift:
     imageRegistry:
       cos:                                    # required: IBM rejects a ROKS cluster on VPC without it

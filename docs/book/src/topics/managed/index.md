@@ -20,9 +20,9 @@ Cluster API Provider IBM Cloud (CAPIBM) can manage clusters of the two IBM Cloud
 * **Red Hat OpenShift on IBM Cloud (ROKS)**, `distribution: OpenShift`.
 
 IBM runs and patches the master. CAPIBM creates the IBM cluster, publishes its endpoint and an admin kubeconfig,
-upgrades the master one minor version at a time, manages worker pools (create, scale, roll, remove, each worker removal
-drained first) and deletes the cluster, all through the IBM Cloud Kubernetes Service API. Classic infrastructure and
-Satellite are not supported.
+upgrades the master one minor version at a time, keeps IBM's outbound traffic protection as the spec asks, manages
+worker pools (create, scale, roll, remove, each worker removal drained first) and deletes the cluster, all through the
+IBM Cloud Kubernetes Service API. Classic infrastructure and Satellite are not supported.
 
 Like the rest of CAPIBM, the managed Kubernetes support is released under the Apache License 2.0.
 
@@ -50,8 +50,9 @@ Use the clusterctl flavor templates described in [Topology and flavors](./topolo
 
 ## What CAPIBM does, and what it never does
 
-* It **references** an existing VPC, existing subnets and an existing resource group. It never creates or deletes a VPC
-  resource; IBM's own leftovers after a delete are listed in [Deleting a cluster](./deleting.md).
+* It **references** an existing VPC, existing subnets, existing security groups and an existing resource group. It never
+  creates, changes or deletes a VPC resource; IBM's own leftovers after a delete are listed in [Deleting a
+  cluster](./deleting.md).
 * It acts only on an IBM cluster it created itself, or one whose admin credential the namespace proves it holds (for
   example after `clusterctl move`). An IBM cluster that merely has the same name is never adopted, changed or deleted
   (see [Trust model](./trust-model.md)). Importing a cluster that CAPIBM did not create is not supported.
@@ -71,8 +72,8 @@ Use the clusterctl flavor templates described in [Topology and flavors](./topolo
 
 Not supported in this release (each one can be added later without breaking the API): worker pool labels and taints,
 adding or removing zones of a pool, cluster autoscaling (IBM's autoscaler add-on is detected and respected, but not
-configured), per-pool subnets and security groups, deleting the ROKS registry bucket with the cluster (CAPIBM keeps it;
-it asks IBM to keep or delete the persistent storage as
+configured), per-pool subnets and security groups (security groups for the whole cluster are supported), deleting the
+ROKS registry bucket with the cluster (CAPIBM keeps it; it asks IBM to keep or delete the persistent storage as
 [`spec.deletion.persistentStorage`](./deleting.md#persistent-storage) says), private or VPE management endpoints, surge
 rollouts, `MachineDrainRule`, ClusterClass, and per-cluster credentials.
 
@@ -80,13 +81,16 @@ rollouts, `MachineDrainRule`, ClusterClass, and per-cluster credentials.
 
 ```console
 kubectl get cluster,ibmcmc,ibmcmcp,machinepool,ibmcmmp -n <namespace>
-kubectl get ibmcmcp -n <namespace> -o wide     # adds the IBM cluster ID, the endpoint host and newer minors
+kubectl get ibmcmcp -n <namespace> -o wide     # adds the IBM cluster ID, the endpoint host, newer minors and the
+                                               # outbound traffic protection
 ```
 
 * `IBMCloudManagedControlPlane` columns: `Distribution`, `Version` (IBM's master version, for example `1.36.5_1537` or
   `4.21.35_1537_openshift`), `Kubernetes` (the version the API server reports, for example `v1.36.5+IKS` or `v1.34.9`),
-  `State` (IBM's cluster state) and `Available`; with `-o wide` also `ID`, `Endpoint` and `Upgrades` (the newer minors
-  IBM offers for the master, information only; see [Upgrades](./upgrades.md#seeing-that-a-newer-minor-is-available)).
+  `State` (IBM's cluster state) and `Available`; with `-o wide` also `ID`, `Endpoint`, `Upgrades` (the newer minors
+  IBM offers for the master, information only; see [Upgrades](./upgrades.md#seeing-that-a-newer-minor-is-available))
+  and `Outbound` (the outbound traffic protection IBM reports; see
+  [Creating a cluster](./creating-a-cluster.md#outbound-traffic-protection)).
 * `IBMCloudManagedMachinePool` columns: `Pool` (the IBM pool name), `Flavor`, `Replicas`, `Ready` and `Updates` (workers
   with a newer minor or fix pack available).
 

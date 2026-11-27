@@ -38,6 +38,7 @@ disappears sets `NetworkReady` to `False` but does not affect the running cluste
 | `SubnetNotInVPC` | the subnet belongs to another VPC |
 | `SubnetZoneMismatch` | the subnet lies in another zone than the one it is listed for, for example "subnet dev-sn-2 (\<subnet-id\>) is in zone us-south-1, but IBMCloudManagedCluster/dev lists it for us-south-2" |
 | `SubnetNameAmbiguous` | several subnets in the VPC have that name; give the subnet `id` instead |
+| `SecurityGroupNotFound`, `SecurityGroupNotInVPC`, `SecurityGroupNameAmbiguous`, `SecurityGroupListedTwice` | a security group of `spec.securityGroups` does not exist, belongs to another VPC, has a name several groups of the VPC share (give its `id`), or is listed twice (once by ID, once by name); the list cannot be changed, so delete the `Cluster` and create it again with a corrected list ([Cluster security groups](./creating-a-cluster.md#cluster-security-groups)) |
 | `IBMAPIError` | another IBM error; see the HTTP status in the message and the controller log; a refusal of the credentials by IAM has neither an HTTP status nor an IBM code (below) |
 
 `IBMAPIError` with "The IAM token service of IBM Cloud rejected the credentials of \<identity\> while \<call\>, so the
@@ -51,7 +52,7 @@ authenticator at every check, about every 5 minutes, and the rebuild reads the f
 `IBMCLOUD_API_KEY` for later `clusterctl upgrade` runs, which write the Secret from that variable again
 ([Enable the feature gate](./prerequisites.md#enable-the-feature-gate)).
 
-Region, resource group and VPC cannot change after creation; zones can only be added.
+Region, resource group, VPC and security groups cannot change after creation; zones can only be added.
 
 ## The IBM cluster is not created
 
@@ -89,14 +90,18 @@ None of these makes an IBM call. Once the IBM cluster exists the marker is ignor
 
 The message names the field and the fix: an invalid cluster name, pod or service ranges outside IBM's rules, an initial
 pool whose replicas are not a multiple of its zones or below the create minimum (at least 1 worker per zone, and 2
-workers in total on ROKS), a zone that is
-not in the `IBMCloudManagedCluster`, `entitlement` on IKS, or an IBM 400 or 422 answer such as `P4102` (subnet not found)
-or `E7278` (ROKS without a Cloud Object Storage instance). CAPIBM checks again every 15 minutes, and at once when you
-change the `IBMCloudManagedControlPlane`, an `IBMCloudManagedMachinePool` of the Cluster or the spec of one of its
-`MachinePool`s (for example `spec.replicas` of the initial pool). A change to the `Cluster` (its pod and service
-ranges) or to the `IBMCloudManagedCluster` is picked up at the next check. After an IBM 400 or 422 answer, only a
-change to the spec of the `IBMCloudManagedControlPlane` ends the [create hold](#the-create-hold-after-a-refusal) before
-that check.
+workers in total on ROKS), a zone that is not in the `IBMCloudManagedCluster`, `entitlement` on IKS, or an IBM 400 or
+422 answer such as `P4102` (subnet not found) or `E7278` (ROKS without a Cloud Object Storage instance). For any other
+IBM 400 or 422 answer the message names IBM's code and the `IBMCreateRefused` event carries IBM's description. A request
+with `spec.openShift.networkPlugin: OVNKubernetes` is refused by IBM when the initial pool's workers are not RHCOS; with
+that plugin CAPIBM itself refuses a zone subnet in 100.64.0.0/16, 100.88.0.0/16 or 169.254.64.0/18, which OVN-Kubernetes
+uses on IBM Cloud ([Container network plugin](./creating-a-cluster.md#container-network-plugin-openshift)). Security
+groups IBM cannot apply are refused the same way; the message then names the groups of the `IBMCloudManagedCluster`.
+CAPIBM checks again every 15 minutes, and at once when you change the `IBMCloudManagedControlPlane`, an
+`IBMCloudManagedMachinePool` of the Cluster or the spec of one of its `MachinePool`s (for example `spec.replicas` of the
+initial pool). A change to the `Cluster` (its pod and service ranges) or to the `IBMCloudManagedCluster` is picked up at
+the next check. After an IBM 400 or 422 answer, only a change to the spec of the `IBMCloudManagedControlPlane` ends the
+[create hold](#the-create-hold-after-a-refusal) before that check.
 
 An invalid cluster name ("the IBM cluster name "\<name\>", taken from the Cluster's metadata.name
 (spec.ibmCloudClusterName is omitted), has 33 characters, more than 32; ...") breaks IBM's rule of 1 to 32 characters,
@@ -246,6 +251,32 @@ expected for the first 16 to 25 minutes.
 
 **IBM shows the ingress as `warning` or `critical`.** Expected without a public gateway and with fewer than 2 workers
 per zone ([Topology](./topology.md#smaller-topologies-are-not-ha)). CAPIBM ignores the ingress status.
+
+## Workloads cannot pull public images or reach public services
+
+Pods stay in `ImagePullBackOff` with "dial tcp ...: connect: connection timed out" for images from `registry.k8s.io`,
+Docker Hub or `quay.io`, or calls to public services time out, although the subnets have a public gateway: IBM's
+outbound traffic protection blocks the public egress of the workers (on by default for IKS 1.30 and ROKS 4.15 and
+later). `status.outboundTrafficProtection` (the `Outbound` column of `kubectl get ibmcmcp -o wide`) shows `Enabled`.
+Set `spec.outboundTrafficProtection: Disabled` on the `IBMCloudManagedControlPlane` and CAPIBM changes the cluster
+([Outbound traffic protection](./creating-a-cluster.md#outbound-traffic-protection)); kubelet retries a failed pull
+with a growing backoff of up to 5 minutes, so a pod can take that long to start after the change. Without a public
+gateway on the subnets, `Disabled` reaches nothing public either (`NetworkReady` names the subnets without one).
+Alternatively, mirror the images to IBM Cloud Container Registry, or allow chosen destinations with
+[cluster security groups](./creating-a-cluster.md#cluster-security-groups) at create time. While
+`spec.outboundTrafficProtection` is set, do not change the protection with the `ibmcloud` CLI: CAPIBM changes it back.
+When the field is omitted (`OutboundTrafficProtectionUpToDate` is `True` with `NotManaged`), CAPIBM leaves the
+protection as IBM reports it, and setting the field is what makes CAPIBM change it.
+
+### OutboundTrafficProtectionUpToDate is not True
+
+| Reason | What to do |
+|---|---|
+| `Changing` | CAPIBM asked IBM and waits for IBM to report the value; IBM applied changes within about 25 seconds on IBM Cloud, and CAPIBM reads the cluster every minute. The message says when CAPIBM asks again if IBM does not show it |
+| `WaitingForCluster` | IBM's state holds the change: the master is not deployed, the cluster is neither `normal` nor `warning`, a master update is pending or running, or IBM works on a step of a CA rotation; the message names which. CAPIBM sends the change once it has passed; nothing to do. The same reason with "IBM Cloud answered CAPIBM's request ... with HTTP \<status\> (IBM code \<c\>)" means IBM answered the request as busy (HTTP 409, or `E27fd` during a CA rotation step, or `Ef9cc` while the master is not deployed) and took nothing: CAPIBM asks again after 1, 2, 4, 8 and then 15 minutes, no refusal event is emitted, and there is nothing to do |
+| `ChangeRefused` | IBM refused the change; the message names IBM's status and code, and the `OutboundTrafficProtectionChangeRefused` event (`kubectl describe ibmcmcp`) IBM's description. CAPIBM asks again an hour after the refused request. Changing `spec.outboundTrafficProtection` back to the value IBM reports ends the refusal (the condition turns `True` and nothing is sent), and a later change to the refused value is sent at once; removing the field ends it too (`NotManaged`) |
+| `PermissionDenied` | the credentials lack the Kubernetes Service roles on the cluster's resource group (HTTP 403), or IBM or its IAM token service rejected the API key (HTTP 401, or "the IAM token service ... rejected"): grant the roles the message names ([IAM permissions](./prerequisites.md#iam-permissions)) or replace the API key; CAPIBM asks again an hour after the refused request |
+| `NotReported` (Unknown) | IBM does not report the protection for this cluster, as for a cluster created before IBM introduced it (IKS 1.29 or ROKS 4.14 and earlier) and not changed to IBM's secure-by-default networking since; CAPIBM neither confirms nor changes it |
 
 ## The master upgrade does not happen
 
