@@ -46,6 +46,7 @@ import (
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/credentials"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
 	ksmock "sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice/mock"
+	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/resourcecontroller"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/resourcemanager"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/vpc"
 
@@ -93,6 +94,11 @@ func (b *poolStubBuilder) VPC(context.Context, credentials.Identity, string) (vp
 // ResourceManager implements ClientBuilder; the pool scope never asks for it.
 func (b *poolStubBuilder) ResourceManager(context.Context, credentials.Identity) (resourcemanager.ResourceManager, error) {
 	return nil, errors.New("poolStubBuilder: the pool scope must not build a Resource Manager client")
+}
+
+// ResourceController implements ClientBuilder; the pool scope never asks for it.
+func (b *poolStubBuilder) ResourceController(context.Context, credentials.Identity) (resourcecontroller.ResourceController, error) {
+	return nil, errors.New("poolStubBuilder: the pool scope must not build a Resource Controller client")
 }
 
 // InvalidateAuthenticator implements ClientBuilder.
