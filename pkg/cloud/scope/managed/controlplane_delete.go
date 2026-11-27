@@ -142,9 +142,15 @@ func (s *ControlPlaneScope) actOnDeleteBinding(ctx context.Context, clients *con
 	case BindingKnown:
 		return s.deleteKnownCluster(ctx, clients, decision)
 	case BindingWait:
-		// Row 3 or 9: a create of CAPIBM's may still show up; DeleteLookupGracePeriod bounds both in delete mode.
-		s.setDeleting(controlplanev1.IBMCloudManagedControlPlaneDeletingWaitingForIBMDeletionReason, decision.Message)
-		return NotDone(IntervalDelete, controlplanev1.IBMCloudManagedControlPlaneDeletingWaitingForIBMDeletionReason), false
+		// Row 3 or 9: a create of CAPIBM's may still show up; DeleteLookupGracePeriod bounds both in delete mode. Row 2w or
+		// 5w: the proof of possession waits for IBM to report the URL spec.endpoints.management selects; the cluster is not
+		// proven yet (OwnershipNotProven), so nothing is deleted and the finalizer stays until the proof has run.
+		reason := controlplanev1.IBMCloudManagedControlPlaneDeletingWaitingForIBMDeletionReason
+		if decision.Reason == controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedOwnershipNotProvenReason {
+			reason = controlplanev1.IBMCloudManagedControlPlaneDeletingOwnershipNotProvenReason
+		}
+		s.setDeleting(reason, decision.Message)
+		return NotDone(IntervalDelete, reason), false
 	case BindingNothingToDelete:
 		s.recordPossiblyQueuedCreate(name)
 		return Done(), true
