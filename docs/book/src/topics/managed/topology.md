@@ -36,6 +36,7 @@ each one creates a `Cluster`, an `IBMCloudManagedCluster`, an `IBMCloudManagedCo
 | `IBMCLOUD_WORKER_FLAVOR` | all | VPC worker flavor (default `cx2.2x4` for IKS, `bx2.4x16` for ROKS; ROKS needs at least 4 vCPU and 16 GB) |
 | `WORKER_UPDATE_POLICY` | all | `Manual` (default) or `Automatic` fix-pack updates ([Upgrades](./upgrades.md#worker-fix-packs-and-the-update-policy)) |
 | `DELETION_PERSISTENT_STORAGE` | all | what CAPIBM asks IBM to do with the persistent storage of the cluster when it is deleted: `Retain` (default) to keep it, `Delete` to delete it, which cannot be undone but may leave VPC Block volumes behind, so check for them afterwards ([Deleting a cluster](./deleting.md#persistent-storage)) |
+| `DELETION_REGISTRY_BUCKET` | ROKS flavors | what CAPIBM asks IBM to do with the registry bucket of the cluster in the COS instance when it is deleted: `Retain` (default) to keep it, `Delete` to delete it with its images and its service key, which cannot be undone ([Deleting a cluster](./deleting.md#registry-bucket)) |
 
 The templates carry no credential variable: the API key belongs to the manager ([Prerequisites](./prerequisites.md)).
 They set neither `Cluster.spec.clusterNetwork` (IBM picks free pod and service ranges) nor `ibmCloudClusterName`
