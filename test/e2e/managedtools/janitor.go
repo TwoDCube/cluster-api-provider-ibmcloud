@@ -32,7 +32,7 @@ const (
 	// JanitorMinimumAge is the youngest a cluster may be for the janitor to delete it. It equals the hard timeout of
 	// the longest lane's steps (IKS and ROKS, 4 h each), so a cluster this old has left the steps of its run. The age
 	// alone does not prove that the run has ended: the lane's cleanups may still hold the cluster for up to 145 m more
-	// (CAPI deletion, IBM backstop, inventory diff), and the ROKS lane's registry bucket cleanup adds up to 45 m before
+	// (CAPI deletion, IBM backstop, inventory diff), and the ROKS lane's registry bucket check adds up to 45 m before
 	// the inventory diff. That a run has ended rests on the Boskos lease: one managed run at a time per e2e account,
 	// with the lease held until the run returns (heartbeat_managed_lease in hack/scripts/ci/boskos.sh, which ci-e2e.sh
 	// starts); a run that loses it stops its steps (lease.go).
@@ -69,12 +69,33 @@ type DeletionPlan struct {
 	// what guards against that. The choice stays explicit in the plan, rather than implied by ExecutePlan, so that the
 	// report says what each DELETE asked and ExecutePlan can refuse a plan that names neither Retain nor Delete.
 	PersistentStorage kubernetesservice.PersistentStorage
+	// RegistryBucket is what each DELETE of a ROKS cluster in Delete (Cluster.IsOpenShift) asks IBM to do with the
+	// cluster's registry bucket; the DELETE of an IKS cluster names none (deleteOptions). Both plans set Delete for the
+	// same reason as PersistentStorage: a bucket that a crashed run's cluster left in the CI's COS instance would never
+	// show in the ROKS lane's bucket check, which compares with a baseline taken after the janitor, and would stay until
+	// someone found it by hand. The price, a registry's images lost with a cluster deleted by mistake, is guarded by the
+	// same selection.
+	RegistryBucket kubernetesservice.RegistryBucket
+}
+
+// deleteOptions returns what the plan's DELETE of cluster asks IBM to delete with it: the plan's persistent storage
+// choice and, for a ROKS cluster only, its registry bucket choice.
+//
+// Parameters:
+//   - cluster is one of the plan's clusters.
+func (p DeletionPlan) deleteOptions(cluster Cluster) kubernetesservice.DeleteClusterOptions {
+	options := kubernetesservice.DeleteClusterOptions{PersistentStorage: p.PersistentStorage}
+	if cluster.IsOpenShift() {
+		options.RegistryBucket = p.RegistryBucket
+	}
+	return options
 }
 
 // PlanStaleClusters selects the clusters a crashed or interrupted run left behind: the name starts with
 // "<prefix>-", IBM's createdDate is at least minAge before now, and the cluster is not already being deleted.
 // A cluster whose createdDate does not parse stays (fail safe). The plan asks IBM to delete the persistent storage of
-// the clusters it deletes too, like the run's own deletions (see DeletionPlan.PersistentStorage).
+// the clusters it deletes too, and the registry bucket of a ROKS cluster, like the run's own deletions (see
+// DeletionPlan.PersistentStorage and DeletionPlan.RegistryBucket).
 //
 // Parameters:
 //   - clusters is a ListClusters result.
@@ -90,7 +111,8 @@ func PlanStaleClusters(clusters []Cluster, prefix string, minAge time.Duration, 
 		return DeletionPlan{}, fmt.Errorf("janitor minimum age %s is shorter than %s: the janitor deletes only clusters "+
 			"of runs that have ended, never a young cluster", minAge, JanitorMinimumAge)
 	}
-	plan := DeletionPlan{PersistentStorage: kubernetesservice.DeletePersistentStorage}
+	plan := DeletionPlan{PersistentStorage: kubernetesservice.DeletePersistentStorage,
+		RegistryBucket: kubernetesservice.DeleteRegistryBucket}
 	for _, cluster := range clusters {
 		if !strings.HasPrefix(cluster.Name, prefix+"-") {
 			continue
@@ -113,7 +135,8 @@ func PlanStaleClusters(clusters []Cluster, prefix string, minAge time.Duration, 
 // PlanRunClusters selects the clusters of the current run for the backstop of a lane's cleanup: the name is exactly
 // one of names, the cluster was created after the run started (less RunCleanupClockSkew), and it is not already being
 // deleted. It is the only selection without a minimum age, so it matches whole names, never a prefix. The plan asks
-// IBM to delete the persistent storage of the clusters it deletes, so that a run leaves no volumes behind.
+// IBM to delete the persistent storage of the clusters it deletes, and the registry bucket of a ROKS cluster, so that
+// a run leaves no volumes and no registry bucket behind.
 //
 // Parameters:
 //   - clusters is a ListClusters result.
@@ -127,7 +150,8 @@ func PlanRunClusters(clusters []Cluster, names []string, runStart time.Time) (De
 		return DeletionPlan{}, errors.New("run cleanup needs the run's start time, got the zero time")
 	}
 	earliest := runStart.Add(-RunCleanupClockSkew)
-	plan := DeletionPlan{PersistentStorage: kubernetesservice.DeletePersistentStorage}
+	plan := DeletionPlan{PersistentStorage: kubernetesservice.DeletePersistentStorage,
+		RegistryBucket: kubernetesservice.DeleteRegistryBucket}
 	for _, cluster := range clusters {
 		if !slices.Contains(names, cluster.Name) {
 			continue
@@ -187,23 +211,22 @@ type DeletionReport struct {
 	Skipped []SkippedCluster
 	// PersistentStorage is what the plan's DELETEs asked IBM to do with the persistent storage of the deleted clusters.
 	PersistentStorage kubernetesservice.PersistentStorage
+	// RegistryBucket is what the plan's DELETEs asked IBM to do with the registry bucket of the deleted ROKS clusters.
+	RegistryBucket kubernetesservice.RegistryBucket
 }
 
 // String renders the report for the suite log: names, IDs and reasons, one line per cluster. A deletion that also asks
-// IBM to delete the persistent storage says so, because that is the one part of it that cannot be undone or
-// recovered; it says "asking", because what IBM deletes is not certain (see kubernetesservice.DeletePersistentStorage).
+// IBM to delete the persistent storage or, for a ROKS cluster, the registry bucket says so, because those are the parts
+// of it that cannot be undone or recovered; it says "asking", because what IBM deletes is not certain (see
+// kubernetesservice.DeletePersistentStorage and managed.RegistryBucketOnDelete).
 func (r DeletionReport) String() string {
 	var b strings.Builder
 	verb := "deleted"
 	if r.DryRun {
 		verb = "would delete (dry run)"
 	}
-	storage := ""
-	if r.PersistentStorage == kubernetesservice.DeletePersistentStorage {
-		storage = ", asking IBM to delete its persistent storage"
-	}
 	for _, c := range r.Deleted {
-		fmt.Fprintf(&b, "%s %s (ID %s, created %s)%s\n", verb, c.Name, c.ID, c.CreatedDate, storage)
+		fmt.Fprintf(&b, "%s %s (ID %s, created %s)%s\n", verb, c.Name, c.ID, c.CreatedDate, r.askedToDelete(c))
 	}
 	for _, c := range r.AlreadyGone {
 		fmt.Fprintf(&b, "already gone: %s (ID %s)\n", c.Name, c.ID)
@@ -220,28 +243,58 @@ func (r DeletionReport) String() string {
 	return b.String()
 }
 
+// askedToDelete returns what the report's DELETE of c asked IBM to delete besides the cluster, as the end of its report
+// line: ", asking IBM to delete its persistent storage" and, for a ROKS cluster, " and its registry bucket"; "" when it
+// asked for neither.
+//
+// Parameters:
+//   - c is a deleted cluster of the report.
+func (r DeletionReport) askedToDelete(c Cluster) string {
+	var parts []string
+	if r.PersistentStorage == kubernetesservice.DeletePersistentStorage {
+		parts = append(parts, "its persistent storage")
+	}
+	if c.IsOpenShift() && r.RegistryBucket == kubernetesservice.DeleteRegistryBucket {
+		parts = append(parts, "its registry bucket")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return ", asking IBM to delete " + strings.Join(parts, " and ")
+}
+
 // ExecutePlan deletes every cluster of plan.Delete by its ID, one request each, and continues after a failure so
 // that one refused deletion does not keep the others alive. The returned error joins every failure; a 404 is not a
-// failure (the cluster is gone). A plan whose PersistentStorage is neither Retain nor Delete is refused before any
-// request, also in a dry run, so that no DELETE ever leaves the fate of the data to a missing value.
+// failure (the cluster is gone). A plan whose PersistentStorage is neither Retain nor Delete, or whose RegistryBucket
+// is neither Retain nor Delete, is refused before any request, also in a dry run, so that no DELETE ever leaves the
+// fate of the data or of a registry's images to a missing value.
 //
 // Parameters:
 //   - ctx bounds the requests.
 //   - api is the IBM Cloud Kubernetes Service client.
-//   - plan comes from PlanStaleClusters or PlanRunClusters; its PersistentStorage goes with every DELETE.
+//   - plan comes from PlanStaleClusters or PlanRunClusters; its PersistentStorage goes with every DELETE, its
+//     RegistryBucket with the DELETE of every ROKS cluster (DeletionPlan.deleteOptions).
 //   - dryRun reports the plan without sending any request.
 func ExecutePlan(ctx context.Context, api ClusterAPI, plan DeletionPlan, dryRun bool) (DeletionReport, error) {
 	if _, err := deleteResourcesQuery(plan.PersistentStorage); err != nil {
 		return DeletionReport{}, fmt.Errorf("deletion plan: %w", err)
 	}
-	report := DeletionReport{DryRun: dryRun, Skipped: plan.Skipped, PersistentStorage: plan.PersistentStorage}
+	// NoRegistryBucket is a valid query choice (an IKS cluster), but not a valid plan: a plan decides for every ROKS
+	// cluster it may meet.
+	if _, _, err := registryBucketQuery(plan.RegistryBucket); err != nil || plan.RegistryBucket == kubernetesservice.NoRegistryBucket {
+		return DeletionReport{}, fmt.Errorf("deletion plan: the registry bucket choice %q is neither %q nor %q; the "+
+			"plans ask IBM to delete the registry bucket of every ROKS e2e cluster they delete", plan.RegistryBucket,
+			kubernetesservice.RetainRegistryBucket, kubernetesservice.DeleteRegistryBucket)
+	}
+	report := DeletionReport{DryRun: dryRun, Skipped: plan.Skipped, PersistentStorage: plan.PersistentStorage,
+		RegistryBucket: plan.RegistryBucket}
 	var errs []error
 	for _, cluster := range plan.Delete {
 		if dryRun {
 			report.Deleted = append(report.Deleted, cluster)
 			continue
 		}
-		err := api.DeleteCluster(ctx, cluster.ID, plan.PersistentStorage)
+		err := api.DeleteCluster(ctx, cluster.ID, plan.deleteOptions(cluster))
 		switch {
 		case err == nil:
 			report.Deleted = append(report.Deleted, cluster)
@@ -268,7 +321,7 @@ type JanitorOptions struct {
 }
 
 // RunJanitor lists the clusters and deletes, by ID, those PlanStaleClusters selects, asking IBM to delete their
-// persistent storage too.
+// persistent storage and, for ROKS clusters, their registry buckets too.
 //
 // Parameters:
 //   - ctx bounds the requests.
@@ -287,8 +340,8 @@ func RunJanitor(ctx context.Context, api ClusterAPI, opts JanitorOptions) (Delet
 }
 
 // DeleteRunClusters lists the clusters and deletes, by ID, those PlanRunClusters selects: the backstop that removes
-// the run's own clusters, asking IBM to delete their persistent storage too, when the lane's CAPI deletion did not
-// finish.
+// the run's own clusters, asking IBM to delete their persistent storage and, for a ROKS cluster, its registry bucket
+// too, when the lane's CAPI deletion did not finish.
 //
 // Parameters:
 //   - ctx bounds the requests.

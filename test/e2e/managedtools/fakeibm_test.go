@@ -171,7 +171,8 @@ func (f *fakeIBM) deletes() []string {
 	return paths
 }
 
-// deleteQueries returns the query strings of the recorded DELETE requests, in order: the deleteResources choice.
+// deleteQueries returns the query strings of the recorded DELETE requests, in order: the deleteResources choice and,
+// for a ROKS cluster, the deleteOpenShiftRegistryCOSBucket choice.
 func (f *fakeIBM) deleteQueries() []string {
 	var queries []string
 	for _, r := range f.recorded() {
@@ -275,6 +276,18 @@ func writeError(w http.ResponseWriter, status int) {
 //   - id, name, createdDate and state are the cluster's fields.
 func ibmCluster(id, name, createdDate, state string) map[string]any {
 	return ibmClusterInGroup(id, name, createdDate, state, "rg-e2e")
+}
+
+// ibmROKSCluster returns one entry of a getClusters answer for a ROKS cluster in the tests' resource group: IBM's type
+// "openshift", which makes the janitor and the backstop also ask IBM to delete its registry bucket. ibmCluster sends no
+// type, as an answer of an IKS cluster that IBM did not type would be.
+//
+// Parameters:
+//   - id, name, createdDate and state are the cluster's fields.
+func ibmROKSCluster(id, name, createdDate, state string) map[string]any {
+	cluster := ibmCluster(id, name, createdDate, state)
+	cluster["type"] = "openshift"
+	return cluster
 }
 
 // ibmClusterInGroup returns one entry of a getClusters answer in a given resource group. The fake server ignores

@@ -83,6 +83,7 @@ func TestClusterServiceListClusters(t *testing.T) {
 	fake.clusters = []map[string]any{
 		ibmCluster("c0aaaaaaaaaaaaaaaaaa", "capibm-e2e-abc123-iks", "2026-11-16T03:05:33+0000", "normal"),
 		ibmCluster("c0bbbbbbbbbbbbbbbbbb", "someone-else", "2026-11-15T03:05:33+0000", "deploying"),
+		ibmROKSCluster("c0cccccccccccccccccc", "capibm-e2e-abc123-roks", "2026-11-16T03:05:33+0000", "normal"),
 	}
 
 	clusters, err := fake.clusterService("rg-e2e").ListClusters(context.Background())
@@ -91,7 +92,11 @@ func TestClusterServiceListClusters(t *testing.T) {
 	g.Expect(clusters).To(Equal([]Cluster{
 		{ID: "c0aaaaaaaaaaaaaaaaaa", Name: "capibm-e2e-abc123-iks", CreatedDate: "2026-11-16T03:05:33+0000", State: "normal", ResourceGroupID: "rg-e2e"},
 		{ID: "c0bbbbbbbbbbbbbbbbbb", Name: "someone-else", CreatedDate: "2026-11-15T03:05:33+0000", State: "deploying", ResourceGroupID: "rg-e2e"},
+		// IBM's type tells the ROKS cluster, whose DELETE also asks for its registry bucket.
+		{ID: "c0cccccccccccccccccc", Name: "capibm-e2e-abc123-roks", CreatedDate: "2026-11-16T03:05:33+0000", State: "normal", ResourceGroupID: "rg-e2e", Type: "openshift"},
 	}))
+	g.Expect(clusters[2].IsOpenShift()).To(BeTrue())
+	g.Expect(clusters[0].IsOpenShift()).To(BeFalse(), "a cluster without IBM's type openshift is not treated as ROKS")
 	requests := fake.recorded()
 	g.Expect(requests).To(HaveLen(1))
 	g.Expect(requests[0].Method).To(Equal(http.MethodGet))
@@ -166,24 +171,38 @@ func TestClusterServiceListClustersError(t *testing.T) {
 }
 
 func TestClusterServiceDeleteCluster(t *testing.T) {
+	iks := func(storage kubernetesservice.PersistentStorage) kubernetesservice.DeleteClusterOptions {
+		return kubernetesservice.DeleteClusterOptions{PersistentStorage: storage}
+	}
 	testCases := []struct {
 		name      string
-		storage   kubernetesservice.PersistentStorage
+		options   kubernetesservice.DeleteClusterOptions
 		wantQuery string
 	}{
 		// No e2e deletion keeps the storage, but the client maps both choices of IBM's API, so that Retain never falls
 		// through to IBM's default.
-		{name: "Retain asks IBM to keep the storage", storage: kubernetesservice.RetainPersistentStorage, wantQuery: "deleteResources=false"},
+		{name: "IKS, Retain asks IBM to keep the storage", options: iks(kubernetesservice.RetainPersistentStorage),
+			wantQuery: "deleteResources=false"},
 		// The janitor and the backstop ask IBM to delete the storage of every e2e cluster they delete, so that no run
-		// leaves billed volumes behind.
-		{name: "Delete asks IBM to delete the storage", storage: kubernetesservice.DeletePersistentStorage, wantQuery: "deleteResources=true"},
+		// leaves billed volumes behind; an IKS cluster has no registry bucket, so its DELETE names none.
+		{name: "IKS, Delete asks IBM to delete the storage", options: iks(kubernetesservice.DeletePersistentStorage),
+			wantQuery: "deleteResources=true"},
+		// For a ROKS cluster they also ask IBM to delete its registry bucket, which the ROKS lane then checks.
+		{name: "ROKS, Delete asks IBM to delete the storage and the registry bucket",
+			options: kubernetesservice.DeleteClusterOptions{PersistentStorage: kubernetesservice.DeletePersistentStorage,
+				RegistryBucket: kubernetesservice.DeleteRegistryBucket},
+			wantQuery: "deleteOpenShiftRegistryCOSBucket=true&deleteResources=true"},
+		{name: "ROKS, Retain for the registry bucket is sent as false",
+			options: kubernetesservice.DeleteClusterOptions{PersistentStorage: kubernetesservice.DeletePersistentStorage,
+				RegistryBucket: kubernetesservice.RetainRegistryBucket},
+			wantQuery: "deleteOpenShiftRegistryCOSBucket=false&deleteResources=true"},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
 			fake := newFakeIBM(t)
 
-			err := fake.clusterService("rg-e2e").DeleteCluster(context.Background(), "c0aaaaaaaaaaaaaaaaaa", tc.storage)
+			err := fake.clusterService("rg-e2e").DeleteCluster(context.Background(), "c0aaaaaaaaaaaaaaaaaa", tc.options)
 
 			g.Expect(err).NotTo(HaveOccurred())
 			requests := fake.recorded()
@@ -193,6 +212,7 @@ func TestClusterServiceDeleteCluster(t *testing.T) {
 			g.Expect(requests[0].Query).To(Equal(tc.wantQuery))
 			g.Expect(requests[0].Header.Get("Authorization")).To(Equal("Bearer " + testToken))
 			g.Expect(requests[0].Header.Get("X-Auth-Resource-Group")).To(Equal("rg-e2e"))
+			g.Expect(requests[0].Header.Get("User-Agent")).To(Equal(DefaultUserAgent))
 		})
 	}
 }
@@ -203,10 +223,28 @@ func TestClusterServiceDeleteClusterRefusesAnInvalidStorageChoiceWithoutARequest
 			g := NewWithT(t)
 			fake := newFakeIBM(t)
 
-			err := fake.clusterService("").DeleteCluster(context.Background(), "c0aaaaaaaaaaaaaaaaaa", storage)
+			err := fake.clusterService("").DeleteCluster(context.Background(), "c0aaaaaaaaaaaaaaaaaa",
+				kubernetesservice.DeleteClusterOptions{PersistentStorage: storage})
 
 			g.Expect(err).To(MatchError(ContainSubstring(fmt.Sprintf(`the persistent storage choice %q is neither "Retain" `+
 				`nor "Delete"`, storage))))
+			g.Expect(fake.recorded()).To(BeEmpty())
+		})
+	}
+}
+
+func TestClusterServiceDeleteClusterRefusesAnInvalidRegistryBucketChoiceWithoutARequest(t *testing.T) {
+	for _, bucket := range []kubernetesservice.RegistryBucket{"delete", "true", "Keep"} {
+		t.Run(fmt.Sprintf("%q", bucket), func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIBM(t)
+
+			err := fake.clusterService("").DeleteCluster(context.Background(), "c0aaaaaaaaaaaaaaaaaa",
+				kubernetesservice.DeleteClusterOptions{PersistentStorage: kubernetesservice.DeletePersistentStorage,
+					RegistryBucket: bucket})
+
+			g.Expect(err).To(MatchError(ContainSubstring(fmt.Sprintf(`the registry bucket choice %q is none of "" (no `+
+				`registry bucket: IKS), "Retain" and "Delete"`, bucket))))
 			g.Expect(fake.recorded()).To(BeEmpty())
 		})
 	}
@@ -218,7 +256,8 @@ func TestClusterServiceDeleteClusterRefusesNamesWithoutARequest(t *testing.T) {
 			g := NewWithT(t)
 			fake := newFakeIBM(t)
 
-			err := fake.clusterService("").DeleteCluster(context.Background(), value, kubernetesservice.RetainPersistentStorage)
+			err := fake.clusterService("").DeleteCluster(context.Background(), value,
+				kubernetesservice.DeleteClusterOptions{PersistentStorage: kubernetesservice.RetainPersistentStorage})
 
 			g.Expect(err).To(MatchError(ContainSubstring("is not an IBM cluster ID")))
 			g.Expect(err).To(MatchError(ContainSubstring("never by name")))
@@ -243,10 +282,13 @@ func TestClusterServiceDeleteClusterErrors(t *testing.T) {
 			fake := newFakeIBM(t)
 			fake.deleteStatus["c0aaaaaaaaaaaaaaaaaa"] = tc.status
 
-			err := fake.clusterService("").DeleteCluster(context.Background(), "c0aaaaaaaaaaaaaaaaaa", kubernetesservice.RetainPersistentStorage)
+			err := fake.clusterService("").DeleteCluster(context.Background(), "c0aaaaaaaaaaaaaaaaaa",
+				kubernetesservice.DeleteClusterOptions{PersistentStorage: kubernetesservice.RetainPersistentStorage,
+					RegistryBucket: kubernetesservice.DeleteRegistryBucket})
 
 			g.Expect(err).To(MatchError(ContainSubstring(fmt.Sprintf("DeleteCluster: IBM Cloud answered HTTP %d", tc.status))))
 			g.Expect(IsNotFound(err)).To(Equal(tc.wantNotFound))
+			g.Expect(fake.recorded()).To(HaveLen(1), "the SDK's retries stay off")
 		})
 	}
 }
@@ -267,6 +309,18 @@ func TestValidateClusterID(t *testing.T) {
 	name, err := ClusterName(DefaultNamePrefix, "abc123", LaneIKS)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(ValidateClusterID(name)).NotTo(Succeed())
+}
+
+func TestValidateLaneRegistryBucket(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect(ValidateLaneRegistryBucket("Delete")).To(Succeed())
+	// The ROKS templates' default, an empty value (the variable unset in the configuration) and a typo all keep the
+	// bucket or fail the template, so each stops the ROKS lane before it creates anything.
+	for _, value := range []string{"Retain", "", "delete"} {
+		err := ValidateLaneRegistryBucket(value)
+		g.Expect(err).To(MatchError(ContainSubstring(fmt.Sprintf(`DELETION_REGISTRY_BUCKET is %q; the ROKS lane needs "Delete"`, value))))
+		g.Expect(err).To(MatchError(ContainSubstring("test/e2e/config/ibmcloud-e2e-managed.yaml sets it")))
+	}
 }
 
 func TestValidateLanePersistentStorage(t *testing.T) {
