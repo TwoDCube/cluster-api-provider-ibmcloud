@@ -56,6 +56,20 @@ func (m *MockKubernetesService) EXPECT() *MockKubernetesServiceMockRecorder {
 	return m.recorder
 }
 
+// CreateCA mocks base method.
+func (m *MockKubernetesService) CreateCA(ctx context.Context, clusterID string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CreateCA", ctx, clusterID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// CreateCA indicates an expected call of CreateCA.
+func (mr *MockKubernetesServiceMockRecorder) CreateCA(ctx, clusterID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateCA", reflect.TypeOf((*MockKubernetesService)(nil).CreateCA), ctx, clusterID)
+}
+
 // CreateCluster mocks base method.
 func (m *MockKubernetesService) CreateCluster(ctx context.Context, req kubernetesservice.CreateClusterRequest) (*kubernetesservice.CreateClusterResult, error) {
 	m.ctrl.T.Helper()
@@ -244,6 +258,20 @@ func (m *MockKubernetesService) ResizeWorkerPool(ctx context.Context, clusterID,
 func (mr *MockKubernetesServiceMockRecorder) ResizeWorkerPool(ctx, clusterID, poolID, sizePerZone any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ResizeWorkerPool", reflect.TypeOf((*MockKubernetesService)(nil).ResizeWorkerPool), ctx, clusterID, poolID, sizePerZone)
+}
+
+// RotateCACertificate mocks base method.
+func (m *MockKubernetesService) RotateCACertificate(ctx context.Context, clusterID string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RotateCACertificate", ctx, clusterID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RotateCACertificate indicates an expected call of RotateCACertificate.
+func (mr *MockKubernetesServiceMockRecorder) RotateCACertificate(ctx, clusterID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RotateCACertificate", reflect.TypeOf((*MockKubernetesService)(nil).RotateCACertificate), ctx, clusterID)
 }
 
 // UpdateMaster mocks base method.

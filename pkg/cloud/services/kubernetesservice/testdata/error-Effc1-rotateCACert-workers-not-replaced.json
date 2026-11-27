@@ -1,0 +1,7 @@
+{
+  "incidentID": "00000000-0000-4000-8000-0000000000f1",
+  "code": "Effc1",
+  "description": "Before you can start this operation, update or reload the classic cluster's worker nodes, or replace the VPC cluster worker nodes. You can create a configmap to control how classic worker node updates are rolled out. For more information, see 'http://ibm.biz/upworker'.",
+  "type": "General",
+  "recoveryCLI": "To reload the classic worker nodes, run 'ibmcloud ks worker reload --cluster <cluster_ID> -w <worker1_ID> -w <worker2_ID> -w ...'. To replace the VPC worker nodes, run 'ibmcloud ks worker replace --cluster <cluster_ID> --worker <worker>'."
+}

@@ -61,6 +61,17 @@ type KubernetesService interface {
 	// exec plugin, an auth provider or a password: the admin certificate is the only credential CAPIBM accepts, never a
 	// token or the OpenShift OAuth server. A compat function (compat.go).
 	GetAdminKubeconfig(ctx context.Context, clusterID string) (*AdminKubeconfig, error)
+	// CreateCA starts IBM's first step of a CA rotation, the creation of a new CA (`ibmcloud ks cluster ca create`):
+	// getCluster's caCertRotationStatus goes to create_in_progress and, 30 to 50 minutes later, to ready_for_rotation.
+	// Never retried by the client. A compat function (POST /v2/createCA), answered 201 with an empty body (observed on
+	// IBM Cloud).
+	CreateCA(ctx context.Context, clusterID string) error
+	// RotateCACertificate starts IBM's second step of a CA rotation, the rotation to the new CA (`ibmcloud ks cluster
+	// ca rotate`): caCertRotationStatus goes to rotating and, 30 to 45 minutes later, to rotation_complete. IBM refuses
+	// it with 400 Effc1 (ClassWorkersNotReplaced) until every worker of the cluster has been replaced after the create.
+	// Never retried by the client. A compat function (POST /v2/rotateCACert), answered 204 with an empty body (observed
+	// on IBM Cloud).
+	RotateCACertificate(ctx context.Context, clusterID string) error
 	// GetCACertificate returns the cluster CA (PEM) and IBM's rotatedAt value. It never returns a credential, so the
 	// ownership proof and the CA re-check may call it. A compat function (compat.go).
 	GetCACertificate(ctx context.Context, clusterID string) (*CACertificate, error)

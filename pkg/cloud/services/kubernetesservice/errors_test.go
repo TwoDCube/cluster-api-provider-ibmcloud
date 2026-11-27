@@ -70,6 +70,20 @@ func TestClassify(t *testing.T) {
 		{name: "400 E7278 on CreateCluster", op: OpCreateCluster, err: apiError(OpCreateCluster, http.StatusBadRequest, "E7278"), expected: ClassBadRequest},
 		{name: "other 409 on CreateCluster", op: OpCreateCluster, err: apiError(OpCreateCluster, http.StatusConflict, ""), expected: ClassUnknown},
 		{name: "500 on CreateCluster", op: OpCreateCluster, err: apiError(OpCreateCluster, http.StatusInternalServerError, ""), expected: ClassTransient},
+
+		// The CA rotation calls (observed on IBM Cloud 2026-11-26): Effc1 on the rotate means "replace the workers first",
+		// never a terminal BadRequest; it is matched by its code whatever the status.
+		{name: "RotateCACertificate 400 Effc1 is WorkersNotReplaced", op: OpRotateCACertificate, err: apiError(OpRotateCACertificate, http.StatusBadRequest, "Effc1"), expected: ClassWorkersNotReplaced},
+		{name: "RotateCACertificate Effc1 is matched whatever the status", op: OpRotateCACertificate, err: apiError(OpRotateCACertificate, http.StatusConflict, "Effc1"), expected: ClassWorkersNotReplaced},
+		{name: "RotateCACertificate 400 without Effc1 is BadRequest", op: OpRotateCACertificate, err: apiError(OpRotateCACertificate, http.StatusBadRequest, "E9999"), expected: ClassBadRequest},
+		{name: "RotateCACertificate 404 G0004 is NotFound", op: OpRotateCACertificate, err: apiError(OpRotateCACertificate, http.StatusNotFound, "G0004"), expected: ClassNotFound},
+		{name: "RotateCACertificate 403 is PermissionDenied", op: OpRotateCACertificate, err: apiError(OpRotateCACertificate, http.StatusForbidden, ""), expected: ClassPermissionDenied},
+		{name: "RotateCACertificate 500 is Transient", op: OpRotateCACertificate, err: apiError(OpRotateCACertificate, http.StatusInternalServerError, ""), expected: ClassTransient},
+		{name: "CreateCA 404 G0004 is NotFound", op: OpCreateCA, err: apiError(OpCreateCA, http.StatusNotFound, "G0004"), expected: ClassNotFound},
+		{name: "CreateCA 400 is BadRequest", op: OpCreateCA, err: apiError(OpCreateCA, http.StatusBadRequest, ""), expected: ClassBadRequest},
+		{name: "CreateCA 409 is Unknown", op: OpCreateCA, err: apiError(OpCreateCA, http.StatusConflict, ""), expected: ClassUnknown},
+		{name: "CreateCA 403 is PermissionDenied", op: OpCreateCA, err: apiError(OpCreateCA, http.StatusForbidden, ""), expected: ClassPermissionDenied},
+		{name: "Effc1 on CreateCA has no meaning of its own", op: OpCreateCA, err: apiError(OpCreateCA, http.StatusBadRequest, "Effc1"), expected: ClassBadRequest},
 		{name: "A0656 on another operation is only its status", op: OpGetCluster, err: apiError(OpGetCluster, http.StatusForbidden, "A0656"), expected: ClassPermissionDenied},
 
 		{name: "409 E0d39 on CreateWorkerPool", op: OpCreateWorkerPool, err: apiError(OpCreateWorkerPool, http.StatusConflict, "E0d39"), expected: ClassPoolNameExists},
