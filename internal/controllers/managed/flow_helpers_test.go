@@ -1224,7 +1224,8 @@ func (w *flowWorkload) cordoned(t *testing.T) map[string]string {
 // it: CreateCluster starts a deploying cluster with its initial pool, ResizeWorkerPool and CreateWorkerPool provision
 // workers, UpdateControlPlaneVersion sets the control plane's target version, ReplaceWorker (always with update=true)
 // deletes the worker and, once it is deleted, provisions its successor on the newest fix pack of the control plane
-// minor, DeleteCluster deletes the cluster. progress moves each of those one step. It is safe for concurrent use.
+// minor, CreateCA and RotateCACertificate run IBM's two CA rotation steps (Effc1 while a worker created before the new
+// CA is left), DeleteCluster deletes the cluster. progress moves each of those one step. It is safe for concurrent use.
 type flowIBM struct {
 	t        *testing.T
 	clock    clock.PassiveClock
@@ -1251,6 +1252,12 @@ type flowIBM struct {
 	workerFixPacks map[string]string
 	nextWorker     int
 	calls          []string
+	// workerCreated is when IBM created each worker, for the Effc1 check of rotateCACert.
+	workerCreated map[string]time.Time
+	// caRounds counts the progress steps left in the CA rotation step IBM works on (create_in_progress, rotating).
+	caRounds int
+	// caCutoff is the end of IBM's last create step: rotateCACert answers Effc1 while a worker created before it is left.
+	caCutoff time.Time
 }
 
 // newFlowIBM returns the simulator and makes it answer every method of mock, any number of times.
@@ -1263,7 +1270,7 @@ type flowIBM struct {
 func newFlowIBM(t *testing.T, mock *ksmock.MockKubernetesService, clk clock.PassiveClock, workload *flowWorkload) *flowIBM {
 	t.Helper()
 	ibm := &flowIBM{t: t, clock: clk, workload: workload, creds: newKubeconfigCredentials(t, time.Hour),
-		replaced: map[string]bool{}, workerFixPacks: map[string]string{}}
+		replaced: map[string]bool{}, workerFixPacks: map[string]string{}, workerCreated: map[string]time.Time{}}
 	for minor, version := range flowWorkerFixPacks {
 		ibm.workerFixPacks[minor] = version
 	}
@@ -1280,6 +1287,8 @@ func newFlowIBM(t *testing.T, mock *ksmock.MockKubernetesService, clk clock.Pass
 	mock.EXPECT().RemoveWorkerPool(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.removeWorkerPool).AnyTimes()
 	mock.EXPECT().ListWorkers(gomock.Any(), gomock.Any()).DoAndReturn(ibm.listWorkers).AnyTimes()
 	mock.EXPECT().ReplaceWorker(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.replaceWorker).AnyTimes()
+	mock.EXPECT().CreateCA(gomock.Any(), gomock.Any()).DoAndReturn(ibm.createCA).AnyTimes()
+	mock.EXPECT().RotateCACertificate(gomock.Any(), gomock.Any()).DoAndReturn(ibm.rotateCACertificate).AnyTimes()
 	return ibm
 }
 
@@ -1403,6 +1412,7 @@ func (ibm *flowIBM) addWorker(poolID, zone string) {
 	version := ibm.workerFixPacks[ibm.controlPlaneMinor()]
 	ibm.workers = append(ibm.workers, kubernetesservice.Worker{ID: fmt.Sprintf("flow-w%02d", ibm.nextWorker), PoolID: poolID,
 		Zone: zone, ActualState: "provisioning", HealthState: "normal", KubeVersionActual: version, KubeVersionTarget: version})
+	ibm.workerCreated[ibm.workers[len(ibm.workers)-1].ID] = ibm.clock.Now()
 }
 
 // controlPlaneMinor returns the minor of the control plane version ("1.36"); the caller holds mu.
@@ -1555,9 +1565,107 @@ func (ibm *flowIBM) replaceWorker(_ context.Context, _, workerID string, update 
 	return notFound(kubernetesservice.OpReplaceWorker)
 }
 
-// progress moves IBM one step: a deploying cluster becomes ready, a requested control plane update takes effect, a
-// deleting cluster is gone; a provisioning worker is deployed (its Node joins the workload cluster), a deleting worker
-// is deleted (its Node leaves) and a replaced one gets its successor.
+// flowCASteps is how many progress steps each CA rotation step IBM works on takes in the flow (create_in_progress and
+// rotating, 33 to 50 minutes on IBM Cloud, one minute a round here).
+const flowCASteps = 3
+
+// createCA starts IBM's create step of a CA rotation, as observed on IBM Cloud 2026-11-26: create_in_progress with the
+// request as the trigger date and the control plane refreshed for the whole step. A createCA while a rotation runs is a
+// test failure: CAPIBM never sends one then.
+func (ibm *flowIBM) createCA(_ context.Context, clusterID string) error {
+	ibm.mu.Lock()
+	defer ibm.mu.Unlock()
+	ibm.record("CreateCA " + clusterID)
+	if ibm.cluster == nil || clusterID != ibm.cluster.ID {
+		return notFound(kubernetesservice.OpCreateCA)
+	}
+	if status := ibm.cluster.CARotationStatus; status != "" && status != managedscope.CARotationStatusComplete {
+		ibm.t.Errorf("CreateCA while IBM's CA rotation is in %s", status)
+		return &kubernetesservice.APIError{Operation: kubernetesservice.OpCreateCA, StatusCode: http.StatusConflict}
+	}
+	ibm.setCAStep(managedscope.CARotationStatusCreateInProgress, ibm.clock.Now(), time.Time{})
+	return nil
+}
+
+// rotateCACertificate starts IBM's rotate step, as observed on IBM Cloud 2026-11-26: 400 Effc1 while a worker IBM
+// created before the end of the create step is left, rotating otherwise.
+func (ibm *flowIBM) rotateCACertificate(_ context.Context, clusterID string) error {
+	ibm.mu.Lock()
+	defer ibm.mu.Unlock()
+	ibm.record("RotateCACertificate " + clusterID)
+	if ibm.cluster == nil || clusterID != ibm.cluster.ID {
+		return notFound(kubernetesservice.OpRotateCACertificate)
+	}
+	if status := ibm.cluster.CARotationStatus; status != managedscope.CARotationStatusReadyForRotation {
+		ibm.t.Errorf("RotateCACertificate while IBM's CA rotation is in %q", status)
+		return &kubernetesservice.APIError{Operation: kubernetesservice.OpRotateCACertificate, StatusCode: http.StatusBadRequest}
+	}
+	for _, w := range ibm.workers {
+		if w.ActualState != managedscope.WorkerStateDeleted && ibm.workerCreated[w.ID].Before(ibm.caCutoff) {
+			return &kubernetesservice.APIError{Operation: kubernetesservice.OpRotateCACertificate, StatusCode: http.StatusBadRequest,
+				Code: "Effc1", Description: "Before you can start this operation, ... replace the VPC cluster worker nodes."}
+		}
+	}
+	ibm.setCAStep(managedscope.CARotationStatusRotating, ibm.clock.Now(), time.Time{})
+	return nil
+}
+
+// setCAStep sets IBM's caCertRotationStatus and the control plane state that goes with it; the caller holds mu.
+//
+// Parameters:
+//   - status is the step.
+//   - trigger and completed are its dates; the zero time leaves a date empty.
+func (ibm *flowIBM) setCAStep(status string, trigger, completed time.Time) {
+	format := func(t time.Time) string {
+		if t.IsZero() {
+			return ""
+		}
+		return t.UTC().Format("2006-01-02T15:04:05-0700")
+	}
+	c := ibm.cluster
+	if !trigger.IsZero() {
+		c.CARotationTriggerDate = format(trigger)
+	}
+	c.CARotationStatus, c.CARotationCompletedDate = status, format(completed)
+	c.ControlPlaneState, c.ControlPlaneStatus = "deployed", ""
+	if managedscope.IsCARotationInProgress(status) {
+		c.ControlPlaneState, c.ControlPlaneStatus, ibm.caRounds = "updating", "Refresh in progress.", flowCASteps
+	}
+}
+
+// progressCA moves a CA rotation step IBM works on one step: after flowCASteps, create_in_progress ends in
+// ready_for_rotation (its end is the cutoff of the Effc1 check) and rotating in rotation_complete; the caller holds mu.
+func (ibm *flowIBM) progressCA() {
+	if !managedscope.IsCARotationInProgress(ibm.cluster.CARotationStatus) {
+		return
+	}
+	ibm.caRounds--
+	if ibm.caRounds > 0 {
+		return
+	}
+	now := ibm.clock.Now()
+	if ibm.cluster.CARotationStatus == managedscope.CARotationStatusCreateInProgress {
+		ibm.caCutoff = now
+		ibm.setCAStep(managedscope.CARotationStatusReadyForRotation, time.Time{}, now)
+		return
+	}
+	ibm.setCAStep(managedscope.CARotationStatusComplete, time.Time{}, now)
+}
+
+// caStatus returns IBM's caCertRotationStatus.status.
+func (ibm *flowIBM) caStatus() string {
+	ibm.mu.Lock()
+	defer ibm.mu.Unlock()
+	if ibm.cluster == nil {
+		return ""
+	}
+	return ibm.cluster.CARotationStatus
+}
+
+// progress moves IBM one step: a deploying cluster becomes ready, a requested control plane update takes effect (not
+// during a CA rotation, which holds control plane updates), a deleting cluster is gone; a provisioning worker is
+// deployed (its Node joins the workload cluster), a deleting worker is deleted (its Node leaves) and a replaced one
+// gets its successor.
 func (ibm *flowIBM) progress() {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
@@ -1572,7 +1680,12 @@ func (ibm *flowIBM) progress() {
 		ibm.cluster, ibm.pools, ibm.workers = nil, nil, nil
 		return
 	}
-	ibm.cluster.ControlPlaneKubeVersion = ibm.cluster.TargetVersion
+	ibm.progressCA()
+	// IBM holds control plane updates, its own patches included, during a CA rotation (CARotationBlocksVersionUpdate;
+	// updateMaster answered 409 E27fd in all three steps, observed on IBM Cloud 2026-11-26).
+	if !managedscope.CARotationBlocksVersionUpdate(ibm.cluster.CARotationStatus) {
+		ibm.cluster.ControlPlaneKubeVersion = ibm.cluster.TargetVersion
+	}
 	for i := range len(ibm.workers) {
 		w := &ibm.workers[i]
 		switch w.ActualState {
@@ -1605,6 +1718,22 @@ func (ibm *flowIBM) offerFixPack(minor, version string) {
 			ibm.workers[i].KubeVersionTarget = version
 		}
 	}
+}
+
+// queueControlPlanePatch makes IBM show a control plane patch of its own queued: targetVersion names version, a newer
+// fix pack of the control plane's minor, which progress applies once no CA rotation holds control plane updates.
+// version is IBM's version.
+func (ibm *flowIBM) queueControlPlanePatch(version string) {
+	ibm.mu.Lock()
+	defer ibm.mu.Unlock()
+	ibm.cluster.TargetVersion = version
+}
+
+// controlPlaneVersion returns IBM's masterKubeVersion.
+func (ibm *flowIBM) controlPlaneVersion() string {
+	ibm.mu.Lock()
+	defer ibm.mu.Unlock()
+	return ibm.cluster.ControlPlaneKubeVersion
 }
 
 // setControlPlaneStatus makes IBM report status as masterStatus from now on. status is IBM's text.
@@ -1663,4 +1792,17 @@ func (f *managedFlow) leaseHolder() string {
 		return ""
 	}
 	return ptr.Deref(lease.Spec.HolderIdentity, "")
+}
+
+// liveWorkerIDs returns the IDs of the workers IBM does not list as deleted.
+func (ibm *flowIBM) liveWorkerIDs() []string {
+	ibm.mu.Lock()
+	defer ibm.mu.Unlock()
+	var ids []string
+	for _, w := range ibm.workers {
+		if w.ActualState != managedscope.WorkerStateDeleted {
+			ids = append(ids, w.ID)
+		}
+	}
+	return ids
 }

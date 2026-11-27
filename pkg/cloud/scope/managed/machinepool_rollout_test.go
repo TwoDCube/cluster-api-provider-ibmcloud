@@ -115,6 +115,29 @@ func TestSummarizeRollout(t *testing.T) {
 			SizePerZone: 2, Zones: 2}, want: RolloutSummary{Workers: 4}},
 		{name: "more workers than IBM's size count all", in: RolloutInput{Workers: readyWorkers(6), SizePerZone: 2, Zones: 2},
 			want: RolloutSummary{Workers: 6}},
+		// The CA rotation's cutoff: every Node older than it is due and listed for the control plane, whatever else makes
+		// it due; a worker without a Node is neither.
+		{name: "a CA rotation cutoff recycles and lists every older Node, under Manual",
+			in: RolloutInput{Workers: upToDate, SizePerZone: 2, Zones: 2, CARotationCutoff: after, NodeCreated: older},
+			want: RolloutSummary{Workers: 4, Due: 4, CARotationWorkers: []string{"w0", "w1", "w2", "w3"}, HasNext: true,
+				Next: ReplacementPick{Worker: upToDate[0], Decision: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested,
+					Due: true, DueBecause: WorkerUpdateCARotationRequested}}}},
+		{name: "a CA rotation cutoff lists a minor-behind worker too, which goes for its minor",
+			in: RolloutInput{Workers: []kubernetesservice.Worker{behind(upToDate[0]), upToDate[1], upToDate[2], upToDate[3]}, SizePerZone: 2, Zones: 2,
+				CARotationCutoff: after, NodeCreated: map[string]time.Time{"w0": after.Add(-time.Hour), "w1": after.Add(time.Minute)}},
+			want: RolloutSummary{Workers: 4, Due: 1, CARotationWorkers: []string{"w0"}, HasNext: true,
+				Next: ReplacementPick{Worker: behind(upToDate[0]), Decision: WorkerUpdateDecision{Class: WorkerUpdateMinorBehind,
+					Due: true, DueBecause: WorkerUpdateMinorBehind}}}},
+		{name: "a CA rotation cutoff leaves newer Nodes and workers without a Node alone",
+			in: RolloutInput{Workers: upToDate, SizePerZone: 2, Zones: 2, CARotationCutoff: after,
+				NodeCreated: map[string]time.Time{"w0": after, "w1": after.Add(time.Minute)}},
+			want: RolloutSummary{Workers: 4}},
+		{name: "a worker IBM removes is not listed for the CA rotation",
+			in: RolloutInput{Workers: withState(upToDate, WorkerStateDeleting, "w0"), SizePerZone: 2, Zones: 2, CARotationCutoff: after,
+				NodeCreated: older},
+			want: RolloutSummary{Workers: 4, Due: 3, CARotationWorkers: []string{"w1", "w2", "w3"}, HasNext: true,
+				Next: ReplacementPick{Worker: upToDate[2], Decision: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested,
+					Due: true, DueBecause: WorkerUpdateCARotationRequested}}}},
 		{name: "a negative size is rejected", in: RolloutInput{SizePerZone: -1}, wantErr: "neither negative"},
 		{name: "an unknown policy is rejected", in: RolloutInput{Policy: "Sometimes"}, wantErr: "spec.workerUpdates.policy is \"Sometimes\""},
 	}
@@ -204,6 +227,18 @@ func TestReplaceProgress(t *testing.T) {
 	}
 }
 
+// withCACutoff makes c's CA rotation wait for the workers (CARotationCutoff in force at poolTestNow): rotateAfter three
+// hours ago, and the record of a rotation in flight in ready_for_rotation with a cutoff two hours ago. c is the control
+// plane; it is changed and returned.
+func withCACutoff(c *controlplanev1.IBMCloudManagedControlPlane) *controlplanev1.IBMCloudManagedControlPlane {
+	rotateAfter := metav1.NewTime(poolTestNow.Add(-3 * time.Hour))
+	c.Spec.CertificateAuthority.RotateAfter = rotateAfter
+	c.Status.CertificateAuthority.Rotation = controlplanev1.CertificateAuthorityRotation{RequestedAfter: rotateAfter,
+		StartTime: metav1.NewTime(poolTestNow.Add(-150 * time.Minute)), ReplaceWorkersCreatedBefore: metav1.NewTime(poolTestNow.Add(-2 * time.Hour)),
+		Step: CARotationStatusReadyForRotation}
+	return c
+}
+
 func TestVersionUpdateHoldsWorkers(t *testing.T) {
 	cp := func(state, version, target string, rolling bool) *controlplanev1.IBMCloudManagedControlPlane {
 		c := &controlplanev1.IBMCloudManagedControlPlane{ObjectMeta: metav1.ObjectMeta{Name: "dev"},
@@ -253,6 +288,27 @@ func TestVersionUpdateHoldsWorkers(t *testing.T) {
 		{name: "CAPIBM's own request before IBM shows it holds the rollout (RollingOut)", cp: cp("normal", "1.36.5_1537", "", true),
 			wantHold: true, wantMessage: "IBMCloudManagedControlPlane dev reports a control plane update in progress (RollingOut); workers are " +
 				"replaced once it has finished"},
+		// While the CA rotation waits for the workers, IBM holds control plane updates until the rotation has
+		// completed, and the rotation waits for these workers: a queued update must not hold them (it would hold both
+		// for good); one IBM applies now still does.
+		{name: "a control plane patch IBM only shows queued does not hold the CA rotation's replacements",
+			cp: withCACutoff(cp("normal", "1.36.5_1537", "1.36.6_1540", false))},
+		{name: "RollingOut for a queued control plane patch does not hold the CA rotation's replacements",
+			cp: withCACutoff(cp("normal", "1.36.5_1537", "1.36.6_1540", true))},
+		{name: "a control plane update IBM applies now still holds the CA rotation's replacements",
+			cp: withCACutoff(cp("updating", "1.36.5_1537", "1.36.6_1540", false)), wantHold: true,
+			wantMessage: "IBM cluster c1 is updating its control plane from 1.36.5_1537 to 1.36.6_1540; workers are replaced once the control plane " +
+				"update has finished, so that they come back on the control plane's version"},
+		{name: "a control plane refresh IBM runs now still holds the CA rotation's replacements", cp: func() *controlplanev1.IBMCloudManagedControlPlane {
+			c := withCACutoff(cp("normal", "1.36.5_1537", "1.36.5_1537", false))
+			c.Status.ControlPlaneState = "updating"
+			return c
+		}(), wantHold: true,
+			wantMessage: "IBM cluster c1 is updating its control plane (masterState updating); workers are replaced once the control plane update " +
+				"has finished, so that they come back on the control plane's version"},
+		{name: "an unknown control plane version holds the CA rotation's replacements too", cp: withCACutoff(cp("normal", "", "", false)),
+			wantHold: true, wantMessage: "the control plane version of IBM cluster c1 is not known yet; workers are replaced once " +
+				"IBMCloudManagedControlPlane dev has observed it"},
 		{name: "an unknown control plane version holds the rollout", cp: cp("normal", "", "", false), wantHold: true,
 			wantMessage: "the control plane version of IBM cluster c1 is not known yet; workers are replaced once IBMCloudManagedControlPlane dev " +
 				"has observed it"},
@@ -260,7 +316,7 @@ func TestVersionUpdateHoldsWorkers(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-			hold, message := VersionUpdateHoldsWorkers(tc.cp)
+			hold, message := VersionUpdateHoldsWorkers(tc.cp, poolTestNow)
 			g.Expect(hold).To(Equal(tc.wantHold))
 			g.Expect(message).To(Equal(tc.wantMessage))
 		})
@@ -1329,6 +1385,25 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 			g.Expect(f.lease()).To(BeNil(), "no token for a pool that rolls nothing")
 		})
 	}
+	t.Run("a_CA_rotation_without_the_workload_cluster_says_what_it_cannot_read_and_keeps_the_pool's_count", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newRolloutFixture(t, nil)
+		withCACutoff(f.cp)
+		f.clusterCache = clustercache.NewFakeEmptyClusterCache()
+		cutoff := f.cp.Status.CertificateAuthority.Rotation.ReplaceWorkersCreatedBefore
+		reported := infrav1.PoolCARotationStatus{WorkersCreatedBefore: cutoff, WorkersToReplace: ptr.To[int32](3)}
+		f.pool.Status.CARotation = reported
+		f.expect() // no ReplaceWorker: gomock fails the test on one
+		outcome := f.reconcile()
+		g.Expect(outcome).To(Equal(Done()), "the pool waits for the workload cluster without a replace")
+		g.Expect(f.upToDate().Status).To(Equal(metav1.ConditionFalse))
+		g.Expect(f.upToDate().Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateWaitingForWorkloadClusterReason))
+		g.Expect(f.upToDate().Message).To(Equal("the control plane rotates the cluster's CA; CAPIBM replaces every worker of pool " +
+			"workers whose Node was created before 2026-11-16T10:00:00Z, and it reads the Nodes through the workload cluster, which " +
+			"is not connected"))
+		g.Expect(f.pool.Status.CARotation).To(Equal(reported), "the last count stays while the Nodes cannot be read")
+		g.Expect(f.lease()).To(BeNil(), "no token without a victim")
+	})
 	t.Run("workersWithUpdateAvailable_counts_the_fix_packs_whatever_the_policy", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newRolloutFixture(t, nil)
@@ -1777,4 +1852,137 @@ func TestMachinePoolScopeRolloutWorkloadClusterLost(t *testing.T) {
 		f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w0", true).Return(nil)
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonReplacingWorker))))
 	})
+}
+
+// TestCARotationCutoff pins when the pools replace workers for a CA rotation: only while the control plane asks for a
+// rotation that has passed, its record serves exactly that request and describes a rotation in flight, and IBM, as the
+// control plane last saw it, waits for the workers (ready_for_rotation) with a recorded cutoff. A record kept from
+// another request or from a completed rotation never hands the pools a cutoff.
+func TestCARotationCutoff(t *testing.T) {
+	now := poolTestNow
+	cutoff := now.Add(-2 * time.Hour)
+	requested := now.Add(-3 * time.Hour)
+	inFlight := func(rotateAfter time.Time, step string, recorded time.Time) controlplanev1.CertificateAuthorityRotation {
+		return controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(rotateAfter),
+			StartTime: metav1.NewTime(cutoff.Add(-30 * time.Minute)), ReplaceWorkersCreatedBefore: metav1.NewTime(recorded), Step: step}
+	}
+	cp := func(rotateAfter time.Time, record controlplanev1.CertificateAuthorityRotation) *controlplanev1.IBMCloudManagedControlPlane {
+		c := &controlplanev1.IBMCloudManagedControlPlane{}
+		c.Spec.CertificateAuthority.RotateAfter = metav1.NewTime(rotateAfter)
+		c.Status.CertificateAuthority.Rotation = record
+		return c
+	}
+	completed := inFlight(requested, CARotationStatusReadyForRotation, cutoff)
+	completed.CompletionTime = metav1.NewTime(now.Add(-time.Hour))
+	notStarted := inFlight(requested, CARotationStatusReadyForRotation, cutoff)
+	notStarted.StartTime = metav1.Time{}
+	testCases := []struct {
+		name string
+		cp   *controlplanev1.IBMCloudManagedControlPlane
+		want bool
+	}{
+		{name: "a rotation waiting for the workers has a cutoff",
+			cp: cp(requested, inFlight(requested, CARotationStatusReadyForRotation, cutoff)), want: true},
+		{name: "no rotateAfter, no cutoff (removed mid-rotation)", cp: cp(time.Time{}, inFlight(requested, CARotationStatusReadyForRotation, cutoff))},
+		{name: "a future rotateAfter, no cutoff", cp: cp(now.Add(time.Hour), inFlight(now.Add(time.Hour), CARotationStatusReadyForRotation, cutoff))},
+		{name: "a record of another rotateAfter, no cutoff until the control plane has decided for the new one",
+			cp: cp(now.Add(-time.Minute), inFlight(requested, CARotationStatusReadyForRotation, cutoff))},
+		{name: "a record of a completed rotation, no cutoff", cp: cp(requested, completed)},
+		{name: "a record without the rotation's start, no cutoff", cp: cp(requested, notStarted)},
+		{name: "IBM rotating, no cutoff", cp: cp(requested, inFlight(requested, CARotationStatusRotating, cutoff))},
+		{name: "IBM creating, no cutoff", cp: cp(requested, inFlight(requested, CARotationStatusCreateInProgress, time.Time{}))},
+		{name: "no recorded cutoff", cp: cp(requested, inFlight(requested, CARotationStatusReadyForRotation, time.Time{}))},
+		{name: "no control plane", cp: nil},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			got, ok := CARotationCutoff(tc.cp, now)
+			g.Expect(ok).To(Equal(tc.want))
+			if tc.want {
+				g.Expect(got).To(BeTemporally("==", cutoff))
+			} else {
+				g.Expect(got.IsZero()).To(BeTrue())
+			}
+		})
+	}
+
+	// The reviewer's scenario: CAPIBM drove a rotation to ready_for_rotation, the owner removed rotateAfter and finished
+	// the rotation with the CLI, then set a new rotateAfter. The control plane's decisions without a request keep the
+	// record in step with IBM, so the new request finds no cutoff of the finished rotation, also before the control
+	// plane has decided for it.
+	t.Run("a rotation finished while rotateAfter was removed leaves no cutoff for a later request", func(t *testing.T) {
+		g := NewWithT(t)
+		c := loadCluster(t, "iks-getCluster-ca-rotation_complete.json")
+		start := time.Date(2026, 11, 26, 0, 18, 14, 0, time.UTC)
+		kept := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(start.Add(-time.Minute)),
+			StartTime: metav1.NewTime(start), ReplaceWorkersCreatedBefore: metav1.NewTime(start.Add(33 * time.Minute)),
+			Step: CARotationStatusReadyForRotation}
+		later := time.Date(2026, 11, 26, 3, 0, 0, 0, time.UTC)
+		row1, err := DecideCARotation(CARotationInput{Record: kept, Cluster: &c, Now: later})
+		g.Expect(err).NotTo(HaveOccurred())
+		row2, err := DecideCARotation(CARotationInput{RotateAfter: later.Add(time.Hour), Record: row1.Record, Cluster: &c, Now: later})
+		g.Expect(err).NotTo(HaveOccurred())
+		for _, rotateAfter := range []time.Time{later.Add(time.Hour), start.Add(-time.Minute)} {
+			_, ok := CARotationCutoff(cp(rotateAfter, row2.Record), later.Add(2*time.Hour))
+			g.Expect(ok).To(BeFalse(), "rotateAfter %s", rotateAfter)
+		}
+	})
+}
+
+// TestEarliestTrigger pins the time a victim's Node is taken to be older than while the workload cluster is not
+// connected: the earliest trigger in force, so that the victim stays due for every trigger it was picked for.
+func TestEarliestTrigger(t *testing.T) {
+	g := NewWithT(t)
+	now := poolTestNow
+	early, late := now.Add(-3*time.Hour), now.Add(-time.Hour)
+	g.Expect(earliestTrigger(RolloutInput{RolloutAfter: early, CARotationCutoff: late, Now: now})).To(Equal(early))
+	g.Expect(earliestTrigger(RolloutInput{RolloutAfter: late, CARotationCutoff: early, Now: now})).To(Equal(early))
+	g.Expect(earliestTrigger(RolloutInput{CARotationCutoff: late, Now: now})).To(Equal(late))
+	g.Expect(earliestTrigger(RolloutInput{RolloutAfter: now.Add(time.Hour), CARotationCutoff: late, Now: now})).To(Equal(late),
+		"a rollout.after ahead is no trigger yet")
+	g.Expect(earliestTrigger(RolloutInput{RolloutAfter: early, Now: now})).To(Equal(early))
+}
+
+// TestRecordCARotation pins the pool's share of a CA rotation (status.caRotation): the cutoff and the workers whose Node
+// is older, plus a replace in flight whose victim is no longer listed among them; left as it is while the Nodes cannot
+// be read; removed without a cutoff.
+func TestRecordCARotation(t *testing.T) {
+	cutoff := poolTestNow.Add(-time.Hour)
+	previous := infrav1.PoolCARotationStatus{WorkersCreatedBefore: metav1.NewTime(cutoff), WorkersToReplace: ptr.To[int32](3)}
+	replace := infrav1.WorkerDisruptionStatus{Operation: infrav1.WorkerDisruptionOperationReplace,
+		Phase: infrav1.WorkerDisruptionPhaseWaitingForReplacement, WorkerIDs: []string{"w0"}}
+	testCases := []struct {
+		name        string
+		cutoff      time.Time
+		countsKnown bool
+		listed      []string
+		disruption  infrav1.WorkerDisruptionStatus
+		want        *int32
+	}{
+		{name: "the older Nodes are counted", cutoff: cutoff, countsKnown: true, listed: []string{"w1", "w2"}, want: ptr.To[int32](2)},
+		{name: "a pool that is done reports zero", cutoff: cutoff, countsKnown: true, want: ptr.To[int32](0)},
+		{name: "a replace in flight whose victim IBM removes counts once", cutoff: cutoff, countsKnown: true, listed: []string{"w1"},
+			disruption: replace, want: ptr.To[int32](2)},
+		{name: "a replace in flight whose victim is still listed is not counted twice", cutoff: cutoff, countsKnown: true,
+			listed: []string{"w0", "w1"}, disruption: replace, want: ptr.To[int32](2)},
+		{name: "unknown counts keep the last report", cutoff: cutoff, countsKnown: false, listed: []string{"w1"}, want: ptr.To[int32](3)},
+		{name: "no cutoff removes the report", countsKnown: true, listed: []string{"w1"}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			pool := &infrav1.IBMCloudManagedMachinePool{Status: infrav1.IBMCloudManagedMachinePoolStatus{CARotation: previous,
+				Disruption: tc.disruption}}
+			ro := &workerRollout{s: &MachinePoolScope{Pool: pool}, caCutoff: tc.cutoff, countsKnown: tc.countsKnown,
+				summary: RolloutSummary{CARotationWorkers: tc.listed}}
+			ro.recordCARotation()
+			if tc.want == nil {
+				g.Expect(pool.Status.CARotation).To(Equal(infrav1.PoolCARotationStatus{}))
+				return
+			}
+			g.Expect(pool.Status.CARotation.WorkersToReplace).To(Equal(tc.want))
+			g.Expect(pool.Status.CARotation.WorkersCreatedBefore.Time).To(BeTemporally("==", cutoff))
+		})
+	}
 }
