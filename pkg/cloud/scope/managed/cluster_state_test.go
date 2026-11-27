@@ -18,6 +18,7 @@ package managed
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -125,6 +126,16 @@ func TestObserveCluster(t *testing.T) {
 		}), want: ObservedCluster{ControlPlaneState: "deployed", ControlPlaneHealth: "normal", Version: "1.36.5_1537",
 			TargetVersion: "1.36.5_1537"},
 			wantErr: []string{"IBM reports state", "IBM reports versionEOS", "IBM reports crn", "longer than the 32 characters"}},
+		{name: "outbound traffic protection and network plugin follow IBM", cluster: with(iks, func(c *kubernetesservice.Cluster) {
+			c.OutboundTrafficProtection, c.NetworkPlugin = kubernetesservice.OutboundTrafficProtectionDisabled, kubernetesservice.NetworkPluginOVNKubernetes
+		}), want: ObservedCluster{State: "normal", ControlPlaneState: "deployed", ControlPlaneHealth: "normal", Version: "1.36.5_1537",
+			TargetVersion: "1.36.5_1537", ClusterCRN: iks.CRN,
+			OutboundTrafficProtection: controlplanev1.OutboundTrafficProtectionDisabled, NetworkPlugin: "OVNKubernetes"}},
+		{name: "an outbound traffic protection CAPIBM does not know is left out and named", cluster: with(iks, func(c *kubernetesservice.Cluster) {
+			c.OutboundTrafficProtection, c.NetworkPlugin = "Enabled", strings.Repeat("p", 33)
+		}), want: ObservedCluster{State: "normal", ControlPlaneState: "deployed", ControlPlaneHealth: "normal", Version: "1.36.5_1537",
+			TargetVersion: "1.36.5_1537", ClusterCRN: iks.CRN},
+			wantErr: []string{`IBM reports outboundTrafficProtection "Enabled", which is neither "enabled" nor "disabled"`, "IBM reports networkPlugin"}},
 		{name: "nil cluster", cluster: nil, wantErr: []string{"got nil"}},
 	}
 	for _, tc := range testCases {
@@ -198,7 +209,42 @@ func TestObservedClusterApplyTo(t *testing.T) {
 		g.Expect(string(data)).NotTo(ContainSubstring(`"controlPlaneHealth"`))
 	})
 
+	t.Run("outbound traffic protection follows IBM, the network plugin is kept", func(t *testing.T) {
+		g := NewWithT(t)
+		status := previous
+		status.OutboundTrafficProtection = controlplanev1.OutboundTrafficProtectionEnabled
+		status.NetworkPlugin = "Calico"
+		ObservedCluster{State: "normal", OutboundTrafficProtection: controlplanev1.OutboundTrafficProtectionDisabled}.ApplyTo(&status)
+		g.Expect(status.OutboundTrafficProtection).To(Equal(controlplanev1.OutboundTrafficProtectionDisabled))
+		g.Expect(status.NetworkPlugin).To(Equal("Calico"), "IBM never changes a network plugin; a read without one keeps it")
+		ObservedCluster{State: "normal"}.ApplyTo(&status)
+		g.Expect(status.OutboundTrafficProtection).To(BeEmpty(), "a protection IBM no longer reports is omitted, not kept")
+	})
+
 	t.Run("nil status is ignored", func(*testing.T) {
 		ObservedCluster{State: "normal"}.ApplyTo(nil)
 	})
+}
+
+// TestObserveOutboundTrafficProtection maps IBM's two observed values and refuses everything else, including IBM's
+// value in another case: CAPIBM never guesses a protection it cannot read.
+func TestObserveOutboundTrafficProtection(t *testing.T) {
+	for _, tc := range []struct {
+		value     string
+		want      controlplanev1.OutboundTrafficProtectionPolicy
+		wantKnown bool
+	}{
+		{value: "enabled", want: controlplanev1.OutboundTrafficProtectionEnabled, wantKnown: true},
+		{value: "disabled", want: controlplanev1.OutboundTrafficProtectionDisabled, wantKnown: true},
+		{value: ""},
+		{value: "Enabled"},
+		{value: "partial"},
+	} {
+		t.Run(fmt.Sprintf("%q", tc.value), func(t *testing.T) {
+			g := NewWithT(t)
+			got, known := ObserveOutboundTrafficProtection(tc.value)
+			g.Expect(got).To(Equal(tc.want))
+			g.Expect(known).To(Equal(tc.wantKnown))
+		})
+	}
 }
