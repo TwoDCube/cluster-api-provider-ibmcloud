@@ -510,6 +510,11 @@ func (s *MachinePoolScope) createPool(ctx context.Context, clients *poolClients,
 	if outcome, blocked := s.clusterStateGate(PoolOperationCreate); blocked {
 		return outcome
 	}
+	if problem := s.ovnSubnetProblem(); problem != "" {
+		reason := infrav1.IBMCloudManagedMachinePoolWorkerPoolReadySubnetOverlapsNetworkPluginReason
+		s.report(reason, problem)
+		return Terminal(reason, problem)
+	}
 	req, problem := s.createRequest(guards.DesiredSizePerZone)
 	if problem != "" {
 		reason := infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyWaitingForInfrastructureReason
@@ -565,6 +570,33 @@ func (s *MachinePoolScope) createRequest(desired int64) (kubernetesservice.Creat
 		req.Entitlement = createRequestOCPEntitled
 	}
 	return req, ""
+}
+
+// ovnSubnetProblem returns why CAPIBM must not create the pool, or "" when it may: the cluster uses OVN-Kubernetes
+// (usesOVNKubernetes) and the subnet of a zone of the pool overlaps a range OVN-Kubernetes uses on IBM Cloud
+// (ovnSubnetOverlaps), where pod networking to and from the new workers would fail. The create guard of the control
+// plane checked the zones the InfraCluster had when IBM created the cluster; a zone added to the InfraCluster later
+// (its zones can be added) is first used here, by a pool in that zone. The pool's zones and the InfraCluster's subnets
+// are immutable, so the message asks for a pool in other zones. A zone whose subnet is not resolved yet is left to
+// createRequest, which waits for it.
+func (s *MachinePoolScope) ovnSubnetProblem() string {
+	if !usesOVNKubernetes(s.ControlPlane) {
+		return ""
+	}
+	var overlaps []string
+	for _, zone := range s.Pool.Spec.Zones {
+		for _, resolved := range s.InfraCluster.Status.Zones {
+			if resolved.Name == zone.Name {
+				overlaps = append(overlaps, ovnSubnetOverlaps(resolved, s.InfraCluster.Name)...)
+			}
+		}
+	}
+	if len(overlaps) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s; the cluster uses OVN-Kubernetes, so CAPIBM does not create pool %s; the zones of a pool and their "+
+		"subnets cannot change, so delete MachinePool %s and create the pool in zones whose subnets lie outside "+
+		"100.64.0.0/16, 100.88.0.0/16 and 169.254.64.0/18", strings.Join(overlaps, "; "), s.Pool.Spec.PoolName, s.MachinePool.Name)
 }
 
 // clusterStateGate applies PoolMutationAllowed to the IBM cluster state the control plane observed: without it IBM's

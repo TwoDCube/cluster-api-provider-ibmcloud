@@ -762,6 +762,64 @@ func TestMachinePoolScopeCreatesThePool(t *testing.T) {
 		g.Expect(f.scope().ReconcileNormal(context.Background())).
 			To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyWaitingForInfrastructureReason)))
 	})
+	// OVN-Kubernetes: the create guard of the control plane checked the zones of the InfraCluster at create; a zone added
+	// later is first used by a pool, which must not put workers on a subnet that overlaps OVN's ranges.
+	for _, tc := range []struct {
+		name         string
+		specPlugin   controlplanev1.NetworkPlugin
+		statusPlugin string
+		cidr         string
+		wantMessage  string
+	}{
+		{name: "an OVN-Kubernetes cluster gets no pool on a subnet inside 100.64.0.0/16", specPlugin: controlplanev1.NetworkPluginOVNKubernetes,
+			statusPlugin: kubernetesservice.NetworkPluginOVNKubernetes, cidr: "100.64.8.0/24",
+			wantMessage: "subnet 100.64.8.0/24 (zone us-south-2 of IBMCloudManagedCluster " + poolTestCluster + ") overlaps 100.64.0.0/16, " +
+				"which OVN-Kubernetes uses on IBM Cloud, so pod networking would fail; the cluster uses OVN-Kubernetes, so CAPIBM does " +
+				"not create pool workers; the zones of a pool and their subnets cannot change, so delete MachinePool workers and " +
+				"create the pool in zones whose subnets lie outside 100.64.0.0/16, 100.88.0.0/16 and 169.254.64.0/18"},
+		{name: "IBM reporting OVN-Kubernetes is enough when the spec omits the plugin", statusPlugin: kubernetesservice.NetworkPluginOVNKubernetes,
+			cidr: "169.254.64.0/24", wantMessage: "overlaps 169.254.64.0/18, which OVN-Kubernetes uses on IBM Cloud"},
+		{name: "the spec is enough before IBM reports the plugin", specPlugin: controlplanev1.NetworkPluginOVNKubernetes,
+			cidr: "100.88.0.0/20", wantMessage: "overlaps 100.88.0.0/16"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			f := newPoolFixture(t)
+			f.cp.Spec.Distribution, f.cp.Spec.Version = controlplanev1.DistributionOpenShift, "4.21"
+			f.cp.Spec.OpenShift.NetworkPlugin, f.cp.Status.NetworkPlugin = tc.specPlugin, tc.statusPlugin
+			f.infra.Status.Zones[0].IPv4CIDRBlock, f.infra.Status.Zones[1].IPv4CIDRBlock = "10.240.0.0/24", tc.cidr
+			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(nil, nil)
+			// No CreateWorkerPool: gomock fails the test on a call.
+
+			outcome := f.scope().ReconcileNormal(context.Background())
+
+			g.Expect(outcome.Kind).To(Equal(OutcomeTerminal))
+			ready := condition(f.pool, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCondition)
+			g.Expect(ready.Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkerPoolReadySubnetOverlapsNetworkPluginReason))
+			g.Expect(ready.Message).To(ContainSubstring(tc.wantMessage))
+			g.Expect(f.pool.Status.PoolID).To(BeEmpty())
+		})
+	}
+	for _, tc := range []struct {
+		name         string
+		statusPlugin string
+		cidr         string
+	}{
+		{name: "an OVN-Kubernetes cluster gets its pool on subnets outside OVN's ranges", statusPlugin: kubernetesservice.NetworkPluginOVNKubernetes,
+			cidr: "10.240.64.0/24"},
+		{name: "a Calico cluster ignores OVN's ranges", statusPlugin: kubernetesservice.NetworkPluginCalico, cidr: "100.64.8.0/24"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			f := newPoolFixture(t)
+			f.cp.Status.NetworkPlugin = tc.statusPlugin
+			f.infra.Status.Zones[0].IPv4CIDRBlock, f.infra.Status.Zones[1].IPv4CIDRBlock = "10.240.0.0/24", tc.cidr
+			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(nil, nil)
+			f.ibm.EXPECT().CreateWorkerPool(gomock.Any(), gomock.Any()).Return(poolTestPoolID, nil)
+			g.Expect(f.scope().ReconcileNormal(context.Background())).
+				To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCreatingReason)))
+		})
+	}
 }
 
 // TestMachinePoolScopeMarkerMovedBetweenCreateAttempts is the pool side of a spec.creation marker that moves between
