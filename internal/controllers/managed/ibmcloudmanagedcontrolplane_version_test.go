@@ -38,11 +38,13 @@ import (
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/util/conditions"
 
 	controlplanev1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/controlplane/v1alpha1"
+	infrav1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/v1alpha1"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/credentials"
 	managedscope "sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/scope/managed"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
@@ -956,6 +958,78 @@ func TestControlPlaneVersionAvailableUpdates(t *testing.T) {
 	})
 }
 
+// TestControlPlaneVersionSkewNamesThePools checks through Reconcile that the worker skew guard reads the
+// Cluster's IBMCloudManagedMachinePools (from the management cluster, no IBM call) and names, per pool, how its skewed
+// workers reach the control plane's minor: the Manual pool needs its owner's spec.rollout.after or the Automatic
+// policy, the Automatic pool replaces them itself. No UpdateControlPlaneVersion is sent: CAPIBM never forces the
+// update.
+func TestControlPlaneVersionSkewNamesThePools(t *testing.T) {
+	g := NewWithT(t)
+	pool := func(name, poolID string, policy infrav1.WorkerUpdatePolicy) *infrav1.IBMCloudManagedMachinePool {
+		return &infrav1.IBMCloudManagedMachinePool{
+			ObjectMeta: metav1.ObjectMeta{Namespace: cpTestNamespace, Name: name, Labels: map[string]string{clusterv1.ClusterNameLabel: cpTestName}},
+			Spec: infrav1.IBMCloudManagedMachinePoolSpec{PoolName: name, Flavor: "bx2.4x16", Zones: []infrav1.WorkerPoolZone{{Name: "us-south-1"}},
+				WorkerUpdates: infrav1.WorkerUpdatesSpec{Policy: policy}},
+			Status: infrav1.IBMCloudManagedMachinePoolStatus{PoolID: poolID},
+		}
+	}
+	f := newControlPlaneFixture(t, "1.37", func(objs *cpObjects) {
+		objs.extra = append(objs.extra, pool("held", "p-held", infrav1.WorkerUpdatePolicyManual),
+			pool("follows", "p-follows", infrav1.WorkerUpdatePolicyAutomatic))
+	})
+	workers := controlPlaneTestWorkers("1.34.9_1520", "1.34.9_1520", "1.36.5_1540")
+	workers[0].PoolID, workers[1].PoolID, workers[2].PoolID = "p-held", "p-follows", "p-held"
+	f.expectObserve(cpCluster("normal"))
+	gomock.InOrder(f.expectVersions(), f.expectWorkers(workers)) // no UpdateControlPlaneVersion: gomock fails the test on one
+
+	_, err := f.reconcile()
+
+	g.Expect(err).NotTo(HaveOccurred())
+	upToDate := conditions.Get(f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateCondition)
+	g.Expect(upToDate).NotTo(BeNil())
+	g.Expect(upToDate.Reason).To(Equal("BlockedByWorkerSkew"))
+	g.Expect(upToDate.Message).To(Equal("IBM refuses a control plane update to 1.37 while a worker runs more than 2 minor(s) below it: " +
+		"workers w0, w1; CAPIBM never forces it, so the update waits until they run the control plane's minor: " +
+		"IBMCloudManagedMachinePool held (spec.workerUpdates.policy Manual) keeps its workers on their minor: set its " +
+		"spec.rollout.after to replace them onto the control plane's minor, or set its spec.workerUpdates.policy: Automatic; " +
+		"IBMCloudManagedMachinePool follows (spec.workerUpdates.policy Automatic) replaces its workers onto the control plane's minor, " +
+		"one at a time once the disruption checks allow it"))
+}
+
+// TestControlPlaneVersionSkewPoolListFailure checks the failure path of the skew guard's pool listing: when the
+// management cluster's cache cannot list the Cluster's IBMCloudManagedMachinePools for the BlockedByWorkerSkew message,
+// the reconcile fails transiently with an error that names the listing, sends no UpdateControlPlaneVersion (although no
+// worker is skewed, the guard's inputs are incomplete) and records no control plane update request. The listing fails
+// only once ListWorkers has answered, so that every read of the reconcile before the guard goes through.
+func TestControlPlaneVersionSkewPoolListFailure(t *testing.T) {
+	g := NewWithT(t)
+	f := newControlPlaneFixture(t, "1.37", nil)
+	var workersListed atomic.Bool
+	cache, ok := f.client.(client.WithWatch)
+	g.Expect(ok).To(BeTrue(), "the fixture's client is a controller-runtime fake client")
+	f.r.Client = interceptor.NewClient(cache, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, pools := list.(*infrav1.IBMCloudManagedMachinePoolList); pools && workersListed.Load() {
+				return errors.New("the cache is not synced")
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+	f.expectObserve(cpCluster("normal"))
+	listWorkers := f.expectWorkers(controlPlaneTestWorkers("1.36.5_1540", "1.36.5_1540")).
+		Do(func(context.Context, string) { workersListed.Store(true) })
+	gomock.InOrder(f.expectVersions(), listWorkers) // no UpdateControlPlaneVersion: gomock fails the test on one
+
+	_, err := f.reconcile()
+
+	g.Expect(err).To(MatchError(ContainSubstring("listing the IBMCloudManagedMachinePools of Cluster " + cpTestName +
+		" for the worker skew guard: the cache is not synced")))
+	g.Expect(workersListed.Load()).To(BeTrue(), "the failure hit the guard's listing, after ListWorkers")
+	g.Expect(f.controlPlane().Status.VersionUpdateRequest).To(Equal(controlplanev1.VersionUpdateRequest{}), "no request on record")
+	rollingOut := conditions.Get(f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneRollingOutCondition)
+	g.Expect(rollingOut == nil || rollingOut.Status != metav1.ConditionTrue).To(BeTrue(), "no control plane update rolls out")
+}
+
 func TestControlPlaneVersionGuards(t *testing.T) {
 	testCases := []struct {
 		name    string
@@ -992,8 +1066,10 @@ func TestControlPlaneVersionGuards(t *testing.T) {
 				gomock.InOrder(f.expectVersions(), f.expectWorkers(controlPlaneTestWorkers("1.36.5_1540", "1.34.9_1520")))
 			},
 			wantStatus: metav1.ConditionFalse, wantReason: "BlockedByWorkerSkew", wantRequeue: 5 * time.Minute,
-			wantMessage: "IBM refuses a control plane update to 1.37 while a worker runs more than 2 minor(s) below it: worker w1; the update " +
-				"waits until CAPIBM has replaced them with workers of the control plane's minor", wantAvailable: []string{"1.37"}},
+			wantMessage: "IBM refuses a control plane update to 1.37 while a worker runs more than 2 minor(s) below it: worker w1; CAPIBM " +
+				"never forces it, so the update waits until they run the control plane's minor: IBM pool (unknown), which no " +
+				"IBMCloudManagedMachinePool manages: replace its workers yourself with `ibmcloud ks worker replace --update`",
+			wantAvailable: []string{"1.37"}},
 		// Row 4 at every step of a CA rotation, with IBM's exact values: the steps IBM works on poll every minute, the step
 		// that waits for the workers and the rotate and an unknown status poll at the steady interval, and rotation_complete,
 		// which stays for good after a rotation, holds nothing.

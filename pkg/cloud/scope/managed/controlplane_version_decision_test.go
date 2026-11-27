@@ -33,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	controlplanev1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/controlplane/v1alpha1"
+	infrav1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/v1alpha1"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/util/ibmversion"
 )
@@ -1190,6 +1191,102 @@ func TestDecideControlPlaneAction(t *testing.T) {
 			}
 			// No condition ever carries IBM's pending marker.
 			g.Expect(got.UpToDate.Message + got.RollingOut.Message).NotTo(ContainSubstring("pending)"))
+		})
+	}
+}
+
+// TestDecideControlPlaneActionSkewNamesThePools checks the BlockedByWorkerSkew message pool by pool: a Manual pool
+// (also with the policy omitted) keeps its workers on their minor until its owner sets spec.rollout.after or switches
+// it to Automatic, an Automatic pool replaces them itself, and the workers of an IBM pool no IBMCloudManagedMachinePool
+// manages are the owner's to replace. While an IBMCloudManagedMachinePool of the Cluster has no status.poolID yet (a new
+// pool, or right after clusterctl move until it adopts its IBM pool again), an IBM pool none of the others records may be
+// its, so no IBM pool is called unmanaged then. CAPIBM never forces the update. The pools are named sorted and bounded.
+func TestDecideControlPlaneActionSkewNamesThePools(t *testing.T) {
+	fx := loadControlPlaneFixtures(t)
+	inPool := func(id, poolID string) kubernetesservice.Worker {
+		w := controlPlaneWorker(id, "1.34.12_1520")
+		w.PoolID = poolID
+		return w
+	}
+	const head = "IBM refuses a control plane update to 1.37 while a worker runs more than 2 minor(s) below it: "
+	testCases := []struct {
+		name    string
+		workers []kubernetesservice.Worker
+		pools   []ControlPlaneSkewPool
+		want    string
+	}{
+		{name: "a Manual pool names the rollout.after or the Automatic policy",
+			workers: []kubernetesservice.Worker{inPool("w-a", "p-a"), inPool("w-b", "p-a")},
+			pools:   []ControlPlaneSkewPool{{Name: "my-iks-default", PoolID: "p-a", Policy: infrav1.WorkerUpdatePolicyManual}},
+			want: head + "workers w-a, w-b; CAPIBM never forces it, so the update waits until they run the control plane's minor: " +
+				"IBMCloudManagedMachinePool my-iks-default (spec.workerUpdates.policy Manual) keeps its workers on their minor: set " +
+				"its spec.rollout.after to replace them onto the control plane's minor, or set its spec.workerUpdates.policy: Automatic"},
+		{name: "an omitted policy is Manual",
+			workers: []kubernetesservice.Worker{inPool("w-a", "p-a")},
+			pools:   []ControlPlaneSkewPool{{Name: "my-iks-default", PoolID: "p-a"}},
+			want: head + "worker w-a; CAPIBM never forces it, so the update waits until they run the control plane's minor: " +
+				"IBMCloudManagedMachinePool my-iks-default (spec.workerUpdates.policy Manual) keeps its workers on their minor: set " +
+				"its spec.rollout.after to replace them onto the control plane's minor, or set its spec.workerUpdates.policy: Automatic"},
+		{name: "Manual, Automatic and unmanaged pools each get their remedy",
+			workers: []kubernetesservice.Worker{inPool("w-a", "p-a"), inPool("w-b", "p-b"), inPool("w-c", "p-c"),
+				inPool("w-d", "p-d"), inPool("w-e", "p-x")},
+			pools: []ControlPlaneSkewPool{{Name: "z-manual", PoolID: "p-a", Policy: infrav1.WorkerUpdatePolicyManual},
+				{Name: "a-manual", PoolID: "p-b"}, {Name: "auto", PoolID: "p-c", Policy: infrav1.WorkerUpdatePolicyAutomatic},
+				{Name: "fine", PoolID: "p-fine"}},
+			want: head + "workers w-a, w-b, w-c and 2 more; CAPIBM never forces it, so the update waits until they run the control plane's " +
+				"minor: IBMCloudManagedMachinePools a-manual, z-manual (spec.workerUpdates.policy Manual) keep their workers on " +
+				"their minor: set their spec.rollout.after to replace them onto the control plane's minor, or set their " +
+				"spec.workerUpdates.policy: Automatic; IBMCloudManagedMachinePool auto (spec.workerUpdates.policy Automatic) " +
+				"replaces its workers onto the control plane's minor, one at a time once the disruption checks allow it; IBM pools p-d, " +
+				"p-x, which no IBMCloudManagedMachinePool manages: replace their workers yourself with `ibmcloud ks worker " +
+				"replace --update`"},
+		{name: "a pool without a poolID makes no IBM pool unmanaged",
+			workers: []kubernetesservice.Worker{inPool("w-a", "p-a"), inPool("w-b", "p-x")},
+			pools:   []ControlPlaneSkewPool{{Name: "held", PoolID: "p-a"}, {Name: "moved", Policy: infrav1.WorkerUpdatePolicyAutomatic}},
+			want: head + "workers w-a, w-b; CAPIBM never forces it, so the update waits until they run the control plane's minor: " +
+				"IBMCloudManagedMachinePool held (spec.workerUpdates.policy Manual) keeps its workers on their minor: set its " +
+				"spec.rollout.after to replace them onto the control plane's minor, or set its spec.workerUpdates.policy: Automatic; IBM " +
+				"pool p-x, which no IBMCloudManagedMachinePool has recorded as its own yet: IBMCloudManagedMachinePool moved has " +
+				"no status.poolID yet (for example right after clusterctl move, until it adopts its IBM pool again), so CAPIBM " +
+				"names how its workers reach the control plane's minor once every pool has recorded its IBM pool"},
+		{name: "several pools without a poolID and several IBM pools none records",
+			workers: []kubernetesservice.Worker{inPool("w-a", "p-y"), inPool("w-b", "p-x")},
+			pools:   []ControlPlaneSkewPool{{Name: "new-b"}, {Name: "new-a"}, {Name: "fine", PoolID: "p-fine"}},
+			want: head + "workers w-a, w-b; CAPIBM never forces it, so the update waits until they run the control plane's minor: IBM " +
+				"pools p-x, p-y, which no IBMCloudManagedMachinePool has recorded as its own yet: IBMCloudManagedMachinePools " +
+				"new-a, new-b have no status.poolID yet (for example right after clusterctl move, until they adopt their IBM pools " +
+				"again), so CAPIBM names how their workers reach the control plane's minor once every pool has recorded its IBM pool"},
+		{name: "a pool without a poolID changes nothing while every skewed worker's pool is recorded",
+			workers: []kubernetesservice.Worker{inPool("w-a", "p-a")},
+			pools:   []ControlPlaneSkewPool{{Name: "held", PoolID: "p-a"}, {Name: "new"}},
+			want: head + "worker w-a; CAPIBM never forces it, so the update waits until they run the control plane's minor: " +
+				"IBMCloudManagedMachinePool held (spec.workerUpdates.policy Manual) keeps its workers on their minor: set its " +
+				"spec.rollout.after to replace them onto the control plane's minor, or set its spec.workerUpdates.policy: Automatic"},
+		{name: "many Manual pools are bounded",
+			workers: []kubernetesservice.Worker{inPool("w-a", "p-a"), inPool("w-b", "p-b"), inPool("w-c", "p-c"), inPool("w-d", "p-d")},
+			pools: []ControlPlaneSkewPool{{Name: "d", PoolID: "p-d"}, {Name: "c", PoolID: "p-c"}, {Name: "b", PoolID: "p-b"},
+				{Name: "a", PoolID: "p-a"}},
+			want: head + "workers w-a, w-b, w-c and 1 more; CAPIBM never forces it, so the update waits until they run the control plane's " +
+				"minor: IBMCloudManagedMachinePools a, b, c and 1 more (spec.workerUpdates.policy Manual) keep their workers on " +
+				"their minor: set their spec.rollout.after to replace them onto the control plane's minor, or set their " +
+				"spec.workerUpdates.policy: Automatic"},
+		{name: "without the pools every worker is the owner's",
+			workers: []kubernetesservice.Worker{inPool("w-a", "p-a")},
+			want: head + "worker w-a; CAPIBM never forces it, so the update waits until they run the control plane's minor: IBM pool " +
+				"p-a, which no IBMCloudManagedMachinePool manages: replace its workers yourself with `ibmcloud ks worker replace " +
+				"--update`"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			in := fx.iks("1.37")
+			in.Workers = append(in.Workers, tc.workers...)
+			in.Pools = tc.pools
+			got, err := DecideControlPlaneAction(in)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(got.RequestUpdate).To(BeFalse(), "CAPIBM never forces the update")
+			g.Expect(got.UpToDate.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByWorkerSkewReason))
+			g.Expect(got.UpToDate.Message).To(Equal(tc.want))
 		})
 	}
 }

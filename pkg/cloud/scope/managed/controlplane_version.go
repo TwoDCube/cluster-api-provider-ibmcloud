@@ -26,10 +26,13 @@ import (
 	"k8s.io/utils/ptr"
 
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/util/conditions"
 
 	controlplanev1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/controlplane/v1alpha1"
+	infrav1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/v1alpha1"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
 )
 
@@ -40,7 +43,8 @@ import (
 //
 //   - The inputs that cost a call are fetched only when the decision asks for them: IBM's offered versions through the
 //     VersionsCache, keyed by identity and region (NeedsOfferedVersions), and the workers through one ListWorkers
-//     (NeedsWorkers), each followed by a fresh decision.
+//     (NeedsWorkers, together with the Cluster's IBMCloudManagedMachinePools from the cache, which the BlockedByWorkerSkew
+//     message names), each followed by a fresh decision.
 //   - After the decision, the newer minors IBM offers go to status.controlPlaneVersion.available and into the True
 //     VersionUpToDate message (reconcileAvailableVersions). They are informational and never make the control plane
 //     outdated. They need the offered versions on every run, which the VersionsCache answers: IBM is asked at most once
@@ -257,11 +261,11 @@ func (s *ControlPlaneScope) decideControlPlane(ctx context.Context, in *ControlP
 			}
 			in.Offered = versions
 		case action.NeedsWorkers && !in.WorkersListed:
-			workers, failed, ok := s.controlPlaneWorkers(ctx, *in)
+			workers, pools, failed, ok := s.controlPlaneWorkers(ctx, *in)
 			if !ok {
 				return ControlPlaneAction{}, failed, false
 			}
-			in.Workers, in.WorkersListed = workers, true
+			in.Workers, in.Pools, in.WorkersListed = workers, pools, true
 		case action.NeedsOfferedVersions || action.NeedsWorkers:
 			// DecideControlPlaneAction asks for each input only while it is missing; asking again would loop.
 			return ControlPlaneAction{}, controlPlaneVersionStep{outcome: Transient(fmt.Errorf("managed: DecideControlPlaneAction asked for an "+
@@ -323,24 +327,38 @@ func (s *ControlPlaneScope) listOfferedVersions(ctx context.Context) (*kubernete
 }
 
 // controlPlaneWorkers lists every worker of the cluster with one ListWorkers call, for the worker skew guard of
-// DecideControlPlaneAction row 9. ok is false when the list failed; failed then says how to go on
-// (controlPlaneInputFailed).
+// DecideControlPlaneAction row 9, and the Cluster's IBMCloudManagedMachinePools from the cache (no IBM call), whose
+// names and update policies the guard's BlockedByWorkerSkew message names (ControlPlaneVersionInput.Pools). ok is false
+// when a list failed; failed then says how to go on (controlPlaneInputFailed for IBM's answer, Transient for the
+// cache).
 //
 // Parameters:
 //   - ctx is the reconcile context.
 //   - in is the input of the decision that asked for the workers; in.Cluster.ID is the IBM cluster ID.
-func (s *ControlPlaneScope) controlPlaneWorkers(ctx context.Context, in ControlPlaneVersionInput) ([]kubernetesservice.Worker, controlPlaneVersionStep, bool) {
+func (s *ControlPlaneScope) controlPlaneWorkers(ctx context.Context, in ControlPlaneVersionInput) ([]kubernetesservice.Worker, []ControlPlaneSkewPool,
+	controlPlaneVersionStep, bool) {
 	clients, err := s.ibm(ctx)
 	if err != nil {
-		return nil, controlPlaneVersionStep{outcome: Transient(err)}, false
+		return nil, nil, controlPlaneVersionStep{outcome: Transient(err)}, false
 	}
 	clusterID := in.Cluster.ID
 	workers, err := clients.kubernetes.ListWorkers(ctx, clusterID)
 	if err != nil {
-		return nil, controlPlaneVersionStep{outcome: s.controlPlaneInputFailed(ctx, in, &controlPlaneCallError{identity: clients.identity,
+		return nil, nil, controlPlaneVersionStep{outcome: s.controlPlaneInputFailed(ctx, in, &controlPlaneCallError{identity: clients.identity,
 			op: kubernetesservice.OpListWorkers, action: "listing the workers of IBM cluster " + clusterID, err: err})}, false
 	}
-	return workers, controlPlaneVersionStep{}, true
+	listed := &infrav1.IBMCloudManagedMachinePoolList{}
+	if err := s.params.Client.List(ctx, listed, client.InNamespace(s.Cluster.Namespace),
+		client.MatchingLabels{clusterv1.ClusterNameLabel: s.Cluster.Name}); err != nil {
+		return nil, nil, controlPlaneVersionStep{outcome: Transient(fmt.Errorf("listing the IBMCloudManagedMachinePools of Cluster %s "+
+			"for the worker skew guard: %w", s.Cluster.Name, err))}, false
+	}
+	pools := make([]ControlPlaneSkewPool, 0, len(listed.Items))
+	for i := range listed.Items {
+		pool := &listed.Items[i]
+		pools = append(pools, ControlPlaneSkewPool{Name: pool.Name, PoolID: pool.Status.PoolID, Policy: pool.Spec.WorkerUpdates.Policy})
+	}
+	return workers, pools, controlPlaneVersionStep{}, true
 }
 
 // controlPlaneInputFailed reports a failed call for an input of DecideControlPlaneAction (ListVersions, ListWorkers)
