@@ -1278,7 +1278,7 @@ func newFlowIBM(t *testing.T, mock *ksmock.MockKubernetesService, clk clock.Pass
 	mock.EXPECT().DeleteCluster(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.deleteCluster).AnyTimes()
 	mock.EXPECT().UpdateMaster(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.updateMaster).AnyTimes()
 	mock.EXPECT().ListVersions(gomock.Any()).DoAndReturn(ibm.listVersions).AnyTimes()
-	mock.EXPECT().GetAdminKubeconfig(gomock.Any(), gomock.Any()).DoAndReturn(ibm.getAdminKubeconfig).AnyTimes()
+	mock.EXPECT().GetAdminKubeconfig(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.getAdminKubeconfig).AnyTimes()
 	mock.EXPECT().GetCACertificate(gomock.Any(), gomock.Any()).DoAndReturn(ibm.getCACertificate).AnyTimes()
 	mock.EXPECT().ListWorkerPools(gomock.Any(), gomock.Any()).DoAndReturn(ibm.listWorkerPools).AnyTimes()
 	mock.EXPECT().CreateWorkerPool(gomock.Any(), gomock.Any()).DoAndReturn(ibm.createWorkerPool).AnyTimes()
@@ -1376,7 +1376,9 @@ func (ibm *flowIBM) createCluster(_ context.Context, req kubernetesservice.Creat
 	master := flowMasterFixPacks[req.KubeVersion]
 	ibm.cluster = &kubernetesservice.Cluster{ID: flowClusterID, Name: req.Name, CRN: flowClusterCRN, Type: "kubernetes",
 		Provider: "vpc-gen2", ResourceGroupID: req.ResourceGroupID, CreatedDate: ibm.clock.Now().UTC().Format("2006-01-02T15:04:05-0700"),
-		State: "deploying", MasterState: "deploying", MasterStatus: "Deploy in progress.", MasterKubeVersion: master, TargetVersion: master}
+		State: "deploying", MasterState: "deploying", MasterStatus: "Deploy in progress.", MasterKubeVersion: master, TargetVersion: master,
+		// IBM reports the VPC of the create request in vpcs from the first answer on (observed on IBM Cloud).
+		VPCIDs: []string{req.WorkerPool.VPCID}}
 	ibm.addPool(req.WorkerPool.Name, req.WorkerPool.Flavor, req.WorkerPool.WorkerCountPerZone, req.WorkerPool.Zones)
 	return &kubernetesservice.CreateClusterResult{ClusterID: flowClusterID}, nil
 }
@@ -1455,10 +1457,17 @@ func (ibm *flowIBM) listVersions(context.Context) (*kubernetesservice.Versions, 
 }
 
 // getAdminKubeconfig serves the admin kubeconfig parts of the cluster (GetAdminKubeconfig, the IKS shape with the CA).
-func (ibm *flowIBM) getAdminKubeconfig(_ context.Context, clusterID string) (*kubernetesservice.AdminKubeconfig, error) {
+// The flow's control plane omits spec.endpoints.management, so CAPIBM must ask for IBM's default kubeconfig; any other
+// endpoint type is recorded with the call, which the flows' call lists then show.
+func (ibm *flowIBM) getAdminKubeconfig(_ context.Context, clusterID string,
+	endpoint kubernetesservice.KubeconfigEndpoint) (*kubernetesservice.AdminKubeconfig, error) {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
-	ibm.record("GetAdminKubeconfig " + clusterID)
+	call := "GetAdminKubeconfig " + clusterID
+	if endpoint != kubernetesservice.KubeconfigEndpointDefault {
+		call += " endpointType=" + string(endpoint)
+	}
+	ibm.record(call)
 	return adminAnswer(ibm.creds, true), nil
 }
 
