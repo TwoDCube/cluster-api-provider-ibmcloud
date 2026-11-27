@@ -132,13 +132,17 @@ func (o ServiceOptions) validate() error {
 
 // GetCluster implements KubernetesService.
 //
-// COMPAT(container-services-go-sdk@61af133): the SDK's GetClusterResponse has no virtualPrivateEndpointURL, although
-// IBM's getCluster answer carries it (observed on IBM Cloud in every captured answer, IKS and ROKS: "" until the
-// control plane is deployed), and VpcGetClusterWithContext discards the raw answer. So GetCluster sends the SDK's own
-// request (GET /v2/vpc/getCluster with the SDK's headers, the cluster query and X-Auth-Resource-Group) through the SDK
-// client's BaseService.Request into raw JSON, decodes it with the SDK's own UnmarshalGetClusterResponse, and reads
-// virtualPrivateEndpointURL from the same answer the way the SDK reads its other fields. Delete when GetClusterResponse
-// carries virtualPrivateEndpointURL: VpcGetClusterWithContext then gives everything again; callers do not change.
+// COMPAT(container-services-go-sdk@61af133): the SDK's GetClusterResponse has no virtualPrivateEndpointURL,
+// outboundTrafficProtection, secureByDefault or networkPlugin, although IBM's getCluster answer carries all four
+// (observed on IBM Cloud in every captured answer, IKS and ROKS: virtualPrivateEndpointURL "" until the control plane
+// is deployed, outboundTrafficProtection "enabled" or "disabled", secureByDefault "enabled", networkPlugin "Calico"),
+// and VpcGetClusterWithContext discards the raw answer. IBM's published spec lacks the last three on GetClusterResponse
+// as well (only the unreferenced VirtualPrivateCloudSingleClusterCommon defines outboundTrafficProtection and
+// secureByDefault), so a regenerated SDK needs that spec fix first. So GetCluster sends the SDK's own request (GET
+// /v2/vpc/getCluster with the SDK's headers, the cluster query and X-Auth-Resource-Group) through the SDK client's
+// BaseService.Request into raw JSON, decodes it with the SDK's own UnmarshalGetClusterResponse, and reads the four
+// fields from the same answer the way the SDK reads its other fields. Delete when GetClusterResponse carries all four:
+// VpcGetClusterWithContext then gives everything again; callers do not change.
 func (s *Service) GetCluster(ctx context.Context, idOrName, resourceGroupID string) (*Cluster, error) {
 	if idOrName == "" {
 		return nil, invalidRequest(OpGetCluster, "the cluster ID or name is empty; pass the IBM cluster ID, or its name for a lookup")
@@ -176,24 +180,76 @@ func (s *Service) GetCluster(ctx context.Context, idOrName, resourceGroupID stri
 	if result == nil {
 		return nil, emptyAnswer(OpGetCluster, response)
 	}
-	var vpeURL *string
-	if err := core.UnmarshalPrimitive(raw, "virtualPrivateEndpointURL", &vpeURL); err != nil {
-		return nil, fmt.Errorf("kubernetesservice: %s: decoding IBM's answer: %w", OpGetCluster, err)
-	}
 	cluster := clusterFromSDK(result)
-	cluster.VirtualPrivateEndpointURL = core.StringNilMapper(vpeURL)
+	// The fields the SDK model lacks, read the way the SDK reads its own: a string, or nothing.
+	for key, target := range map[string]*string{
+		"virtualPrivateEndpointURL": &cluster.VirtualPrivateEndpointURL,
+		"outboundTrafficProtection": &cluster.OutboundTrafficProtection,
+		"secureByDefault":           &cluster.SecureByDefault,
+		"networkPlugin":             &cluster.NetworkPlugin,
+	} {
+		var value *string
+		if err := core.UnmarshalPrimitive(raw, key, &value); err != nil {
+			return nil, fmt.Errorf("kubernetesservice: %s: decoding IBM's answer: %w", OpGetCluster, err)
+		}
+		*target = core.StringNilMapper(value)
+	}
 	return cluster, nil
 }
 
 // CreateCluster implements KubernetesService. It validates req and sends nothing when req is invalid.
+//
+// COMPAT(container-services-go-sdk@61af133): VpcCreateClusterOptions lacks disableOutboundTrafficProtection,
+// securityGroupIDs and networkPlugin, and its VPCCreateClusterWorkerPool lacks operatingSystem, although IBM's
+// published spec defines all four on VPCCreateCluster (POST /v2/vpc/createCluster) and IBM's API accepts
+// disableOutboundTrafficProtection (observed on IBM Cloud 2026-11-25 and 2026-11-26). Delete when
+// VpcCreateClusterOptions carries all four: VpcCreateClusterWithContext with createClusterOptions plus the new options
+// fields then sends the same request; callers do not change.
+//
+// So CreateCluster sends the SDK's own request: POST /v2/vpc/createCluster with the SDK's headers
+// (GetSdkHeaders("kubernetes_service_api", "V1", "VpcCreateCluster"), Accept, Content-Type, X-Auth-Resource-Group), the
+// SDK's gzip setting, and the body map that VpcCreateClusterWithContext builds from VpcCreateClusterOptions
+// (createClusterOptions stays the source of every key the SDK knows), plus the keys the SDK cannot send
+// (createClusterBody). The request goes through BaseService.Request into raw JSON and is decoded with the SDK's own
+// UnmarshalCreateClusterResponse, so the answer, its non_critical_errors included, maps exactly as before.
+// TestCreateClusterMatchesTheSDKRequest compares this request with the SDK's.
 func (s *Service) CreateCluster(ctx context.Context, req CreateClusterRequest) (*CreateClusterResult, error) {
 	if err := req.validate(); err != nil {
 		return nil, err
 	}
 	ctx, tracker := trackCall(ctx)
-	result, response, err := s.sdk.VpcCreateClusterWithContext(ctx, createClusterOptions(req))
+	options := createClusterOptions(req)
+	builder := core.NewRequestBuilder(core.POST).WithContext(ctx)
+	builder.EnableGzipCompression = s.sdk.GetEnableGzipCompression()
+	if _, err := builder.ResolveRequestURL(s.sdk.Service.GetServiceURL(), "/v2/vpc/createCluster", nil); err != nil {
+		return nil, fmt.Errorf("kubernetesservice: %s: building the request: %w", OpCreateCluster, err)
+	}
+	for name, value := range common.GetSdkHeaders("kubernetes_service_api", "V1", "VpcCreateCluster") {
+		builder.AddHeader(name, value)
+	}
+	builder.AddHeader("Accept", "application/json")
+	builder.AddHeader("Content-Type", "application/json")
+	builder.AddHeader("X-Auth-Resource-Group", core.StringNilMapper(options.XAuthResourceGroup))
+	if _, err := builder.SetBodyContentJSON(createClusterBody(options, req)); err != nil {
+		return nil, fmt.Errorf("kubernetesservice: %s: encoding the body: %w", OpCreateCluster, err)
+	}
+	request, err := builder.Build()
+	if err != nil {
+		return nil, fmt.Errorf("kubernetesservice: %s: building the request: %w", OpCreateCluster, err)
+	}
+	var raw map[string]json.RawMessage
+	response, err := s.sdk.Service.Request(request, &raw)
 	if err != nil {
 		return nil, callError(OpCreateCluster, tracker, response, err)
+	}
+	var result *kubernetesserviceapiv1.CreateClusterResponse
+	if raw != nil {
+		if err := core.UnmarshalModel(raw, "", &result, kubernetesserviceapiv1.UnmarshalCreateClusterResponse); err != nil {
+			// The create may have succeeded: an answer CAPIBM cannot read leaves the attempt's outcome unknown, like a
+			// 201 without an ID below.
+			return nil, fmt.Errorf("kubernetesservice: %s: IBM answered HTTP %d with a body CAPIBM cannot decode (%v); the "+
+				"outcome of this create attempt is unknown", OpCreateCluster, statusCode(response), err)
+		}
 	}
 	if result == nil || core.StringNilMapper(result.ClusterID) == "" {
 		// A success without an ID cannot be bound to this attempt; reporting it as an error that Classify treats as
@@ -441,7 +497,8 @@ func clusterFromSDK(result *kubernetesserviceapiv1.GetClusterResponse) *Cluster 
 }
 
 // createClusterOptions maps a validated CreateClusterRequest to the SDK's options. Optional fields are sent only when
-// set, so that IBM applies its own defaults; the worker OS is never sent (IBM's defaults are right for both flavors).
+// set, so that IBM applies its own defaults. The fields the options cannot carry (outbound traffic protection, security
+// groups, network plugin, worker operating system) are added by createClusterBody.
 func createClusterOptions(req CreateClusterRequest) *kubernetesserviceapiv1.VpcCreateClusterOptions {
 	zones := make([]kubernetesserviceapiv1.VPCCreateClusterWorkerPoolZone, 0, len(req.WorkerPool.Zones))
 	for _, zone := range req.WorkerPool.Zones {
