@@ -877,9 +877,13 @@ func TestCreateWorkerPool(t *testing.T) {
 		g.Expect(poolID).To(Equal(testIKSClusterID + "-0000001"))
 		request := fake.last(t)
 		g.Expect(request.Method).To(Equal(http.MethodPost))
+		g.Expect(request.Path).To(Equal("/global/v2/vpc/createWorkerPool"))
+		g.Expect(request.RawQuery).To(BeEmpty())
 		g.Expect(request.Header.Get("Authorization")).To(Equal("Bearer " + testToken))
 		g.Expect(request.Header.Get("Content-Type")).To(Equal("application/json"))
 		g.Expect(request.Header.Get("User-Agent")).To(Equal(testUserAgent))
+		g.Expect(request.Header.Values("X-Auth-Resource-Group")).To(BeEmpty(),
+			"the request observed on IBM Cloud: IBM finds the cluster by its ID without the header")
 		g.Expect(string(request.Body)).To(MatchJSON(fixture(t, "golden/createWorkerPool.json")))
 		g.Expect(limiter.count()).To(Equal(1))
 	})
