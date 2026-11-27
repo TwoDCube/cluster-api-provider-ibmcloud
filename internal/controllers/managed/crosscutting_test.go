@@ -65,8 +65,9 @@ import (
 const flowFixPack = "1.37.2_1560"
 
 // TestGitOpsFieldManager runs a GitOps flow: the user declares the managed-iks objects with server-side apply, the
-// cluster is created, the MachinePool is scaled, the master is upgraded (the workers follow the minor), a fix pack is
-// rolled out under the Automatic policy and the Cluster is deleted. After every step the user's unchanged manifests
+// cluster is created, the MachinePool is scaled, the master is upgraded (the Manual pool holds its workers on the old
+// minor until spec.rollout.after replaces them onto the new one), a fix pack is rolled out under the Automatic policy and
+// the Cluster is deleted. After every step the user's unchanged manifests
 // apply again without a conflict and the fields CAPIBM wrote stay. The managedFields of every write of CAPIBM's client,
 // and of every declared object after each step, prove that CAPIBM owns only status, its finalizers,
 // spec.controlPlaneEndpoint and spec.providerIDList, and no field of a MachinePool or the Cluster.
@@ -106,14 +107,26 @@ func TestGitOpsFieldManager(t *testing.T) {
 	f.drive("the pool has grown to two workers", 10, f.clusterReady)
 	step("the scale-up")
 
-	// Upgrade: the user raises spec.version; IBM updates the master and CAPIBM replaces both workers, which
-	// follow the master minor whatever the policy.
+	// Upgrade: the user raises spec.version and IBM updates the master. The pool keeps the Manual policy (the default),
+	// which holds minors as it holds fix packs: CAPIBM replaces no worker and reports MinorUpdateAvailable, until the
+	// user sets spec.rollout.after, which replaces both workers onto the master's minor.
 	f.apply(f.controlPlaneManifest("1.37"))
-	f.drive("the master and both workers run 1.37", 60, func() bool {
+	f.drive("the master runs 1.37 and the Manual pool reports its workers", 60, func() bool {
 		cp := f.controlPlane()
 		return cp.Status.DistributionVersion == flowMasterFixPacks["1.37"] &&
 			conditions.IsTrue(cp, controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateCondition) &&
-			f.ibm.allWorkersOn(flowWorkerFixPacks["1.37"]) && f.poolsUpToDate()
+			conditions.GetReason(f.pool(flowDefaultPool), infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCondition) ==
+				infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason
+	})
+	for range 3 {
+		f.round()
+	}
+	g.Expect(f.ibm.callsOf("ReplaceWorker")).To(BeEmpty(), "the Manual policy holds the minor")
+	rollout := f.poolManifest(flowDefaultPool, "default", infrav1.PoolCreationWithCluster, "")
+	rollout.Spec.Rollout.After = metav1.NewTime(f.clock.Now())
+	f.apply(rollout)
+	f.drive("spec.rollout.after brings both workers onto 1.37", 60, func() bool {
+		return f.ibm.allWorkersOn(flowWorkerFixPacks["1.37"]) && f.poolsUpToDate()
 	})
 	step("the master upgrade")
 
@@ -137,7 +150,8 @@ func TestGitOpsFieldManager(t *testing.T) {
 	g.Expect(f.ibm.callsOf("CreateCluster")).To(HaveLen(1))
 	g.Expect(f.ibm.callsOf("ResizeWorkerPool")).To(Equal([]string{"ResizeWorkerPool " + flowClusterID + "-default 2"}))
 	g.Expect(f.ibm.callsOf("UpdateMaster")).To(Equal([]string{"UpdateMaster 1.37"}))
-	g.Expect(f.ibm.callsOf("ReplaceWorker")).To(HaveLen(4), "two workers follow the minor, then both take the fix pack")
+	g.Expect(f.ibm.callsOf("ReplaceWorker")).To(HaveLen(4), "rollout.after moves two workers to the minor, then both take the fix pack")
+	g.Expect(f.ibm.callsOf("ReplaceWorkerWithoutUpdate")).To(BeEmpty(), "every update replace takes IBM's update")
 	g.Expect(f.ibm.callsOf("DeleteCluster")).To(Equal([]string{"DeleteCluster " + flowClusterID}))
 	g.Expect(f.ibm.callsOf("RemoveWorkerPool")).To(BeEmpty(), "the IBM cluster deletion takes the pool with it")
 
@@ -155,6 +169,55 @@ func TestGitOpsFieldManager(t *testing.T) {
 	for _, field := range ownedFields {
 		g.Expect(field).NotTo(Or(HavePrefix("Cluster "), HavePrefix("MachinePool ")))
 	}
+}
+
+// TestManualPoolHoldsMinors runs a master minor upgrade of a Cluster whose pool keeps the Manual policy (the default)
+// through the three managed controllers: IBM updates the master, and CAPIBM replaces no worker, reports the pool's
+// workers as MinorUpdateAvailable and keeps the pool Ready. A scale-up adds a worker that IBM creates on the master's
+// minor (as observed on IBM Cloud 2026-11-27), so the pool runs several minors: CAPIBM reports that and leaves it so,
+// replacing neither the new worker nor the old ones.
+func TestManualPoolHoldsMinors(t *testing.T) {
+	g := NewWithT(t)
+	f := newManagedFlow(t, flowOptions{namespace: "manual-minor", replicas: 2})
+	f.reapply()
+	f.drive("the cluster and its pool are ready", 20, f.clusterReady)
+	before := f.ibm.liveWorkerIDs()
+	g.Expect(before).To(HaveLen(2))
+
+	f.apply(f.controlPlaneManifest("1.37"))
+	reason := func() string {
+		return conditions.GetReason(f.pool(flowDefaultPool), infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCondition)
+	}
+	f.drive("the master runs 1.37 and the pool reports its workers", 60, func() bool {
+		return f.controlPlane().Status.DistributionVersion == flowMasterFixPacks["1.37"] &&
+			reason() == infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason
+	})
+	for range 5 {
+		f.round()
+	}
+	g.Expect(f.ibm.callsOf("ReplaceWorker")).To(BeEmpty(), "the Manual policy holds the minor")
+	g.Expect(f.ibm.liveWorkerIDs()).To(ConsistOf(before))
+	upToDate := conditions.Get(f.pool(flowDefaultPool), infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCondition)
+	g.Expect(upToDate.Message).To(HavePrefix("2 of 2 workers run 1.36, below the master's minor 1.37; set spec.rollout.after"))
+	g.Expect(f.pool(flowDefaultPool).Status.WorkersWithUpdateAvailable).To(Equal(ptr.To[int32](2)))
+	g.Expect(conditions.IsTrue(f.pool(flowDefaultPool), infrav1.IBMCloudManagedMachinePoolReadyCondition)).To(BeTrue(),
+		"a held minor does not make the pool look broken")
+
+	// A scale-up: IBM creates the new worker on the master's minor, and the pool runs both minors.
+	f.apply(f.machinePoolManifest(flowDefaultPool, 3))
+	f.drive("the pool has grown to three workers and reports the mixed minors", 20, func() bool {
+		condition := conditions.Get(f.pool(flowDefaultPool), infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCondition)
+		return len(f.ibm.liveWorkerIDs()) == 3 && f.clusterReady() && condition != nil &&
+			strings.Contains(condition.Message, "the pool runs several minors")
+	})
+	for range 5 {
+		f.round()
+	}
+	g.Expect(f.ibm.callsOf("ReplaceWorker")).To(BeEmpty(), "CAPIBM never fixes a mixed pool")
+	upToDate = conditions.Get(f.pool(flowDefaultPool), infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCondition)
+	g.Expect(upToDate.Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason))
+	g.Expect(upToDate.Message).To(HavePrefix("2 of 3 workers run 1.36, below the master's minor 1.37"))
+	g.Expect(f.pool(flowDefaultPool).Status.WorkerVersions).To(HaveLen(2), "one entry per minor")
 }
 
 // TestGitOpsFieldManagerOracle locks the checker of TestGitOpsFieldManager (controllerFields), so that an empty list of
@@ -543,6 +606,10 @@ func (f *managedFlow) upgradeTwoPools() twoPoolUpgrade {
 			}
 		}
 	}
+	// Both pools take the master's minor on their own only under the Automatic policy; the Manual default would only
+	// report it.
+	f.apply(f.poolManifest(flowDefaultPool, "default", infrav1.PoolCreationWithCluster, infrav1.WorkerUpdatePolicyAutomatic),
+		f.poolManifest(flowSparePool, "spare", "", infrav1.WorkerUpdatePolicyAutomatic))
 	f.alternatePools = true
 	f.apply(f.controlPlaneManifest("1.37"))
 	f.drive("every worker of both pools runs 1.37", 90, func() bool {

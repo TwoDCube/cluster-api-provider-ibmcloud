@@ -38,19 +38,28 @@ import (
 // Cloud: IKS workers on 1.36.5_1540 under a 1.36.5_1537 master, ROKS workers on 4.21.40_1540_openshift under a
 // 4.21.35_1537_openshift master), so a worker is compared with the master's minor and with its own
 // kubeVersion.target, never with the master's fix pack. A worker rollout decides from the same classes which worker
-// it replaces, and when.
+// it replaces, and when: under the Manual policy (the default) neither a newer minor nor a newer fix pack replaces a
+// worker on its own, under Automatic both do.
 
 // WorkerUpdateClass is what a worker would gain from a replace with update=true.
 type WorkerUpdateClass string
 
 const (
-	// WorkerUpdateMinorBehind is a worker whose minor (of kubeVersion.actual) is below the master's minor. Such a worker
-	// is always replaced: workers follow the master minor automatically.
+	// WorkerUpdateMinorBehind is a worker whose minor (of kubeVersion.actual) is below the master's minor. Like a newer
+	// fix pack, the master's minor follows the pool's spec.workerUpdates.policy: under the Automatic policy such a worker
+	// is replaced for it with update=true, which lands on the master's minor (ReplaceWithUpdateLandsOnMasterMinor). Under
+	// Manual it is only reported (WorkersUpToDate MinorUpdateAvailable) unless another trigger replaces it: a passed
+	// spec.rollout.after that its Node is older than, or a change of spec.operatingSystem, replaces it with update=true,
+	// which lands on the master's minor, and a CA rotation replaces it with update=false, which keeps its minor
+	// (ReplaceWithoutUpdateKeepsMinor).
 	WorkerUpdateMinorBehind WorkerUpdateClass = "MinorBehind"
 
 	// WorkerUpdatePatchAvailable is a worker for which IBM offers another fix pack of its minor (WorkerHasNewerFixPack;
-	// how IBM moves kubeVersion.target when it publishes a fix pack is not yet verified against IBM Cloud). Such a
-	// worker is replaced only under the Automatic policy, or by spec.rollout.after.
+	// how IBM moves kubeVersion.target when it publishes a fix pack is not yet verified against IBM Cloud). Under the
+	// Automatic policy such a worker is replaced for it with update=true. Under Manual it is only reported (WorkersUpToDate
+	// PatchUpdateAvailable) unless another trigger replaces it: a passed spec.rollout.after that its Node is older than,
+	// or a change of spec.operatingSystem, with update=true, which takes IBM's fix pack, and a CA rotation with
+	// update=false.
 	WorkerUpdatePatchAvailable WorkerUpdateClass = "PatchAvailable"
 
 	// WorkerUpdateUpToDate is a worker with no update available.

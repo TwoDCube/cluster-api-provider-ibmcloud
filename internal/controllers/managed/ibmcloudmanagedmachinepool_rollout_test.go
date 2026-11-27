@@ -327,10 +327,11 @@ func TestRequeueForRollout(t *testing.T) {
 }
 
 func TestIBMCloudManagedMachinePoolReconcileRollout(t *testing.T) {
-	t.Run("one replacement per settled cluster, always with update=true, and minor follow for every pool", testRolloutOnePerSettledCluster)
+	t.Run("one replacement per settled cluster, with update=true, and minor follow for every Automatic pool", testRolloutOnePerSettledCluster)
 	t.Run("a 1-worker IKS cluster waits for capacity", testRolloutWaitsForCapacity)
 	t.Run("the MachinePool version is ignored and reported", testRolloutVersionIgnored)
 	t.Run("Manual with a fix pack reports PatchUpdateAvailable and replaces nothing", testRolloutPatchUpdateAvailable)
+	t.Run("Manual with workers a minor behind reports MinorUpdateAvailable and replaces nothing", testRolloutMinorUpdateAvailable)
 	t.Run("a blocking budget holds the replace until the drain time limit", testRolloutDrainBlocked)
 	t.Run("the second Node waits for the replacement to be Ready for minReadySeconds", testRolloutMinReadySeconds)
 	t.Run("a restart mid-drain resumes from the Node markers", testRolloutResumesFromMarkers)
@@ -344,11 +345,14 @@ func TestIBMCloudManagedMachinePoolReconcileRollout(t *testing.T) {
 }
 
 // testRolloutOnePerSettledCluster follows the replace of w0 through Reconcile while the spare pool's workers are due
-// too (minor follow for every pool, no hold): every phase is persisted before the next, ReplaceWorker goes out once
-// with update=true after the drain, and the spare pool replaces nothing while w0's replace runs and IBM removes it.
+// too (minor follow for every Automatic pool, no hold): every phase is persisted before the next, ReplaceWorker goes
+// out once with update=true after the drain, and the spare pool replaces nothing while w0's replace runs and IBM
+// removes it.
 func testRolloutOnePerSettledCluster(t *testing.T) {
 	g := NewWithT(t)
 	f := newMachinePoolFixture(t)
+	// The workers a minor behind are due only under Automatic; the Manual policy only reports them.
+	f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
 	workload := f.rollingPool(t)
 	r := f.reconciler()
 	f.addSparePool(t)
@@ -365,7 +369,7 @@ func testRolloutOnePerSettledCluster(t *testing.T) {
 		f.clock.Step(step)
 		f.reconcileNamed(r, "workers")
 		phases = append(phases, f.stored().Status.Disruption.Phase)
-		// The spare pool's workers are due under the Manual policy as well, but one removal runs at a time.
+		// The spare pool (a copy of this Automatic one) has workers due as well, but one removal runs at a time.
 		f.reconcileNamed(r, "spare")
 		g.Expect(f.storedNamed("spare").Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
 		g.Expect(f.upToDate("spare").Reason).To(BeElementOf(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateWaitingForDisruptionTokenReason,
@@ -395,6 +399,8 @@ func testRolloutOnePerSettledCluster(t *testing.T) {
 func testRolloutWaitsForCapacity(t *testing.T) {
 	g := NewWithT(t)
 	f := newMachinePoolFixture(t)
+	// The workers a minor behind are due only under Automatic; the Manual policy only reports them.
+	f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
 	workload := f.rollingPool(t)
 	f.pool.Spec.Zones = []infrav1.WorkerPoolZone{{Name: "us-south-1"}}
 	f.machinePool.Spec.Replicas = ptr.To[int32](1)
@@ -456,12 +462,39 @@ func testRolloutPatchUpdateAvailable(t *testing.T) {
 	g.Expect(f.leaseHolder()).To(BeEmpty())
 }
 
+// testRolloutMinorUpdateAvailable checks that under the Manual policy (here omitted, the default) workers a minor behind
+// the master are only reported, as a newer fix pack is: no Node is touched, no token is taken, and the message names
+// the minors, the mixed pool and the fix.
+func testRolloutMinorUpdateAvailable(t *testing.T) {
+	g := NewWithT(t)
+	f := newMachinePoolFixture(t)
+	f.pool.Spec.WorkerUpdates.Policy = ""
+	workload := f.rollingPool(t)
+	r := f.reconciler()
+	newRoIBM(f, "w0", "w1")
+	result := f.reconcileNamed(r, "workers")
+	g.Expect(result.RequeueAfter).To(BeNumerically("~", 5*time.Minute, 30*time.Second), "steadyStatePoll")
+	stored := f.stored()
+	upToDate := conditions.Get(stored, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCondition)
+	g.Expect(upToDate.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(upToDate.Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason))
+	g.Expect(upToDate.Message).To(HavePrefix("2 of 4 workers run 1.35, below the master's minor 1.36; set spec.rollout.after to roll " +
+		"them, or set spec.workerUpdates.policy: Automatic; the pool runs several minors"))
+	g.Expect(stored.Status.WorkersWithUpdateAvailable).To(Equal(ptr.To[int32](2)))
+	g.Expect(stored.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
+	g.Expect(conditions.IsTrue(stored, infrav1.IBMCloudManagedMachinePoolReadyCondition)).To(BeTrue(), "the pool stays Ready")
+	g.Expect(workload.cordoned(t)).To(BeEmpty())
+	g.Expect(f.leaseHolder()).To(BeEmpty())
+}
+
 // testRolloutDrainBlocked checks that without a drain time limit a blocking budget holds the replace with DrainBlocked
 // and no ReplaceWorker; once a limit is set and exceeded, the pods left are named in DrainTimeoutExceeded and exactly
 // one ReplaceWorker goes out.
 func testRolloutDrainBlocked(t *testing.T) {
 	g := NewWithT(t)
 	f := newMachinePoolFixture(t)
+	// The workers a minor behind are due only under Automatic; the Manual policy only reports them.
+	f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
 	workload := f.rollingPool(t)
 	workload.refuse("web-w0", roPDBRefusal())
 	r := f.reconciler()
@@ -501,6 +534,8 @@ func testRolloutDrainBlocked(t *testing.T) {
 func testRolloutMinReadySeconds(t *testing.T) {
 	g := NewWithT(t)
 	f := newMachinePoolFixture(t)
+	// The workers a minor behind are due only under Automatic; the Manual policy only reports them.
+	f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
 	workload := f.rollingPool(t)
 	f.machinePool.Spec.Template.Spec.MinReadySeconds = ptr.To[int32](300)
 	sent := metav1.NewTime(mpTestNow.Add(-10 * time.Minute))
@@ -543,6 +578,8 @@ func testRolloutMinReadySeconds(t *testing.T) {
 func testRolloutResumesFromMarkers(t *testing.T) {
 	g := NewWithT(t)
 	f := newMachinePoolFixture(t)
+	// The workers a minor behind are due only under Automatic; the Manual policy only reports them.
+	f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
 	workload := f.rollingPool(t)
 	r := f.reconciler()
 	newRoIBM(f, "w0", "w1")
@@ -568,6 +605,8 @@ func testRolloutResumesFromMarkers(t *testing.T) {
 func testRolloutTwoPools(t *testing.T) {
 	g := NewWithT(t)
 	f := newMachinePoolFixture(t)
+	// The workers a minor behind are due only under Automatic; the Manual policy only reports them.
+	f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
 	workload := f.rollingPool(t)
 	r := f.reconciler()
 	f.addSparePool(t)
@@ -664,6 +703,8 @@ func testRolloutPaused(t *testing.T) {
 func testRolloutAutoscaled(t *testing.T) {
 	g := NewWithT(t)
 	f := newMachinePoolFixture(t)
+	// The workers a minor behind are due only under Automatic; the Manual policy only reports them.
+	f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
 	workload := f.rollingPool(t)
 	r := f.reconciler()
 	ibm := newRoIBM(f, "w0", "w1", "w2", "w3")
@@ -690,6 +731,8 @@ func testRolloutAutoscaled(t *testing.T) {
 func testRolloutReplaceForbidden(t *testing.T) {
 	g := NewWithT(t)
 	f := newMachinePoolFixture(t)
+	// The workers a minor behind are due only under Automatic; the Manual policy only reports them.
+	f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
 	workload := f.rollingPool(t)
 	r := f.reconciler()
 	newRoIBM(f, "w0", "w1", "w2", "w3")
@@ -764,8 +807,11 @@ func TestIBMCloudManagedMachinePoolRolloutEnvtest(t *testing.T) {
 	cp.Status.DistributionVersion = "1.36.5_1537"
 	g.Expect(testEnv.Status().Update(ctx, cp)).To(Succeed())
 
-	// Every worker runs the minor before the master's, so all four are due (workers follow the master minor); IBM's
-	// order picks ro-w0 first.
+	// Every worker runs the minor before the master's, so under the Automatic policy all four are due (the Manual policy
+	// would only report them); CAPIBM's order picks ro-w0 first.
+	automatic := client.MergeFrom(pool.DeepCopy())
+	pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
+	g.Expect(testEnv.Patch(ctx, pool, automatic)).To(Succeed())
 	var mu sync.Mutex
 	workers := make([]kubernetesservice.Worker, 0, 5)
 	for i, id := range []string{"ro-w0", "ro-w1", "ro-w2", "ro-w3"} {

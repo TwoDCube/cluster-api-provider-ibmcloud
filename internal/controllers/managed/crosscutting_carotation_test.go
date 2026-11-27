@@ -43,7 +43,8 @@ import (
 // control plane asks IBM to rotate once every pool reports its workers replaced (IBM's simulated Effc1 would refuse an
 // earlier request), and CAPIBM reports the rotation complete. The kubeconfig Secret is refreshed at every step of the
 // rotation (its ca-rotation-marker follows IBM), and the pools' share of the rotation (status.caRotation) is cleared
-// once IBM rotates.
+// once IBM rotates. Both pools keep the Manual policy (the default), so every replacement is sent with update=false and
+// keeps the worker's version: a CA rotation never upgrades a Manual pool.
 func TestCARotationFlow(t *testing.T) {
 	g := NewWithT(t)
 	f := newManagedFlow(t, flowOptions{namespace: "ca-rotation", replicas: 2, sparePool: true})
@@ -92,6 +93,9 @@ func TestCARotationFlow(t *testing.T) {
 		g.Expect(before).To(HaveKey(strings.TrimPrefix(call, "ReplaceWorker ")), "only workers from before the rotation are replaced")
 	}
 	g.Expect(slices.Compact(slices.Sorted(slices.Values(replaced)))).To(HaveLen(4))
+	g.Expect(f.ibm.callsOf("ReplaceWorkerWithoutUpdate")).To(HaveLen(4), "a Manual pool's CA replacements keep their version")
+	g.Expect(f.events).To(ContainElement(ContainSubstring("with update=false (CARotationRequested)")))
+	g.Expect(f.events).NotTo(ContainElement(ContainSubstring("with update=true")))
 	g.Expect(f.workload.cordoned(t)).To(BeEmpty())
 	g.Expect(f.ibm.callsOf("UpdateMaster")).To(BeEmpty())
 
@@ -175,6 +179,7 @@ func TestCARotationFlowWithAQueuedMasterPatch(t *testing.T) {
 	for _, call := range replaced {
 		g.Expect(before).To(HaveKey(strings.TrimPrefix(call, "ReplaceWorker ")))
 	}
+	g.Expect(f.ibm.callsOf("ReplaceWorkerWithoutUpdate")).To(HaveLen(2), "the Manual pool keeps its version through the rotation")
 	g.Expect(f.ibm.callsOf("UpdateMaster")).To(BeEmpty(), "the patch is IBM's own")
 	g.Expect(f.events).NotTo(ContainElement(ContainSubstring("WaitingForControlPlaneUpgrade")))
 }
