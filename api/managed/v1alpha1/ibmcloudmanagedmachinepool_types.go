@@ -179,10 +179,12 @@ type PoolRolloutSpec struct {
 	// after is a trigger time: once it has passed, every worker whose Node was created before it is replaced, one at
 	// a time and drained, with update=true, so it comes back on the newest IBM fix pack of the control plane minor.
 	// This is the MachineDeployment semantics (rollout even without changes), so it also recycles workers that are up
-	// to date, for example after a CA rotation. Workers created after it are never replaced because of it. RFC 3339,
-	// for example "2026-11-20T09:00:00Z". CAPI never reads this field (MachinePool has no rollout field, and the only
-	// rollout.after accessor is the control plane's, used by topology); `clusterctl alpha rollout restart` supports
-	// only MachineDeployment and KubeadmControlPlane, so users set it with kubectl patch (the book gives the command).
+	// to date. Workers created after it are never replaced because of it. RFC 3339, for example "2026-11-20T09:00:00Z".
+	// CAPI never reads this field (MachinePool has no rollout field, and the only rollout.after accessor is the control
+	// plane's, used by topology); `clusterctl alpha rollout restart` supports only MachineDeployment and
+	// KubeadmControlPlane, so users set it with kubectl patch (the book gives the command). A CA rotation needs no
+	// rollout.after: the control plane's spec.certificateAuthority.rotateAfter replaces the workers through the same
+	// drained path.
 	// +optional
 	After metav1.Time `json:"after,omitempty,omitzero"`
 }
@@ -283,6 +285,30 @@ type IBMCloudManagedMachinePoolStatus struct {
 	// can start inside IBM's reflection lag of a disruption the old status recorded.
 	// +optional
 	LastDisruptionTime metav1.Time `json:"lastDisruptionTime,omitempty,omitzero"`
+
+	// caRotation reports, while the Cluster's IBMCloudManagedControlPlane rotates the cluster's CA and IBM waits for
+	// the workers to be replaced, how many of this pool's workers still carry certificates of the old CA. The control
+	// plane reads it from every pool of the Cluster and asks IBM to rotate once every pool reports none for its cutoff.
+	// Absent while no rotation waits for the workers.
+	// +optional
+	CARotation PoolCARotationStatus `json:"caRotation,omitempty,omitzero"`
+}
+
+// PoolCARotationStatus is a pool's part of a CA rotation.
+// +kubebuilder:validation:MinProperties=1
+type PoolCARotationStatus struct {
+	// workersCreatedBefore is the cutoff this count is for: the control plane's
+	// status.certificateAuthority.rotation.replaceWorkersCreatedBefore when the pool counted.
+	// +required
+	WorkersCreatedBefore metav1.Time `json:"workersCreatedBefore,omitempty,omitzero"`
+
+	// workersToReplace counts the pool's workers whose Node was created before workersCreatedBefore, plus a replace of
+	// this pool in flight; 0 means the pool is done. A worker without a Node is not counted: CAPIBM replaces only
+	// workers whose Node it can date, and should IBM still refuse the rotate for such a worker, the control plane's
+	// CertificateAuthorityUpToDate shows IBM's refusal.
+	// +required
+	// +kubebuilder:validation:Minimum=0
+	WorkersToReplace *int32 `json:"workersToReplace,omitempty"`
 }
 
 // WorkerVersionCount is the number of workers on one IBM version.

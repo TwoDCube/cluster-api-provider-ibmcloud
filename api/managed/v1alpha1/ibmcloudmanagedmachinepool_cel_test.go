@@ -404,6 +404,32 @@ func TestIBMCloudManagedMachinePoolStatusValidation(t *testing.T) {
 			},
 			wantErr: "status.replicas",
 		},
+		{
+			// A pool that is done reports 0 for the control plane's cutoff: the zero must survive the round trip, or the
+			// control plane would never see the pool done.
+			name: "ca_rotation_done_accepted",
+			status: infrav1.IBMCloudManagedMachinePoolStatus{
+				CARotation: infrav1.PoolCARotationStatus{WorkersCreatedBefore: volumeDetachStart, WorkersToReplace: ptr.To[int32](0)},
+			},
+			stored: func(g *WithT, stored infrav1.IBMCloudManagedMachinePoolStatus) {
+				g.Expect(stored.CARotation.WorkersToReplace).To(HaveValue(BeZero()))
+				g.Expect(stored.CARotation.WorkersCreatedBefore.Time).To(BeTemporally("==", volumeDetachStart.Time))
+			},
+		},
+		{
+			name: "ca_rotation_without_cutoff_rejected",
+			status: infrav1.IBMCloudManagedMachinePoolStatus{
+				CARotation: infrav1.PoolCARotationStatus{WorkersToReplace: ptr.To[int32](2)},
+			},
+			wantErr: "status.caRotation.workersCreatedBefore: Required value",
+		},
+		{
+			name: "ca_rotation_negative_count_rejected",
+			status: infrav1.IBMCloudManagedMachinePoolStatus{
+				CARotation: infrav1.PoolCARotationStatus{WorkersCreatedBefore: now, WorkersToReplace: ptr.To[int32](-1)},
+			},
+			wantErr: "status.caRotation.workersToReplace",
+		},
 	}
 
 	for _, tc := range testCases {
