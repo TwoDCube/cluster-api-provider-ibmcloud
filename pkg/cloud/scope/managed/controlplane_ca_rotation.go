@@ -1246,17 +1246,18 @@ func (s *ControlPlaneScope) sendCARequest(ctx context.Context, c *kubernetesserv
 	}
 	ctrl.LoggerFrom(ctx).Info("Sending a CA rotation request", "operation", op, "cluster", c.ID,
 		"rotateAfter", bindingTime(action.Record.RequestedAfter.Time))
+	// The cluster's resource group goes out as X-Auth-Resource-Group: without it IBM answered createCA with 404 A0006 for a
+	// cluster outside the account's default resource group (observed on IBM Cloud 2026-11-27); rotateCACert, never sent
+	// without it, carries it too. s.ibm has checked that the InfraCluster is loaded, and its spec.resourceGroup.id is
+	// required and immutable.
+	resourceGroupID := s.InfraCluster.Spec.ResourceGroup.ID
 	var callErr error
 	event := EventCARotationCreateRequested
 	if op == kubernetesservice.OpCreateCA {
-		callErr = clients.kubernetes.CreateCA(ctx, c.ID)
+		callErr = clients.kubernetes.CreateCA(ctx, c.ID, resourceGroupID)
 	} else {
 		event = EventCARotationRotateRequested
-		callErr = clients.kubernetes.RotateCACertificate(ctx, c.ID)
-	}
-	resourceGroupID := ""
-	if s.InfraCluster != nil {
-		resourceGroupID = s.InfraCluster.Spec.ResourceGroup.ID
+		callErr = clients.kubernetes.RotateCACertificate(ctx, c.ID, resourceGroupID)
 	}
 	result, err := CARotationCallOutcome(op, callErr, action, c.ID, clients.identity.Description, resourceGroupID)
 	if err != nil {

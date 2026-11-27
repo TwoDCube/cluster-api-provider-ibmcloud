@@ -753,6 +753,15 @@ func AdminKubeconfigEndpoint(m controlplanev1.ManagementEndpoint) kubernetesserv
 // answered 404 G0004; rotateCACert answered 400 Effc1 until every worker of the cluster had been replaced after the
 // create (refused with none and with one of two replaced). Neither masterURL nor the cluster state changed during any
 // step.
+//
+// Both requests carry the X-Auth-Resource-Group header of the cluster's resource group (spec.resourceGroup.id of the
+// IBMCloudManagedCluster), and kubernetesservice refuses to send either without it. Observed on IBM Cloud 2026-11-27
+// (IKS 1.36 in eu-de, a cluster of a resource group other than the account's default): without the header IBM answers
+// 404 A0006 ("The specified cluster could not be found. If applicable, make sure that you target the correct resource
+// group or region.") for an existing cluster, to CAPIBM's createCA twice and to the same request sent by hand, and
+// caCertRotationStatus stays unchanged; the requests of 2026-11-26 above, which IBM accepted, all carried the header.
+// The same cluster answered CAPIBM's getCluster by ID, getKubeconfig, getCACert and createWorkerPool without the header,
+// so the need is per operation, not a rule of the whole API; why createCA differs is a question for the IKS API team.
 
 // CARotationStatusCreateInProgress is caCertRotationStatus.status while IBM runs `ca create`: it creates the new CA,
 // issues the control plane's certificates with it and refreshes the API server.

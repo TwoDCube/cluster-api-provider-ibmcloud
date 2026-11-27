@@ -151,7 +151,7 @@ func TestControlPlaneCARotation(t *testing.T) {
 		// The request: the record is on the API server before createCA goes out.
 		f.clock.SetTime(start)
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID).DoAndReturn(func(context.Context, string) error {
+			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID, testResourceGroupID).DoAndReturn(func(context.Context, string, string) error {
 				record := f.controlPlane().Status.CertificateAuthority.Rotation
 				if !record.CreateRequestTime.Time.Equal(start) || record.CreateAttempts != 1 {
 					t.Errorf("CreateCA was called before the request was recorded: %+v", record)
@@ -206,7 +206,7 @@ func TestControlPlaneCARotation(t *testing.T) {
 		f.setPoolCARotation(cutoff, 0)
 		f.clock.SetTime(rotate)
 		gomock.InOrder(f.expectObserve(caStep("ready_for_rotation", start, cutoff)), f.expectPools(caIBMPools()),
-			f.kube.EXPECT().RotateCACertificate(gomock.Any(), cpIKSClusterID).DoAndReturn(func(context.Context, string) error {
+			f.kube.EXPECT().RotateCACertificate(gomock.Any(), cpIKSClusterID, testResourceGroupID).DoAndReturn(func(context.Context, string, string) error {
 				if sent := f.controlPlane().Status.CertificateAuthority.Rotation.RotateRequestTime; !sent.Time.Equal(rotate) {
 					t.Errorf("RotateCACertificate was called before the request was recorded: %s", sent)
 				}
@@ -263,7 +263,7 @@ func TestControlPlaneCARotation(t *testing.T) {
 
 		f.clock.SetTime(cutoff.Add(time.Hour))
 		gomock.InOrder(f.expectObserve(ready), f.expectPools(caIBMPools(legacy)),
-			f.kube.EXPECT().RotateCACertificate(gomock.Any(), cpIKSClusterID).Return(effc1))
+			f.kube.EXPECT().RotateCACertificate(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(effc1))
 		result, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		expectRequeueWithin(g, result, 5*time.Minute+31*time.Second)
@@ -287,7 +287,7 @@ func TestControlPlaneCARotation(t *testing.T) {
 		// After five minutes the rotate goes out again; the owner has replaced the legacy workers meanwhile.
 		f.clock.SetTime(cutoff.Add(time.Hour + caRotateRetryForTest))
 		gomock.InOrder(f.expectObserve(ready), f.expectPools(caIBMPools(legacy)),
-			f.kube.EXPECT().RotateCACertificate(gomock.Any(), cpIKSClusterID).Return(nil))
+			f.kube.EXPECT().RotateCACertificate(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil))
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		f.caCondition(g, metav1.ConditionFalse, "RotatingCertificateAuthority")
@@ -299,7 +299,7 @@ func TestControlPlaneCARotation(t *testing.T) {
 		at := caTestRotateAfter.Add(time.Minute)
 		f.clock.SetTime(at)
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID).Return(ibmError(kubernetesservice.OpCreateCA, http.StatusForbidden, "E0033")))
+			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(ibmError(kubernetesservice.OpCreateCA, http.StatusForbidden, "E0033")))
 		result, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		condition := f.caCondition(g, metav1.ConditionFalse, "RotationRefused")
@@ -316,7 +316,7 @@ func TestControlPlaneCARotation(t *testing.T) {
 			f.caCondition(g, metav1.ConditionFalse, "RotationRefused")
 		}
 		f.clock.SetTime(at.Add(time.Hour))
-		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID).Return(nil))
+		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil))
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(f.controlPlane().Status.CertificateAuthority.Rotation.CreateAttempts).To(Equal(int32(2)))
@@ -328,7 +328,7 @@ func TestControlPlaneCARotation(t *testing.T) {
 		at := caTestRotateAfter.Add(time.Minute)
 		f.clock.SetTime(at)
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID).Return(ibmError(kubernetesservice.OpCreateCA, http.StatusInternalServerError, "")))
+			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(ibmError(kubernetesservice.OpCreateCA, http.StatusInternalServerError, "")))
 		_, err := f.reconcile()
 		g.Expect(err).To(HaveOccurred(), "a 5xx goes to controller-runtime's backoff")
 		g.Expect(f.controlPlane().Status.CertificateAuthority.Rotation.CreateAttempts).To(Equal(int32(1)))
@@ -340,7 +340,7 @@ func TestControlPlaneCARotation(t *testing.T) {
 		g.Expect(f.caCondition(g, metav1.ConditionFalse, "CreatingCertificateAuthority").Message).To(ContainSubstring("IBM does not show the create step yet"))
 
 		f.clock.SetTime(at.Add(10 * time.Minute))
-		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID).Return(nil))
+		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil))
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(f.controlPlane().Status.CertificateAuthority.Rotation.CreateAttempts).To(Equal(int32(2)))
@@ -439,7 +439,7 @@ func TestControlPlaneCARotationCallFailures(t *testing.T) {
 		at := caTestRotateAfter.Add(time.Minute)
 		f.clock.SetTime(at)
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID).Return(ibmError(kubernetesservice.OpCreateCA, http.StatusUnauthorized, "")))
+			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(ibmError(kubernetesservice.OpCreateCA, http.StatusUnauthorized, "")))
 		result, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		expectRequeueWithin(g, result, 5*time.Minute+31*time.Second)
@@ -463,7 +463,7 @@ func TestControlPlaneCARotationCallFailures(t *testing.T) {
 		at := caTestRotateAfter.Add(time.Minute)
 		f.clock.SetTime(at)
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID).Return(ibmError(kubernetesservice.OpCreateCA, http.StatusNotFound, "G0004")))
+			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(ibmError(kubernetesservice.OpCreateCA, http.StatusNotFound, "G0004")))
 		result, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		expectRequeueWithin(g, result, 5*time.Minute+31*time.Second)
@@ -483,7 +483,7 @@ func TestControlPlaneCARotationCallFailures(t *testing.T) {
 		f, start, cutoff := caReadyFixture(t)
 		f.setPoolCARotation(cutoff, 0)
 		gomock.InOrder(f.expectObserve(caStep("ready_for_rotation", start, cutoff)), f.expectPools(caIBMPools()),
-			f.kube.EXPECT().RotateCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.APIError{
+			f.kube.EXPECT().RotateCACertificate(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(&kubernetesservice.APIError{
 				Operation: kubernetesservice.OpRotateCACertificate, StatusCode: http.StatusTooManyRequests, RetryAfter: 4 * time.Minute}))
 		result, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
@@ -595,7 +595,7 @@ func TestControlPlaneCARotationSecondRotation(t *testing.T) {
 	at := firstDone.Add(time.Hour)
 	f.clock.SetTime(at)
 	gomock.InOrder(f.expectObserve(complete),
-		f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID).Return(ibmError(kubernetesservice.OpCreateCA, http.StatusForbidden, "E0033")))
+		f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(ibmError(kubernetesservice.OpCreateCA, http.StatusForbidden, "E0033")))
 	_, err := f.reconcile()
 	g.Expect(err).NotTo(HaveOccurred())
 	f.caCondition(g, metav1.ConditionFalse, "RotationRefused")
@@ -610,7 +610,7 @@ func TestControlPlaneCARotationSecondRotation(t *testing.T) {
 		f.caCondition(g, metav1.ConditionFalse, "RotationRefused")
 	}
 	f.clock.SetTime(at.Add(time.Hour))
-	gomock.InOrder(f.expectObserve(complete), f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID).Return(nil))
+	gomock.InOrder(f.expectObserve(complete), f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil))
 	_, err = f.reconcile()
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(f.controlPlane().Status.CertificateAuthority.Rotation.CreateAttempts).To(Equal(int32(2)))
@@ -702,7 +702,7 @@ func TestControlPlaneDayTwoStepsShareTheControlPlane(t *testing.T) {
 		cutoff := start.Add(33 * time.Minute)
 		f.clock.SetTime(start)
 		gomock.InOrder(f.expectObserve(otpEnabled(cpCluster("normal"))),
-			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID).Return(nil)) // no SetOutboundTrafficProtection
+			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil)) // no SetOutboundTrafficProtection
 		_, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		f.caCondition(g, metav1.ConditionFalse, "CreatingCertificateAuthority")
@@ -734,7 +734,7 @@ func TestControlPlaneDayTwoStepsShareTheControlPlane(t *testing.T) {
 		f := otpCAFixture(t)
 		f.clock.SetTime(caTestRotateAfter.Add(time.Minute))
 		gomock.InOrder(f.expectObserve(otpEnabled(cpCluster("normal"))),
-			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.APIError{
+			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(&kubernetesservice.APIError{
 				Operation: kubernetesservice.OpCreateCA, StatusCode: http.StatusTooManyRequests, RetryAfter: 3 * time.Minute}))
 		result, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
@@ -749,7 +749,7 @@ func TestControlPlaneDayTwoStepsShareTheControlPlane(t *testing.T) {
 		at := caTestRotateAfter.Add(time.Minute)
 		f.clock.SetTime(at)
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID).Return(ibmError(kubernetesservice.OpCreateCA, http.StatusBadRequest, "Ef9cc")))
+			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(ibmError(kubernetesservice.OpCreateCA, http.StatusBadRequest, "Ef9cc")))
 		result, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		expectRequeueWithin(g, result, 5*time.Minute+31*time.Second)
@@ -765,7 +765,7 @@ func TestControlPlaneDayTwoStepsShareTheControlPlane(t *testing.T) {
 		g.Expect(f.caCondition(g, metav1.ConditionFalse, "WaitingForIBM").Message).To(Equal(condition.Message))
 
 		f.clock.SetTime(at.Add(10 * time.Minute))
-		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID).Return(nil))
+		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil))
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(f.controlPlane().Status.CertificateAuthority.Rotation.CreateAttempts).To(Equal(int32(2)))
