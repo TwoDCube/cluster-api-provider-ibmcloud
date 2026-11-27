@@ -185,7 +185,7 @@ const (
 // some regions), and the controller keeps the field equal to it. The deletion.registryBucket rule is spec-level because
 // it compares the field with distribution; distribution is immutable, so the rule needs no transition form. The
 // openShift.networkPlugin OVNKubernetes rule is spec-level because it compares the field with version.
-// +kubebuilder:validation:XValidation:rule="self.distribution == 'Kubernetes' ? (self.version.startsWith('1.') && !has(self.openShift)) : (self.version.startsWith('4.') && has(self.openShift))",message="distribution Kubernetes needs a 1.x version and no openShift; distribution OpenShift needs a 4.x version and openShift.imageRegistry.cos.instanceCRN"
+// +kubebuilder:validation:XValidation:rule="self.distribution == 'Kubernetes' ? (self.version.startsWith('1.') && !has(self.openShift)) : (self.version.startsWith('4.') && has(self.openShift))",message="distribution Kubernetes needs a 1.x version and no openShift; distribution OpenShift needs a 4.x version and openShift.imageRegistry.cos"
 // +kubebuilder:validation:XValidation:rule="has(self.ibmCloudClusterName) == has(oldSelf.ibmCloudClusterName)",message="ibmCloudClusterName cannot be added or removed after creation"
 // +kubebuilder:validation:XValidation:rule="(has(self.endpoints) && has(self.endpoints.publicServiceEndpoint) ? self.endpoints.publicServiceEndpoint : 'Enabled') == (has(oldSelf.endpoints) && has(oldSelf.endpoints.publicServiceEndpoint) ? oldSelf.endpoints.publicServiceEndpoint : 'Enabled')",message="endpoints.publicServiceEndpoint is immutable: IBM cannot switch a cluster between public and private-only"
 // +kubebuilder:validation:XValidation:rule="(has(self.endpoints) && has(self.endpoints.management) ? self.endpoints.management : 'Default') == (has(oldSelf.endpoints) && has(oldSelf.endpoints.management) ? oldSelf.endpoints.management : 'Default')",message="endpoints.management is immutable: Cluster API copies spec.controlPlaneEndpoint into the Cluster only once, so the endpoint CAPIBM manages the cluster through is chosen at creation"
@@ -301,25 +301,78 @@ type OpenShiftSpec struct {
 	NetworkPlugin NetworkPlugin `json:"networkPlugin,omitempty"`
 }
 
-// ImageRegistrySpec configures the internal registry. A struct (not a bare CRN) so that later registry options are
+// ImageRegistrySpec configures the internal registry. A struct (not a bare instance) so that later registry options are
 // additive. Deleting the bucket with the cluster is the deletion option spec.deletion.registryBucket, which stays
 // mutable, while imageRegistry is immutable.
 type ImageRegistrySpec struct {
-	// cos references the existing standard Cloud Object Storage instance in which IBM creates the registry bucket.
+	// cos is the existing standard Cloud Object Storage instance in which IBM creates the registry bucket, referenced by
+	// exactly one of its CRN, its GUID or its name. CAPIBM looks the reference up when it creates the cluster, checks
+	// that it names one active Cloud Object Storage instance, records it in status.cosInstance and sends its CRN to IBM.
 	// When the cluster is deleted, IBM keeps or deletes the bucket as spec.deletion.registryBucket says (kept when
 	// omitted).
 	// +required
-	COS COSInstanceReference `json:"cos,omitempty,omitzero"`
+	COS COSInstanceSource `json:"cos,omitempty,omitzero"`
 }
 
-// COSInstanceReference references a Cloud Object Storage instance.
-type COSInstanceReference struct {
-	// instanceCRN is the CRN of a standard COS instance (the CAPIBM service ID needs the COS Administrator role on it).
+// SourceType selects how an IBM Cloud resource that the control plane uses is sourced. v1alpha1 supports Reference only,
+// as the IBMCloudManagedCluster's spec.vpc does. Provision (CAPIBM creating the resource) can be added later: adding an
+// enum value relaxes validation, so existing objects stay valid. It is declared in this API group rather than imported
+// from the infrastructure group, so that the two groups stay independent and each source can gain Provision on its own.
+// +kubebuilder:validation:Enum=Reference
+type SourceType string
+
+const (
+	// SourceTypeReference uses an existing resource.
+	SourceTypeReference SourceType = "Reference"
+)
+
+// COSInstanceSource sources the Cloud Object Storage instance of the internal registry, in the shape of the
+// IBMCloudManagedCluster's spec.vpc. The rule ties reference to type Reference, so that a later type Provision has to
+// bring its own field and rule instead of being satisfied by a reference.
+// +kubebuilder:validation:XValidation:rule="self.type == 'Reference' ? has(self.reference) : !has(self.reference)",message="reference is required when type is Reference, and forbidden otherwise"
+type COSInstanceSource struct {
+	// type is Reference: an existing standard Cloud Object Storage instance, which CAPIBM never creates, changes or
+	// deletes.
 	// +required
+	Type SourceType `json:"type,omitempty"`
+
+	// reference identifies the existing instance by exactly one of crn, id or name.
+	// +optional
+	Reference COSInstanceIdentifier `json:"reference,omitempty,omitzero"`
+}
+
+// COSInstanceIdentifier identifies an existing Cloud Object Storage instance by exactly one of crn, id or name. A crn or
+// an id names one instance; a name is looked up among the active and provisioning Cloud Object Storage instances of the
+// IBM cluster's resource group (IBMCloudManagedCluster spec.resourceGroup), and CAPIBM refuses a name that several of
+// them have, because IBM keeps instance names unique neither in an account nor in a resource group. An instance of
+// another resource group is referenced by crn or id. Whichever is used, the credentials of the Cluster need at least the
+// Viewer platform role on the instance to find it; IBM's registry needs the Administrator role on it anyway.
+// +kubebuilder:validation:MinProperties=1
+// +kubebuilder:validation:XValidation:rule="(has(self.crn) ? 1 : 0) + (has(self.id) ? 1 : 0) + (has(self.name) ? 1 : 0) == 1",message="exactly one of crn, id or name must be specified"
+type COSInstanceIdentifier struct {
+	// crn is the CRN of the instance, for example
+	// crn:v1:bluemix:public:cloud-object-storage:global:a/<account ID>:<instance GUID>:: (ibmcloud resource
+	// service-instance <name> shows it as ID). A bucket CRN, which ends in :bucket:<bucket name>, is refused.
+	// +optional
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=512
-	// +kubebuilder:validation:XValidation:rule="self.startsWith('crn:v1:') && self.contains(':cloud-object-storage:')",message="instanceCRN must be a Cloud Object Storage instance CRN"
-	InstanceCRN string `json:"instanceCRN,omitempty"`
+	// +kubebuilder:validation:XValidation:rule="self.matches('^crn:v1:[^:]+:[^:]+:cloud-object-storage:[^:]+:a/[^:]+:[^:]+::$')",message="crn must be the CRN of a Cloud Object Storage instance, crn:v1:<cname>:<ctype>:cloud-object-storage:<location>:a/<account ID>:<instance GUID>:: (a bucket CRN or the CRN of another service is refused)"
+	CRN string `json:"crn,omitempty"`
+
+	// id is the GUID of the instance, 36 lower-case characters, for example 1a2b3c4d-0000-4000-8000-0123456789ab
+	// (ibmcloud resource service-instance <name> shows it as GUID; what it shows as ID is the CRN, which goes in crn).
+	// +optional
+	// +kubebuilder:validation:MinLength=36
+	// +kubebuilder:validation:MaxLength=36
+	// +kubebuilder:validation:XValidation:rule="self.matches('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')",message="id must be the GUID of a Cloud Object Storage instance, 36 lower-case characters such as 1a2b3c4d-0000-4000-8000-0123456789ab; a CRN goes in crn"
+	ID string `json:"id,omitempty"`
+
+	// name is the name of the instance in the IBM cluster's resource group. 256 characters at most, a bound of this API,
+	// not IBM's rule.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	Name string `json:"name,omitempty"`
 }
 
 // EndpointsSpec configures master service endpoints.
@@ -601,6 +654,37 @@ type IBMCloudManagedControlPlaneStatus struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=32
 	NetworkPlugin string `json:"networkPlugin,omitempty"`
+
+	// cosInstance is the Cloud Object Storage instance that spec.openShift.imageRegistry.cos resolved to the last time
+	// CAPIBM prepared to create the IBM cluster; CAPIBM sends its CRN to IBM with the create request, and writes it
+	// before that request. It is cleared when the reference no longer resolves (IBMClusterProvisioned says why) and kept
+	// when CAPIBM could not ask. CAPIBM resolves the reference only to create a cluster, because IBM attaches the
+	// instance only then: the field stays empty for distribution Kubernetes, for a control plane that bound an IBM
+	// cluster that already existed, and after clusterctl move, whose status starts empty.
+	// +optional
+	COSInstance ResolvedCOSInstance `json:"cosInstance,omitempty,omitzero"`
+}
+
+// ResolvedCOSInstance is the Cloud Object Storage instance that spec.openShift.imageRegistry.cos names, as the IBM
+// Cloud Resource Controller reports it.
+type ResolvedCOSInstance struct {
+	// crn is the CRN of the instance, which CAPIBM sends as createCluster's cosInstanceCRN.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	CRN string `json:"crn,omitempty"`
+
+	// id is the GUID of the instance.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	ID string `json:"id,omitempty"`
+
+	// name is the name of the instance.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	Name string `json:"name,omitempty"`
 }
 
 // OutboundTrafficProtectionChange is the latest change of the outbound traffic protection CAPIBM sent to IBM.

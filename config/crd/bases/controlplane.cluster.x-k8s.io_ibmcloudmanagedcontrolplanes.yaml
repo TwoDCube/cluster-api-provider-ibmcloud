@@ -294,24 +294,70 @@ spec:
                     properties:
                       cos:
                         description: |-
-                          cos references the existing standard Cloud Object Storage instance in which IBM creates the registry bucket.
+                          cos is the existing standard Cloud Object Storage instance in which IBM creates the registry bucket, referenced by
+                          exactly one of its CRN, its GUID or its name. CAPIBM looks the reference up when it creates the cluster, checks
+                          that it names one active Cloud Object Storage instance, records it in status.cosInstance and sends its CRN to IBM.
                           When the cluster is deleted, IBM keeps or deletes the bucket as spec.deletion.registryBucket says (kept when
                           omitted).
                         properties:
-                          instanceCRN:
-                            description: instanceCRN is the CRN of a standard COS
-                              instance (the CAPIBM service ID needs the COS Administrator
-                              role on it).
-                            maxLength: 512
-                            minLength: 1
-                            type: string
+                          reference:
+                            description: reference identifies the existing instance
+                              by exactly one of crn, id or name.
+                            minProperties: 1
+                            properties:
+                              crn:
+                                description: |-
+                                  crn is the CRN of the instance, for example
+                                  crn:v1:bluemix:public:cloud-object-storage:global:a/<account ID>:<instance GUID>:: (ibmcloud resource
+                                  service-instance <name> shows it as ID). A bucket CRN, which ends in :bucket:<bucket name>, is refused.
+                                maxLength: 512
+                                minLength: 1
+                                type: string
+                                x-kubernetes-validations:
+                                - message: 'crn must be the CRN of a Cloud Object
+                                    Storage instance, crn:v1:<cname>:<ctype>:cloud-object-storage:<location>:a/<account
+                                    ID>:<instance GUID>:: (a bucket CRN or the CRN
+                                    of another service is refused)'
+                                  rule: self.matches('^crn:v1:[^:]+:[^:]+:cloud-object-storage:[^:]+:a/[^:]+:[^:]+::$')
+                              id:
+                                description: |-
+                                  id is the GUID of the instance, 36 lower-case characters, for example 1a2b3c4d-0000-4000-8000-0123456789ab
+                                  (ibmcloud resource service-instance <name> shows it as GUID; what it shows as ID is the CRN, which goes in crn).
+                                maxLength: 36
+                                minLength: 36
+                                type: string
+                                x-kubernetes-validations:
+                                - message: id must be the GUID of a Cloud Object Storage
+                                    instance, 36 lower-case characters such as 1a2b3c4d-0000-4000-8000-0123456789ab;
+                                    a CRN goes in crn
+                                  rule: self.matches('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+                              name:
+                                description: |-
+                                  name is the name of the instance in the IBM cluster's resource group. 256 characters at most, a bound of this API,
+                                  not IBM's rule.
+                                maxLength: 256
+                                minLength: 1
+                                type: string
+                            type: object
                             x-kubernetes-validations:
-                            - message: instanceCRN must be a Cloud Object Storage
-                                instance CRN
-                              rule: self.startsWith('crn:v1:') && self.contains(':cloud-object-storage:')
+                            - message: exactly one of crn, id or name must be specified
+                              rule: '(has(self.crn) ? 1 : 0) + (has(self.id) ? 1 :
+                                0) + (has(self.name) ? 1 : 0) == 1'
+                          type:
+                            description: |-
+                              type is Reference: an existing standard Cloud Object Storage instance, which CAPIBM never creates, changes or
+                              deletes.
+                            enum:
+                            - Reference
+                            type: string
                         required:
-                        - instanceCRN
+                        - type
                         type: object
+                        x-kubernetes-validations:
+                        - message: reference is required when type is Reference, and
+                            forbidden otherwise
+                          rule: 'self.type == ''Reference'' ? has(self.reference)
+                            : !has(self.reference)'
                     required:
                     - cos
                     type: object
@@ -388,7 +434,7 @@ spec:
             type: object
             x-kubernetes-validations:
             - message: distribution Kubernetes needs a 1.x version and no openShift;
-                distribution OpenShift needs a 4.x version and openShift.imageRegistry.cos.instanceCRN
+                distribution OpenShift needs a 4.x version and openShift.imageRegistry.cos
               rule: 'self.distribution == ''Kubernetes'' ? (self.version.startsWith(''1.'')
                 && !has(self.openShift)) : (self.version.startsWith(''4.'') && has(self.openShift))'
             - message: ibmCloudClusterName cannot be added or removed after creation
@@ -582,6 +628,34 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              cosInstance:
+                description: |-
+                  cosInstance is the Cloud Object Storage instance that spec.openShift.imageRegistry.cos resolved to the last time
+                  CAPIBM prepared to create the IBM cluster; CAPIBM sends its CRN to IBM with the create request, and writes it
+                  before that request. It is cleared when the reference no longer resolves (IBMClusterProvisioned says why) and kept
+                  when CAPIBM could not ask. CAPIBM resolves the reference only to create a cluster, because IBM attaches the
+                  instance only then: the field stays empty for distribution Kubernetes, for a control plane that bound an IBM
+                  cluster that already existed, and after clusterctl move, whose status starts empty.
+                properties:
+                  crn:
+                    description: crn is the CRN of the instance, which CAPIBM sends
+                      as createCluster's cosInstanceCRN.
+                    maxLength: 512
+                    minLength: 1
+                    type: string
+                  id:
+                    description: id is the GUID of the instance.
+                    maxLength: 64
+                    minLength: 1
+                    type: string
+                  name:
+                    description: name is the name of the instance.
+                    maxLength: 256
+                    minLength: 1
+                    type: string
+                required:
+                - crn
+                type: object
               createIntent:
                 description: |-
                   createIntent is written immediately BEFORE createCluster is sent and cleared once the cluster is observed by
