@@ -35,7 +35,7 @@ each one creates a `Cluster`, an `IBMCloudManagedCluster`, an `IBMCloudManagedCo
 | `COS_INSTANCE_REFERENCE` | ROKS flavors | which field of `spec.openShift.imageRegistry.cos.reference` `COS_INSTANCE` sets: `name` (default), `crn` or `id` |
 | `WORKER_MACHINE_COUNT` | all | total workers of the initial pool across its zones; pass it as `--worker-machine-count` (6 for the HA flavors, 2 for the single-zone flavors). `clusterctl generate cluster` sets it to 0 when neither the flag nor the variable is given, so the template default (6 or 2) applies only to other renderers such as `envsubst` |
 | `IBMCLOUD_WORKER_FLAVOR` | all | VPC worker flavor (default `cx2.2x4` for IKS, `bx2.4x16` for ROKS; ROKS needs at least 4 vCPU and 16 GB) |
-| `WORKER_UPDATE_POLICY` | all | `Manual` (default) or `Automatic` fix-pack updates ([Upgrades](./upgrades.md#worker-fix-packs-and-the-update-policy)) |
+| `WORKER_UPDATE_POLICY` | all | `Manual` (default: worker minors and fix packs are only reported until `spec.rollout.after`) or `Automatic` (CAPIBM rolls both) ([Upgrades](./upgrades.md#worker-updates-and-the-update-policy)) |
 | `DELETION_PERSISTENT_STORAGE` | all | what CAPIBM asks IBM to do with the persistent storage of the cluster when it is deleted: `Retain` (default) to keep it, `Delete` to delete it, which cannot be undone but may leave VPC Block volumes behind, so check for them afterwards ([Deleting a cluster](./deleting.md#persistent-storage)) |
 | `DELETION_REGISTRY_BUCKET` | ROKS flavors | what CAPIBM asks IBM to do with the registry bucket of the cluster in the COS instance when it is deleted: `Retain` (default) to keep it, `Delete` to delete it with its images and its service key, which cannot be undone ([Deleting a cluster](./deleting.md#registry-bucket)) |
 
@@ -69,10 +69,10 @@ The single-zone flavors and every topology smaller than 3 zones × 2 workers are
 * IBM reports the cluster's **ingress status as `warning` or `critical`**. This is expected and informational: it
   always happens with fewer than 2 workers per zone, and also on any topology without a public gateway. CAPIBM never
   looks at the ingress status; it does not affect `Available` or any other condition.
-* A **1-worker cluster can never replace a worker**: IKS keeps at least 1 worker, so fix packs, the automatic minor
-  follow and `rollout.after` wait in `WaitingForCapacity`, and after two control plane minors the next control plane
-  upgrade is blocked by the worker skew (`BlockedByWorkerSkew`). `WORKER_MACHINE_COUNT=1` (IKS single zone only) gives
-  such a cluster.
+* A **1-worker cluster can never replace a worker**: IKS keeps at least 1 worker, so fix packs and minors under
+  `Automatic` and `rollout.after` wait in `WaitingForCapacity`, and after two control plane minors the next control
+  plane upgrade is blocked by the worker skew (`BlockedByWorkerSkew`). `WORKER_MACHINE_COUNT=1` (IKS single zone only)
+  gives such a cluster.
 * An IKS cluster needs at least 2 workers for a rollout, a ROKS cluster at least 3 (ROKS keeps at least 2). A
   `managed-roks-single-zone` cluster therefore needs a temporary third worker for every rollout; the
   `WaitingForCapacity` message names the MachinePool size that allows it.

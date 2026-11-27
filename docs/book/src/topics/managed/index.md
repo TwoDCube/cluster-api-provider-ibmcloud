@@ -118,8 +118,8 @@ control plane's `spec.version`, the minor you asked for (`1.36`), not the versio
   give up.
 * [Creating a cluster](./creating-a-cluster.md): the initial worker pool, naming, networks, ROKS specifics.
 * [Worker pools and drain](./worker-pools.md): adding, scaling, adopting and removing pools; how CAPIBM drains.
-* [Upgrades and update policy](./upgrades.md): control plane minor upgrades, worker fix packs, `rollout.after`,
-  versions.
+* [Upgrades and update policy](./upgrades.md): control plane minor upgrades, worker minors and fix packs under the
+  `Manual` and `Automatic` policies, `rollout.after`, versions.
 * [Kubeconfig and security](./kubeconfig-and-security.md): the admin certificate, the contract deviation and its
   mitigations, and the CA rotation CAPIBM carries out.
 * [Trust model](./trust-model.md): who can make CAPIBM do what, and what later releases keep compatible.

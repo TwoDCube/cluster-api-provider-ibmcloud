@@ -81,7 +81,16 @@ at the next step boundary: it sends nothing more, and IBM finishes the step it r
    each worker whose Node was created before the end of IBM's create step: one worker at a time per Cluster, drained
    like a [`spec.rollout.after`](./worker-pools.md) rollout (the disruption token, the Eviction API with
    PodDisruptionBudgets, the capacity guard, IBM's minimum, `minReadySeconds`). The replacements carry certificates of
-   the new CA. The workers' events and `WorkersUpToDate` name the reason, `CARotationRequested`.
+   the new CA. The workers' events and `WorkersUpToDate` name the reason, `CARotationRequested`. The rotation upgrades no
+   worker to a newer minor on a pool whose `spec.workerUpdates.policy` is not `Automatic`: CAPIBM replaces those
+   workers with `update=false`, which keeps each worker's minor (observed on IBM Cloud: a 1.36 worker under a 1.37
+   control plane came back on 1.36; which fix pack of its minor IBM gives it once IBM offers a newer one is not verified
+   yet), unless `spec.rollout.after` asks for the same worker, which takes the update. While the workload cluster is not
+   connected (such a replace sends its call only once the drain and volume-detach time limits have run out), CAPIBM
+   cannot date the worker's Node, so it cannot tell whether `spec.rollout.after` asks for it, and it keeps the minor: a
+   later `spec.rollout.after` still takes it, while an upgrade could not be undone. On an `Automatic` pool the
+   replacements take IBM's update (`update=true`), as the pool would anyway. There is no surge: each worker is replaced
+   in place.
 3. Once every pool reports its workers replaced, CAPIBM asks IBM to rotate to the new CA (`rotateCACert`; IBM's
    `ca rotate`). IBM removes the old CA in 30 to 45 minutes, which invalidates every certificate the old CA issued.
 4. IBM reports `rotation_complete`; `CertificateAuthorityUpToDate` turns `True` (`RotationComplete`).
