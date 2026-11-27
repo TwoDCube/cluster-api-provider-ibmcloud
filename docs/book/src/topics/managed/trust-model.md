@@ -88,4 +88,6 @@ See [Prerequisites](./prerequisites.md#the-infrastructure-key-of-a-region-and-re
 ## Revocation
 
 CA rotation is the only way to revoke the admin certificates CAPIBM stored, also after the credentials that fetched
-them were removed or rotated ([Kubeconfig and security](./kubeconfig-and-security.md#mitigations)).
+them were removed or rotated ([Kubeconfig and security](./kubeconfig-and-security.md#mitigations)). Who can edit the
+control plane can ask for one (`spec.certificateAuthority.rotateAfter`), which replaces every worker once; it is a
+disruption like a rollout, not an escalation.

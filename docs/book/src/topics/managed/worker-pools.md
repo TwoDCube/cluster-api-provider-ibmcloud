@@ -245,3 +245,11 @@ Events: `DrainStarted`, `DrainCompleted`, `NodeUncordoned`, `WorkerReplaceReques
   Manual` on ODF pools and follow IBM's procedure. Portworx volumes must be reattached by hand after a replacement.
 * ROKS platform components (router, registry, monitoring) bring their own PodDisruptionBudgets, which may allow no
   disruption on very small clusters until a replacement exists. Use the HA topology or add a temporary worker.
+* A CA rotation of the control plane (`spec.certificateAuthority.rotateAfter`,
+  [CA rotation](./kubeconfig-and-security.md#ca-rotation)) replaces every worker of every pool whose Node was created
+  before the end of IBM's create step, through the same checks and the same disruption token as above, one worker at a
+  time per Cluster, whatever `workerUpdates.policy` says. `WorkersUpToDate` and the `WorkerReplaceRequested` event name the
+  reason `CARotationRequested`, and `status.caRotation` tells the control plane how many of the pool's workers are left
+  (`workersToReplace` for the cutoff `workersCreatedBefore`). A worker without a Node is not replaced for it; IBM refuses
+  the rotate while such a worker is older than the new CA, which `CertificateAuthorityUpToDate` then shows. IBM pools that
+  no IBMCloudManagedMachinePool manages are not replaced at all: replace their workers yourself, or manage the pools.
