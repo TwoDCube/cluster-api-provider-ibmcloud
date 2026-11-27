@@ -1419,9 +1419,9 @@ func (ibm *flowIBM) masterMinor() string {
 	return parts[0] + "." + parts[1]
 }
 
-// deleteCluster starts the deletion of the cluster. The flows do not model persistent storage, so the storage choice is
-// not recorded; the control plane delete tests check it.
-func (ibm *flowIBM) deleteCluster(_ context.Context, clusterID, _ string, _ kubernetesservice.PersistentStorage) error {
+// deleteCluster starts the deletion of the cluster. The flows do not model persistent storage or the registry bucket, so
+// the deletion choices are not recorded; the control plane delete tests check them.
+func (ibm *flowIBM) deleteCluster(_ context.Context, clusterID, _ string, _ kubernetesservice.DeleteClusterOptions) error {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
 	ibm.record("DeleteCluster " + clusterID)
