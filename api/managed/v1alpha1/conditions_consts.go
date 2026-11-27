@@ -42,9 +42,10 @@ const (
 	// util/conditions.SetSummaryCondition.
 	IBMCloudManagedClusterReadyCondition = clusterv1.ReadyCondition
 
-	// IBMCloudManagedClusterNetworkReadyCondition is True once the resource group, the VPC and the subnet of every zone
-	// resolved and match each other. Informational messages (no public gateway, fewer than 16 free addresses) do not
-	// make it False.
+	// IBMCloudManagedClusterNetworkReadyCondition is True once the resource group, the VPC, the subnet of every zone and
+	// the security groups of spec.securityGroups resolved and match each other. Informational messages (no public
+	// gateway, fewer than 16 free addresses, a security group that no longer resolves after it resolved once) do not make
+	// it False.
 	IBMCloudManagedClusterNetworkReadyCondition = "NetworkReady"
 
 	// IBMCloudManagedClusterNetworkReadyReason surfaces when every network reference resolved and validated.
@@ -69,6 +70,22 @@ const (
 	// IBMCloudManagedClusterNetworkReadySubnetNameAmbiguousReason surfaces when a subnet given by name matches more than
 	// one subnet, so the user has to give its id.
 	IBMCloudManagedClusterNetworkReadySubnetNameAmbiguousReason = "SubnetNameAmbiguous"
+
+	// IBMCloudManagedClusterNetworkReadySecurityGroupNotFoundReason surfaces when a security group of
+	// spec.securityGroups does not exist (by id) or no group of the VPC has its name.
+	IBMCloudManagedClusterNetworkReadySecurityGroupNotFoundReason = "SecurityGroupNotFound"
+
+	// IBMCloudManagedClusterNetworkReadySecurityGroupNotInVPCReason surfaces when a security group of spec.securityGroups
+	// belongs to another VPC: IBM applies only groups of the cluster's VPC to its workers.
+	IBMCloudManagedClusterNetworkReadySecurityGroupNotInVPCReason = "SecurityGroupNotInVPC"
+
+	// IBMCloudManagedClusterNetworkReadySecurityGroupNameAmbiguousReason surfaces when a security group given by name
+	// matches more than one group of the VPC, so the user has to give its id.
+	IBMCloudManagedClusterNetworkReadySecurityGroupNameAmbiguousReason = "SecurityGroupNameAmbiguous"
+
+	// IBMCloudManagedClusterNetworkReadySecurityGroupListedTwiceReason surfaces when two entries of spec.securityGroups,
+	// one by id and one by name, name the same security group.
+	IBMCloudManagedClusterNetworkReadySecurityGroupListedTwiceReason = "SecurityGroupListedTwice"
 
 	// IBMCloudManagedClusterNetworkReadyIBMAPIErrorReason surfaces any other classified IBM Cloud API error; the message
 	// names the call and its HTTP status, never IBM's free text or trace ID, which change with every answer.

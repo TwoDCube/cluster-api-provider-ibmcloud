@@ -22,6 +22,8 @@ import (
 	. "github.com/onsi/gomega"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/v1alpha1"
@@ -54,7 +56,8 @@ func zone(name, subnet string) infrav1.ZoneSubnet {
 }
 
 // TestIBMCloudManagedClusterCreateValidation covers the create-time CEL and OpenAPI rules of IBMCloudManagedCluster and of the
-// shared ResourceIdentifier and VPCSource types.
+// shared ResourceIdentifier and VPCSource types, including the security groups (at most four, each by id or name, none
+// twice).
 func TestIBMCloudManagedClusterCreateValidation(t *testing.T) {
 	namespace := newTestNamespace(t, "ibmcmc-create")
 
@@ -163,6 +166,47 @@ func TestIBMCloudManagedClusterCreateValidation(t *testing.T) {
 			mutate:  func(c *infrav1.IBMCloudManagedCluster) { c.Spec.Zones[0].Subnet = infrav1.ResourceIdentifier{} },
 			wantErr: "spec.zones[0].subnet: Required value",
 		},
+		{
+			name: "security_groups_by_id_and_name_valid",
+			mutate: func(c *infrav1.IBMCloudManagedCluster) {
+				c.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{ID: "r006-sg-1"}, {Name: "allow-registry"}}
+			},
+		},
+		{
+			name: "four_security_groups_valid",
+			mutate: func(c *infrav1.IBMCloudManagedCluster) {
+				c.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{Name: "sg-1"}, {Name: "sg-2"}, {Name: "sg-3"}, {ID: "r006-sg-4"}}
+			},
+		},
+		{
+			// IBM applies at most five security groups to a worker, its own kube-<clusterID> group included.
+			name: "five_security_groups_rejected",
+			mutate: func(c *infrav1.IBMCloudManagedCluster) {
+				c.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{Name: "sg-1"}, {Name: "sg-2"}, {Name: "sg-3"}, {Name: "sg-4"}, {Name: "sg-5"}}
+			},
+			wantErr: "spec.securityGroups: Too many",
+		},
+		{
+			name: "security_group_with_id_and_name_rejected",
+			mutate: func(c *infrav1.IBMCloudManagedCluster) {
+				c.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{ID: "r006-sg-1", Name: "allow-registry"}}
+			},
+			wantErr: "exactly one of id or name must be specified",
+		},
+		{
+			name: "security_group_id_listed_twice_rejected",
+			mutate: func(c *infrav1.IBMCloudManagedCluster) {
+				c.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{ID: "r006-sg-1"}, {ID: "r006-sg-1"}}
+			},
+			wantErr: "securityGroups lists a security group twice",
+		},
+		{
+			name: "security_group_name_listed_twice_rejected",
+			mutate: func(c *infrav1.IBMCloudManagedCluster) {
+				c.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{Name: "allow-registry"}, {ID: "r006-sg-1"}, {Name: "allow-registry"}}
+			},
+			wantErr: "securityGroups lists a security group twice",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -175,8 +219,9 @@ func TestIBMCloudManagedClusterCreateValidation(t *testing.T) {
 	}
 }
 
-// TestIBMCloudManagedClusterUpdateValidation covers the transition rules: region, resource group and VPC are immutable,
-// zones can only be added, and every zone, old or new, stays inside the region.
+// TestIBMCloudManagedClusterUpdateValidation covers the transition rules: region, resource group, VPC and security groups
+// are immutable (security groups cannot be added or removed either), zones can only be added, and every zone, old or
+// new, stays inside the region.
 func TestIBMCloudManagedClusterUpdateValidation(t *testing.T) {
 	namespace := newTestNamespace(t, "ibmcmc-update")
 
@@ -254,6 +299,51 @@ func TestIBMCloudManagedClusterUpdateValidation(t *testing.T) {
 				c.Spec.Zones = []infrav1.ZoneSubnet{c.Spec.Zones[1], c.Spec.Zones[0]}
 			},
 		},
+		// IBM applies cluster security groups only at create: no change, no addition, no removal.
+		{
+			name: "security_groups_unchanged_with_a_zone_added_allowed",
+			initial: func(c *infrav1.IBMCloudManagedCluster) {
+				c.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{Name: "allow-registry"}}
+			},
+			update: func(c *infrav1.IBMCloudManagedCluster) {
+				c.Spec.Zones = append(c.Spec.Zones, zone("us-south-2", "test-subnet-2"))
+			},
+		},
+		{
+			name: "security_groups_added_rejected",
+			update: func(c *infrav1.IBMCloudManagedCluster) {
+				c.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{Name: "allow-registry"}}
+			},
+			wantErr: "securityGroups is immutable and cannot be added or removed after creation",
+		},
+		{
+			name: "security_groups_removed_rejected",
+			initial: func(c *infrav1.IBMCloudManagedCluster) {
+				c.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{Name: "allow-registry"}}
+			},
+			update:  func(c *infrav1.IBMCloudManagedCluster) { c.Spec.SecurityGroups = nil },
+			wantErr: "securityGroups is immutable and cannot be added or removed after creation",
+		},
+		{
+			name: "security_group_changed_rejected",
+			initial: func(c *infrav1.IBMCloudManagedCluster) {
+				c.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{Name: "allow-registry"}}
+			},
+			update: func(c *infrav1.IBMCloudManagedCluster) {
+				c.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{Name: "allow-everything"}}
+			},
+			wantErr: "securityGroups is immutable and cannot be added or removed after creation",
+		},
+		{
+			name: "security_group_appended_rejected",
+			initial: func(c *infrav1.IBMCloudManagedCluster) {
+				c.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{Name: "allow-registry"}}
+			},
+			update: func(c *infrav1.IBMCloudManagedCluster) {
+				c.Spec.SecurityGroups = append(c.Spec.SecurityGroups, infrav1.ResourceIdentifier{ID: "r006-sg-2"})
+			},
+			wantErr: "securityGroups is immutable and cannot be added or removed after creation",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -299,6 +389,7 @@ func TestIBMCloudManagedClusterStatusValidation(t *testing.T) {
 					PublicGateway:          infrav1.PublicGatewayStateNotAttached,
 					AvailableIPv4Addresses: ptr.To[int32](0),
 				}},
+				SecurityGroups: []infrav1.ResolvedResource{{ID: "r006-sg-1", Name: "allow-registry"}},
 			},
 		},
 		{
@@ -327,4 +418,20 @@ func TestIBMCloudManagedClusterStatusValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestIBMCloudManagedClusterEmptySecurityGroupsRejected checks that spec.securityGroups is either omitted or names at
+// least one group: "securityGroups: []" says nothing and is refused. A Go client never sends it (omitempty), so the
+// object is sent unstructured, as kubectl apply of a manifest would send it.
+func TestIBMCloudManagedClusterEmptySecurityGroupsRejected(t *testing.T) {
+	g := NewWithT(t)
+	namespace := newTestNamespace(t, "ibmcmc-security-groups")
+	content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(newIBMCloudManagedCluster(namespace))
+	g.Expect(err).NotTo(HaveOccurred())
+	infra := &unstructured.Unstructured{Object: content}
+	infra.SetAPIVersion(infrav1.GroupVersion.String())
+	infra.SetKind("IBMCloudManagedCluster")
+	g.Expect(unstructured.SetNestedSlice(infra.Object, []any{}, "spec", "securityGroups")).To(Succeed())
+
+	expectAPIResult(g, testEnv.Create(ctx, infra), "spec.securityGroups: Invalid value")
 }

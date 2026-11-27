@@ -30,7 +30,10 @@ func init() {
 }
 
 // IBMCloudManagedClusterSpec is the existing VPC Gen2 network an IKS or ROKS cluster uses. CAPIBM creates nothing here.
+// The securityGroups rule is spec-level on purpose: a field-level transition rule does not run when the field is added
+// or removed after creation.
 // +kubebuilder:validation:XValidation:rule="self.zones.all(z, z.name.startsWith(self.region + '-'))",message="every zone must belong to region, for example us-south-1 for us-south"
+// +kubebuilder:validation:XValidation:rule="has(self.securityGroups) == has(oldSelf.securityGroups) && (!has(self.securityGroups) || self.securityGroups == oldSelf.securityGroups)",message="securityGroups is immutable and cannot be added or removed after creation: IBM applies cluster security groups only when it creates the cluster"
 type IBMCloudManagedClusterSpec struct {
 	// region is the IBM Cloud multizone region, for example us-south. Immutable.
 	// +required
@@ -59,6 +62,21 @@ type IBMCloudManagedClusterSpec struct {
 	// +kubebuilder:validation:MaxItems=3
 	// +kubebuilder:validation:XValidation:rule="oldSelf.all(o, self.exists(z, z.name == o.name && z.subnet == o.subnet))",message="zones can be added; existing zones cannot be removed or changed in v1alpha1"
 	Zones []ZoneSubnet `json:"zones,omitempty"`
+
+	// securityGroups are up to four existing security groups of spec.vpc, each by id or by name (looked up inside the
+	// VPC; a name that matches more than one group is rejected), that IBM applies to every worker of the cluster in
+	// addition to its own kube-<clusterID> group. Use them, for example, to allow the workers outbound traffic to chosen
+	// destinations while IBM's outbound traffic protection stays on. Omitted means IBM's own groups only. IBM applies
+	// at most five security groups to a worker, kube-<clusterID> included, hence four. Immutable, and they cannot be
+	// added or removed after creation: IBM applies cluster security groups only when it creates the cluster and cannot
+	// change them afterwards (the rules inside the groups can change at any time). CAPIBM resolves them into
+	// status.securityGroups and sends their IDs when it creates the cluster; it never changes the groups or their rules.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=4
+	// +kubebuilder:validation:XValidation:rule="self.all(a, self.filter(b, (has(a.id) && has(b.id) && a.id == b.id) || (has(a.name) && has(b.name) && a.name == b.name)).size() == 1)",message="securityGroups lists a security group twice; list each one once"
+	SecurityGroups []ResourceIdentifier `json:"securityGroups,omitempty"`
 }
 
 // PublicGatewayState reports whether a subnet has a public gateway (needed for public egress).
@@ -131,6 +149,16 @@ type IBMCloudManagedClusterStatus struct {
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=3
 	Zones []ResolvedZone `json:"zones,omitempty"`
+
+	// securityGroups are the resolved security groups of spec.securityGroups, in spec order: the groups the control
+	// plane asks IBM to apply to every worker when it creates the cluster. Once every group resolved, they stay: a later
+	// lookup that fails (a group renamed, deleted or moved to another VPC) is only noted in the NetworkReady message,
+	// because IBM applies the groups only when it creates the cluster and a created cluster keeps them; a later lookup
+	// that succeeds publishes its result.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=4
+	SecurityGroups []ResolvedResource `json:"securityGroups,omitempty"`
 }
 
 // IBMCloudManagedClusterInitializationStatus is the CAPI v1beta2 contract block.
