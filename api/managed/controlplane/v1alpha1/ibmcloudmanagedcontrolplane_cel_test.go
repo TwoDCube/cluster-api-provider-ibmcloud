@@ -48,6 +48,10 @@ const (
 	endpointHostPortMessage    = "controlPlaneEndpoint needs both host and port"
 	ovnVersionMessage          = "openShift.networkPlugin OVNKubernetes needs OpenShift 4.20 or later in version"
 	networkPluginMessage       = "openShift.networkPlugin is immutable and cannot be added or removed after creation"
+	cosCRNMessage              = "crn must be the CRN of a Cloud Object Storage instance"
+	cosIDMessage               = "id must be the GUID of a Cloud Object Storage instance"
+	cosExactlyOneMessage       = "exactly one of crn, id or name must be specified"
+	cosReferenceMessage        = "reference is required when type is Reference, and forbidden otherwise"
 )
 
 // roksWithNetworkPlugin returns a constructor of a valid ROKS control plane in namespace at version with
@@ -92,11 +96,17 @@ func withIBMCloudClusterName(namespace, name string) func() *controlplanev1.IBMC
 	}
 }
 
-// openShiftWithCOS returns the ROKS settings with the registry stored in the COS instance crn.
+// openShiftWithCOS returns the ROKS settings with the registry stored in the COS instance referenced by crn.
 func openShiftWithCOS(crn string) controlplanev1.OpenShiftSpec {
+	return openShiftWithCOSReference(controlplanev1.COSInstanceIdentifier{CRN: crn})
+}
+
+// openShiftWithCOSReference returns the ROKS settings with the registry stored in the COS instance that reference
+// identifies (type Reference).
+func openShiftWithCOSReference(reference controlplanev1.COSInstanceIdentifier) controlplanev1.OpenShiftSpec {
 	return controlplanev1.OpenShiftSpec{
 		ImageRegistry: controlplanev1.ImageRegistrySpec{
-			COS: controlplanev1.COSInstanceReference{InstanceCRN: crn},
+			COS: controlplanev1.COSInstanceSource{Type: controlplanev1.SourceTypeReference, Reference: reference},
 		},
 	}
 }
@@ -302,7 +312,7 @@ func TestIBMCloudManagedControlPlaneCreateValidation(t *testing.T) {
 				cp.Spec.OpenShift = openShiftWithCOS(strings.Replace(testCOSInstanceCRN, "cloud-object-storage", "kms", 1))
 				return cp
 			},
-			wantErr: "instanceCRN must be a Cloud Object Storage instance CRN",
+			wantErr: cosCRNMessage,
 		},
 		{
 			name: "cos_crn_without_crn_prefix_rejected",
@@ -311,7 +321,7 @@ func TestIBMCloudManagedControlPlaneCreateValidation(t *testing.T) {
 				cp.Spec.OpenShift = openShiftWithCOS("my-cos-instance:cloud-object-storage:")
 				return cp
 			},
-			wantErr: "instanceCRN must be a Cloud Object Storage instance CRN",
+			wantErr: cosCRNMessage,
 		},
 		{
 			name: "distribution_not_in_enum_rejected",
@@ -574,6 +584,83 @@ func TestIBMCloudManagedControlPlaneEmptyCertificateAuthorityRejected(t *testing
 	expectAPIResult(g, testEnv.Create(ctx, cp), "spec.certificateAuthority.rotateAfter")
 }
 
+// testCOSInstanceGUID is the GUID of testCOSInstanceCRN, the form spec.openShift.imageRegistry.cos.reference.id takes.
+const testCOSInstanceGUID = "00000000-0000-0000-0000-000000000000"
+
+// TestIBMCloudManagedControlPlaneCOSInstanceSource covers the rules of the source union of
+// spec.openShift.imageRegistry.cos: type Reference only (the tripwire for a later Provision), a reference that names
+// exactly one of crn, id or name, the CRN form of an instance (never a bucket or another service), the GUID form of id
+// (never a CRN, never upper case), and the length bounds of name. Each object is sent unstructured, as kubectl apply of
+// a manifest would send it, so that the empty and the misspelled shapes a Go client cannot send are covered too.
+func TestIBMCloudManagedControlPlaneCOSInstanceSource(t *testing.T) {
+	namespace := newTestNamespace(t, "ibmcmcp-cos")
+	reference := func(fields map[string]any) map[string]any {
+		return map[string]any{"type": "Reference", "reference": fields}
+	}
+	testCases := []struct {
+		name string
+		// cos is spec.openShift.imageRegistry.cos as the manifest carries it.
+		cos     map[string]any
+		wantErr string
+	}{
+		{name: "crn_accepted", cos: reference(map[string]any{"crn": testCOSInstanceCRN})},
+		{name: "id_accepted", cos: reference(map[string]any{"id": testCOSInstanceGUID})},
+		{name: "name_accepted", cos: reference(map[string]any{"name": "registry-cos"})},
+		{name: "name_with_spaces_and_unicode_accepted", cos: reference(map[string]any{"name": "Cloud Object Storage-öä 1"})},
+		{name: "name_of_256_characters_accepted", cos: reference(map[string]any{"name": strings.Repeat("n", 256)})},
+		{name: "crn_of_staging_accepted", cos: reference(map[string]any{
+			"crn": strings.Replace(testCOSInstanceCRN, ":bluemix:", ":staging:", 1)})},
+		{name: "type_missing_rejected", cos: map[string]any{"reference": map[string]any{"name": "registry-cos"}},
+			wantErr: "spec.openShift.imageRegistry.cos.type: Required value"},
+		{name: "type_provision_rejected", cos: map[string]any{"type": "Provision"},
+			wantErr: `spec.openShift.imageRegistry.cos.type: Unsupported value: "Provision"`},
+		{name: "reference_missing_rejected", cos: map[string]any{"type": "Reference"}, wantErr: cosReferenceMessage},
+		{name: "reference_empty_rejected", cos: reference(map[string]any{}),
+			wantErr: "spec.openShift.imageRegistry.cos.reference: Invalid value"},
+		{name: "crn_and_name_rejected", cos: reference(map[string]any{"crn": testCOSInstanceCRN, "name": "registry-cos"}),
+			wantErr: cosExactlyOneMessage},
+		{name: "id_and_name_rejected", cos: reference(map[string]any{"id": testCOSInstanceGUID, "name": "registry-cos"}),
+			wantErr: cosExactlyOneMessage},
+		{name: "all_three_rejected", cos: reference(map[string]any{"crn": testCOSInstanceCRN, "id": testCOSInstanceGUID,
+			"name": "registry-cos"}), wantErr: cosExactlyOneMessage},
+		{name: "crn_of_a_bucket_rejected", cos: reference(map[string]any{
+			"crn": strings.TrimSuffix(testCOSInstanceCRN, "::") + ":bucket:roks-registry"}), wantErr: cosCRNMessage},
+		{name: "crn_of_another_service_rejected", cos: reference(map[string]any{
+			"crn": strings.Replace(testCOSInstanceCRN, "cloud-object-storage", "kms", 1)}), wantErr: cosCRNMessage},
+		{name: "crn_without_an_account_scope_rejected", cos: reference(map[string]any{
+			"crn": strings.Replace(testCOSInstanceCRN, ":a/00000000000000000000000000000000:", "::", 1)}), wantErr: cosCRNMessage},
+		{name: "crn_without_an_instance_rejected", cos: reference(map[string]any{
+			"crn": "crn:v1:bluemix:public:cloud-object-storage:global:a/00000000000000000000000000000000:::"}), wantErr: cosCRNMessage},
+		{name: "crn_empty_rejected", cos: reference(map[string]any{"crn": ""}),
+			wantErr: "spec.openShift.imageRegistry.cos.reference.crn: Invalid value"},
+		{name: "id_upper_case_rejected", cos: reference(map[string]any{"id": strings.ToUpper("abcdef00-0000-0000-0000-000000000000")}),
+			wantErr: cosIDMessage},
+		{name: "id_without_dashes_rejected", cos: reference(map[string]any{"id": "000000000000000000000000000000000000"}),
+			wantErr: cosIDMessage},
+		{name: "id_holding_a_crn_rejected", cos: reference(map[string]any{"id": testCOSInstanceCRN}),
+			wantErr: "spec.openShift.imageRegistry.cos.reference.id: Too long"},
+		{name: "name_empty_rejected", cos: reference(map[string]any{"name": ""}),
+			wantErr: "spec.openShift.imageRegistry.cos.reference.name: Invalid value"},
+		{name: "name_of_257_characters_rejected", cos: reference(map[string]any{"name": strings.Repeat("n", 257)}),
+			wantErr: "spec.openShift.imageRegistry.cos.reference.name: Too long"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			cp := newROKSControlPlane(namespace)
+			cp.Spec.OpenShift = controlplanev1.OpenShiftSpec{}
+			content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(cp)
+			g.Expect(err).NotTo(HaveOccurred())
+			object := &unstructured.Unstructured{Object: content}
+			object.SetAPIVersion(controlplanev1.GroupVersion.String())
+			object.SetKind("IBMCloudManagedControlPlane")
+			g.Expect(unstructured.SetNestedMap(object.Object, tc.cos, "spec", "openShift", "imageRegistry", "cos")).To(Succeed())
+
+			expectAPIResult(g, testEnv.Create(ctx, object), tc.wantErr)
+		})
+	}
+}
+
 // TestIBMCloudManagedControlPlaneVersionGrammar checks the MAJOR.MINOR rule of spec.version: only
 // an IBM product minor is accepted; patch versions, a v prefix, the IBM _openshift suffix and leading zeros are not.
 func TestIBMCloudManagedControlPlaneVersionGrammar(t *testing.T) {
@@ -794,6 +881,37 @@ func TestIBMCloudManagedControlPlaneUpdateValidation(t *testing.T) {
 				cp.Spec.OpenShift = openShiftWithCOS(strings.Replace(testCOSInstanceCRN, "::", ":other::", 1))
 			},
 			wantErr: "imageRegistry is immutable",
+		},
+		{
+			// The same instance by another identifier is still a change: IBM attached the instance at create, and CAPIBM
+			// would not look the new reference up again.
+			name:    "image_registry_reference_switched_from_crn_to_id_rejected",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane { return newROKSControlPlane(namespace) },
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.OpenShift = openShiftWithCOSReference(controlplanev1.COSInstanceIdentifier{ID: testCOSInstanceGUID})
+			},
+			wantErr: "imageRegistry is immutable",
+		},
+		{
+			name: "image_registry_name_changed_rejected",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newROKSControlPlane(namespace)
+				cp.Spec.OpenShift = openShiftWithCOSReference(controlplanev1.COSInstanceIdentifier{Name: "registry-cos"})
+				return cp
+			},
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.OpenShift = openShiftWithCOSReference(controlplanev1.COSInstanceIdentifier{Name: "other-cos"})
+			},
+			wantErr: "imageRegistry is immutable",
+		},
+		{
+			name: "image_registry_unchanged_name_allowed",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newROKSControlPlane(namespace)
+				cp.Spec.OpenShift = openShiftWithCOSReference(controlplanev1.COSInstanceIdentifier{Name: "registry-cos"})
+				return cp
+			},
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "4.22" },
 		},
 		{
 			name:    "openshift_settings_removed_rejected",
@@ -1084,6 +1202,7 @@ func TestIBMCloudManagedControlPlaneStatusValidation(t *testing.T) {
 					AcceptedTime:    now,
 				},
 				NetworkPlugin: "Calico",
+				COSInstance:   controlplanev1.ResolvedCOSInstance{CRN: testCOSInstanceCRN, ID: testCOSInstanceGUID, Name: "registry-cos"},
 				CertificateAuthority: controlplanev1.CertificateAuthorityStatus{Rotation: controlplanev1.CertificateAuthorityRotation{
 					RequestedAfter:              now,
 					StartTime:                   now,
@@ -1095,6 +1214,14 @@ func TestIBMCloudManagedControlPlaneStatusValidation(t *testing.T) {
 					Step:                        "rotation_complete",
 				}},
 			},
+		},
+		{
+			// The CRN is what CAPIBM sends to IBM; a record without it records nothing usable.
+			name: "cos_instance_without_crn_rejected",
+			status: controlplanev1.IBMCloudManagedControlPlaneStatus{
+				COSInstance: controlplanev1.ResolvedCOSInstance{ID: testCOSInstanceGUID, Name: "registry-cos"},
+			},
+			wantErr: "status.cosInstance.crn: Required value",
 		},
 		{
 			// A record always names the rotateAfter it serves.

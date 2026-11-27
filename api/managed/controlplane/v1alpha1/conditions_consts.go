@@ -115,6 +115,30 @@ const (
 	// and E7278.
 	IBMCloudManagedControlPlaneIBMClusterProvisionedInvalidConfigurationReason = "InvalidConfiguration"
 
+	// IBMCloudManagedControlPlaneIBMClusterProvisionedCOSInstanceNotFoundReason surfaces when
+	// spec.openShift.imageRegistry.cos.reference names no Cloud Object Storage instance that the Cluster's credentials
+	// can see: no instance has the crn or id, or no active or provisioning instance of the IBM cluster's resource group
+	// has the name. No create is sent; imageRegistry is immutable, so the fix is in IBM Cloud (create or rename the
+	// instance, grant the credentials the Viewer role on it) or a new control plane, and CAPIBM checks again every
+	// 15 minutes.
+	IBMCloudManagedControlPlaneIBMClusterProvisionedCOSInstanceNotFoundReason = "COSInstanceNotFound"
+
+	// IBMCloudManagedControlPlaneIBMClusterProvisionedCOSInstanceNameAmbiguousReason surfaces when several Cloud Object
+	// Storage instances of the IBM cluster's resource group have the name of spec.openShift.imageRegistry.cos.reference
+	// (IBM does not keep instance names unique); CAPIBM picks none and sends no create. The message lists their CRNs.
+	IBMCloudManagedControlPlaneIBMClusterProvisionedCOSInstanceNameAmbiguousReason = "COSInstanceNameAmbiguous"
+
+	// IBMCloudManagedControlPlaneIBMClusterProvisionedCOSInstanceWrongServiceReason surfaces when the crn or id of
+	// spec.openShift.imageRegistry.cos.reference names an instance of another IBM Cloud service; the message names that
+	// service. No create is sent.
+	IBMCloudManagedControlPlaneIBMClusterProvisionedCOSInstanceWrongServiceReason = "COSInstanceWrongService"
+
+	// IBMCloudManagedControlPlaneIBMClusterProvisionedCOSInstanceNotActiveReason surfaces when the Cloud Object Storage
+	// instance of spec.openShift.imageRegistry.cos is not active; the message names its state. CAPIBM waits for an
+	// instance that is provisioning (checked every minute) and checks any other state again every 15 minutes; no create
+	// is sent meanwhile.
+	IBMCloudManagedControlPlaneIBMClusterProvisionedCOSInstanceNotActiveReason = "COSInstanceNotActive"
+
 	// IBMCloudManagedControlPlaneIBMClusterProvisionedVersionNotAvailableReason surfaces when IBM does not offer
 	// spec.version.
 	IBMCloudManagedControlPlaneIBMClusterProvisionedVersionNotAvailableReason = "VersionNotAvailable"
