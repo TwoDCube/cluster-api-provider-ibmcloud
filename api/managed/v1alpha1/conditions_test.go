@@ -170,6 +170,7 @@ var managedMachinePoolConditionCatalogue = []conditionCatalogue{
 		reasons: []string{
 			infrav1.IBMCloudManagedMachinePoolWorkersUpToDateReason,
 			infrav1.IBMCloudManagedMachinePoolWorkersUpToDatePatchUpdateAvailableReason,
+			infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason,
 			infrav1.IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemUpdateAvailableReason,
 			infrav1.IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemNotAppliedReason,
 			infrav1.IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason,

@@ -65,14 +65,17 @@ const (
 	PoolCreationAfterCluster PoolCreation = "AfterCluster"
 )
 
-// WorkerUpdatePolicy selects when CAPIBM replaces workers for which IBM offers a newer fix pack of the same minor.
+// WorkerUpdatePolicy selects when CAPIBM replaces workers for an update IBM offers them: a worker that runs a minor
+// below the control plane's, and a worker for which IBM offers another fix pack of its minor.
 // +kubebuilder:validation:Enum=Manual;Automatic
 type WorkerUpdatePolicy string
 
 const (
-	// WorkerUpdatePolicyManual replaces workers only after spec.rollout.after has passed.
+	// WorkerUpdatePolicyManual replaces no worker for an update on its own: workers a minor behind the control plane and
+	// workers with a newer fix pack are only reported, until spec.rollout.after has passed.
 	WorkerUpdatePolicyManual WorkerUpdatePolicy = "Manual"
-	// WorkerUpdatePolicyAutomatic replaces a worker as soon as IBM reports a newer fix pack for it.
+	// WorkerUpdatePolicyAutomatic replaces a worker, drained and one at a time per Cluster, once it runs a minor below the
+	// control plane's or IBM reports a newer fix pack for it, as soon as every disruption check allows.
 	WorkerUpdatePolicyAutomatic WorkerUpdatePolicy = "Automatic"
 )
 
@@ -80,7 +83,8 @@ const (
 // MachinePool.spec.replicas is the total and must be divisible by len(zones) (IBM sizes pools per zone).
 // MachinePool.spec.template.spec.deletion.{nodeDrainTimeoutSeconds,nodeVolumeDetachTimeoutSeconds} and
 // MachinePool.spec.template.spec.minReadySeconds drive the drain;
-// MachinePool.spec.template.spec.version is ignored (workers follow the control plane minor).
+// MachinePool.spec.template.spec.version is ignored (IBM chooses the worker version: spec.workerUpdates and
+// spec.rollout.after decide when workers move to the control plane minor and to newer fix packs).
 //
 // The entitlement rule is spec-level because a field-level transition rule does not run when the field is added or
 // removed after creation.
@@ -145,8 +149,10 @@ type IBMCloudManagedMachinePoolSpec struct {
 	// check) for a pool CAPIBM adds to the cluster, on the control plane's IBMClusterProvisioned (InvalidConfiguration,
 	// with the IBMCreateRefused event) for the spec.creation WithCluster pool. Mutable: a new value makes CAPIBM set the
 	// pool's operating system at IBM, then replace every worker whose Node is older than that change and that runs
-	// another operating system, one at a time and drained, as for a minor update (spec.workerUpdates.policy does not
-	// apply); IBM's refusal of the change is reported on WorkerPoolReady (InvalidConfiguration or
+	// another operating system, one at a time and drained, whatever spec.workerUpdates.policy says (the change is the
+	// request); IBM moves a worker to the new operating system only on a replace with update=true, which also brings a
+	// worker a minor behind onto the control plane's minor, so under the Manual policy such a worker takes that minor
+	// with its new operating system; IBM's refusal of the change is reported on WorkerPoolReady (InvalidConfiguration or
 	// OperatingSystemChangeRefused) with IBM's explanation. A worker whose Node joined after the change and that still
 	// runs another operating system stops these replacements (WorkersUpToDate, OperatingSystemNotApplied), so CAPIBM
 	// never replaces workers for an operating system IBM's replacements do not give. OpenShift: IBM deprecated RHEL
@@ -158,8 +164,12 @@ type IBMCloudManagedMachinePoolSpec struct {
 	// +kubebuilder:validation:Pattern=`^[A-Z][A-Z0-9_]*$`
 	OperatingSystem string `json:"operatingSystem,omitempty"`
 
-	// workerUpdates configures how the pool takes newer IBM fix packs (patch updates) for its workers. Minor updates
-	// are not configurable: every worker follows the control plane minor automatically.
+	// workerUpdates configures when the pool's workers take the updates IBM offers them: the control plane's minor, for
+	// a worker that runs an older one, and a newer IBM fix pack (patch update) of the worker's minor. Both follow
+	// spec.workerUpdates.policy (Manual when omitted). The policy holds the workers the pool has: a worker IBM adds to
+	// the pool (a larger MachinePool) runs the control plane's minor whatever the policy (observed on IBM Cloud), so a
+	// Manual pool whose workers lag the control plane runs several minors once it grows; WorkersUpToDate reports such a
+	// pool, and CAPIBM leaves it so.
 	// +optional
 	WorkerUpdates WorkerUpdatesSpec `json:"workerUpdates,omitempty,omitzero"`
 
@@ -187,12 +197,23 @@ type WorkerPoolZone struct {
 	Name string `json:"name,omitempty"`
 }
 
-// WorkerUpdatesSpec configures fix-pack (patch) updates of the pool's workers.
+// WorkerUpdatesSpec configures the minor and fix-pack (patch) updates of the pool's workers.
 // +kubebuilder:validation:MinProperties=1
 type WorkerUpdatesSpec struct {
-	// policy is Manual (also when omitted) or Automatic. Manual: workers with a newer fix pack are only reported
-	// (WorkersUpToDate=False, reason PatchUpdateAvailable) until spec.rollout.after is set to a time that has passed.
-	// Automatic: CAPIBM replaces them, one at a time and drained, as soon as IBM reports a newer fix pack.
+	// policy is Manual (also when omitted) or Automatic.
+	// Manual: CAPIBM replaces no worker for an update on its own. Workers that run a minor below the control plane's are
+	// only reported (WorkersUpToDate=False, reason MinorUpdateAvailable), and so are workers with a newer fix pack
+	// (PatchUpdateAvailable), until spec.rollout.after is set to a time that has passed, which replaces them with
+	// update=true onto the control plane's minor and IBM's newest fix pack of it. IBM lets workers lag the master by at
+	// most 2 minors on IKS and 1 on OpenShift, and CAPIBM never forces a master update past that (the control plane's
+	// MasterVersionUpToDate, BlockedByWorkerSkew, names the pools to roll), so a Manual OpenShift pool needs a rollout
+	// before every second master minor upgrade and a Manual IKS pool before every third.
+	// Automatic: CAPIBM replaces such workers itself, one at a time per Cluster and drained, once the master update has
+	// finished and every disruption check allows it.
+	// How IBM moves a worker's kubeVersion.target when it publishes a fix pack is not yet verified against IBM Cloud:
+	// CAPIBM counts as a newer fix pack any target of the worker's minor other than the version it runs.
+	// Whatever the policy, a CA rotation the control plane drives replaces every worker created before it; on a pool
+	// that is not Automatic it does so with update=false, which keeps the worker's minor (observed on IBM Cloud).
 	// +optional
 	Policy WorkerUpdatePolicy `json:"policy,omitempty"`
 }
@@ -202,9 +223,14 @@ type WorkerUpdatesSpec struct {
 // +kubebuilder:validation:MinProperties=1
 type PoolRolloutSpec struct {
 	// after is a trigger time: once it has passed, every worker whose Node was created before it is replaced, one at
-	// a time and drained, with update=true, so it comes back on the newest IBM fix pack of the control plane minor.
-	// This is the MachineDeployment semantics (rollout even without changes), so it also recycles workers that are up
-	// to date. Workers created after it are never replaced because of it. RFC 3339, for example "2026-11-20T09:00:00Z".
+	// a time and drained, with update=true, whatever spec.workerUpdates.policy says: IBM gives the replacement the
+	// control plane minor (confirmed by IBM's IKS API team) and, per IBM's CLI reference, the newest IBM fix pack of it.
+	// It is how a Manual pool takes a newer minor or fix pack. This is the MachineDeployment semantics (rollout even
+	// without changes), so it also recycles workers that are up to date. The time is compared with the creationTimestamp
+	// of each worker's Node in the workload cluster, so the comparison waits for a connected workload cluster, a worker
+	// without a Node is not replaced, and a Node that registers again gets a new timestamp and escapes the rollout.
+	// Workers created after it are never replaced because of it; to roll again, set a later time (CAPIBM never clears
+	// or rewrites the field). RFC 3339, for example "2026-11-20T09:00:00Z".
 	// CAPI never reads this field (MachinePool has no rollout field, and the only rollout.after accessor is the control
 	// plane's, used by topology); `clusterctl alpha rollout restart` supports only MachineDeployment and
 	// KubeadmControlPlane, so users set it with kubectl patch (the book gives the command). A CA rotation needs no
@@ -286,15 +312,17 @@ type IBMCloudManagedMachinePoolStatus struct {
 	// +kubebuilder:validation:MaxItems=16
 	WorkerVersions []WorkerVersionCount `json:"workerVersions,omitempty"`
 
-	// targetWorkerVersion is the newest IBM fix pack offered to the pool's workers (the highest kubeVersion.target).
+	// targetWorkerVersion is the highest kubeVersion.target among the pool's workers: the version IBM would give a
+	// worker it replaces with update=true. It equals the running version while IBM offers nothing newer; for a worker a
+	// minor behind it names the control plane's minor with IBM's newest worker fix pack (observed on IBM Cloud).
 	// +optional
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=64
 	TargetWorkerVersion string `json:"targetWorkerVersion,omitempty"`
 
-	// workersWithUpdateAvailable counts the workers that are behind the control plane minor or whose
-	// kubeVersion.actual differs from kubeVersion.target (a newer fix pack). Always published, including 0,
-	// whatever the policy.
+	// workersWithUpdateAvailable counts the workers that run a minor below the control plane's, or whose
+	// kubeVersion.target names another fix pack of their minor than kubeVersion.actual (a newer fix pack), due or not.
+	// Always published, including 0, whatever the policy.
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	WorkersWithUpdateAvailable *int32 `json:"workersWithUpdateAvailable,omitempty"`
@@ -535,7 +563,7 @@ type IBMCloudManagedMachinePoolInitializationStatus struct {
 // +kubebuilder:printcolumn:name="Replicas",type="integer",JSONPath=".status.replicas",description="IBM workers in the pool that are not deleted"
 // +kubebuilder:printcolumn:name="Ready",type="boolean",JSONPath=".status.ready",description="The IBM pool exists"
 // +kubebuilder:printcolumn:name="Updates",type="integer",JSONPath=".status.workersWithUpdateAvailable",description="Workers with a newer minor or fix pack available"
-// +kubebuilder:printcolumn:name="Policy",type="string",priority=1,JSONPath=".spec.workerUpdates.policy",description="Fix-pack update policy (omitted means Manual)"
+// +kubebuilder:printcolumn:name="Policy",type="string",priority=1,JSONPath=".spec.workerUpdates.policy",description="Update policy for worker minors and fix packs (omitted means Manual)"
 // +kubebuilder:printcolumn:name="OS",type="string",priority=1,JSONPath=".status.operatingSystem",description="IBM's operating system of the pool"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp",description="Time duration since creation of IBMCloudManagedMachinePool"
 
