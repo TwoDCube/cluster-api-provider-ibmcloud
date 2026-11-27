@@ -315,7 +315,9 @@ const (
 
 	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForIBMReason surfaces while IBM does not take the next
 	// step yet: it refused the rotate although every managed worker was replaced (HTTP 400 Effc1, whose description the
-	// message quotes), or the cluster or master is in a state in which CAPIBM sends no CA request.
+	// message quotes), it answered a CA request as busy (HTTP 409, or IBM's codes for a CA rotation step or a master that
+	// is not deployed: IBM took nothing, and CAPIBM asks again 10 minutes after a createCA or 5 minutes after a
+	// rotateCACert), or the cluster or master is in a state in which CAPIBM sends no CA request.
 	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForIBMReason = "WaitingForIBM"
 
 	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotatingCertificateAuthorityReason surfaces from CAPIBM's
@@ -358,7 +360,8 @@ const (
 
 	// IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateWaitingForClusterReason surfaces while the value differs
 	// and IBM's cluster is not in a state in which CAPIBM changes it: CAPIBM sends the change only when IBM reports the
-	// cluster normal or warning, its master deployed, no master update pending and no step of a CA rotation running. It
+	// cluster normal or warning, its master deployed, no master update pending and no step of a CA rotation running or
+	// asked for by CAPIBM (CertificateAuthorityUpToDate CreatingCertificateAuthority or RotatingCertificateAuthority). It
 	// also surfaces when IBM answered a request as busy (HTTP 409, or IBM's codes for a CA rotation step or a master that
 	// is not deployed): IBM took nothing, and CAPIBM asks again after a wait of 1, 2, 4, 8 and then 15 minutes. The
 	// message names what it waits for, and IBM's status and code for a busy answer.
