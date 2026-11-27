@@ -46,13 +46,16 @@ anyone in the namespace, so it does not simply trust it:
 1. It reads that IBM cluster and checks that its name, resource group, distribution and provider are the ones this
    control plane expects.
 2. It **proves possession**: the Secret's credential must pass a cluster-admin access review against that cluster's
-   IBM control plane URL (with TLS verified against the cluster's own CA on IKS, the system roots on ROKS). A forged
-   annotation or a copied endpoint cannot produce such a credential; a moved Secret holds one.
+   IBM control plane URL, or the URL [`spec.endpoints.management`](./kubeconfig-and-security.md#the-management-endpoint)
+   selects (with TLS verified against the cluster's own CA on IKS, the system roots on ROKS, or the trust the table
+   there names). A forged annotation or a copied endpoint cannot produce such a credential; a moved Secret holds one.
 3. Only then does it bind, rebuild its status and set `controlPlaneInitialized` again. The Secret is not rewritten if
    it is still valid.
 
 If a check fails, `IBMClusterProvisioned=False` with reason `OwnershipNotProven` (the message names the failing check:
-TLS, 401, access review, name or resource group) and CAPIBM changes nothing in IBM Cloud and writes no Secret.
+TLS, 401, access review, name or resource group) and CAPIBM changes nothing in IBM Cloud and writes no Secret. While
+IBM does not report the URL that `spec.endpoints.management` selects, the reason is the same but the proof has not run
+("... so the proof has not run ..."): that is a wait, CAPIBM checks every minute, and no new Secret is needed.
 
 <aside class="note warning">
 

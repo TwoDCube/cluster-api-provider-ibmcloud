@@ -8,10 +8,12 @@ The control plane writes the Cluster API kubeconfig Secret:
   `cluster.x-k8s.io/cluster-name`, key `value`;
 * a controller owner reference to the `IBMCloudManagedControlPlane`, so it is garbage-collected with the control plane
   and `clusterctl move` carries it along;
-* contents: one cluster, one user, one context. The server is IBM's control plane URL. The user holds IBM's **admin
-  client certificate** and key inline (`client-certificate-data`, `client-key-data`), on IKS **and** ROKS. IKS
-  kubeconfigs embed the cluster CA; ROKS kubeconfigs embed none, because the ROKS control plane serves a publicly
-  trusted certificate. No token, `exec` plugin, file path or `insecure-skip-tls-verify` is ever written.
+* contents: one cluster, one user, one context. The server is IBM's control plane URL, or the URL that
+  [`spec.endpoints.management`](#the-management-endpoint) selects. The user holds IBM's **admin client
+  certificate** and key inline (`client-certificate-data`, `client-key-data`), on IKS **and** ROKS. IKS kubeconfigs
+  embed the cluster CA; ROKS kubeconfigs embed none, because the ROKS control plane serves a publicly trusted
+  certificate (except through IBM's shared private host `c<NNN>.private...`, see [below](#the-management-endpoint)). No
+  token, `exec` plugin, file path or `insecure-skip-tls-verify` is ever written.
 
 CAPIBM fetches the credential from IBM's admin kubeconfig API and **verifies** every new kubeconfig (a
 SelfSubjectReview and `/version` against the control plane) before it writes it; a credential that fails never replaces
@@ -210,16 +212,94 @@ them holds secret material:
 |---|---|
 | `cluster-id` | the IBM cluster the credential belongs to; the durable record of the binding that `clusterctl move` carries |
 | `account-id` | the IBM account of the cluster, taken from the cluster CRN; named in `IBMClusterNotVisible` messages |
-| `server` | the control plane URL the kubeconfig uses |
+| `server` | the URL the kubeconfig uses: IBM's control plane URL, or the one `spec.endpoints.management` selects |
 | `credential-type`, `credential-not-before`, `credential-not-after`, `credential-fingerprint` | the stored certificate |
 | `fetched-at`, `refresh-checked-at` | when the credential was fetched, and when a refresh last returned the same one |
-| `ca-mode`, `ca-fingerprint`, `ca-not-after`, `ca-fetched-at` | how the control plane's certificate is trusted (cluster CA on IKS, system roots on ROKS) and the stored CA |
+| `ca-mode`, `ca-fingerprint`, `ca-not-after`, `ca-fetched-at` | how the control plane's certificate is trusted (cluster CA on IKS, system roots on ROKS, cluster CA on ROKS's shared private host `c<NNN>.private...`) and the stored CA |
 | `ca-rotation-marker` | the step of IBM's CA rotation the Secret was built for: `<status>\|<actionTriggerDate>\|<actionCompletedDate>` of IBM's `caCertRotationStatus`; absent while no CA rotation was ever started |
 | `kubeconfig-unauthorized-since` | start of a run of 401 answers (RFC 3339); removed on the next successful probe |
 | `server-change-seen-at` | when CAPIBM first saw IBM's control plane URL differ from `server` (RFC 3339); the 15 minutes in which a failure of the new address counts as IBM still moving the control plane run from it; removed once the Secret follows |
 
 Do not edit them. A forged value cannot hand out a credential: CAPIBM still checks every candidate cluster and proves
 possession before it trusts a `cluster-id` ([Trust model](./trust-model.md)).
+
+## The management endpoint
+
+An IBM control plane has up to three endpoints: its **control plane URL** (the public service endpoint, or on a
+private-only cluster a private control plane URL), its **private service endpoint** on IBM's private service network,
+and its **virtual private endpoint** (VPE), a gateway IBM puts into the cluster's VPC.
+`IBMCloudManagedControlPlane.spec.endpoints.management` selects the one CAPIBM manages the cluster through: the server
+of the `<cluster>-kubeconfig` Secret, `spec.controlPlaneEndpoint` (which Cluster API copies into the `Cluster`), and the
+address CAPIBM probes. Cluster API and every tool that uses the Secret reach the cluster the same way.
+
+```yaml
+apiVersion: controlplane.cluster.x-k8s.io/v1alpha1
+kind: IBMCloudManagedControlPlane
+spec:
+  endpoints:
+    management: VirtualPrivateEndpoint   # Default (also when omitted), Private or VirtualPrivateEndpoint
+```
+
+| Value | URL (IBM's `getCluster` field) | IBM's admin kubeconfig | Trust CAPIBM tries first | The management cluster must |
+|---|---|---|---|---|
+| `Default` (also omitted) | `masterURL` | default | IKS: the cluster CA; ROKS: the system roots | reach the control plane URL: the internet for a public control plane, private connectivity for a private-only one |
+| `Private` | `serviceEndpoints.privateServiceEndpointURL` | `endpointType=private` | IKS: the cluster CA; ROKS: by host, the cluster CA on IBM's shared private host `c<NNN>.private.<region>...`, the system roots on a per-cluster host | reach IBM's private service network: run in IBM Cloud, or connect through a Transit Gateway, a VPN or Direct Link |
+| `VirtualPrivateEndpoint` | `virtualPrivateEndpointURL` | `endpointType=vpe` | IKS: the cluster CA; ROKS: by host, as for `Private` (every VPE URL seen is a per-cluster host: the system roots) | run in the cluster's VPC, or in a network connected to it, and be admitted by the security group `kube-vpegw-<clusterID>` that IBM manages for the cluster's VPE gateway |
+
+What CAPIBM does with the choice:
+
+* It reads the selected URL from IBM on every reconcile. It **never falls back** to another endpoint: you chose the
+  network path, and another one may not be reachable, or reachable only over a network you did not choose. While IBM
+  reports the selected URL as empty (IBM sets the private service endpoint and VPE URLs once the control plane is
+  deployed), `KubeconfigReady` is `False` with reason `WaitingForControlPlane` and the message
+  "spec.endpoints.management VirtualPrivateEndpoint selects IBM's virtualPrivateEndpointURL, which IBM does not report
+  for cluster \<id\> yet ...", `Available` is `False` (`WaitingForIBMCluster`), and CAPIBM checks again every minute; it
+  writes no endpoint and no kubeconfig until then.
+* It asks IBM for the admin kubeconfig of that endpoint (`endpointType`, as IBM's API documents it), takes the admin
+  certificate and key from it, and builds the Secret for the URL `getCluster` reports. If IBM's kubeconfig names another
+  server, CAPIBM emits the Warning event `AdminKubeconfigServerDiffers` with both addresses and still writes the Secret
+  only once the kubeconfig for the selected URL passed the probe.
+* IBM's front end picks the server certificate by host name, so on ROKS the trust depends on the host the selected URL
+  names, not only on the endpoint: on a private-only ROKS cluster in eu-de the control plane URL (a private `-e` host)
+  and the VPE URL (`<clusterID>.vpe.private...`) serve a publicly trusted certificate, while the private service
+  endpoint on IBM's shared host `c<NNN>.private...` serves the cluster's own certificate, which only the cluster CA
+  verifies. In regions where IBM moved OpenShift control planes to port 443 (ca-mon, for example) the private service
+  endpoint and the VPE are one per-cluster host (`<clusterID>.private...`, after the move `<clusterID>.api.private...`),
+  which gets the system roots first whichever value selects it: one host serves one certificate. CAPIBM tries the trust
+  of the table first and the other one after a TLS failure, and records the one that passed in the `ca-mode` annotation;
+  it never connects without verification.
+* When the management cluster cannot reach the selected URL, `KubeconfigReady` is `False` (`EndpointUnreachable`) and
+  the message names what that endpoint needs (the table's last column).
+* The proof of possession after `clusterctl move` ([Trust model](./trust-model.md)) also goes only to the selected URL.
+  While IBM does not report it, the proof cannot run: `IBMClusterProvisioned` is `False` with reason
+  `OwnershipNotProven` and the message "... but IBM does not report the cluster's virtualPrivateEndpointURL yet (IBM
+  sets it once the control plane is deployed), so the proof has not run. ..." (in deletion, `Deleting` has the same
+  reason and keeps the finalizer), and CAPIBM checks again every minute. This is a wait: no new Secret is needed.
+* IBM can move an endpoint as it moves the control plane URL (in ca-mon the private service endpoint changed host and
+  port on the update from OpenShift 4.21 to 4.22); CAPIBM follows the selected URL the same way
+  ([When IBM moves the control plane](#when-ibm-moves-the-control-plane)).
+
+The field is **immutable**: Cluster API copies `spec.controlPlaneEndpoint` into the `Cluster` only once, so the endpoint
+is chosen when the cluster is created. Choose it together with
+[`spec.endpoints.publicServiceEndpoint`](./creating-a-cluster.md#private-only-clusters): `Private` and
+`VirtualPrivateEndpoint` can be set on clusters with and without a public endpoint, but CAPIBM managing a cluster
+through them is **not verified** yet (see below). On a private-only IKS cluster `Default` and `Private` are the same
+address (IBM's control plane URL is the private service endpoint there). On a private-only ROKS cluster they are two
+hosts with different certificates, and both answered from inside the cluster's VPC (raw TLS checks, not CAPIBM). The
+values `link` (Satellite) and `vpc` that IBM's API also documents are not offered: CAPIBM manages VPC clusters only.
+
+What was checked on IBM Cloud, and what was not:
+
+* `Default` on public IKS and ROKS control planes and on private-only IKS clusters, managed by CAPIBM: verified.
+* The URLs of all three endpoints, for IKS and ROKS: observed in IBM's answers (the VPE URL is a per-cluster host,
+  `<clusterID>.vpe.private.<region>.containers.cloud.ibm.com`, in eu-de, and equals the private service endpoint URL in
+  ca-mon).
+* The certificates of the control plane URL, the private service endpoint and the VPE of a private-only ROKS 4.22
+  cluster in eu-de, from inside its VPC: observed as in the table (raw TLS checks, not CAPIBM).
+* CAPIBM managing a cluster end to end through `Private` or `VirtualPrivateEndpoint`, IBM's admin kubeconfig for
+  `endpointType=private` and `vpe`, the certificate of an IKS VPE, the private service endpoint of a cluster that also
+  has a public one, and the certificate of the per-cluster private host in ca-mon: **not verified** yet. The fallback
+  to the other trust mode covers a certificate that differs from the table.
 
 ## A kubeconfig Secret you provide
 

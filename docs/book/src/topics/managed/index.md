@@ -10,6 +10,9 @@ only when the `ManagedKubernetes` feature gate is on (Alpha, off by default; see
 verified for IKS with the management cluster inside the cluster's VPC. For private-only OpenShift clusters only the
 control plane's URL, certificate and admin access were checked; managing one end to end, and private connectivity from
 outside the VPC, are **not verified** yet ([Private-only clusters](./creating-a-cluster.md#private-only-clusters)).
+Managing a cluster through its private service endpoint or its virtual private endpoint
+([`spec.endpoints.management`](./kubeconfig-and-security.md#the-management-endpoint)) is **not verified** end to end
+yet either.
 
 </aside>
 
@@ -63,8 +66,9 @@ Use the clusterctl flavor templates described in [Topology and flavors](./topolo
   new CA, a drained replacement of every worker it manages, IBM's rotate, and a new kubeconfig at each step; you never
   run `ibmcloud ks cluster ca create` or `ca rotate` (see [CA rotation](./kubeconfig-and-security.md#ca-rotation)).
 * It writes only two spec fields, both required by Cluster API: `IBMCloudManagedControlPlane.spec.controlPlaneEndpoint`
-  (kept on IBM's control plane URL) and `IBMCloudManagedMachinePool.spec.providerIDList`. Everything else in spec is
-  yours (see [GitOps](./gitops.md)).
+  (kept on the IBM control plane URL that
+  [`spec.endpoints.management`](./kubeconfig-and-security.md#the-management-endpoint) selects) and
+  `IBMCloudManagedMachinePool.spec.providerIDList`. Everything else in spec is yours (see [GitOps](./gitops.md)).
 * It never creates or changes IAM objects (policies, service IDs, API keys, trusted profiles). The permissions it needs
   are listed in [Prerequisites](./prerequisites.md#iam-permissions).
 * The kubeconfig it publishes holds IBM's admin client certificate on both distributions. This is a documented
@@ -72,8 +76,8 @@ Use the clusterctl flavor templates described in [Topology and flavors](./topolo
 
 Not supported in this release (each one can be added later without breaking the API): worker pool labels and taints,
 adding or removing zones of a pool, cluster autoscaling (IBM's autoscaler add-on is detected and respected, but not
-configured), per-pool subnets and security groups (security groups for the whole cluster are supported), private or
-VPE management endpoints, surge rollouts, `MachineDrainRule`, ClusterClass, and per-cluster credentials.
+configured), per-pool subnets and security groups (security groups for the whole cluster are supported), surge
+rollouts, `MachineDrainRule`, ClusterClass, and per-cluster credentials.
 
 ## Status at a glance
 

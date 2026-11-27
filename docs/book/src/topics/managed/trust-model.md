@@ -28,15 +28,17 @@ acts on an existing IBM cluster because of something a namespace user can write:
 * **Not trusted**: Secret annotations and contents, spec values at create time, and
   `spec.controlPlaneEndpoint` at any time: a user with `update` on the control plane can set it at create and change it
   later (only its removal is rejected). Once the cluster is bound and its control plane is ready, CAPIBM overwrites any
-  other value with IBM's control plane URL; before that the field only marks the IBM cluster as existing (CAPIBM never
-  creates one then) and is a hint for binding a same-named cluster. Such a cluster whose control plane URL matches
-  `spec.controlPlaneEndpoint` is bound only with the proof of possession below: IBM never gives a control plane URL to
-  another cluster, but a match alone proves nothing.
+  other value with IBM's control plane URL (or the URL `spec.endpoints.management` selects); before that the field only
+  marks the IBM cluster as existing (CAPIBM never creates one then) and is a hint for binding a same-named cluster. Such
+  a cluster whose control plane URL matches `spec.controlPlaneEndpoint` is bound only with the proof of possession
+  below: IBM never gives a control plane URL to another cluster, but a match alone proves nothing.
 * CAPIBM binds a control plane to an IBM cluster only if it created that cluster itself (the ID from its own create
-  answer, or a lost answer matched against its own recorded create attempts within a bounded time window), or if the
-  namespace's kubeconfig Secret **proves possession** of a cluster-admin credential for that cluster: the Secret's
-  credential must pass a cluster-admin access review against that cluster's IBM control plane URL, with TLS verified.
-  Every cluster found by ID or by name must also have the expected name, resource group, distribution and provider.
+  answer, or a lost answer matched against its own recorded create attempts within a bounded time window and in the
+  VPC of the `IBMCloudManagedCluster`, which every create request names), or if the namespace's kubeconfig Secret
+  **proves possession** of a cluster-admin credential for that cluster: the Secret's credential must pass a
+  cluster-admin access review against that cluster's IBM control plane URL (or the endpoint
+  [`spec.endpoints.management`](./kubeconfig-and-security.md#the-management-endpoint) selects), with TLS verified. Every
+  cluster found by ID or by name must also have the expected name, resource group, distribution and provider.
 * A same-named IBM cluster that CAPIBM cannot prove it created ends in `ClusterNameConflict`; it is never adopted,
   changed or deleted.
 * Residual risk: someone who already holds cluster-admin on a workload cluster, without IBM rights, could make CAPIBM
