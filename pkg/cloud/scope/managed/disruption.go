@@ -404,7 +404,7 @@ const (
 	StepHold DisruptionStep = "Hold"
 	// StepCallIBM asks the caller to patch status.disruption to phase WaitingForIBM with ibmRequestTime = now, together
 	// with status.lastDisruptionTime = now, and only after that patch succeeded to make the operation's one IBM call
-	// (ReplaceWorker with update=true, ResizeWorkerPool or RemoveWorkerPool) and map its answer with
+	// (ReplaceWorker, ResizeWorkerPool or RemoveWorkerPool) and map its answer with
 	// DisruptionCallOutcome. The patch first means a restart never sends the call twice within DisruptionSettleDelay.
 	StepCallIBM DisruptionStep = "CallIBM"
 	// StepWaitForIBM waits because the IBM call was sent less than DisruptionSettleDelay ago and IBM does not show the
