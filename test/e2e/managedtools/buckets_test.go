@@ -109,6 +109,13 @@ func TestDiffBuckets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("building the lane scope: %v", err)
 	}
+	// The cluster scope of a ROKS lane that shares its VPC with other runs: its bucket check must judge the other new
+	// buckets as the lane scope does, because DiffBuckets singles out only the account scope.
+	cluster, err := NewClusterScope("capibm-e2e-lane01-roks")
+	if err != nil {
+		t.Fatalf("building the cluster scope: %v", err)
+	}
+	cluster = cluster.WithClusterIDs([]string{testClusterID})
 	baseline := []Bucket{{Name: sharedBucket}, {Name: "roks-c0olderaaaaaaaaaaaaa-zzzzzz"}}
 	after := []Bucket{
 		{Name: "zz-new-by-someone"},
@@ -140,6 +147,19 @@ func TestDiffBuckets(t *testing.T) {
 				RunRegistry:   []Bucket{{Name: runRegistryBucket, LocationConstraint: "eu-de-smart"}},
 				NotAttributed: []Bucket{{Name: otherRegistryBucket, LocationConstraint: "us-south-smart"}, {Name: "zz-new-by-someone"}},
 			},
+		},
+		{
+			name:   "cluster scope: other runs' buckets are not the lane's, and are reported as not attributed",
+			before: baseline, after: after, clusterIDs: []string{testClusterID}, scope: cluster,
+			want: BucketDiff{
+				RunRegistry:   []Bucket{{Name: runRegistryBucket, LocationConstraint: "eu-de-smart"}},
+				NotAttributed: []Bucket{{Name: otherRegistryBucket, LocationConstraint: "us-south-smart"}, {Name: "zz-new-by-someone"}},
+			},
+		},
+		{
+			name:   "cluster scope, no run cluster ID: the run's own registry bucket is reported as not attributed",
+			before: baseline, after: []Bucket{{Name: runRegistryBucket}}, scope: cluster,
+			want: BucketDiff{NotAttributed: []Bucket{{Name: runRegistryBucket}}},
 		},
 		{
 			name:   "two run clusters",
@@ -217,6 +237,10 @@ func TestCheckRegistryBuckets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("building the lane scope: %v", err)
 	}
+	cluster, err := NewClusterScope("capibm-e2e-lane01-roks")
+	if err != nil {
+		t.Fatalf("building the cluster scope: %v", err)
+	}
 	own := Bucket{Name: runRegistryBucket, LocationConstraint: "eu-de-smart"}
 	others := Bucket{Name: otherRegistryBucket, LocationConstraint: "eu-de-smart"}
 	stranger := Bucket{Name: "zz-new-by-someone", LocationConstraint: "eu-de-standard"}
@@ -265,6 +289,22 @@ func TestCheckRegistryBuckets(t *testing.T) {
 			api:        &fakeBucketLister{buckets: []Bucket{shared, own}},
 			check:      RegistryBucketCheck{Baseline: []Bucket{shared}, Scope: lane},
 			wantReport: BucketCheckReport{NotAttributed: []Bucket{own}},
+		},
+		{
+			name: "cluster scope: other new buckets are not the lane's; reported without an error",
+			api:  &fakeBucketLister{buckets: []Bucket{shared, stranger, others}},
+			check: RegistryBucketCheck{Baseline: []Bucket{shared}, RunClusterIDs: []string{testClusterID},
+				Scope: cluster.WithClusterIDs([]string{testClusterID})},
+			wantReport: BucketCheckReport{NotAttributed: []Bucket{others, stranger}},
+		},
+		{
+			name: "cluster scope: the run's registry bucket that IBM still lists remains, and fails the check",
+			api:  &fakeBucketLister{buckets: []Bucket{shared, own, stranger}},
+			check: RegistryBucketCheck{Baseline: []Bucket{shared}, RunClusterIDs: []string{testClusterID},
+				Scope: cluster.WithClusterIDs([]string{testClusterID})},
+			wantReport:       BucketCheckReport{Remaining: []Bucket{own}, NotAttributed: []Bucket{stranger}},
+			wantRemainingErr: []string{own.Name},
+			wantErr:          []string{own.Name},
 		},
 		{
 			name:       "account scope, no run cluster ID: a registry-looking bucket is a leftover",

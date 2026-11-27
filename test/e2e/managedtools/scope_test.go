@@ -83,6 +83,8 @@ func TestParseLeftoverScope(t *testing.T) {
 		{name: "unset means the default, account", value: "", want: LeftoverScopeAccount},
 		{name: "account", value: "account", want: LeftoverScopeAccount},
 		{name: "lane", value: "lane", want: LeftoverScopeLane},
+		{name: "cluster", value: "cluster", want: LeftoverScopeCluster},
+		{name: "upper case cluster is refused", value: "Cluster", wantErr: true},
 		{name: "upper case is refused", value: "Lane", wantErr: true},
 		{name: "vpc is refused", value: "vpc", wantErr: true},
 		{name: "white space is refused", value: "lane ", wantErr: true},
@@ -93,7 +95,9 @@ func TestParseLeftoverScope(t *testing.T) {
 			got, err := ParseLeftoverScope(tc.value)
 			if tc.wantErr {
 				g.Expect(err).To(MatchError(And(ContainSubstring(LeftoverScopeVariable), ContainSubstring(`use "account"`),
-					ContainSubstring(`or "lane"`))))
+					ContainSubstring(`, "lane" (`), ContainSubstring(`or "cluster" (`))))
+				// The cluster scope is the one for a shared VPC, so the message says what it is for.
+				g.Expect(err).To(MatchError(ContainSubstring("for runs that share a VPC, such as the parts of the IKS lane")))
 				// The scope also selects the buckets of the ROKS lane's check, so the message tells the operator so.
 				g.Expect(err).To(MatchError(And(ContainSubstring("every new bucket of "+COSInstanceCRNVariable),
 					ContainSubstring("registry buckets named roks-<ID of a cluster of the run>-"))))
@@ -448,4 +452,255 @@ func TestVPCServiceResolveVPCIDEmptyNameSendsNoRequest(t *testing.T) {
 	_, err := fake.vpcService("").ResolveVPCID(context.Background(), "")
 	g.Expect(err).To(MatchError(ContainSubstring("IBMCLOUD_VPC_NAME is empty")))
 	g.Expect(fake.recorded()).To(BeEmpty())
+}
+
+// The made-up parts of the cluster scope tests: two parts of one run in one shared VPC (testVPCID). They share the run
+// ID on purpose: the cluster scope must keep them apart by the exact cluster name and the cluster ID, not by the run's
+// name prefix.
+const (
+	partClusterName      = "capibm-e2e-lane01-iks-cor"
+	partClusterID        = "c0partaaaaaaaaaaaaaa"
+	otherPartClusterName = "capibm-e2e-lane01-iks-upg"
+	otherPartClusterID   = "c0otherpartaaaaaaaaa"
+)
+
+func TestNewClusterScope(t *testing.T) {
+	testCases := []struct {
+		name        string
+		clusterName string
+		wantErr     string
+	}{
+		{name: "a lane's cluster name", clusterName: laneClusterName},
+		{name: "a part's cluster name", clusterName: partClusterName},
+		{name: "empty", clusterName: "", wantErr: "the lane's cluster name"},
+		{name: "longer than IBM allows", clusterName: "capibm-e2e-lane01-iks-cor-and-much-more", wantErr: "more than IBM's limit"},
+		{name: "a digit first", clusterName: "1capibm-e2e-lane01-iks", wantErr: "IBM would refuse it"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			scope, err := NewClusterScope(tc.clusterName)
+			if tc.wantErr != "" {
+				g.Expect(err).To(MatchError(And(ContainSubstring(LeftoverScopeVariable+"=cluster"), ContainSubstring(tc.wantErr))))
+				return
+			}
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(scope.Scope()).To(Equal(LeftoverScopeCluster))
+			g.Expect(scope.NeedsClusterIDs()).To(BeTrue(), "the cluster scope attributes VPC resources by cluster ID")
+			g.Expect(scope.NeedsLoadBalancerVPCs()).To(BeFalse(), "the cluster scope selects load balancers by name")
+			g.Expect(scope.String()).To(And(HavePrefix("cluster: the cluster "+tc.clusterName+" "),
+				ContainSubstring("(none yet)"), ContainSubstring("volumes are not checked")))
+		})
+	}
+}
+
+func TestClusterScopeIncludes(t *testing.T) {
+	scope, err := NewClusterScope(partClusterName)
+	if err != nil {
+		t.Fatalf("building the cluster scope: %v", err)
+	}
+	withID := scope.WithClusterIDs([]string{partClusterID})
+	testCases := []struct {
+		name     string
+		resource Resource
+		// beforeID is whether the scope includes the resource before it knows the cluster ID; withID after.
+		beforeID, withID bool
+	}{
+		{name: "the part's cluster by name", resource: Resource{Kind: KindCluster, ID: partClusterID, Name: partClusterName},
+			beforeID: true, withID: true},
+		{name: "a cluster listed under the part's ID with another name", resource: Resource{Kind: KindCluster,
+			ID: partClusterID, Name: "renamed"}, withID: true},
+		{name: "another part of the same run", resource: Resource{Kind: KindCluster, ID: otherPartClusterID,
+			Name: otherPartClusterName}},
+		{name: "a name that only starts with the part's", resource: Resource{Kind: KindCluster, Name: partClusterName + "x"}},
+		{name: "the part's load balancer in the shared VPC", resource: Resource{Kind: KindLoadBalancer,
+			Name: "kube-" + partClusterID + "-ab12", VPCID: testVPCID}, withID: true},
+		{name: "the part's Ingress load balancer of no known VPC", resource: Resource{Kind: KindLoadBalancer,
+			Name: "kube-" + partClusterID + "-ingress-public"}, withID: true},
+		{name: "the other part's load balancer in the shared VPC", resource: Resource{Kind: KindLoadBalancer,
+			Name: "kube-" + otherPartClusterID + "-cd34", VPCID: testVPCID}},
+		{name: "the part's master VPE gateway", resource: Resource{Kind: KindEndpointGateway,
+			Name: "iks-" + partClusterID, VPCID: testVPCID}, withID: true},
+		{name: "the shared VPE gateway of the VPC", resource: Resource{Kind: KindEndpointGateway,
+			Name: "iks-api-" + testVPCID, VPCID: testVPCID}},
+		{name: "the part's security group", resource: Resource{Kind: KindSecurityGroup, Name: "kube-" + partClusterID,
+			VPCID: testVPCID}, withID: true},
+		{name: "the part's VPE security group", resource: Resource{Kind: KindSecurityGroup,
+			Name: "kube-vpegw-" + partClusterID, VPCID: testVPCID}, withID: true},
+		{name: "the shared VPE security group of the VPC", resource: Resource{Kind: KindSecurityGroup,
+			Name: "kube-vpegw-" + testVPCID, VPCID: testVPCID}},
+		{name: "a name with the ID glued to another word", resource: Resource{Kind: KindSecurityGroup,
+			Name: "kube-x" + partClusterID, VPCID: testVPCID}},
+		{name: "a name with the ID as a substring of a longer part", resource: Resource{Kind: KindLoadBalancer,
+			Name: "kube-" + partClusterID + "x-ab12"}},
+		{name: "a volume named after the ID is never attributable", resource: Resource{Kind: KindVolume,
+			Name: "pvc-" + partClusterID}},
+		{name: "a kind the scope does not know", resource: Resource{Kind: "floating IP", Name: "kube-" + partClusterID}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			g.Expect(scope.Includes(tc.resource)).To(Equal(tc.beforeID), "cluster scope without the cluster ID")
+			g.Expect(withID.Includes(tc.resource)).To(Equal(tc.withID), "cluster scope with the cluster ID")
+		})
+	}
+}
+
+func TestInventoryScopeWithClusterIDs(t *testing.T) {
+	g := NewWithT(t)
+	scope, err := NewClusterScope(partClusterName)
+	g.Expect(err).NotTo(HaveOccurred())
+	sg := Resource{Kind: KindSecurityGroup, Name: "kube-" + partClusterID}
+
+	with := scope.WithClusterIDs([]string{"", "not-an-id", partClusterID, partClusterID})
+
+	g.Expect(with.Includes(sg)).To(BeTrue())
+	g.Expect(with.String()).To(ContainSubstring("("+partClusterID+")"), "the ID is listed once, invalid values dropped")
+	g.Expect(scope.Includes(sg)).To(BeFalse(), "WithClusterIDs must not change the scope it is called on")
+	g.Expect(with.WithClusterIDs(nil).Includes(sg)).To(BeFalse(), "each call replaces the IDs")
+	// A short value must never attribute a resource, even when it has the form of a cluster ID: "kube", "iks" and
+	// "vpegw" are parts of IBM's own names.
+	for _, word := range []string{"kube", "iks", "vpegw", "c0short"} {
+		g.Expect(scope.WithClusterIDs([]string{word}).Includes(sg)).To(BeFalse(), "cluster ID %q", word)
+		g.Expect(scope.WithClusterIDs([]string{word}).Includes(Resource{Kind: KindSecurityGroup, Name: "kube-" + word})).
+			To(BeFalse(), "cluster ID %q", word)
+	}
+
+	lane, err := NewLaneScope(DefaultNamePrefix, laneRunID, testVPCID)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(lane.WithClusterIDs([]string{partClusterID})).To(Equal(lane), "the lane scope ignores cluster IDs")
+	g.Expect(AccountScope().WithClusterIDs([]string{partClusterID})).To(Equal(AccountScope()),
+		"the account scope ignores cluster IDs")
+	g.Expect(lane.NeedsClusterIDs()).To(BeFalse())
+	g.Expect(AccountScope().NeedsClusterIDs()).To(BeFalse())
+}
+
+// sharedVPCFixture fills the fake IBM APIs with a VPC that two parts of one run share (testVPCID), next to a foreign
+// run in its own VPC.
+//
+// Parameters:
+//   - fake is the fake IBM server.
+//   - phase selects the state of the account: before the part, after the part cleaned up while the other part still
+//     runs, or after the part left its resources.
+func sharedVPCFixture(fake *fakeIBM, phase accountPhase) {
+	created := ibmDate(janitorNow.Add(-time.Hour))
+	fake.clusters = []map[string]any{ibmCluster("c0productionaaaaaaaa", "production-iks", ibmDate(janitorNow.Add(-48*time.Hour)), "normal")}
+	fake.vpc["subnets"] = []map[string]any{
+		vpcItem(laneSubnetID, "shared-zone1", "rg-e2e", testVPCID),
+		vpcItem(otherSubnetID, "other-zone1", "rg-e2e", otherVPCID),
+	}
+	fake.vpc["security_groups"] = []map[string]any{vpcItem("sg-default-shared", "default-shared", "rg-e2e", testVPCID)}
+	fake.vpc["load_balancers"] = nil
+	fake.vpc["endpoint_gateways"] = nil
+	fake.vpc["volumes"] = nil
+	if phase == beforeLane {
+		return
+	}
+	// The other part runs in the same VPC; the foreign run in its own; IBM added the VPC's shared VPE gateway.
+	fake.clusters = append(fake.clusters,
+		ibmCluster(otherPartClusterID, otherPartClusterName, created, "normal"),
+		ibmCluster(otherClusterID, otherClusterName, created, "normal"))
+	fake.vpc["load_balancers"] = []map[string]any{
+		loadBalancerItem("lb-other-part", "kube-"+otherPartClusterID+"-cd34", "rg-e2e", laneSubnetID),
+		loadBalancerItem("lb-other-run", "kube-"+otherClusterID+"-ef56", "rg-e2e", otherSubnetID),
+	}
+	fake.vpc["endpoint_gateways"] = []map[string]any{
+		vpcItem("vpe-api-shared", "iks-api-"+testVPCID, "rg-e2e", testVPCID),
+		vpcItem("vpe-other-part", "iks-"+otherPartClusterID, "rg-e2e", testVPCID),
+	}
+	fake.vpc["security_groups"] = append(fake.vpc["security_groups"],
+		vpcItem("sg-other-part", "kube-"+otherPartClusterID, "rg-e2e", testVPCID),
+		vpcItem("sg-vpegw-shared", "kube-vpegw-"+testVPCID, "rg-e2e", testVPCID))
+	fake.vpc["volumes"] = []map[string]any{vpcItem("vol-pvc", "pvc-1234", "rg-e2e", "")}
+	if phase == afterCleanLane {
+		return
+	}
+	fake.clusters = append(fake.clusters, ibmCluster(partClusterID, partClusterName, created, "deleting"))
+	fake.vpc["load_balancers"] = append(fake.vpc["load_balancers"],
+		loadBalancerItem("lb-part", "kube-"+partClusterID+"-ab12", "rg-e2e", laneSubnetID))
+	fake.vpc["endpoint_gateways"] = append(fake.vpc["endpoint_gateways"], vpcItem("vpe-part", "iks-"+partClusterID, "rg-e2e", testVPCID))
+	fake.vpc["security_groups"] = append(fake.vpc["security_groups"],
+		vpcItem("sg-part", "kube-"+partClusterID, "rg-e2e", testVPCID),
+		vpcItem("sg-vpegw-part", "kube-vpegw-"+partClusterID, "rg-e2e", testVPCID))
+}
+
+// TestClusterScopeInASharedVPCOverHTTP shows why the parts of the IKS lane need the cluster scope: in a VPC that two
+// parts share, the lane scope holds a part responsible for the other part's cluster, load balancer, VPE gateway and
+// security group (and the account scope for everything), while the cluster scope reports exactly the part's own
+// leftovers and passes a part that cleaned up while the other part still runs.
+func TestClusterScopeInASharedVPCOverHTTP(t *testing.T) {
+	cluster, err := NewClusterScope(partClusterName)
+	if err != nil {
+		t.Fatalf("building the cluster scope: %v", err)
+	}
+	lane, err := NewLaneScope(DefaultNamePrefix, laneRunID, testVPCID)
+	if err != nil {
+		t.Fatalf("building the lane scope: %v", err)
+	}
+	own := []string{partClusterName, "kube-" + partClusterID + "-ab12", "iks-" + partClusterID, "kube-" + partClusterID,
+		"kube-vpegw-" + partClusterID}
+	otherPart := []string{otherPartClusterName, "kube-" + otherPartClusterID + "-cd34", "iks-" + otherPartClusterID,
+		"kube-" + otherPartClusterID}
+	testCases := []struct {
+		name          string
+		scope         InventoryScope
+		clusterIDs    []string
+		phase         accountPhase
+		wantLeftovers []string
+		wantTolerated []string
+	}{
+		{
+			name:          "cluster scope reports the part's own leftovers only",
+			scope:         cluster,
+			clusterIDs:    []string{partClusterID},
+			phase:         afterLaneLeftovers,
+			wantLeftovers: own,
+		},
+		{
+			name:       "cluster scope passes a clean part next to the other part in the same VPC",
+			scope:      cluster,
+			clusterIDs: []string{partClusterID},
+			phase:      afterCleanLane,
+		},
+		{
+			name:          "cluster scope without the cluster ID still sees the part's cluster",
+			scope:         cluster,
+			phase:         afterLaneLeftovers,
+			wantLeftovers: []string{partClusterName},
+		},
+		{
+			name:          "lane scope fails a clean part on the other part's resources in the shared VPC",
+			scope:         lane,
+			phase:         afterCleanLane,
+			wantLeftovers: otherPart,
+			wantTolerated: []string{"iks-api-" + testVPCID, "kube-vpegw-" + testVPCID},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIBM(t)
+			ctx := context.Background()
+			clusters, vpc := fake.clusterService("rg-e2e"), fake.inventoryVPCService("rg-e2e", tc.scope)
+
+			sharedVPCFixture(fake, beforeLane)
+			before, err := TakeSnapshot(ctx, clusters, vpc, janitorNow)
+			g.Expect(err).NotTo(HaveOccurred())
+			sharedVPCFixture(fake, tc.phase)
+			after, err := TakeSnapshot(ctx, clusters, vpc, janitorNow.Add(time.Hour))
+			g.Expect(err).NotTo(HaveOccurred())
+
+			// As the lane does: the baseline is taken before any cluster ID is known, the final snapshot with them.
+			diff := Diff(tc.scope.Apply(before), tc.scope.WithClusterIDs(tc.clusterIDs).Apply(after))
+
+			g.Expect(diff.Clean()).To(Equal(len(tc.wantLeftovers) == 0), diff.String())
+			g.Expect(resourceNames(diff.Leftovers)).To(ConsistOf(tc.wantLeftovers))
+			g.Expect(resourceNames(diff.Tolerated)).To(ConsistOf(tc.wantTolerated))
+			wantSubnetRequests := 0
+			if tc.scope.NeedsLoadBalancerVPCs() {
+				wantSubnetRequests = 2
+			}
+			g.Expect(fake.requestCount(subnetsPath)).To(Equal(wantSubnetRequests), "only the lane scope lists subnets")
+		})
+	}
 }

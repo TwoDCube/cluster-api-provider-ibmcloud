@@ -217,3 +217,27 @@ func TestManagedE2ECreatesWithoutOutboundTrafficProtection(t *testing.T) {
 	g.Expect(cfg.Intervals).To(HaveKey("managed-roks/wait-outbound-traffic-protection"),
 		"the ROKS lane's change of the protection needs its own wait")
 }
+
+// TestManagedE2EDefaultsRunTheWholeLanes guards the defaults that CI runs with: no part of the IKS lane (the whole
+// lanes run as one Ordered container each), the janitor on and the account-wide leftover check. Each switch must be an
+// environment override with that default, "${NAME:-default}", so that a local run can opt in and CI, which sets none
+// of them, keeps today's lanes.
+func TestManagedE2EDefaultsRunTheWholeLanes(t *testing.T) {
+	g := NewWithT(t)
+	cfg := loadManagedE2EConfig(t)
+	defaults := map[string]string{LanePartVariable: "", JanitorVariable: "true", LeftoverScopeVariable: "account"}
+	for name, want := range defaults {
+		value, ok := cfg.Variables[name]
+		g.Expect(ok).To(BeTrue(), "the managed e2e config must define %s", name)
+		g.Expect(value).To(Equal("${"+name+":-"+want+"}"), "%s must default to %q and come from the environment", name, want)
+	}
+	part, err := ParseLanePart(defaults[LanePartVariable])
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(part).To(BeNil(), "the default runs the whole lanes")
+	janitor, err := ParseJanitorSwitch(defaults[JanitorVariable])
+	g.Expect(err).NotTo(HaveOccurred())
+	scope, err := ParseLeftoverScope(defaults[LeftoverScopeVariable])
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(ValidateLanePartSharing(IKSLaneParts()[0], janitor, scope)).NotTo(Succeed(),
+		"a part must not run with CI's defaults, which hold the account for one run")
+}

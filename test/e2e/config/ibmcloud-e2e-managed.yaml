@@ -82,24 +82,42 @@ variables:
   # and the check would report their resources as the lane's, so a run that shares the account sets both switches:
   #   E2E_MANAGED_JANITOR: "true" (default) or "false" (skip the janitor; crashed runs are then cleaned up by whoever
   #     shares the account);
-  #   E2E_MANAGED_LEFTOVER_SCOPE: "account" (default) or "lane": the check then covers only the clusters named
-  #     "<E2E_NAME_PREFIX>-<E2E_RUN_ID>-..." and the load balancers, VPE gateways and security groups of the VPC
+  #   E2E_MANAGED_LEFTOVER_SCOPE: "account" (default), "lane" or "cluster". "lane": the check covers only the clusters
+  #     named "<E2E_NAME_PREFIX>-<E2E_RUN_ID>-..." and the load balancers, VPE gateways and security groups of the VPC
   #     IBMCLOUD_VPC_NAME, so every concurrent run needs a run ID and a VPC of its own. Volumes are not checked in the
   #     lane scope: IKS and ROKS create them only for PersistentVolumeClaims (the lanes create none), named pvc-<uid>
   #     and tagged with nothing that names the cluster, so they must be checked account-wide after all runs. The same
   #     switch scopes the ROKS lane's bucket check (COS_INSTANCE_CRN below): "account" fails on every new bucket of the
   #     COS instance that is not the run's registry bucket; "lane" fails on none of them and only names them in the log
   #     as not attributed to the run, because only a registry bucket's name says which cluster it belongs to.
+  #     "cluster": the check covers only the lane's own cluster (its exact name, or the IBM cluster ID the lane learnt)
+  #     and the load balancers, VPE gateways and security groups that IBM names after that cluster ID
+  #     (kube-<cluster ID>..., kube-vpegw-<cluster ID>, iks-<cluster ID>), in whatever VPC: for runs that SHARE a VPC,
+  #     such as the parts of the IKS lane below, where "lane" would count the other runs' load balancers and security
+  #     groups. Volumes are not checked, and the ROKS lane's bucket check treats the other new buckets as "lane" does.
   # Any other value fails the lane before it creates anything.
   E2E_MANAGED_JANITOR: "${E2E_MANAGED_JANITOR:-true}"
   E2E_MANAGED_LEFTOVER_SCOPE: "${E2E_MANAGED_LEFTOVER_SCOPE:-account}"
+  # The opt-in split mode of the IKS lane, for a fast local feedback loop (test/e2e/managed_parts_test.go). Empty (the
+  # default, and always in CI) runs the lanes as they are. "core", "pools" (which ends with the clusterctl move) or
+  # "upgrade" (with E2E_FLAVOR=managed-iks only) runs that part of the IKS lane alone: it creates its own IKS
+  # cluster, named <E2E_NAME_PREFIX>-<E2E_RUN_ID>-iks-<cor|pol|upg>, runs its specs and deletes the cluster, so that
+  # several suite processes, each with its own management cluster, can run the parts side by side. A part needs
+  # E2E_MANAGED_JANITOR=false, E2E_MANAGED_LEFTOVER_SCOPE=cluster and its specs selected with the ginkgo label filter
+  # lane-part-<part>; give each part its own E2E_RUN_ID, because IBM builds the Ingress subdomain from the first 24
+  # characters of the name. Its cluster goes into the existing VPC and subnets below, which the parts may share. Any
+  # other value, a part next to the whole IKS lane, the ROKS or CA rotation lane with a part set, a part's specs
+  # selected without the variable, and a part set with another E2E_FLAVOR or with a label filter that leaves its specs
+  # out fail before anything is created; a run that set a part but ran none of its specs fails at its end.
+  E2E_MANAGED_LANE_PART: "${E2E_MANAGED_LANE_PART:-}"
   # The file through which the Boskos heartbeat of hack/scripts/ci/ci-e2e.sh reports that Boskos refused to renew the
   # run's lease. Every step checks it first and while it runs, and once it exists the lanes stop their steps and only
   # clean up, because the account may already serve another managed run. ci-e2e.sh sets it; empty (a run without a
   # Boskos lease) disables the check.
   E2E_MANAGED_LEASE_LOST_FILE: "${E2E_MANAGED_LEASE_LOST_FILE:-}"
-  # The e2e VPC: an existing VPC with one existing subnet in each of three zones of the region (CAPIBM never creates
-  # or deletes VPC resources). The ROKS lane reads the first zone and subnet.
+  # The e2e VPC: an existing VPC with one existing subnet in each of three zones of the region (neither CAPIBM nor the
+  # suite creates or deletes VPC resources). The ROKS lane reads the first zone and subnet. Each suite process names its
+  # own; several may name the same VPC when their leftover checks use E2E_MANAGED_LEFTOVER_SCOPE=cluster.
   IBMCLOUD_REGION: "${IBMCLOUD_REGION:-}"
   IBMCLOUD_RESOURCE_GROUP_ID: "${IBMCLOUD_RESOURCE_GROUP_ID:-}"
   IBMCLOUD_VPC_NAME: "${IBMCLOUD_VPC_NAME:-}"
@@ -121,8 +139,8 @@ variables:
   # (wait-registry-cluster-gone below), waits up to 15 m for IBM to have removed every new bucket named
   # roks-<its cluster ID>-<suffix>; a bucket still listed then fails the lane, naming it. The e2e tooling deletes no
   # bucket. A new bucket of any other name is never attributed to the run: the account scope (E2E_MANAGED_LEFTOVER_SCOPE)
-  # fails the lane naming it, the lane scope only names it in the log. The API key needs at least the Reader role on the
-  # instance, for the bucket listing.
+  # fails the lane naming it, the lane and cluster scopes only name it in the log. The API key needs at least the Reader
+  # role on the instance, for the bucket listing.
   COS_INSTANCE_CRN: "${COS_INSTANCE_CRN:-}"
   WORKER_UPDATE_POLICY: "Manual"
   # The templates read it into the control plane's spec.deletion.persistentStorage (default Retain). Every lane deletes

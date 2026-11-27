@@ -57,7 +57,12 @@ import (
 // By default a lane assumes that the e2e account holds one managed run at a time (the Boskos lease of ci-e2e.sh): its
 // janitor deletes stale e2e clusters of any run, and its leftover check covers the whole resource group.
 // E2E_MANAGED_JANITOR=false and E2E_MANAGED_LEFTOVER_SCOPE=lane let a lane share the account with other runs that
-// each use a VPC of their own (managedtools.InventoryScope).
+// each use a VPC of their own, and E2E_MANAGED_LEFTOVER_SCOPE=cluster with runs that share its VPC
+// (managedtools.InventoryScope). The suite never creates or deletes network: every lane puts its cluster into the
+// existing VPC and subnets that IBMCLOUD_VPC_NAME and IBMCLOUD_SUBNET_NAME_<n> name.
+// For a fast local feedback loop, E2E_MANAGED_LANE_PART replaces the IKS lane by one of its independent parts, each
+// with a cluster of its own, so that several suite processes can run the parts side by side (managed_parts_test.go,
+// managedtools.IKSLaneParts). Without it the lanes run as described here; CI never sets it.
 const (
 	// iksFlavor is the IKS lane's flavor: IBM's HA topology, 3 zones x 2 cx2.2x4 workers, the flavor's default, so
 	// that the lane tests what users get.
@@ -69,6 +74,8 @@ const (
 	// to 0 when neither the flag nor the variable is given, so the flavors' defaults never apply.
 	iksWorkerMachineCount  int64 = 6
 	roksWorkerMachineCount int64 = 2
+	// iksZones is the number of zones of the managed-iks flavor (IBMCLOUD_ZONE_1 to IBMCLOUD_ZONE_3).
+	iksZones = 3
 
 	// iksLaneTimeout and roksLaneTimeout are the hard timeouts of the lanes' steps, counted from the lane's
 	// BeforeAll. No step waits past them: every step's context ends there, and l.intervals lowers every Eventually
@@ -78,15 +85,21 @@ const (
 	// run for up to its hard timeout plus 145 m (IKS) or 190 m (ROKS). Ginkgo's --timeout (ci-e2e.sh) does not cut that
 	// short where it matters: Ginkgo v2 gives a cleanup node that starts after the suite timeout its full NodeTimeout,
 	// so the IBM backstop, the registry bucket check and the inventory diff still run.
-	// The IKS lane's steps take about 177 to 192 m: set-up 1, create 23 (measured 20 to 23), scale-down 6 (the drain, the
-	// removal by name in about 1 m, and the final resize no earlier than DisruptionSettleDelay after it), pool add 5,
-	// master upgrade 19 (measured 18.5 from 1.35 to 1.36) and 2 more until the pools see it, the blocked-drain check
-	// and hold 6, pool deletion 3, move 10 (not measured yet) and its hold of moveHold (7), and cluster deletion 18
+	// The IKS lane's steps take about 183 to 201 m: set-up 1, create 23 (measured 20 to 23), the HA topology and
+	// contract checks 1 each, scale-down 6 (the drain, the removal by name in about 1 m, and the final resize no
+	// earlier than DisruptionSettleDelay after it), pool add 5, master upgrade 19 (measured 18.5 from 1.35 to 1.36) and
+	// 2 more until the pools see it, the blocked-drain check and hold 6, pool deletion 3, move 10 (not measured yet),
+	// its hold of moveHold (7) and about 5 for the move target's kind cluster and providers, and cluster deletion 18
 	// (measured on ROKS), plus 9 worker replacements (6 when the workers of both pools follow the upgrade, 3 for
 	// rollout.after) of 8 to 10 m each (the estimate in test/e2e/config/ibmcloud-e2e-managed.yaml), plus about 1 m in
 	// each of the 4 drain steps for pinning a probe pod to every worker of the lane's pools and deleting the pods left
-	// afterwards (start-up, and up to 20 s of SIGTERM handling; not measured yet). 4 h still leaves about 48 minutes for
-	// a slower IBM. It must not exceed managedtools.JanitorMinimumAge, which assumes that no lane's steps last longer.
+	// afterwards (start-up, and up to 20 s of SIGTERM handling; not measured yet). At the upper end, which the step
+	// table managedtools.laneStepRules uses as its estimates (201 m; TestIKSLaneStepsAreTodaysLane checks it against
+	// this timeout), 4 h still leaves about 39 minutes for a slower IBM. It must not exceed
+	// managedtools.JanitorMinimumAge, which assumes that no lane's steps last longer. The parts of the IKS lane
+	// (E2E_MANAGED_LANE_PART) have hard timeouts of their own, from the same step estimates
+	// (managedtools.IKSLaneParts); TestIKSLanePartsSplitTheLane repeats iksLaneTimeout, so change both together, and
+	// change a step's estimate there with its numbers here.
 	iksLaneTimeout  = 4 * time.Hour
 	roksLaneTimeout = 4 * time.Hour
 
@@ -197,19 +210,9 @@ var iksRollingPools = []rollingPool{
 
 var _ = Describe("Managed Kubernetes (IKS and ROKS)", Label("managed"), func() {
 	Context("IKS lane on the managed-iks flavor", Ordered, Label("iks"), func() {
-		lane := &managedLane{input: managedLaneInput{
-			SpecName:           "managed-iks",
-			Lane:               managedtools.LaneIKS,
-			Flavor:             iksFlavor,
-			WorkerMachineCount: iksWorkerMachineCount,
-			Timeout:            iksLaneTimeout,
-			Identity:           ControllerIdentityFixture{},
-			MoveTargetIdentity: ControllerIdentityFixture{},
-			RequiredVariables: []string{varRegion, varResourceGroupID, varVPCName,
-				"IBMCLOUD_ZONE_1", "IBMCLOUD_ZONE_2", "IBMCLOUD_ZONE_3",
-				"IBMCLOUD_SUBNET_NAME_1", "IBMCLOUD_SUBNET_NAME_2", "IBMCLOUD_SUBNET_NAME_3",
-				varIKSVersion, varIKSUpgradeTo, varProbeImage},
-		}}
+		input := iksLaneInput("managed-iks", iksWorkerMachineCount, iksLaneTimeout)
+		input.HasParts = true
+		lane := &managedLane{input: input}
 		BeforeAll(lane.setUp)
 		// Every drain of the lane runs while every zone that holds workers has at least 2 of them (each drain step
 		// checks it first, waitForDrainableZones): the scale-down leaves the initial pool 1 worker per zone, the added
@@ -218,16 +221,9 @@ var _ = Describe("Managed Kubernetes (IKS and ROKS)", Label("managed"), func() {
 		// Each drain step proves its drain worker by worker: it pins a probe pod to every worker it may remove, and
 		// once the step has settled, the pod of each worker that went must have been evicted through the Eviction API
 		// and the pod of each worker that stayed must have been left alone (pinProbePods, stopAndExpectDrained).
-		It("creates an IKS cluster with 3 zones x 2 workers from the managed-iks flavor", lane.create)
-		It("has IBM's HA topology: three zones, two workers per zone, six provider IDs", lane.expectHATopology)
-		It("fulfils the CAPI control plane and MachinePool contracts", lane.expectContract)
-		It("scales the initial pool down to 1 worker per zone, evicting the pods of exactly the removed workers through the Eviction API without a PodDisruptionBudget violation", lane.scaleDownInitialPool)
-		It("adds a worker pool", lane.addPool)
-		It("upgrades the master by one minor and the workers of both pools follow, each drained through the Eviction API without a PodDisruptionBudget violation", lane.upgrade)
-		It("holds a worker replacement while a PodDisruptionBudget blocks the drain, then recycles every worker of the added pool after rollout.after, each drained through the Eviction API", lane.rolloutAfterWithBlockedDrain)
-		It("deletes the initial worker pool after draining each of its workers through the Eviction API", lane.deleteInitialPool)
-		It("re-adopts the cluster after clusterctl move without IBM writes", lane.move)
-		It("deletes the cluster: IBM answers 404 and the LeftoverResources event is recorded", lane.delete)
+		// The specs are those of managedtools.IKSLaneSteps, in its order, from iksLaneSpecs: the same table from which
+		// the opt-in parts of the lane (managed_parts_test.go) take theirs, so that each step is defined once.
+		registerIKSLaneSpecs(lane, managedtools.IKSLaneSteps(), int32(iksWorkerMachineCount/iksZones))
 	})
 
 	Context("ROKS lane on the managed-roks-single-zone flavor", Ordered, Label("roks", "weekly"), func() {
@@ -252,8 +248,12 @@ var _ = Describe("Managed Kubernetes (IKS and ROKS)", Label("managed"), func() {
 
 // managedLaneInput describes one lane.
 type managedLaneInput struct {
-	// SpecName prefixes the namespace and selects the lane's intervals in the e2e config ("<SpecName>/<key>").
+	// SpecName prefixes the namespace and selects the lane's intervals in the e2e config ("<SpecName>/<key>"), unless
+	// Intervals is set.
 	SpecName string
+	// Intervals, when set, selects the lane's intervals in the e2e config ("<Intervals>/<key>") instead of SpecName: a
+	// part of the IKS lane has a namespace of its own ("managed-iks-<part>-...") and the IKS lane's intervals.
+	Intervals string
 	// Lane is the last segment of the cluster name.
 	Lane managedtools.Lane
 	// Flavor is the clusterctl flavor; the lane runs only when -e2e.flavor equals it.
@@ -273,6 +273,13 @@ type managedLaneInput struct {
 	RegistryBuckets bool
 	// RequiredVariables must be set (non-empty) in the e2e config or the environment.
 	RequiredVariables []string
+	// HasParts is true for the whole IKS lane, which E2E_MANAGED_LANE_PART can replace by one of its parts
+	// (managedtools.IKSLaneParts); the whole lane then fails rather than run next to the part (selectPart).
+	HasParts bool
+	// Part is the part of the IKS lane this container runs, for a container of managed_parts_test.go; nil for a whole
+	// lane. The part names the cluster (managedtools.LanePartClusterName) and requires the sharing switches
+	// (managedtools.ValidateLanePartSharing).
+	Part *managedtools.LanePart
 }
 
 // managedLane is the state one lane shares between its specs.
@@ -421,9 +428,18 @@ func (l *managedLane) intervalsEndingBefore(key string, reserve time.Duration) [
 // Parameters:
 //   - key is the interval name, for example "wait-inventory-clean".
 func (l *managedLane) configuredIntervals(key string) []interface{} {
-	intervals := e2eConfig.GetIntervals(l.input.SpecName, key)
-	Expect(intervals).NotTo(BeEmpty(), "the e2e config has no %s/%s or default/%s interval", l.input.SpecName, key, key)
+	intervals := e2eConfig.GetIntervals(l.intervalsName(), key)
+	Expect(intervals).NotTo(BeEmpty(), "the e2e config has no %s/%s or default/%s interval", l.intervalsName(), key, key)
 	return intervals
+}
+
+// intervalsName returns the name that selects the lane's intervals in the e2e config: Intervals for a part of the IKS
+// lane, SpecName otherwise.
+func (l *managedLane) intervalsName() string {
+	if l.input.Intervals != "" {
+		return l.input.Intervals
+	}
+	return l.input.SpecName
 }
 
 // variable returns an e2e config variable, or fallback when it is empty.
@@ -438,8 +454,9 @@ func variable(name, fallback string) string {
 	return fallback
 }
 
-// setUp validates the lane's configuration, runs the janitor (unless E2E_MANAGED_JANITOR=false), sets the leftover
-// scope, takes the inventory baseline, creates the namespace, prepares the identity fixture and registers the cleanups.
+// setUp applies -e2e.flavor and E2E_MANAGED_LANE_PART to the container (selectPart), validates the lane's
+// configuration, runs the janitor (unless E2E_MANAGED_JANITOR=false), sets the leftover scope, takes the inventory
+// baseline, creates the namespace, prepares the identity fixture and registers the cleanups.
 // Every input problem fails here, before IBM is asked to create anything.
 func (l *managedLane) setUp(specCtx SpecContext) {
 	Expect(e2eConfig).NotTo(BeNil(), "e2eConfig is required for the %s lane", l.input.Lane)
@@ -451,10 +468,17 @@ func (l *managedLane) setUp(specCtx SpecContext) {
 		Fail(fmt.Sprintf("-e2e.flavor (E2E_FLAVOR) %q runs no managed lane; use %s (IKS lane), %s (ROKS lane) or %s "+
 			"(the opt-in CA rotation lane)", flavor, iksFlavor, roksFlavor, iksSingleZoneFlavor))
 	}
-	if flavor != l.input.Flavor {
+	// A whole lane of another flavor skips here, as it always has. A part of the IKS lane does not: it may skip on
+	// another flavor only while E2E_MANAGED_LANE_PART is unset, and fails when the variable asks for a part on a
+	// flavor that cannot run one, which selectPart decides (managedtools.DecideLanePart), so that such a run cannot
+	// pass with every spec skipped.
+	if flavor != l.input.Flavor && l.input.Part == nil {
 		Skip(fmt.Sprintf("the %s lane runs only with -e2e.flavor=%s (E2E_FLAVOR); this run uses %q",
 			l.input.Lane, l.input.Flavor, flavor))
 	}
+	// Before anything else: a container that the run did not ask for skips, and a selection that would run nothing,
+	// or the whole lane next to one of its parts, fails (managed_parts_test.go).
+	l.selectPart()
 	l.deadline = time.Now().Add(l.input.Timeout)
 	ctx, cancel := context.WithDeadline(specCtx, l.deadline)
 	defer cancel()
@@ -490,12 +514,12 @@ func (l *managedLane) setUp(specCtx SpecContext) {
 	l.clusterctlVariables = vars
 }
 
-// validateVariables fails unless every required variable is set, the janitor switch and the leftover scope are valid,
-// the templates will ask IBM to delete the cluster's persistent storage with the cluster, for a lane with
-// RegistryBuckets the templates will ask IBM to delete the cluster's registry bucket with the cluster, COS_INSTANCE_CRN
-// is a COS instance CRN and the 404 wait of the registry bucket check leaves it registryBucketGoneTimeout, and, for the
-// IKS lane, the upgrade is one minor. It also reads the path through which the CI heartbeat reports a lost Boskos
-// lease.
+// validateVariables fails unless every required variable is set, the janitor switch and the leftover scope are valid
+// (for a part of the IKS lane: the janitor off and the cluster scope), the templates will ask IBM to delete the
+// cluster's persistent storage with the cluster, for a lane with RegistryBuckets the templates will ask IBM to delete
+// the cluster's registry bucket with the cluster, COS_INSTANCE_CRN is a COS instance CRN and the 404 wait of the
+// registry bucket check leaves it registryBucketGoneTimeout, and, for the IKS lane, the upgrade is one minor. It also
+// reads the path through which the CI heartbeat reports a lost Boskos lease.
 func (l *managedLane) validateVariables() {
 	var missing []string
 	for _, name := range l.input.RequiredVariables {
@@ -510,6 +534,10 @@ func (l *managedLane) validateVariables() {
 	Expect(err).NotTo(HaveOccurred())
 	l.leftoverScope, err = managedtools.ParseLeftoverScope(e2eConfig.GetVariableOrEmpty(managedtools.LeftoverScopeVariable))
 	Expect(err).NotTo(HaveOccurred())
+	if l.input.Part != nil {
+		// The parts are built to run next to each other: no janitor, and a leftover check of the part's own cluster.
+		Expect(managedtools.ValidateLanePartSharing(*l.input.Part, l.janitor, l.leftoverScope)).To(Succeed())
+	}
 	Expect(managedtools.ValidateLanePersistentStorage(
 		e2eConfig.GetVariableOrEmpty(managedtools.PersistentStorageVariable))).To(Succeed())
 	Expect(managedtools.ValidateLaneOutboundTrafficProtection(
@@ -531,11 +559,20 @@ func (l *managedLane) validateVariables() {
 	}
 }
 
-// buildNames applies the name contract: <E2E_NAME_PREFIX>-<E2E_RUN_ID>-<lane>.
+// buildNames applies the name contract: <E2E_NAME_PREFIX>-<E2E_RUN_ID>-<lane>, or, for a part of the IKS lane,
+// <E2E_NAME_PREFIX>-<E2E_RUN_ID>-iks-<code> (managedtools.LanePartClusterName), whose code keeps the parts' names
+// apart.
 func (l *managedLane) buildNames() {
 	l.namePrefix = variable(varNamePrefix, managedtools.DefaultNamePrefix)
 	id, err := runID()
 	Expect(err).NotTo(HaveOccurred())
+	if l.input.Part != nil {
+		l.clusterName, err = managedtools.LanePartClusterName(l.namePrefix, id, *l.input.Part)
+		Expect(err).NotTo(HaveOccurred(), "the e2e cluster name <%s>-<%s>-iks-%s of the IKS lane part %s breaks the "+
+			"name contract", varNamePrefix, varRunID, l.input.Part.ClusterNameCode, l.input.Part.Name)
+		Byf("The IKS lane part %s's cluster is %s", l.input.Part.Name, l.clusterName)
+		return
+	}
 	l.clusterName, err = managedtools.ClusterName(l.namePrefix, id, l.input.Lane)
 	Expect(err).NotTo(HaveOccurred(), "the e2e cluster name <%s>-<%s>-<lane> breaks the name contract", varNamePrefix, varRunID)
 	Byf("The %s lane's cluster is %s", l.input.Lane, l.clusterName)
@@ -600,9 +637,10 @@ func (l *managedLane) runJanitor(ctx context.Context) {
 }
 
 // buildInventoryScope sets what the inventory baseline and the final leftover check cover: the whole resource group
-// (E2E_MANAGED_LEFTOVER_SCOPE=account), or only the run's own clusters and the VPC resources of the lane's VPC (lane),
-// for which it resolves IBMCLOUD_VPC_NAME to the VPC's ID and switches the VPC client to attributing load balancers to
-// their VPC.
+// (E2E_MANAGED_LEFTOVER_SCOPE=account), only the run's own clusters and the VPC resources of the lane's VPC (lane), for
+// which it resolves IBMCLOUD_VPC_NAME to the VPC's ID and switches the VPC client to attributing load balancers to
+// their VPC, or only the lane's own cluster and the VPC resources named after its IBM cluster ID (cluster), which needs
+// no VPC lookup: the IDs come in later, as the lane learns them (snapshot).
 //
 // Parameters:
 //   - ctx bounds the VPC lookup.
@@ -614,6 +652,11 @@ func (l *managedLane) buildInventoryScope(ctx context.Context) {
 		id, err := runID()
 		Expect(err).NotTo(HaveOccurred())
 		l.scope, err = managedtools.NewLaneScope(l.namePrefix, id, vpcID)
+		Expect(err).NotTo(HaveOccurred())
+	}
+	if l.leftoverScope == managedtools.LeftoverScopeCluster {
+		var err error
+		l.scope, err = managedtools.NewClusterScope(l.clusterName)
 		Expect(err).NotTo(HaveOccurred())
 	}
 	// Set before the baseline, so that the baseline and every later snapshot see load balancers the same way. Only
@@ -643,7 +686,9 @@ func (l *managedLane) takeBaseline(ctx context.Context) {
 }
 
 // snapshot takes an inventory snapshot and keeps only the resources of the lane's leftover scope. The baseline and the
-// final diff both come from here, so they always cover the same resources.
+// final diff both come from here, so they always cover the same resources. The cluster scope also gets the IBM cluster
+// IDs the lane has learnt so far (none at the baseline, which is taken before the cluster exists, so that nothing named
+// after it can be in the baseline either); the other scopes ignore them.
 //
 // Parameters:
 //   - ctx bounds the requests.
@@ -652,7 +697,7 @@ func (l *managedLane) snapshot(ctx context.Context) (managedtools.Snapshot, erro
 	if err != nil {
 		return managedtools.Snapshot{}, err
 	}
-	return l.scope.Apply(snapshot), nil
+	return l.scope.WithClusterIDs(l.runClusterIDs).Apply(snapshot), nil
 }
 
 // create applies the lane's flavor and waits for the control plane and the initial MachinePool. It then checks that
@@ -1453,7 +1498,7 @@ func (l *managedLane) capiCleanup(ctx SpecContext) {
 	if l.result != nil {
 		cluster = l.result.Cluster
 	}
-	if l.input.RegistryBuckets {
+	if l.input.RegistryBuckets || l.scope.NeedsClusterIDs() {
 		l.recordControlPlaneClusterIDs(ctx)
 	}
 	dumpSpecResourcesAndCleanup(ctx, cleanupInput{
@@ -1464,8 +1509,9 @@ func (l *managedLane) capiCleanup(ctx SpecContext) {
 		ArtifactFolder:    artifactFolder,
 		Namespace:         l.namespace,
 		CancelWatches:     l.cancelWatches,
-		IntervalsGetter:   e2eConfig.GetIntervals,
-		SkipCleanup:       skipCleanup,
+		// The lane's intervals, also for a part of the IKS lane, whose SpecName names only its namespace.
+		IntervalsGetter: func(_, key string) []interface{} { return e2eConfig.GetIntervals(l.intervalsName(), key) },
+		SkipCleanup:     skipCleanup,
 	})
 }
 
@@ -1528,7 +1574,8 @@ func (l *managedLane) recordClusterID(id string) {
 // before the delete step leaves the cluster's ID only there. A failed read is logged and not fatal, because the CAPI
 // deletion must run anyway; the registry bucket check then cannot attribute that cluster's registry bucket to the run,
 // should IBM leave it, and reports it as a leftover in the account scope and as not attributed to the run in the lane
-// scope.
+// scope. The cluster scope needs the IDs too (InventoryScope.NeedsClusterIDs): without them the final leftover check
+// sees the cluster itself but none of the load balancers and security groups IBM named after it.
 //
 // Parameters:
 //   - ctx bounds the read.
@@ -1545,11 +1592,12 @@ func (l *managedLane) recordControlPlaneClusterIDs(ctx context.Context) {
 
 // registryBucketCheck checks, for a lane with RegistryBuckets, that IBM removed the registry buckets it created in the
 // COS instance COS_INSTANCE_CRN for the run's ROKS clusters, and fails the lane on every other new bucket of its
-// leftover scope (managedtools.CheckRegistryBuckets); the lane scope only logs those. IBM keeps a ROKS cluster's
-// registry bucket when the cluster is deleted, unless the DELETE carries deleteOpenShiftRegistryCOSBucket=true, as
-// CAPIBM's DELETE of the lane's cluster does (spec.deletion.registryBucket Delete) and the IBM backstop's and the
-// janitor's do. So this check proves live that the option works end to end. It deletes nothing: a bucket that IBM left
-// fails the lane naming it, so that the finding is reported rather than cleaned up silently.
+// leftover scope (managedtools.CheckRegistryBuckets); the lane and cluster scopes only log those. IBM keeps a ROKS
+// cluster's registry bucket when the cluster is deleted, unless the DELETE carries
+// deleteOpenShiftRegistryCOSBucket=true, as CAPIBM's DELETE of the lane's cluster does (spec.deletion.registryBucket
+// Delete) and the IBM backstop's and the janitor's do. So this check proves live that the option works end to end. It
+// deletes nothing: a bucket that IBM left fails the lane naming it, so that the finding is reported rather than
+// cleaned up silently.
 //
 // It first waits until IBM answers 404 for every cluster of the run (registryClusterGoneInterval): IBM deletes the
 // bucket with the cluster. When CAPIBM did not delete the cluster, the IBM backstop sends the DELETE just before, so the
@@ -1610,6 +1658,10 @@ func (l *managedLane) finalCleanup(ctx SpecContext) {
 		return
 	}
 	Byf("Comparing the IBM inventory with the baseline of %s", l.baseline.TakenAt.Format(time.RFC3339))
+	if l.scope.NeedsClusterIDs() {
+		// The scope was logged at set-up, before the cluster had an ID; log what it covers now.
+		Byf("Leftover check of the %s lane: %s", l.input.Lane, l.scope.WithClusterIDs(l.runClusterIDs))
+	}
 	eventually(ctx, func(g Gomega) {
 		after, err := l.snapshot(ctx)
 		g.Expect(err).NotTo(HaveOccurred())

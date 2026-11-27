@@ -41,8 +41,8 @@ import (
 // waits, bounded, until IBM no longer lists a new bucket named after that cluster, and fails naming the bucket if one
 // remains (CheckRegistryBuckets). That proves live that CAPIBM's DELETE asked for the deletion and that IBM carried it
 // out. The e2e tooling deletes no bucket itself: a bucket IBM left is a finding to report, not something to clean up
-// silently. It touches no other new bucket either: the account scope fails the lane naming them, and the lane scope only
-// reports them as not attributed to the run.
+// silently. It touches no other new bucket either: the account scope fails the lane naming them, and the lane and
+// cluster scopes only report them as not attributed to the run.
 
 // COSInstanceCRNVariable is the e2e configuration variable with the CRN of the Cloud Object Storage instance that the
 // ROKS lane's clusters store their image registry in, and whose buckets the lane checks.
@@ -133,9 +133,9 @@ type BucketDiff struct {
 	RunRegistry []Bucket
 	// Leftovers are the other new buckets in the account scope. The lane fails naming them and never touches them.
 	Leftovers []Bucket
-	// NotAttributed are the other new buckets in the lane scope. The lane never touches them and does not fail on
-	// them, because nothing proves they are the run's, but it reports them: one of them may still be the run's own
-	// registry bucket, if IBM named it in another form or the lane never learnt its cluster's ID.
+	// NotAttributed are the other new buckets in the lane and cluster scopes. The lane never touches them and does not
+	// fail on them, because nothing proves they are the run's, but it reports them: one of them may still be the run's
+	// own registry bucket, if IBM named it in another form or the lane never learnt its cluster's ID.
 	NotAttributed []Bucket
 }
 
@@ -144,8 +144,8 @@ type BucketDiff struct {
 // name, so it is in no list. Buckets that disappeared during the run are not reported.
 //
 // The scope decides about the other new buckets, as it does for the inventory diff: the account scope reports every
-// one of them as a leftover, whoever created it; the lane scope reports them as not attributed to the run, because
-// only the name of a registry bucket says which cluster, and so which run, it belongs to.
+// one of them as a leftover, whoever created it; the lane and cluster scopes report them as not attributed to the
+// run, because only the name of a registry bucket says which cluster, and so which run, it belongs to.
 //
 // Parameters:
 //   - before is the listing taken before the lane created anything.
@@ -196,7 +196,7 @@ type BucketCheckReport struct {
 	Remaining []Bucket
 	// Leftovers are the other new buckets in the account scope, untouched; each fails the check.
 	Leftovers []Bucket
-	// NotAttributed are the other new buckets in the lane scope, untouched; they do not fail the check.
+	// NotAttributed are the other new buckets in the lane and cluster scopes, untouched; they do not fail the check.
 	NotAttributed []Bucket
 }
 
