@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -41,12 +42,44 @@ import (
 
 func TestLeftoverResourcesMessage(t *testing.T) {
 	retain, deleteStorage := kubernetesservice.RetainPersistentStorage, kubernetesservice.DeletePersistentStorage
+	iks := func(storage kubernetesservice.PersistentStorage) kubernetesservice.DeleteClusterOptions {
+		return kubernetesservice.DeleteClusterOptions{PersistentStorage: storage}
+	}
+	roks := func(storage kubernetesservice.PersistentStorage, bucket kubernetesservice.RegistryBucket) kubernetesservice.DeleteClusterOptions {
+		return kubernetesservice.DeleteClusterOptions{PersistentStorage: storage, RegistryBucket: bucket}
+	}
 	// failedIKS and failedROKS end every message about a DELETE that CAPIBM sent: status.deletionRequestTime is also
-	// kept when IBM refused that DELETE, so the message names only what CAPIBM asked for.
+	// kept when IBM refused that DELETE, so the message names only what CAPIBM asked for. For ROKS it names the registry
+	// bucket by the pattern IBM was observed to use, so that the user can find it.
 	const storageKinds = "such as VPC Block volumes, VPC File shares and VPC Block snapshots"
 	const failedIKS = ". If that DELETE failed, or the cluster was deleted elsewhere, whoever deleted it decided what " +
 		"happened to the storage of its persistent volumes, " + storageKinds
-	const failedROKS = failedIKS + ", and to the registry bucket in the Cloud Object Storage instance"
+	const roksBucketDecided = ", and to the registry bucket roks-iksclusterid00000001-* in the Cloud Object Storage instance"
+	const failedROKS = failedIKS + roksBucketDecided
+	// retainBucket, explicitFalseBucket and deleteBucket are the registry bucket sentences of a ROKS DELETE. Each says
+	// only what CAPIBM asked for: when IBM deletes the bucket is not verified, IBM may have refused the DELETE, and how
+	// IBM handles an explicit false is not verified either, so a kept bucket is named on the condition that IBM keeps it.
+	// retainBucket is Retain as CAPIBM sends it, without the parameter; explicitFalseBucket is the explicit false that
+	// RegistryBucketOnDelete does not send until IBM confirms how it handles it.
+	const keptBucket = "a bucket IBM keeps stays in the Cloud Object Storage instance with the registry's images until you " +
+		"delete it"
+	const retainBucket = ". It did not ask IBM to delete the registry bucket roks-iksclusterid00000001-* " +
+		"(spec.deletion.registryBucket Retain, also when omitted, sends no deleteOpenShiftRegistryCOSBucket): " + keptBucket
+	const explicitFalseBucket = ". It asked IBM to keep the registry bucket roks-iksclusterid00000001-* " +
+		"(spec.deletion.registryBucket Retain, also when omitted; deleteOpenShiftRegistryCOSBucket=false): " + keptBucket
+	const deleteBucket = ". It asked IBM to delete the registry bucket roks-iksclusterid00000001-* in the Cloud Object " +
+		"Storage instance, with the images in it, and the bucket's service key (spec.deletion.registryBucket Delete, " +
+		"deleteOpenShiftRegistryCOSBucket=true)"
+	const retainStorage = "CAPIBM's last DELETE asked IBM to keep the cluster's persistent storage " +
+		"(spec.deletion.persistentStorage Retain, also when omitted; deleteResources=false), such as the VPC Block volumes, " +
+		"VPC File shares and VPC Block snapshots of its persistent volumes, which are billed until you delete them"
+	const deleteStorageText = "CAPIBM's last DELETE asked IBM to delete the cluster's persistent storage " +
+		"(spec.deletion.persistentStorage Delete, deleteResources=true). Such a DELETE was observed to remove only the VPC " +
+		"Block volumes and VPC File shares that a storage class with reclaimPolicy Delete provisioned, and to keep those " +
+		"of a storage class with reclaimPolicy Retain and the VPC Block snapshots; statically provisioned storage is not " +
+		"the cluster's and remains too. Check the account for the cluster's volumes and file shares, which IBM's storage " +
+		"drivers name after its PersistentVolumes (pvc-<uid>) and were seen to tag clusterid:iksclusterid00000001, and " +
+		"for the snapshots of its VolumeSnapshots, which carry no tags, and delete those that remain: they are billed"
 	// fileShareNote follows the per-cluster resources in every message: a VPC File share that remains keeps its mount
 	// target, and with it the cluster's security groups and the subnet, in use (observed on IBM Cloud, ROKS 4.22),
 	// whatever CAPIBM asked for. It names the mount target, not the share, as what must go: a user who keeps the share
@@ -55,31 +88,33 @@ func TestLeftoverResourcesMessage(t *testing.T) {
 		"that remains keeps its mount target (a network interface in kube-iksclusterid00000001 and in the subnet), and " +
 		"with it all three groups and the subnet, until that mount target is deleted: delete the mount target to keep " +
 		"the share and its data, or the share itself. "
-	// outcomes are claims about what IBM did with this cluster's storage, which CAPIBM cannot know because it cannot tell
-	// whether IBM accepted its DELETE: the message may say what such a DELETE was observed to remove, never what
-	// happened.
+	// outcomes are claims about what IBM did with this cluster's storage or registry bucket, which CAPIBM cannot know
+	// because it cannot tell whether IBM accepted its DELETE: the message may say what such a DELETE was observed to
+	// remove, and what a bucket that IBM keeps means for the user, never what happened.
 	outcomes := []string{"Deleted by IBM", "deleted by IBM", "Kept by design", "kept by design", "IBM deleted it", "IBM kept it",
-		"deleted with the cluster", "kept with the cluster"}
-	// stale is the wording the observations on IBM Cloud replaced: IBM's two conflicting pages no longer decide what
-	// the message says that Delete removes, the observed matrix is not stated as a rule for every cluster ("removes
-	// only"), and the share's mount target, not the share, is what holds the security groups.
+		"deleted with the cluster", "kept with the cluster", "bucket is gone", "bucket was deleted", "IBM deleted the registry",
+		"remains in the Cloud Object Storage", "bucket remains", "so the bucket"}
+	// stale is the wording the observations on IBM Cloud and the registry bucket option replaced: IBM's two conflicting
+	// pages no longer decide what the message says that Delete removes, the observed matrix is not stated as a rule for
+	// every cluster ("removes only"), the share's mount target, not the share, is what holds the security groups, and
+	// CAPIBM can now ask IBM to delete the registry bucket.
 	stale := []string{"documentation conflicts", "VPC Block volumes may remain", "Such a DELETE removes only",
-		"until you delete that share"}
+		"until you delete that share", "CAPIBM never asks IBM to delete the registry bucket"}
 	deny := func(extra ...string) []string { return append(append(extra, outcomes...), stale...) }
 	testCases := []struct {
 		name         string
 		vpcID        string
 		distribution controlplanev1.Distribution
-		sent         kubernetesservice.PersistentStorage
+		sent         kubernetesservice.DeleteClusterOptions
 		want         string
 		// wantSuffix is how the message must end; "" skips the check.
 		wantSuffix string
-		// wantNot must not appear: a message must never claim what IBM did with the storage, nor claim that CAPIBM asked
-		// for the other choice.
+		// wantNot must not appear: a message must never claim what IBM did with the storage or the bucket, nor claim
+		// that CAPIBM asked for the other choice.
 		wantNot []string
 	}{
 		{
-			name: "IKS with Retain", vpcID: "r006-vpc", distribution: controlplanev1.DistributionKubernetes, sent: retain,
+			name: "IKS with Retain", vpcID: "r006-vpc", distribution: controlplanev1.DistributionKubernetes, sent: iks(retain),
 			want: "IBM cluster iksclusterid00000001 is deleted. CAPIBM deletes nothing in VPC r006-vpc, so these resources remain " +
 				"there. Permanently, because IBM never deletes them, even when the last cluster leaves the VPC (delete them only " +
 				"when no cluster or other resource in the VPC uses them): the VPE gateways iks-api-r006-vpc, iks-cos-r006-vpc, " +
@@ -88,48 +123,61 @@ func TestLeftoverResourcesMessage(t *testing.T) {
 				"November 2026 (IBM documents neither its name nor whether it is ever deleted). Removed by IKS within about " +
 				"10 minutes, and until then blocking the deletion of the subnets or the VPC: the load balancers kube-iksclusterid00000001-*, the security groups kube-iksclusterid00000001, " +
 				"kube-lbaas-iksclusterid00000001 and kube-vpegw-iksclusterid00000001 and the VPE gateway iks-iksclusterid00000001. " +
-				fileShareNote +
-				"CAPIBM's last DELETE asked IBM to keep the cluster's persistent storage (spec.deletion.persistentStorage " +
-				"Retain, also when omitted; deleteResources=false), such as the VPC Block volumes, VPC File shares and VPC " +
-				"Block snapshots of its persistent volumes, which are billed until you delete them" + failedIKS,
+				fileShareNote + retainStorage + failedIKS,
 			wantSuffix: failedIKS,
-			wantNot:    deny("asked IBM to delete", "registry bucket"),
+			wantNot:    deny("asked IBM to delete", "registry bucket", "deleteOpenShiftRegistryCOSBucket"),
 		},
 		{
-			name: "ROKS with Retain names the registry bucket", vpcID: "r006-vpc",
-			distribution: controlplanev1.DistributionOpenShift, sent: retain,
-			want: "and the VPE gateway iks-iksclusterid00000001. " + fileShareNote + "CAPIBM's last DELETE asked IBM to keep " +
-				"the cluster's persistent storage (spec.deletion.persistentStorage Retain, also when omitted; " +
-				"deleteResources=false), such as the VPC Block volumes, VPC File shares and VPC Block snapshots of its " +
-				"persistent volumes, which are billed until you delete them. CAPIBM never asks IBM to delete the registry " +
-				"bucket in the Cloud Object Storage instance" + failedROKS,
+			// Retain as RegistryBucketOnDelete sends it for OpenShift: no parameter, the form IBM was observed to keep the
+			// bucket with. The message says only that CAPIBM did not ask for the deletion, and what a kept bucket means.
+			name: "ROKS with Retain for both names the registry bucket CAPIBM did not ask IBM to delete", vpcID: "r006-vpc",
+			distribution: controlplanev1.DistributionOpenShift, sent: roks(retain, kubernetesservice.NoRegistryBucket),
+			want:       "and the VPE gateway iks-iksclusterid00000001. " + fileShareNote + retainStorage + retainBucket + failedROKS,
 			wantSuffix: failedROKS,
-			wantNot:    deny("asked IBM to delete the cluster's"),
+			wantNot:    deny("asked IBM to delete", "deleteOpenShiftRegistryCOSBucket=", "asked IBM to keep the registry"),
+		},
+		{
+			// An explicit false, which RegistryBucketOnDelete does not send until IBM confirms how it handles it, still
+			// gets a sentence that names only the request.
+			name:  "ROKS with an explicit false asks IBM to keep the registry bucket and claims nothing about it",
+			vpcID: "r006-vpc", distribution: controlplanev1.DistributionOpenShift,
+			sent:       roks(retain, kubernetesservice.RetainRegistryBucket),
+			want:       retainStorage + explicitFalseBucket + failedROKS,
+			wantSuffix: failedROKS,
+			wantNot:    deny("asked IBM to delete", "deleteOpenShiftRegistryCOSBucket=true", "did not ask IBM"),
 		},
 		{
 			// What such a DELETE removes and leaves is the observed matrix (IKS 1.36, ROKS 4.22), said as an
 			// observation, not IBM's two conflicting pages; the user finds the leftovers by name or by the clusterid: tag
 			// that IBM's storage drivers were seen to set, which outlives the cluster's PersistentVolumes.
 			name: "IKS with Delete names what such a DELETE leaves", vpcID: "r006-vpc",
-			distribution: controlplanev1.DistributionKubernetes, sent: deleteStorage,
-			want: "and the VPE gateway iks-iksclusterid00000001. " + fileShareNote + "CAPIBM's last DELETE asked IBM to " +
-				"delete the cluster's persistent storage (spec.deletion.persistentStorage Delete, deleteResources=true). Such " +
-				"a DELETE was observed to remove only the VPC Block volumes and VPC File shares that a storage class with " +
-				"reclaimPolicy Delete provisioned, and to keep those of a storage class with reclaimPolicy Retain and the VPC " +
-				"Block snapshots; statically provisioned storage is not the cluster's and remains too. Check the account for " +
-				"the cluster's volumes and file shares, which IBM's storage drivers name after its PersistentVolumes " +
-				"(pvc-<uid>) and were seen to tag clusterid:iksclusterid00000001, and for the snapshots of its " +
-				"VolumeSnapshots, which carry no tags, and delete those that remain: they are billed" + failedIKS,
+			distribution: controlplanev1.DistributionKubernetes, sent: iks(deleteStorage),
+			want:       "and the VPE gateway iks-iksclusterid00000001. " + fileShareNote + deleteStorageText + failedIKS,
 			wantSuffix: failedIKS,
-			wantNot:    deny("asked IBM to keep", "registry bucket"),
+			wantNot:    deny("asked IBM to keep", "registry bucket", "deleteOpenShiftRegistryCOSBucket"),
 		},
 		{
-			name: "ROKS with Delete never asks IBM to delete the registry bucket", vpcID: "r006-vpc",
-			distribution: controlplanev1.DistributionOpenShift, sent: deleteStorage,
-			want: "delete those that remain: they are billed. CAPIBM never asks IBM to delete the registry bucket in the " +
-				"Cloud Object Storage instance" + failedROKS,
+			name: "ROKS with Delete for both asks IBM to delete the registry bucket and claims nothing about it", vpcID: "r006-vpc",
+			distribution: controlplanev1.DistributionOpenShift, sent: roks(deleteStorage, kubernetesservice.DeleteRegistryBucket),
+			want:       deleteStorageText + deleteBucket + failedROKS,
 			wantSuffix: failedROKS,
-			wantNot:    deny("asked IBM to keep", "Retain, also when omitted"),
+			wantNot:    deny("asked IBM to keep", "Retain, also when omitted", "did not ask IBM", keptBucket),
+		},
+		{
+			// The two choices are independent: the storage sentence follows persistentStorage, the bucket sentence
+			// registryBucket.
+			name: "ROKS keeping the storage and deleting the registry bucket", vpcID: "r006-vpc",
+			distribution: controlplanev1.DistributionOpenShift, sent: roks(retain, kubernetesservice.DeleteRegistryBucket),
+			want:       retainStorage + deleteBucket + failedROKS,
+			wantSuffix: failedROKS,
+			wantNot:    deny("asked IBM to delete the cluster's", "deleteOpenShiftRegistryCOSBucket=false", "did not ask IBM"),
+		},
+		{
+			name: "ROKS deleting the storage and keeping the registry bucket", vpcID: "r006-vpc",
+			distribution: controlplanev1.DistributionOpenShift, sent: roks(deleteStorage, kubernetesservice.NoRegistryBucket),
+			want:       deleteStorageText + retainBucket + failedROKS,
+			wantSuffix: failedROKS,
+			wantNot:    deny("asked IBM to keep the cluster's", "deleteOpenShiftRegistryCOSBucket=", "It asked IBM to delete the registry"),
 		},
 		{
 			name: "IKS deleted outside CAPIBM claims nothing about the storage", vpcID: "r006-vpc",
@@ -137,17 +185,26 @@ func TestLeftoverResourcesMessage(t *testing.T) {
 			want: "and the VPE gateway iks-iksclusterid00000001. " + fileShareNote + "CAPIBM sent no DELETE for this " +
 				"cluster, so whoever deleted it decided what happened to the storage of its persistent volumes, " + storageKinds,
 			wantSuffix: storageKinds,
-			wantNot:    deny("asked IBM", "If that DELETE failed", "registry bucket", "Such a DELETE"),
+			wantNot:    deny("asked IBM", "ask IBM", "If that DELETE failed", "registry bucket", "Such a DELETE"),
 		},
 		{
 			name: "ROKS deleted outside CAPIBM claims nothing about the registry bucket either", vpcID: "r006-vpc",
 			distribution: controlplanev1.DistributionOpenShift,
-			want:         storageKinds + ", and to the registry bucket in the Cloud Object Storage instance",
-			wantSuffix:   storageKinds + ", and to the registry bucket in the Cloud Object Storage instance",
-			wantNot:      deny("asked IBM", "If that DELETE failed", "Such a DELETE"),
+			want:         storageKinds + roksBucketDecided,
+			wantSuffix:   storageKinds + roksBucketDecided,
+			wantNot:      deny("asked IBM", "ask IBM", "If that DELETE failed", "Such a DELETE", keptBucket),
 		},
 		{
-			name: "an unknown VPC is named by placeholder", distribution: controlplanev1.DistributionKubernetes, sent: retain,
+			// DeleteCluster refuses a registry bucket choice that is none of the three before it sends anything; if one
+			// reached the message, it claims nothing about the bucket beyond who decided.
+			name: "ROKS with an unknown registry bucket choice claims nothing about the bucket", vpcID: "r006-vpc",
+			distribution: controlplanev1.DistributionOpenShift, sent: roks(retain, "yes"),
+			want:       retainStorage + failedROKS,
+			wantSuffix: failedROKS,
+			wantNot:    deny("deleteOpenShiftRegistryCOSBucket", "It asked IBM", "It did not ask IBM"),
+		},
+		{
+			name: "an unknown VPC is named by placeholder", distribution: controlplanev1.DistributionKubernetes, sent: iks(retain),
 			want: "the security group kube-vpegw-<vpc-id>.",
 		},
 	}
@@ -185,6 +242,149 @@ func TestStorageOnDelete(t *testing.T) {
 			NewWithT(t).Expect(storageOnDelete(tc.policy)).To(Equal(tc.want))
 		})
 	}
+}
+
+// TestRegistryBucketOnDelete locks the mapping from spec.deletion.registryBucket to IBM's DELETE: an IKS cluster names
+// no registry bucket whatever the field says (the schema refuses it there); for OpenShift only an explicit Delete asks
+// IBM to delete the bucket (deleteOpenShiftRegistryCOSBucket=true), and omitted, Retain and a value the schema would
+// refuse all send no parameter, the form IBM was observed to keep the bucket with. They never send the explicit false
+// (RetainRegistryBucket), whose handling by IBM is not yet verified: a server that took any value of the parameter as
+// a request to delete would otherwise delete the images of every default ROKS deletion.
+func TestRegistryBucketOnDelete(t *testing.T) {
+	testCases := []struct {
+		name         string
+		distribution controlplanev1.Distribution
+		policy       controlplanev1.RegistryBucketPolicy
+		want         kubernetesservice.RegistryBucket
+	}{
+		{name: "OpenShift, omitted", distribution: controlplanev1.DistributionOpenShift, want: kubernetesservice.NoRegistryBucket},
+		{name: "OpenShift, Retain", distribution: controlplanev1.DistributionOpenShift, policy: controlplanev1.RegistryBucketRetain,
+			want: kubernetesservice.NoRegistryBucket},
+		{name: "OpenShift, Delete", distribution: controlplanev1.DistributionOpenShift, policy: controlplanev1.RegistryBucketDelete,
+			want: kubernetesservice.DeleteRegistryBucket},
+		{name: "OpenShift, a value the schema refuses", distribution: controlplanev1.DistributionOpenShift, policy: "delete",
+			want: kubernetesservice.NoRegistryBucket},
+		{name: "Kubernetes, omitted", distribution: controlplanev1.DistributionKubernetes, want: kubernetesservice.NoRegistryBucket},
+		{name: "Kubernetes, Delete the schema refuses", distribution: controlplanev1.DistributionKubernetes,
+			policy: controlplanev1.RegistryBucketDelete, want: kubernetesservice.NoRegistryBucket},
+		{name: "an unknown distribution", distribution: "Classic", policy: controlplanev1.RegistryBucketDelete,
+			want: kubernetesservice.NoRegistryBucket},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			got := RegistryBucketOnDelete(tc.distribution, tc.policy)
+			g.Expect(got).To(Equal(tc.want))
+			g.Expect(got).NotTo(Equal(kubernetesservice.RetainRegistryBucket), "the explicit false is not sent until IBM confirms it")
+		})
+	}
+}
+
+// TestDeletionRequestOf locks what status.deletionRequest records for a DELETE sent now: every value other than an
+// explicit Delete is recorded as Retain, which is what the DELETE asks for, and the registry bucket only for OpenShift.
+func TestDeletionRequestOf(t *testing.T) {
+	retain, deleteStorage := controlplanev1.PersistentStorageRetain, controlplanev1.PersistentStorageDelete
+	testCases := []struct {
+		name         string
+		distribution controlplanev1.Distribution
+		deletion     controlplanev1.DeletionSpec
+		want         controlplanev1.DeletionRequest
+	}{
+		{name: "IKS, omitted", distribution: controlplanev1.DistributionKubernetes,
+			want: controlplanev1.DeletionRequest{PersistentStorage: retain}},
+		{name: "IKS, Delete", distribution: controlplanev1.DistributionKubernetes,
+			deletion: controlplanev1.DeletionSpec{PersistentStorage: deleteStorage},
+			want:     controlplanev1.DeletionRequest{PersistentStorage: deleteStorage}},
+		{name: "IKS, a registry bucket choice the schema refuses is not recorded", distribution: controlplanev1.DistributionKubernetes,
+			deletion: controlplanev1.DeletionSpec{RegistryBucket: controlplanev1.RegistryBucketDelete},
+			want:     controlplanev1.DeletionRequest{PersistentStorage: retain}},
+		{name: "OpenShift, omitted", distribution: controlplanev1.DistributionOpenShift,
+			want: controlplanev1.DeletionRequest{PersistentStorage: retain, RegistryBucket: controlplanev1.RegistryBucketRetain}},
+		{name: "OpenShift, Delete for both", distribution: controlplanev1.DistributionOpenShift,
+			deletion: controlplanev1.DeletionSpec{PersistentStorage: deleteStorage, RegistryBucket: controlplanev1.RegistryBucketDelete},
+			want:     controlplanev1.DeletionRequest{PersistentStorage: deleteStorage, RegistryBucket: controlplanev1.RegistryBucketDelete}},
+		{name: "OpenShift, values the schema refuses are recorded as Retain", distribution: controlplanev1.DistributionOpenShift,
+			deletion: controlplanev1.DeletionSpec{PersistentStorage: "delete", RegistryBucket: "delete"},
+			want:     controlplanev1.DeletionRequest{PersistentStorage: retain, RegistryBucket: controlplanev1.RegistryBucketRetain}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cp := &controlplanev1.IBMCloudManagedControlPlane{Spec: controlplanev1.IBMCloudManagedControlPlaneSpec{
+				Distribution: tc.distribution, Deletion: tc.deletion}}
+			NewWithT(t).Expect(deletionRequestOf(cp)).To(Equal(tc.want))
+		})
+	}
+}
+
+// TestDeleteOptions checks that a deletion request maps to both choices of IBM's DELETE, each on its own, and that the
+// DELETE built from what deletionRequestOf records carries exactly spec.deletion's choices.
+func TestDeleteOptions(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect(deleteOptions(controlplanev1.DistributionOpenShift, controlplanev1.DeletionRequest{
+		PersistentStorage: controlplanev1.PersistentStorageRetain, RegistryBucket: controlplanev1.RegistryBucketDelete,
+	})).To(Equal(kubernetesservice.DeleteClusterOptions{
+		PersistentStorage: kubernetesservice.RetainPersistentStorage,
+		RegistryBucket:    kubernetesservice.DeleteRegistryBucket,
+	}))
+	g.Expect(deleteOptions(controlplanev1.DistributionOpenShift, controlplanev1.DeletionRequest{
+		PersistentStorage: controlplanev1.PersistentStorageDelete, RegistryBucket: controlplanev1.RegistryBucketRetain,
+	})).To(Equal(kubernetesservice.DeleteClusterOptions{
+		PersistentStorage: kubernetesservice.DeletePersistentStorage,
+		RegistryBucket:    kubernetesservice.NoRegistryBucket,
+	}), "Retain sends no deleteOpenShiftRegistryCOSBucket")
+	g.Expect(deleteOptions(controlplanev1.DistributionKubernetes, controlplanev1.DeletionRequest{
+		PersistentStorage: controlplanev1.PersistentStorageDelete,
+	})).To(Equal(kubernetesservice.DeleteClusterOptions{
+		PersistentStorage: kubernetesservice.DeletePersistentStorage,
+	}))
+}
+
+// TestLastDeleteOptions checks that the LeftoverResources event names what CAPIBM's last DELETE carried: nothing when
+// CAPIBM sent none, status.deletionRequest when it did, also after spec.deletion changed the other way (IBM never
+// received that change unless CAPIBM sent the DELETE again, which rewrites the record), and spec.deletion only for a
+// status that holds the time without the record, which CAPIBM never writes.
+func TestLastDeleteOptions(t *testing.T) {
+	sentAt := metav1.NewTime(time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC))
+	deleteBoth := controlplanev1.DeletionSpec{PersistentStorage: controlplanev1.PersistentStorageDelete,
+		RegistryBucket: controlplanev1.RegistryBucketDelete}
+	deleteBothSent := kubernetesservice.DeleteClusterOptions{PersistentStorage: kubernetesservice.DeletePersistentStorage,
+		RegistryBucket: kubernetesservice.DeleteRegistryBucket}
+	retainBothSent := kubernetesservice.DeleteClusterOptions{PersistentStorage: kubernetesservice.RetainPersistentStorage,
+		RegistryBucket: kubernetesservice.NoRegistryBucket}
+	testCases := []struct {
+		name   string
+		spec   controlplanev1.DeletionSpec
+		status controlplanev1.IBMCloudManagedControlPlaneStatus
+		want   kubernetesservice.DeleteClusterOptions
+	}{
+		{name: "no DELETE sent", spec: deleteBoth, want: kubernetesservice.DeleteClusterOptions{}},
+		{name: "a DELETE with Delete for both, then both changed to Retain", status: controlplanev1.IBMCloudManagedControlPlaneStatus{
+			DeletionRequestTime: sentAt, DeletionRequest: controlplanev1.DeletionRequest{
+				PersistentStorage: controlplanev1.PersistentStorageDelete, RegistryBucket: controlplanev1.RegistryBucketDelete}},
+			want: deleteBothSent},
+		{name: "a DELETE with Retain for both, then both changed to Delete", spec: deleteBoth,
+			status: controlplanev1.IBMCloudManagedControlPlaneStatus{DeletionRequestTime: sentAt, DeletionRequest: controlplanev1.DeletionRequest{
+				PersistentStorage: controlplanev1.PersistentStorageRetain, RegistryBucket: controlplanev1.RegistryBucketRetain}},
+			want: retainBothSent},
+		{name: "a time without a record falls back to spec.deletion", spec: deleteBoth,
+			status: controlplanev1.IBMCloudManagedControlPlaneStatus{DeletionRequestTime: sentAt}, want: deleteBothSent},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cp := &controlplanev1.IBMCloudManagedControlPlane{
+				Spec: controlplanev1.IBMCloudManagedControlPlaneSpec{Distribution: controlplanev1.DistributionOpenShift,
+					Deletion: tc.spec},
+				Status: tc.status,
+			}
+			NewWithT(t).Expect(lastDeleteOptions(cp)).To(Equal(tc.want))
+		})
+	}
+}
+
+// TestRegistryBucketNamePattern locks the bucket name the LeftoverResources event gives, in the form IBM was observed
+// to create (roks-<clusterID>-<suffix>).
+func TestRegistryBucketNamePattern(t *testing.T) {
+	NewWithT(t).Expect(RegistryBucketNamePattern("dc3n7nkf024gfd3v55f0")).To(Equal("roks-dc3n7nkf024gfd3v55f0-*"))
 }
 
 func TestCPWorkersMessage(t *testing.T) {

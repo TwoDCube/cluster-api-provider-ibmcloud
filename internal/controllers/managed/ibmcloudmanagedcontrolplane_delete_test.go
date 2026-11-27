@@ -66,20 +66,34 @@ func (f *cpFixture) expectGetByID(c *kubernetesservice.Cluster) *gomock.Call {
 	return call.Return(c, nil)
 }
 
-// expectDelete expects one DeleteCluster of cpIKSClusterID in the test resource group that keeps the persistent storage,
-// as every DELETE of a control plane without spec.deletion must (newCPObjects sets none); see expectDeleteWith.
+// expectDelete expects one DeleteCluster of cpIKSClusterID in the test resource group that keeps the persistent storage
+// and names no registry bucket, as every DELETE of an IKS control plane without spec.deletion must (newCPObjects sets
+// none); see expectDeleteWith.
 func (f *cpFixture) expectDelete(err error) *gomock.Call {
 	return f.expectDeleteWith(kubernetesservice.RetainPersistentStorage, err)
 }
 
-// expectDeleteWith expects one DeleteCluster of cpIKSClusterID in the test resource group with the persistent storage
-// choice storage; before it answers err, it checks that status.deletionRequestTime is already on record (the time is
-// persisted before the DELETE).
+// expectDeleteWith expects one DeleteCluster of the IKS control plane's cluster with the persistent storage choice
+// storage and no registry bucket choice, because an IKS cluster has none; see expectDeleteOptions.
 func (f *cpFixture) expectDeleteWith(storage kubernetesservice.PersistentStorage, err error) *gomock.Call {
-	return f.kube.EXPECT().DeleteCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID, storage).DoAndReturn(
-		func(context.Context, string, string, kubernetesservice.PersistentStorage) error {
-			if cp := f.controlPlane(); cp == nil || cp.Status.DeletionRequestTime.IsZero() {
+	return f.expectDeleteOptions(kubernetesservice.DeleteClusterOptions{PersistentStorage: storage}, err)
+}
+
+// expectDeleteOptions expects one DeleteCluster of cpIKSClusterID in the test resource group with exactly the deletion
+// choices options; before it answers err, it checks that status.deletionRequestTime is already on record and that
+// status.deletionRequest records the choices of this very DELETE (both are persisted before the DELETE).
+func (f *cpFixture) expectDeleteOptions(options kubernetesservice.DeleteClusterOptions, err error) *gomock.Call {
+	return f.kube.EXPECT().DeleteCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID, options).DoAndReturn(
+		func(context.Context, string, string, kubernetesservice.DeleteClusterOptions) error {
+			cp := f.controlPlane()
+			if cp == nil || cp.Status.DeletionRequestTime.IsZero() {
 				f.t.Errorf("DeleteCluster was called before status.deletionRequestTime was persisted")
+				return err
+			}
+			recorded := cp.Status.DeletionRequest
+			if string(recorded.PersistentStorage) != string(options.PersistentStorage) ||
+				(recorded.RegistryBucket == controlplanev1.RegistryBucketDelete) != (options.RegistryBucket == kubernetesservice.DeleteRegistryBucket) {
+				f.t.Errorf("DeleteCluster was called with %+v while status.deletionRequest records %+v", options, recorded)
 			}
 			return err
 		})
@@ -278,7 +292,7 @@ func TestControlPlaneDeleteKnownCluster(t *testing.T) {
 		g := NewWithT(t)
 		f := newCPFixture(t, newDeletingCPObjects())
 		deletes := 0
-		gomock.InOrder(f.expectGetByID(cpCluster("normal")), f.expectDelete(nil).Do(func(context.Context, string, string, kubernetesservice.PersistentStorage) { deletes++ }))
+		gomock.InOrder(f.expectGetByID(cpCluster("normal")), f.expectDelete(nil).Do(func(context.Context, string, string, kubernetesservice.DeleteClusterOptions) { deletes++ }))
 		_, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		expectDeleting(g, f, controlplanev1.IBMCloudManagedControlPlaneDeletingDeletionRequestedReason)
@@ -293,7 +307,7 @@ func TestControlPlaneDeleteKnownCluster(t *testing.T) {
 		// After the delay the DELETE is sent again; IBM answers 409, which is a wait, never terminal.
 		f.clock.SetTime(cpTestStart.Add(11 * time.Minute))
 		gomock.InOrder(f.expectGetByID(cpCluster("normal")),
-			f.expectDelete(ibmError(kubernetesservice.OpDeleteCluster, http.StatusConflict, "")).Do(func(context.Context, string, string, kubernetesservice.PersistentStorage) { deletes++ }))
+			f.expectDelete(ibmError(kubernetesservice.OpDeleteCluster, http.StatusConflict, "")).Do(func(context.Context, string, string, kubernetesservice.DeleteClusterOptions) { deletes++ }))
 		result, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		expectRequeue(g, result, time.Minute)
@@ -372,7 +386,7 @@ func TestControlPlaneDeleteKnownCluster(t *testing.T) {
 		g.Expect(condition.Message).To(ContainSubstring("open an IBM support case"))
 	})
 
-	t.Run("no DELETE without the request time on record", func(t *testing.T) {
+	t.Run("no DELETE without the request time and choices on record", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newCPFixture(t, newDeletingCPObjects())
 		f.failStatusPatch = func(body string) bool { return strings.Contains(body, `"deletionRequestTime"`) }
@@ -382,6 +396,7 @@ func TestControlPlaneDeleteKnownCluster(t *testing.T) {
 
 		g.Expect(err).To(MatchError(ContainSubstring("recording the deletion request time")))
 		g.Expect(f.controlPlane().Status.DeletionRequestTime.IsZero()).To(BeTrue())
+		g.Expect(f.controlPlane().Status.DeletionRequest).To(BeZero(), "no record of a DELETE that was never sent")
 	})
 
 	t.Run("row 6 in delete mode deletes our own cluster whose create response was lost", func(t *testing.T) {
@@ -397,6 +412,213 @@ func TestControlPlaneDeleteKnownCluster(t *testing.T) {
 		g.Expect(err).NotTo(HaveOccurred())
 		cp := expectDeleting(g, f, controlplanev1.IBMCloudManagedControlPlaneDeletingDeletionRequestedReason)
 		g.Expect(cp.Status.ClusterID).To(Equal(cpIKSClusterID))
+	})
+}
+
+// newDeletingROKSObjects returns the objects of a deleting ROKS 4.21 control plane bound to cpIKSClusterID, with its
+// registry in the COS instance cpTestCOSCRN.
+func newDeletingROKSObjects() *cpObjects {
+	objs := newDeletingCPObjects()
+	objs.cp.Spec.Distribution = controlplanev1.DistributionOpenShift
+	objs.cp.Spec.Version = "4.21"
+	objs.cp.Spec.OpenShift = controlplanev1.OpenShiftSpec{ImageRegistry: controlplanev1.ImageRegistrySpec{
+		COS: controlplanev1.COSInstanceReference{InstanceCRN: cpTestCOSCRN},
+	}}
+	return objs
+}
+
+// deletingROKSCluster returns the bound IBM cluster as the ROKS 4.21 cluster of newDeletingROKSObjects, so that the
+// binding checks of the delete flow pass; state is IBM's cluster state.
+func deletingROKSCluster(state string) *kubernetesservice.Cluster {
+	c := cpCluster(state)
+	c.Type = "openshift"
+	c.ControlPlaneKubeVersion, c.TargetVersion = "4.21.35_1537_openshift", "4.21.35_1537_openshift"
+	return c
+}
+
+// TestControlPlaneDeleteROKSRegistryBucket checks that the DELETE of a ROKS cluster carries spec.deletion.registryBucket
+// (omitted = Retain, sent as no deleteOpenShiftRegistryCOSBucket) next to the persistent storage choice, each read on
+// its own, that status.deletionRequest records both before the DELETE, that a reissued DELETE reads them again, and
+// that the LeftoverResources event names the bucket and what the DELETE asked IBM to do with it, never what IBM did,
+// also when spec.deletion changed after the DELETE.
+func TestControlPlaneDeleteROKSRegistryBucket(t *testing.T) {
+	const keepBucket = "It did not ask IBM to delete the registry bucket roks-iksclusterid00000001-* " +
+		"(spec.deletion.registryBucket Retain, also when omitted, sends no deleteOpenShiftRegistryCOSBucket): a bucket IBM " +
+		"keeps stays in the Cloud Object Storage instance with the registry's images until you delete it"
+	const deleteBucket = "It asked IBM to delete the registry bucket roks-iksclusterid00000001-* in the Cloud Object " +
+		"Storage instance, with the images in it, and the bucket's service key (spec.deletion.registryBucket Delete, " +
+		"deleteOpenShiftRegistryCOSBucket=true)"
+	const keepStorage = "asked IBM to keep the cluster's persistent storage"
+	const deleteStorage = "asked IBM to delete the cluster's persistent storage"
+	retainBoth := kubernetesservice.DeleteClusterOptions{PersistentStorage: kubernetesservice.RetainPersistentStorage,
+		RegistryBucket: kubernetesservice.NoRegistryBucket}
+	deleteBoth := kubernetesservice.DeleteClusterOptions{PersistentStorage: kubernetesservice.DeletePersistentStorage,
+		RegistryBucket: kubernetesservice.DeleteRegistryBucket}
+	deleteBothSpec := controlplanev1.DeletionSpec{PersistentStorage: controlplanev1.PersistentStorageDelete,
+		RegistryBucket: controlplanev1.RegistryBucketDelete}
+	retainBothSpec := controlplanev1.DeletionSpec{PersistentStorage: controlplanev1.PersistentStorageRetain,
+		RegistryBucket: controlplanev1.RegistryBucketRetain}
+	testCases := []struct {
+		name        string
+		deletion    controlplanev1.DeletionSpec
+		wantOptions kubernetesservice.DeleteClusterOptions
+		wantRequest controlplanev1.DeletionRequest
+		wantEvent   []string
+		wantNot     []string
+	}{
+		{
+			name:        "an omitted registryBucket sends no bucket parameter and asks IBM to delete nothing",
+			wantOptions: retainBoth,
+			wantRequest: controlplanev1.DeletionRequest{PersistentStorage: controlplanev1.PersistentStorageRetain,
+				RegistryBucket: controlplanev1.RegistryBucketRetain},
+			wantEvent: []string{keepStorage, keepBucket},
+			wantNot:   []string{"asked IBM to delete", "deleteOpenShiftRegistryCOSBucket=", "remains in the Cloud Object Storage"},
+		},
+		{
+			name:     "registryBucket Delete asks IBM to delete the bucket and keeps the storage choice apart",
+			deletion: controlplanev1.DeletionSpec{RegistryBucket: controlplanev1.RegistryBucketDelete},
+			wantOptions: kubernetesservice.DeleteClusterOptions{PersistentStorage: kubernetesservice.RetainPersistentStorage,
+				RegistryBucket: kubernetesservice.DeleteRegistryBucket},
+			wantRequest: controlplanev1.DeletionRequest{PersistentStorage: controlplanev1.PersistentStorageRetain,
+				RegistryBucket: controlplanev1.RegistryBucketDelete},
+			wantEvent: []string{keepStorage, deleteBucket},
+			wantNot:   []string{"did not ask IBM to delete the registry bucket"},
+		},
+		{
+			name:        "Delete for both, as the e2e sets them",
+			deletion:    deleteBothSpec,
+			wantOptions: deleteBoth,
+			wantRequest: controlplanev1.DeletionRequest{PersistentStorage: controlplanev1.PersistentStorageDelete,
+				RegistryBucket: controlplanev1.RegistryBucketDelete},
+			wantEvent: []string{deleteStorage, deleteBucket},
+			wantNot:   []string{"asked IBM to keep", "did not ask IBM"},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			objs := newDeletingROKSObjects()
+			objs.cp.Spec.Deletion = tc.deletion
+			f := newCPFixture(t, objs)
+			gomock.InOrder(f.expectGetByID(deletingROKSCluster("normal")), f.expectDeleteOptions(tc.wantOptions, nil).Times(1))
+
+			_, err := f.reconcile()
+
+			g.Expect(err).NotTo(HaveOccurred())
+			cp := expectDeleting(g, f, controlplanev1.IBMCloudManagedControlPlaneDeletingDeletionRequestedReason)
+			g.Expect(cp.Status.DeletionRequest).To(Equal(tc.wantRequest), "status.deletionRequest records the DELETE's choices")
+			f.clock.SetTime(cpTestStart.Add(6 * time.Minute))
+			f.expectGetByID(nil)
+			_, err = f.reconcile()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(f.controlPlane()).To(BeNil(), "the finalizer is removed")
+			events := f.events()
+			g.Expect(events).To(HaveLen(1))
+			g.Expect(events[0]).To(HavePrefix("Warning LeftoverResources IBM cluster iksclusterid00000001 is deleted."))
+			for _, want := range tc.wantEvent {
+				g.Expect(events[0]).To(ContainSubstring(want))
+			}
+			for _, notWanted := range tc.wantNot {
+				g.Expect(events[0]).NotTo(ContainSubstring(notWanted))
+			}
+			g.Expect(events[0]).To(HaveSuffix(", and to the registry bucket roks-iksclusterid00000001-* in the Cloud "+
+				"Object Storage instance"), "whoever deleted the cluster decided, if CAPIBM's DELETE failed")
+		})
+	}
+
+	t.Run("a reissued DELETE carries registryBucket as it is when it is sent", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newCPFixture(t, newDeletingROKSObjects())
+		gomock.InOrder(f.expectGetByID(deletingROKSCluster("normal")), f.expectDeleteOptions(retainBoth, nil))
+		_, err := f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+
+		// The user asks for the bucket's deletion while IBM still reports the cluster normal; CAPIBM reads the field
+		// again when it sends the DELETE again after DeleteReissueAfter, and records what that DELETE carries.
+		cp := f.controlPlane()
+		cp.Spec.Deletion.RegistryBucket = controlplanev1.RegistryBucketDelete
+		g.Expect(f.client.Update(context.Background(), cp)).To(Succeed())
+		f.clock.SetTime(cpTestStart.Add(11 * time.Minute))
+		deleteBucketOnly := kubernetesservice.DeleteClusterOptions{PersistentStorage: kubernetesservice.RetainPersistentStorage,
+			RegistryBucket: kubernetesservice.DeleteRegistryBucket}
+		gomock.InOrder(f.expectGetByID(deletingROKSCluster("normal")), f.expectDeleteOptions(deleteBucketOnly, nil))
+		_, err = f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		cp = expectDeleting(g, f, controlplanev1.IBMCloudManagedControlPlaneDeletingDeletionRequestedReason)
+		g.Expect(cp.Status.DeletionRequest).To(Equal(controlplanev1.DeletionRequest{
+			PersistentStorage: controlplanev1.PersistentStorageRetain, RegistryBucket: controlplanev1.RegistryBucketDelete}))
+	})
+
+	// A change of spec.deletion after the DELETE, while IBM deletes the cluster, never reaches IBM: CAPIBM sends the
+	// DELETE again only when IBM does not show the cluster as deleting. The event names what the DELETE carried
+	// (status.deletionRequest), not the changed fields, in both directions and for both choices.
+	lateChanges := []struct {
+		name      string
+		sentSpec  controlplanev1.DeletionSpec
+		sent      kubernetesservice.DeleteClusterOptions
+		laterSpec controlplanev1.DeletionSpec
+		wantEvent []string
+		wantNot   []string
+	}{
+		{name: "Delete for both, then Retain for both", sentSpec: deleteBothSpec, sent: deleteBoth, laterSpec: retainBothSpec,
+			wantEvent: []string{deleteStorage, deleteBucket}, wantNot: []string{keepStorage, "did not ask IBM to delete"}},
+		{name: "Retain for both, then Delete for both", sentSpec: retainBothSpec, sent: retainBoth, laterSpec: deleteBothSpec,
+			wantEvent: []string{keepStorage, keepBucket}, wantNot: []string{deleteStorage, "It asked IBM to delete the registry"}},
+	}
+	for _, tc := range lateChanges {
+		t.Run("a change after the DELETE: "+tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			objs := newDeletingROKSObjects()
+			objs.cp.Spec.Deletion = tc.sentSpec
+			f := newCPFixture(t, objs)
+			gomock.InOrder(f.expectGetByID(deletingROKSCluster("normal")), f.expectDeleteOptions(tc.sent, nil).Times(1))
+			_, err := f.reconcile()
+			g.Expect(err).NotTo(HaveOccurred())
+			recorded := f.controlPlane().Status.DeletionRequest
+
+			cp := f.controlPlane()
+			cp.Spec.Deletion = tc.laterSpec
+			g.Expect(f.client.Update(context.Background(), cp)).To(Succeed())
+			// IBM is deleting the cluster, so no DELETE follows (gomock fails the test if one does), also after
+			// DeleteReissueAfter, and the record keeps what the DELETE carried.
+			f.clock.SetTime(cpTestStart.Add(11 * time.Minute))
+			f.expectGetByID(deletingROKSCluster("deleting"))
+			_, err = f.reconcile()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(f.controlPlane().Status.DeletionRequest).To(Equal(recorded))
+
+			f.clock.SetTime(cpTestStart.Add(16 * time.Minute))
+			f.expectGetByID(nil)
+			_, err = f.reconcile()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(f.controlPlane()).To(BeNil(), "the finalizer is removed")
+			events := f.events()
+			g.Expect(events).To(HaveLen(1))
+			for _, want := range tc.wantEvent {
+				g.Expect(events[0]).To(ContainSubstring(want), "the event names what the DELETE carried")
+			}
+			for _, notWanted := range tc.wantNot {
+				g.Expect(events[0]).NotTo(ContainSubstring(notWanted), "the event never names the later change")
+			}
+		})
+	}
+
+	t.Run("a ROKS cluster deleted outside CAPIBM names the bucket but no DELETE", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newCPFixture(t, newDeletingROKSObjects())
+		// Without a DELETE of CAPIBM's on record, the flow also looks for a same-named cluster; IBM lists none.
+		gomock.InOrder(f.expectGetByID(nil), f.expectLookupByName(nil))
+
+		_, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(f.controlPlane()).To(BeNil(), "the finalizer is removed")
+		events := f.events()
+		g.Expect(events).To(HaveLen(1))
+		g.Expect(events[0]).To(HaveSuffix("CAPIBM sent no DELETE for this cluster, so whoever deleted it decided what " +
+			"happened to the storage of its persistent volumes, such as VPC Block volumes, VPC File shares and VPC Block " +
+			"snapshots, and to the registry bucket roks-iksclusterid00000001-* in the Cloud Object Storage instance"))
+		g.Expect(events[0]).NotTo(ContainSubstring("deleteOpenShiftRegistryCOSBucket"))
 	})
 }
 
@@ -918,7 +1140,8 @@ func TestControlPlaneEnvtestDelete(t *testing.T) {
 	r.Resolver, r.ClientBuilder = resolver, &stubClientBuilder{kubernetes: kube}
 	gomock.InOrder(
 		kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(cpCluster("normal"), nil),
-		kube.EXPECT().DeleteCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID, kubernetesservice.DeletePersistentStorage).Return(nil),
+		kube.EXPECT().DeleteCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID,
+			kubernetesservice.DeleteClusterOptions{PersistentStorage: kubernetesservice.DeletePersistentStorage}).Return(nil),
 	)
 
 	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
@@ -926,6 +1149,8 @@ func TestControlPlaneEnvtestDelete(t *testing.T) {
 	g.Expect(err).NotTo(HaveOccurred())
 	persisted := getEnvtestControlPlane(t, key)
 	g.Expect(persisted.Status.DeletionRequestTime.IsZero()).To(BeFalse(), "the request time passes the CRD validation")
+	g.Expect(persisted.Status.DeletionRequest).To(Equal(controlplanev1.DeletionRequest{
+		PersistentStorage: controlplanev1.PersistentStorageDelete}), "the record of the DELETE's choices passes the CRD validation")
 	expectCondition(g, persisted, controlplanev1.IBMCloudManagedControlPlaneDeletingCondition, metav1.ConditionTrue,
 		controlplanev1.IBMCloudManagedControlPlaneDeletingDeletionRequestedReason)
 	g.Expect(resolver.Holders()).To(HaveLen(1))
