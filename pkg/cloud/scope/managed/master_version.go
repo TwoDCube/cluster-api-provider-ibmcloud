@@ -17,6 +17,7 @@ limitations under the License.
 package managed
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -26,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	controlplanev1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/controlplane/v1alpha1"
+	infrav1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/v1alpha1"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/util/ibmversion"
 )
@@ -123,6 +125,12 @@ type MasterVersionInput struct {
 	// WorkersListed is true when Workers holds the answer of a ListWorkers call (an empty list then means no workers).
 	WorkersListed bool
 
+	// Pools are the Cluster's IBMCloudManagedMachinePools, read together with Workers (from the management cluster's
+	// cache, no IBM call), for the BlockedByWorkerSkew message: it names, per pool, how the skewed workers reach the
+	// master's minor, because under the Manual policy only the owner's spec.rollout.after (or the Automatic policy)
+	// replaces them. A worker of an IBM pool none of them manages is named with its IBM pool ID. Optional.
+	Pools []MasterSkewPool
+
 	// Available is status.availableDistributionVersions as this reconcile leaves it: the minors newer than the master's
 	// that IBM offers for the distribution (newerOfferedMinors). The True MasterVersionUpToDate message names them, so
 	// that an available update is visible while the condition stays True; nil or empty names nothing. Optional.
@@ -138,6 +146,20 @@ type MasterVersionInput struct {
 
 	// Now is the caller's clock reading. Required.
 	Now time.Time
+}
+
+// MasterSkewPool is one IBMCloudManagedMachinePool of the Cluster as the BlockedByWorkerSkew message names it.
+type MasterSkewPool struct {
+	// Name is the IBMCloudManagedMachinePool's name.
+	Name string
+
+	// PoolID is its status.poolID, the IBM pool it manages; "" while it has recorded none (a new pool, or right after
+	// clusterctl move until it adopts its IBM pool again): no worker is then known to be its, and while any pool has none,
+	// the BlockedByWorkerSkew message calls no IBM pool unmanaged (skewRemedy).
+	PoolID string
+
+	// Policy is its spec.workerUpdates.policy; "" means Manual, the API's documented default.
+	Policy infrav1.WorkerUpdatePolicy
 }
 
 // MasterAction is DecideMasterAction's answer.
@@ -279,7 +301,9 @@ type masterVersions struct {
 //     terminal, no call ever again for this version (Confirmed by the IKS API team, 2026-11-23: a failed update cannot
 //     be fixed without IBM, do not retry). The message says how to request it again once IBM has repaired the master:
 //     set spec.version back to the master's minor (row 2 clears the record), then raise it again.
-//   - Row 9. A worker more than masterMaxWorkerSkew minors below the target: BlockedByWorkerSkew (never force).
+//   - Row 9. A worker more than masterMaxWorkerSkew minors below the target: BlockedByWorkerSkew (never force). The
+//     message names, pool by pool, how the skewed workers reach the master's minor (skewRemedy): under the Manual
+//     policy, which holds minors, only through the owner's spec.rollout.after or the Automatic policy.
 //   - Row 12. Otherwise: request the update (RequestUpdate). After the rows above, a request on record that gets here
 //     is one IBM never took (the call failed in transit, or its answer was lost and IBM shows nothing), one whose
 //     refusal or cancellation reached its resend time, or one for another version.
@@ -794,9 +818,9 @@ func (in MasterVersionInput) decideUpdate(v masterVersions, action MasterAction)
 	}
 	if skewed := in.skewedWorkers(v.desired); len(skewed) > 0 {
 		action.UpToDate = masterCondition(controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateBlockedByWorkerSkewReason,
-			fmt.Sprintf("IBM refuses a master update to %s while a worker runs more than %d minor(s) below it: %s; the "+
-				"update waits until CAPIBM has replaced them with workers of the master's minor", v.desired,
-				masterMaxWorkerSkew(d), listWorkers(skewed)))
+			fmt.Sprintf("IBM refuses a master update to %s while a worker runs more than %d minor(s) below it: %s; CAPIBM "+
+				"never forces it, so the update waits until they run the master's minor: %s", v.desired,
+				masterMaxWorkerSkew(d), listWorkers(skewed), in.skewRemedy(skewed)))
 		return action
 	}
 	action.RequestUpdate, action.UpdateVersion = true, version
@@ -1018,6 +1042,110 @@ func (in MasterVersionInput) skewedWorkers(target ibmversion.Minor) []string {
 	}
 	slices.Sort(skewed)
 	return skewed
+}
+
+// skewRemedy says, pool by pool, how the skewed workers come to run the master's minor, for the BlockedByWorkerSkew
+// message: the workers of an IBMCloudManagedMachinePool under the Automatic policy are replaced by CAPIBM; those of one
+// under Manual (also when the policy is omitted) only once the owner sets the pool's spec.rollout.after or switches it to
+// Automatic, because the Manual policy holds minors as it holds fix packs; and those of an IBM pool no
+// IBMCloudManagedMachinePool manages only by the owner, with IBM's CLI. An IBM pool is called unmanaged only while every
+// IBMCloudManagedMachinePool of the Cluster has recorded its IBM pool (status.poolID): one that has not yet (a new pool,
+// or every pool right after clusterctl move, until it adopts its IBM pool again) may stand for any IBM pool none of the
+// others records, and the owner's replace with IBM's CLI would bypass CAPIBM's drain and that pool's policy. The
+// message then names the pools without a status.poolID and says that the remedy follows once each has recorded its
+// IBM pool; the guard is decided again before every request. The pools are named, sorted, at most maxNamedSkewPools of
+// each kind, so that the message is deterministic and bounded; an IBM pool by its IBM ID.
+//
+// Parameters:
+//   - skewed: the skewed workers' IDs (skewedWorkers); at least one.
+func (in MasterVersionInput) skewRemedy(skewed []string) string {
+	poolOf := make(map[string]string, len(in.Workers))
+	for _, w := range in.Workers {
+		poolOf[w.ID] = w.PoolID
+	}
+	managed := make(map[string]MasterSkewPool, len(in.Pools))
+	var unrecorded []string
+	for _, pool := range in.Pools {
+		if pool.PoolID == "" {
+			unrecorded = append(unrecorded, pool.Name)
+			continue
+		}
+		managed[pool.PoolID] = pool
+	}
+	var automatic, manual, unmanaged []string
+	seen := map[string]bool{}
+	for _, id := range skewed {
+		poolID := poolOf[id]
+		if seen[poolID] {
+			continue
+		}
+		seen[poolID] = true
+		pool, found := managed[poolID]
+		switch {
+		case !found:
+			unmanaged = append(unmanaged, cmp.Or(poolID, "(unknown)"))
+		case pool.Policy == infrav1.WorkerUpdatePolicyAutomatic:
+			automatic = append(automatic, pool.Name)
+		default:
+			manual = append(manual, pool.Name)
+		}
+	}
+	// pick agrees a phrase with a count of pools.
+	pick := func(n int, one, many string) string {
+		if n == 1 {
+			return one
+		}
+		return many
+	}
+	var remedies []string
+	if len(manual) > 0 {
+		slices.Sort(manual)
+		remedies = append(remedies, fmt.Sprintf("%s (spec.workerUpdates.policy Manual) %s on their minor: set %s "+
+			"spec.rollout.after to replace them onto the master's minor, or set %s spec.workerUpdates.policy: Automatic",
+			nameSkewPools("IBMCloudManagedMachinePool", manual), pick(len(manual), "keeps its workers", "keep their workers"),
+			pick(len(manual), "its", "their"), pick(len(manual), "its", "their")))
+	}
+	if len(automatic) > 0 {
+		slices.Sort(automatic)
+		remedies = append(remedies, fmt.Sprintf("%s (spec.workerUpdates.policy Automatic) %s onto the master's minor, one "+
+			"at a time once the disruption checks allow it", nameSkewPools("IBMCloudManagedMachinePool", automatic),
+			pick(len(automatic), "replaces its workers", "replace their workers")))
+	}
+	switch {
+	case len(unmanaged) > 0 && len(unrecorded) > 0:
+		slices.Sort(unmanaged)
+		slices.Sort(unrecorded)
+		remedies = append(remedies, fmt.Sprintf("%s, which no IBMCloudManagedMachinePool has recorded as its own yet: %s %s "+
+			"no status.poolID yet (for example right after clusterctl move, until %s again), so CAPIBM names how %s workers "+
+			"reach the master's minor once every pool has recorded its IBM pool", nameSkewPools("IBM pool", unmanaged),
+			nameSkewPools("IBMCloudManagedMachinePool", unrecorded), pick(len(unrecorded), "has", "have"),
+			pick(len(unrecorded), "it adopts its IBM pool", "they adopt their IBM pools"), pick(len(unmanaged), "its", "their")))
+	case len(unmanaged) > 0:
+		slices.Sort(unmanaged)
+		remedies = append(remedies, fmt.Sprintf("%s, which no IBMCloudManagedMachinePool manages: replace %s workers "+
+			"yourself with `ibmcloud ks worker replace --update`", nameSkewPools("IBM pool", unmanaged),
+			pick(len(unmanaged), "its", "their")))
+	}
+	return strings.Join(remedies, "; ")
+}
+
+// maxNamedSkewPools bounds the pools of one kind that the BlockedByWorkerSkew message names, so that a Cluster with many
+// pools cannot grow the condition message without bound.
+const maxNamedSkewPools = 3
+
+// nameSkewPools names sorted pools in a message: "<kind> a", "<kind>s a, b, c" or "<kind>s a, b, c and 2 more".
+//
+// Parameters:
+//   - kind: what the pools are, for example "IBMCloudManagedMachinePool"; "s" makes the plural.
+//   - names: the sorted names; at least one.
+func nameSkewPools(kind string, names []string) string {
+	if len(names) == 1 {
+		return kind + " " + names[0]
+	}
+	if len(names) <= maxNamedSkewPools {
+		return kind + "s " + strings.Join(names, ", ")
+	}
+	return fmt.Sprintf("%ss %s and %d more", kind, strings.Join(names[:maxNamedSkewPools], ", "), len(names)-maxNamedSkewPools)
 }
 
 // masterProduct names the IBM product of a distribution in messages.
