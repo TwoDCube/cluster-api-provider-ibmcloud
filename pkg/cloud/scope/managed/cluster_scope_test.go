@@ -321,10 +321,217 @@ func TestReconcileNetworkResolvesByName(t *testing.T) {
 	g.Expect(networkReady(infra).Message).To(BeEmpty())
 }
 
+// testSecurityGroup returns a VPC security group.
+//
+// Parameters:
+//   - id, name name the group.
+//   - vpcID is the VPC it belongs to.
+func testSecurityGroup(id, name, vpcID string) *vpcv1.SecurityGroup {
+	return &vpcv1.SecurityGroup{
+		ID:   ptr.To(id),
+		Name: ptr.To(name),
+		VPC:  &vpcv1.VPCReference{ID: ptr.To(vpcID), Name: ptr.To(vpcID + "-name")},
+	}
+}
+
+// expectSecurityGroup expects one GetSecurityGroup of id and answers group, response and err.
+func (f *scopeFixture) expectSecurityGroup(id string, group *vpcv1.SecurityGroup, response *core.DetailedResponse, err error) {
+	f.vpc.EXPECT().GetSecurityGroup(gomock.Cond(func(o *vpcv1.GetSecurityGroupOptions) bool { return ptr.Deref(o.ID, "") == id })).
+		Return(group, response, err)
+}
+
+// TestReconcileNetworkResolvesSecurityGroups resolves security groups by id (GetSecurityGroup) and by name (one listing of
+// the VPC's groups, filtered by the VPC, across pages) and publishes them in spec order next to the zones.
+func TestReconcileNetworkResolvesSecurityGroups(t *testing.T) {
+	g := NewWithT(t)
+	infra := testInfra()
+	infra.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{Name: "allow-registry"}, {ID: "sg-2"}, {Name: "allow-ntp"}}
+	f := newScopeFixture(t, infra)
+	f.expectResourceGroup(status(http.StatusOK), nil)
+	f.expectVPCByID(testVPC(), status(http.StatusOK), nil)
+	f.expectSubnet("sn-1", testSubnet("sn-1", "dev-sn-1", testVPCID, "us-south-1", true, 250), status(http.StatusOK), nil)
+	f.expectSubnet("sn-2", testSubnet("sn-2", "dev-sn-2", testVPCID, "us-south-2", true, 250), status(http.StatusOK), nil)
+	f.expectSecurityGroup("sg-2", testSecurityGroup("sg-2", "allow-dns", testVPCID), status(http.StatusOK), nil)
+	nextPage := &vpcv1.PageLink{Href: ptr.To("https://us-south.iaas.cloud.ibm.com/v1/security_groups?start=page2&limit=100")}
+	gomock.InOrder(
+		f.vpc.EXPECT().ListSecurityGroups(gomock.Cond(func(o *vpcv1.ListSecurityGroupsOptions) bool {
+			return ptr.Deref(o.VPCID, "") == testVPCID && o.Start == nil && ptr.Deref(o.Limit, 0) == 100
+		})).Return(&vpcv1.SecurityGroupCollection{SecurityGroups: []vpcv1.SecurityGroup{
+			*testSecurityGroup("sg-1", "allow-registry", testVPCID),
+		}, Next: nextPage}, status(http.StatusOK), nil),
+		f.vpc.EXPECT().ListSecurityGroups(gomock.Cond(func(o *vpcv1.ListSecurityGroupsOptions) bool {
+			return ptr.Deref(o.VPCID, "") == testVPCID && ptr.Deref(o.Start, "") == "page2"
+		})).Return(&vpcv1.SecurityGroupCollection{SecurityGroups: []vpcv1.SecurityGroup{
+			*testSecurityGroup("sg-3", "allow-ntp", testVPCID),
+		}}, status(http.StatusOK), nil),
+	)
+
+	outcome := f.scope.ReconcileNetwork(context.Background())
+
+	g.Expect(outcome).To(Equal(Done()))
+	g.Expect(infra.Status.SecurityGroups).To(Equal([]infrav1.ResolvedResource{
+		{ID: "sg-1", Name: "allow-registry"}, {ID: "sg-2", Name: "allow-dns"}, {ID: "sg-3", Name: "allow-ntp"},
+	}))
+	g.Expect(infra.Status.Zones).To(HaveLen(2))
+	g.Expect(conditions.IsTrue(infra, infrav1.IBMCloudManagedClusterNetworkReadyCondition)).To(BeTrue())
+}
+
+// TestReconcileNetworkSecurityGroupCallsAreClassified checks that a failed security group call is classified like the
+// other VPC calls: a 403 asks for the VPC role, a 5xx is transient and keeps a True NetworkReady.
+func TestReconcileNetworkSecurityGroupCallsAreClassified(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		code        int
+		readyBefore bool
+		wantKind    OutcomeKind
+		wantMessage string
+	}{
+		{name: "403", code: http.StatusForbidden, wantKind: OutcomeTerminal,
+			wantMessage: "(HTTP 403) while getting security group sg-1; grant them the Administrator platform role on VPC Infrastructure Services"},
+		{name: "503 with NetworkReady True", code: http.StatusServiceUnavailable, readyBefore: true, wantKind: OutcomeTransient},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			infra := testInfra()
+			infra.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{ID: "sg-1"}}
+			if tc.readyBefore {
+				conditions.Set(infra, metav1.Condition{Type: infrav1.IBMCloudManagedClusterNetworkReadyCondition,
+					Status: metav1.ConditionTrue, Reason: infrav1.IBMCloudManagedClusterNetworkReadyReason})
+			}
+			f := newScopeFixture(t, infra)
+			f.expectResourceGroup(status(http.StatusOK), nil)
+			f.expectVPCByID(testVPC(), status(http.StatusOK), nil)
+			f.expectSubnet("sn-1", testSubnet("sn-1", "dev-sn-1", testVPCID, "us-south-1", true, 250), status(http.StatusOK), nil)
+			f.expectSubnet("sn-2", testSubnet("sn-2", "dev-sn-2", testVPCID, "us-south-2", true, 250), status(http.StatusOK), nil)
+			f.expectSecurityGroup("sg-1", nil, status(tc.code), errors.New("IBM Cloud error"))
+
+			outcome := f.scope.ReconcileNetwork(context.Background())
+
+			g.Expect(outcome.Kind).To(Equal(tc.wantKind))
+			g.Expect(infra.Status.SecurityGroups).To(BeEmpty())
+			if tc.readyBefore {
+				g.Expect(conditions.IsTrue(infra, infrav1.IBMCloudManagedClusterNetworkReadyCondition)).To(BeTrue(),
+					"a transient failure leaves a True NetworkReady as it is")
+				return
+			}
+			g.Expect(networkReady(infra).Message).To(ContainSubstring(tc.wantMessage))
+		})
+	}
+}
+
+// TestReconcileNetworkKeepsResolvedSecurityGroups checks keptSecurityGroups: once every security group resolved, a later
+// lookup that fails for good (a group renamed, deleted or moved) keeps status.securityGroups and a True NetworkReady with
+// a note, because IBM applies the groups only at create and the immutable spec cannot be corrected; a transient failure
+// stays transient, a later successful lookup publishes its result, and a failure before the first resolution is still
+// reported as False.
+func TestReconcileNetworkKeepsResolvedSecurityGroups(t *testing.T) {
+	resolved := []infrav1.ResolvedResource{{ID: "sg-1", Name: "allow-registry"}, {ID: "sg-2", Name: "allow-dns"}}
+	okNetwork := func(f *scopeFixture) {
+		f.expectResourceGroup(status(http.StatusOK), nil)
+		f.expectVPCByID(testVPC(), status(http.StatusOK), nil)
+		f.expectSubnet("sn-1", testSubnet("sn-1", "dev-sn-1", testVPCID, "us-south-1", true, 250), status(http.StatusOK), nil)
+		f.expectSubnet("sn-2", testSubnet("sn-2", "dev-sn-2", testVPCID, "us-south-2", true, 250), status(http.StatusOK), nil)
+	}
+	listing := func(f *scopeFixture, groups ...*vpcv1.SecurityGroup) {
+		collection := &vpcv1.SecurityGroupCollection{}
+		for _, group := range groups {
+			collection.SecurityGroups = append(collection.SecurityGroups, *group)
+		}
+		f.vpc.EXPECT().ListSecurityGroups(gomock.Any()).Return(collection, status(http.StatusOK), nil)
+	}
+	for _, tc := range []struct {
+		name        string
+		published   []infrav1.ResolvedResource
+		readyBefore bool
+		answer      func(f *scopeFixture)
+		wantKind    OutcomeKind
+		wantGroups  []infrav1.ResolvedResource
+		wantReady   metav1.ConditionStatus
+		wantReason  string
+		wantMessage string
+	}{
+		{name: "a group renamed after it resolved is kept with a note", published: resolved,
+			answer: func(f *scopeFixture) {
+				// The lookup stops at the first group that does not resolve.
+				listing(f, testSecurityGroup("sg-1", "allow-registry-old", testVPCID))
+			},
+			wantKind: OutcomeDone, wantGroups: resolved, wantReady: metav1.ConditionTrue,
+			wantReason: infrav1.IBMCloudManagedClusterNetworkReadyReason,
+			wantMessage: "no security group named allow-registry exists in VPC dev-vpc (r006-test-vpc) (spec.securityGroups[0] of " +
+				"IBMCloudManagedCluster/dev); create it or correct the name; CAPIBM keeps status.securityGroups as last resolved, " +
+				"because IBM applies security groups only when it creates the cluster and a created cluster keeps them"},
+		{name: "a group deleted after it resolved is kept with a note", published: resolved,
+			answer: func(f *scopeFixture) {
+				listing(f, testSecurityGroup("sg-1", "allow-registry", testVPCID))
+				f.expectSecurityGroup("sg-2", nil, status(http.StatusNotFound), errors.New("Not Found"))
+			},
+			wantKind: OutcomeDone, wantGroups: resolved, wantReady: metav1.ConditionTrue,
+			wantReason:  infrav1.IBMCloudManagedClusterNetworkReadyReason,
+			wantMessage: "security group sg-2 (spec.securityGroups[1] of IBMCloudManagedCluster/dev) does not exist in region us-south"},
+		{name: "a transient failure after it resolved stays transient", published: resolved, readyBefore: true,
+			answer: func(f *scopeFixture) {
+				listing(f, testSecurityGroup("sg-1", "allow-registry", testVPCID))
+				f.expectSecurityGroup("sg-2", nil, status(http.StatusServiceUnavailable), errors.New("IBM Cloud error"))
+			},
+			wantKind: OutcomeTransient, wantGroups: resolved, wantReady: metav1.ConditionTrue,
+			wantReason: infrav1.IBMCloudManagedClusterNetworkReadyReason},
+		{name: "a group created again under its name before the create is published with its new ID", published: resolved,
+			answer: func(f *scopeFixture) {
+				listing(f, testSecurityGroup("sg-9", "allow-registry", testVPCID))
+				f.expectSecurityGroup("sg-2", testSecurityGroup("sg-2", "allow-dns", testVPCID), status(http.StatusOK), nil)
+			},
+			wantKind: OutcomeDone, wantGroups: []infrav1.ResolvedResource{{ID: "sg-9", Name: "allow-registry"}, resolved[1]},
+			wantReady: metav1.ConditionTrue, wantReason: infrav1.IBMCloudManagedClusterNetworkReadyReason},
+		{name: "before the first resolution a failure is NetworkReady False",
+			answer: func(f *scopeFixture) {
+				listing(f, testSecurityGroup("sg-1", "allow-registry-old", testVPCID))
+			},
+			wantKind: OutcomeTerminal, wantReady: metav1.ConditionFalse,
+			wantReason:  infrav1.IBMCloudManagedClusterNetworkReadySecurityGroupNotFoundReason,
+			wantMessage: "no security group named allow-registry exists in VPC dev-vpc (r006-test-vpc)"},
+		{name: "a partial earlier resolution is not kept", published: resolved[:1],
+			answer: func(f *scopeFixture) {
+				listing(f, testSecurityGroup("sg-1", "allow-registry-old", testVPCID))
+			},
+			wantKind: OutcomeTerminal, wantGroups: resolved[:1], wantReady: metav1.ConditionFalse,
+			wantReason: infrav1.IBMCloudManagedClusterNetworkReadySecurityGroupNotFoundReason},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			infra := testInfra()
+			infra.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{Name: "allow-registry"}, {ID: "sg-2"}}
+			infra.Status.SecurityGroups = tc.published
+			if tc.readyBefore {
+				conditions.Set(infra, metav1.Condition{Type: infrav1.IBMCloudManagedClusterNetworkReadyCondition,
+					Status: metav1.ConditionTrue, Reason: infrav1.IBMCloudManagedClusterNetworkReadyReason})
+			}
+			f := newScopeFixture(t, infra)
+			okNetwork(f)
+			tc.answer(f)
+
+			outcome := f.scope.ReconcileNetwork(context.Background())
+
+			g.Expect(outcome.Kind).To(Equal(tc.wantKind))
+			g.Expect(infra.Status.SecurityGroups).To(Equal(tc.wantGroups))
+			condition := networkReady(infra)
+			g.Expect(condition.Status).To(Equal(tc.wantReady))
+			g.Expect(condition.Reason).To(Equal(tc.wantReason))
+			g.Expect(condition.Message).To(ContainSubstring(tc.wantMessage))
+			if tc.wantKind == OutcomeDone {
+				g.Expect(ptr.Deref(infra.Status.Initialization.Provisioned, false)).To(BeTrue())
+			}
+		})
+	}
+}
+
 func TestReconcileNetworkReportsSpecificProblems(t *testing.T) {
 	type expectFunc func(f *scopeFixture)
 	okRG := func(f *scopeFixture) { f.expectResourceGroup(status(http.StatusOK), nil) }
 	okVPC := func(f *scopeFixture) { f.expectVPCByID(testVPC(), status(http.StatusOK), nil) }
+	okSubnets := func(f *scopeFixture) {
+		f.expectSubnet("sn-1", testSubnet("sn-1", "dev-sn-1", testVPCID, "us-south-1", true, 250), status(http.StatusOK), nil)
+		f.expectSubnet("sn-2", testSubnet("sn-2", "dev-sn-2", testVPCID, "us-south-2", true, 250), status(http.StatusOK), nil)
+	}
 	notFound := errors.New("Not Found")
 
 	testCases := []struct {
@@ -430,6 +637,74 @@ func TestReconcileNetworkReportsSpecificProblems(t *testing.T) {
 			}},
 			wantReason:  infrav1.IBMCloudManagedClusterNetworkReadySubnetNameAmbiguousReason,
 			wantMessage: "2 subnets of VPC dev-vpc (r006-test-vpc) are named dev-sn-1; set the subnet id of zone us-south-1 in IBMCloudManagedCluster/dev",
+		},
+		{
+			name: "security group by ID not found",
+			mutate: func(i *infrav1.IBMCloudManagedCluster) {
+				i.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{ID: "sg-1"}}
+			},
+			expect: []expectFunc{okRG, okVPC, okSubnets, func(f *scopeFixture) {
+				f.expectSecurityGroup("sg-1", nil, status(http.StatusNotFound), notFound)
+			}},
+			wantReason:  infrav1.IBMCloudManagedClusterNetworkReadySecurityGroupNotFoundReason,
+			wantMessage: "security group sg-1 (spec.securityGroups[0] of IBMCloudManagedCluster/dev) does not exist in region us-south",
+		},
+		{
+			name: "security group of another VPC",
+			mutate: func(i *infrav1.IBMCloudManagedCluster) {
+				i.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{ID: "sg-1"}}
+			},
+			expect: []expectFunc{okRG, okVPC, okSubnets, func(f *scopeFixture) {
+				f.expectSecurityGroup("sg-1", testSecurityGroup("sg-1", "allow-registry", "r006-other"), status(http.StatusOK), nil)
+			}},
+			wantReason: infrav1.IBMCloudManagedClusterNetworkReadySecurityGroupNotInVPCReason,
+			wantMessage: "security group allow-registry (sg-1) (spec.securityGroups[0]) is in VPC r006-other-name (r006-other), but " +
+				"IBMCloudManagedCluster/dev uses VPC dev-vpc (r006-test-vpc); set a security group of VPC dev-vpc (r006-test-vpc)",
+		},
+		{
+			name: "security group by name not in the VPC",
+			mutate: func(i *infrav1.IBMCloudManagedCluster) {
+				i.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{Name: "missing"}}
+			},
+			expect: []expectFunc{okRG, okVPC, okSubnets, func(f *scopeFixture) {
+				f.vpc.EXPECT().ListSecurityGroups(gomock.Any()).Return(&vpcv1.SecurityGroupCollection{SecurityGroups: []vpcv1.SecurityGroup{
+					*testSecurityGroup("sg-1", "allow-registry", testVPCID),
+				}}, status(http.StatusOK), nil)
+			}},
+			wantReason: infrav1.IBMCloudManagedClusterNetworkReadySecurityGroupNotFoundReason,
+			wantMessage: "no security group named missing exists in VPC dev-vpc (r006-test-vpc) (spec.securityGroups[0] of " +
+				"IBMCloudManagedCluster/dev)",
+		},
+		{
+			name: "security group name matching two groups is refused, not guessed",
+			mutate: func(i *infrav1.IBMCloudManagedCluster) {
+				i.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{Name: "allow-registry"}}
+			},
+			expect: []expectFunc{okRG, okVPC, okSubnets, func(f *scopeFixture) {
+				f.vpc.EXPECT().ListSecurityGroups(gomock.Any()).Return(&vpcv1.SecurityGroupCollection{SecurityGroups: []vpcv1.SecurityGroup{
+					*testSecurityGroup("sg-1", "allow-registry", testVPCID),
+					*testSecurityGroup("sg-9", "allow-registry", testVPCID),
+				}}, status(http.StatusOK), nil)
+			}},
+			wantReason: infrav1.IBMCloudManagedClusterNetworkReadySecurityGroupNameAmbiguousReason,
+			wantMessage: "2 security groups of VPC dev-vpc (r006-test-vpc) are named allow-registry; set the id of " +
+				"spec.securityGroups[0] in IBMCloudManagedCluster/dev",
+		},
+		{
+			// The CRD refuses the same id or the same name twice; an id and a name of the same group get through it.
+			name: "a security group named by id and by name is listed twice",
+			mutate: func(i *infrav1.IBMCloudManagedCluster) {
+				i.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{ID: "sg-1"}, {Name: "allow-registry"}}
+			},
+			expect: []expectFunc{okRG, okVPC, okSubnets, func(f *scopeFixture) {
+				f.expectSecurityGroup("sg-1", testSecurityGroup("sg-1", "allow-registry", testVPCID), status(http.StatusOK), nil)
+				f.vpc.EXPECT().ListSecurityGroups(gomock.Any()).Return(&vpcv1.SecurityGroupCollection{SecurityGroups: []vpcv1.SecurityGroup{
+					*testSecurityGroup("sg-1", "allow-registry", testVPCID),
+				}}, status(http.StatusOK), nil)
+			}},
+			wantReason: infrav1.IBMCloudManagedClusterNetworkReadySecurityGroupListedTwiceReason,
+			wantMessage: "spec.securityGroups[0] and spec.securityGroups[1] of IBMCloudManagedCluster/dev both name security group " +
+				"allow-registry (sg-1); list each security group once",
 		},
 	}
 	for _, tc := range testCases {
