@@ -70,6 +70,9 @@ linters:
         - pattern: ^resourcemanager\.NewService$
           pkg: ^sigs\.k8s\.io/cluster-api-provider-ibmcloud/pkg/cloud/services/resourcemanager$
           msg: "falls back to the environment on a nil authenticator; use ClientBuilder.ResourceManager"
+        - pattern: ^resourcecontroller\.NewService$
+          pkg: ^sigs\.k8s\.io/cluster-api-provider-ibmcloud/pkg/cloud/services/resourcecontroller$
+          msg: "falls back to the environment on a nil authenticator; use ClientBuilder.ResourceController"
         - pattern: ^endpoints\.ServiceEndpointFormat$
           pkg: ^sigs\.k8s\.io/cluster-api-provider-ibmcloud/pkg/cloud/endpoints$
           msg: "process-wide flag state; ProdClientBuilder receives the parsed endpoints"
