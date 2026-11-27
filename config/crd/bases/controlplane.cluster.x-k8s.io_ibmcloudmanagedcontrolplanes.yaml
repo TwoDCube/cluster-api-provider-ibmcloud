@@ -172,10 +172,34 @@ spec:
                       deleted in an unhealthy state may remain. So after a deletion with Delete, check for remaining volumes, file
                       shares and snapshots, and delete those you no longer need: they are billed. On VPC, Delete asks for nothing else:
                       IBM deletes subnets with a cluster only on classic infrastructure, and CAPIBM never deletes VPC resources.
-                      Neither value deletes the OpenShift registry bucket in the Cloud Object Storage instance.
+                      Neither value deletes the OpenShift registry bucket in the Cloud Object Storage instance: registryBucket decides
+                      about that.
                       CAPIBM reads this field each time it sends IBM's DELETE, so set it before the Cluster is deleted: a change made
                       after CAPIBM sent its DELETE takes effect only if CAPIBM sends the DELETE again, which it does when IBM does not
-                      show the cluster as deleting 10 minutes later.
+                      show the cluster as deleting 10 minutes later. status.deletionRequest records what the last DELETE carried.
+                    enum:
+                    - Retain
+                    - Delete
+                    type: string
+                  registryBucket:
+                    description: |-
+                      registryBucket is Retain (also when omitted) or Delete: what CAPIBM asks IBM to do with the bucket of the
+                      cluster's internal image registry when it deletes the IBM cluster. IBM creates that bucket, named
+                      roks-<cluster ID>-<suffix>, in the Cloud Object Storage instance of openShift.imageRegistry.cos, together with a
+                      service key for it. OpenShift only: an IKS cluster has no registry bucket, and the field is refused with
+                      distribution Kubernetes.
+                      Retain asks IBM to keep the bucket: CAPIBM sends IBM's DELETE without deleteOpenShiftRegistryCOSBucket, and
+                      without it IBM was observed to keep the bucket (ROKS 4.22, 2026-11-26, with either persistentStorage value). The
+                      bucket, the images in it and its service key then stay in the instance, and the bucket is billed, until you
+                      delete them.
+                      Delete sends deleteOpenShiftRegistryCOSBucket=true: CAPIBM asks IBM to delete the bucket, with every image in
+                      it, and its service key, and deleted images cannot be recovered. Observed on IBM Cloud (ROKS 4.22, 2026-11-26):
+                      after such a DELETE the instance listed no bucket at the first check, 8 and 15 minutes after IBM stopped listing
+                      the cluster; when IBM deletes it within that time was not measured.
+                      CAPIBM reads this field each time it sends IBM's DELETE, as persistentStorage, so set it before the Cluster is
+                      deleted: a change made after CAPIBM sent its DELETE takes effect only if CAPIBM sends the DELETE again, which it
+                      does when IBM does not show the cluster as deleting 10 minutes later. status.deletionRequest records what the
+                      last DELETE carried.
                     enum:
                     - Retain
                     - Delete
@@ -245,7 +269,8 @@ spec:
                       cos:
                         description: |-
                           cos references the existing standard Cloud Object Storage instance in which IBM creates the registry bucket.
-                          The bucket is retained when the cluster is deleted.
+                          When the cluster is deleted, IBM keeps or deletes the bucket as spec.deletion.registryBucket says (kept when
+                          omitted).
                         properties:
                           instanceCRN:
                             description: instanceCRN is the CRN of a standard COS
@@ -358,6 +383,10 @@ spec:
               rule: '!has(self.openShift) || !has(self.openShift.networkPlugin) ||
                 self.openShift.networkPlugin != ''OVNKubernetes'' || self.version.matches(''^4[.]([2-9][0-9]|[1-9][0-9]{2,})$'')
                 || self.version.matches(''^([5-9]|[1-9][0-9]+)[.]'')'
+            - message: 'deletion.registryBucket is only valid with distribution OpenShift:
+                IKS clusters have no registry bucket'
+              rule: '!has(self.deletion) || !has(self.deletion.registryBucket) ||
+                self.distribution == ''OpenShift'''
           status:
             description: status is the observed state.
             minProperties: 1
@@ -599,6 +628,32 @@ spec:
                     type: string
                 required:
                 - clusterName
+                type: object
+              deletionRequest:
+                description: |-
+                  deletionRequest records what the controller's last DELETE of the IBM cluster asked IBM to delete with it. It is
+                  written together with deletionRequestTime, before the DELETE is sent, and replaced by every later DELETE, so that
+                  the LeftoverResources event names what that DELETE carried, also when spec.deletion was changed after it.
+                minProperties: 1
+                properties:
+                  persistentStorage:
+                    description: |-
+                      persistentStorage is what the DELETE asked IBM to do with the cluster's persistent storage: Retain
+                      (deleteResources=false) or Delete (deleteResources=true), as spec.deletion.persistentStorage describes.
+                    enum:
+                    - Retain
+                    - Delete
+                    type: string
+                  registryBucket:
+                    description: |-
+                      registryBucket is what the DELETE asked IBM to do with the registry bucket of an OpenShift cluster: Retain or
+                      Delete, as spec.deletion.registryBucket describes. Omitted for an IKS cluster, which has no registry bucket.
+                    enum:
+                    - Retain
+                    - Delete
+                    type: string
+                required:
+                - persistentStorage
                 type: object
               deletionRequestTime:
                 description: |-

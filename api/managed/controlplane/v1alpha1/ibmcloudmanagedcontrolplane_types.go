@@ -122,6 +122,22 @@ const (
 	NetworkPluginOVNKubernetes NetworkPlugin = "OVNKubernetes"
 )
 
+// RegistryBucketPolicy selects what CAPIBM asks IBM to do with the bucket of an OpenShift cluster's internal image
+// registry, which IBM created in the Cloud Object Storage instance of openShift.imageRegistry.cos, when CAPIBM deletes
+// the IBM cluster. It decides the deleteOpenShiftRegistryCOSBucket parameter of IBM's cluster DELETE.
+// +kubebuilder:validation:Enum=Retain;Delete
+type RegistryBucketPolicy string
+
+const (
+	// RegistryBucketRetain asks IBM to keep the registry bucket: IBM's DELETE carries no
+	// deleteOpenShiftRegistryCOSBucket, the form IBM was observed to answer by keeping the bucket. It is also the meaning
+	// of an omitted deletion.registryBucket.
+	RegistryBucketRetain RegistryBucketPolicy = "Retain"
+	// RegistryBucketDelete asks IBM to delete the registry bucket, with the images in it, and the service key IBM
+	// created for it (deleteOpenShiftRegistryCOSBucket=true). Deleted images cannot be recovered.
+	RegistryBucketDelete RegistryBucketPolicy = "Delete"
+)
+
 // TODO: the distribution rule below admits only OpenShift 4.x, and the spec.version documentation says to raise
 // it by exactly one minor. IBM's OpenShift line forks after 4.22 into 4.23 and 5.0, so the next version is no longer
 // the next minor in IBM's /versions list but a node of an upgrade graph. IBM's per-cluster upgrade-path endpoint
@@ -137,18 +153,22 @@ const (
 // spec.version, filled with the IBM product minor rather than a Kubernetes semantic version: IBM selects the patch, so
 // the only version a user controls is the minor ("1.36", "4.21"), and for OpenShift that minor is an OpenShift one.
 //
-// The four rules below are spec-level on purpose: a field-level transition rule does not run when the field is added
-// or removed after creation, which is exactly what the presence and effective-value rules must catch. The
+// The first four rules below are spec-level on purpose: a field-level transition rule does not run when the field is
+// added or removed after creation, which is exactly what the presence and effective-value rules must catch. The
 // controlPlaneEndpoint rule is a transition rule and does not run on create, so a user CAN set controlPlaneEndpoint at
 // create (clusterctl move and restores must). Its presence is only a never-recreate marker: it never proves ownership.
 // The rule forbids removing it but allows changing it, because IBM can change a cluster's control plane URL (confirmed
 // by the IKS API team, 2026-11-23: for example from a NodePort to port 443 when an OpenShift control plane goes from
-// 4.21 to 4.22 in some regions), and the controller keeps the field equal to it.
+// 4.21 to 4.22 in some regions), and the controller keeps the field equal to it. The deletion.registryBucket rule is
+// spec-level because it compares the field with distribution; distribution is immutable, so the rule needs no
+// transition form. The openShift.networkPlugin OVNKubernetes rule is spec-level because it compares the field with
+// version.
 // +kubebuilder:validation:XValidation:rule="self.distribution == 'Kubernetes' ? (self.version.startsWith('1.') && !has(self.openShift)) : (self.version.startsWith('4.') && has(self.openShift))",message="distribution Kubernetes needs a 1.x version and no openShift; distribution OpenShift needs a 4.x version and openShift.imageRegistry.cos.instanceCRN"
 // +kubebuilder:validation:XValidation:rule="has(self.ibmCloudClusterName) == has(oldSelf.ibmCloudClusterName)",message="ibmCloudClusterName cannot be added or removed after creation"
 // +kubebuilder:validation:XValidation:rule="(has(self.endpoints) && has(self.endpoints.publicServiceEndpoint) ? self.endpoints.publicServiceEndpoint : 'Enabled') == (has(oldSelf.endpoints) && has(oldSelf.endpoints.publicServiceEndpoint) ? oldSelf.endpoints.publicServiceEndpoint : 'Enabled')",message="endpoints.publicServiceEndpoint is immutable: IBM cannot switch a cluster between public and private-only"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.controlPlaneEndpoint) || has(self.controlPlaneEndpoint)",message="controlPlaneEndpoint cannot be removed once set: it marks the IBM cluster as existing"
 // +kubebuilder:validation:XValidation:rule="!has(self.openShift) || !has(self.openShift.networkPlugin) || self.openShift.networkPlugin != 'OVNKubernetes' || self.version.matches('^4[.]([2-9][0-9]|[1-9][0-9]{2,})$') || self.version.matches('^([5-9]|[1-9][0-9]+)[.]')",message="openShift.networkPlugin OVNKubernetes needs OpenShift 4.20 or later in version: IBM offers OVN-Kubernetes from 4.20 on, with RHCOS workers only"
+// +kubebuilder:validation:XValidation:rule="!has(self.deletion) || !has(self.deletion.registryBucket) || self.distribution == 'OpenShift'",message="deletion.registryBucket is only valid with distribution OpenShift: IKS clusters have no registry bucket"
 type IBMCloudManagedControlPlaneSpec struct {
 	// distribution selects IKS (Kubernetes) or ROKS (OpenShift). Immutable.
 	// +required
@@ -260,11 +280,12 @@ type OpenShiftSpec struct {
 }
 
 // ImageRegistrySpec configures the internal registry. A struct (not a bare CRN) so that later registry options are
-// additive. Deleting the bucket with the cluster is a deletion option and belongs in spec.deletion, which stays
+// additive. Deleting the bucket with the cluster is the deletion option spec.deletion.registryBucket, which stays
 // mutable, while imageRegistry is immutable.
 type ImageRegistrySpec struct {
 	// cos references the existing standard Cloud Object Storage instance in which IBM creates the registry bucket.
-	// The bucket is retained when the cluster is deleted.
+	// When the cluster is deleted, IBM keeps or deletes the bucket as spec.deletion.registryBucket says (kept when
+	// omitted).
 	// +required
 	COS COSInstanceReference `json:"cos,omitempty,omitzero"`
 }
@@ -293,8 +314,10 @@ type EndpointsSpec struct {
 	PublicServiceEndpoint PublicServiceEndpointPolicy `json:"publicServiceEndpoint,omitempty"`
 }
 
-// DeletionSpec configures the deletion of the IBM cluster. A struct, so that later deletion options, such as deleting
-// the OpenShift registry bucket, are additive and stay mutable (imageRegistry is immutable).
+// DeletionSpec configures the deletion of the IBM cluster: what CAPIBM asks IBM to delete with it, its persistent
+// storage and, for OpenShift, the bucket of its internal image registry. Each option is a field of its own, so that
+// later options are additive, and the struct is mutable, unlike imageRegistry, so that each choice can be changed until
+// CAPIBM sends IBM's DELETE.
 // +kubebuilder:validation:MinProperties=1
 type DeletionSpec struct {
 	// persistentStorage is Retain (also when omitted) or Delete: what CAPIBM asks IBM to do with the cluster's
@@ -312,12 +335,33 @@ type DeletionSpec struct {
 	// deleted in an unhealthy state may remain. So after a deletion with Delete, check for remaining volumes, file
 	// shares and snapshots, and delete those you no longer need: they are billed. On VPC, Delete asks for nothing else:
 	// IBM deletes subnets with a cluster only on classic infrastructure, and CAPIBM never deletes VPC resources.
-	// Neither value deletes the OpenShift registry bucket in the Cloud Object Storage instance.
+	// Neither value deletes the OpenShift registry bucket in the Cloud Object Storage instance: registryBucket decides
+	// about that.
 	// CAPIBM reads this field each time it sends IBM's DELETE, so set it before the Cluster is deleted: a change made
 	// after CAPIBM sent its DELETE takes effect only if CAPIBM sends the DELETE again, which it does when IBM does not
-	// show the cluster as deleting 10 minutes later.
+	// show the cluster as deleting 10 minutes later. status.deletionRequest records what the last DELETE carried.
 	// +optional
 	PersistentStorage PersistentStoragePolicy `json:"persistentStorage,omitempty"`
+
+	// registryBucket is Retain (also when omitted) or Delete: what CAPIBM asks IBM to do with the bucket of the
+	// cluster's internal image registry when it deletes the IBM cluster. IBM creates that bucket, named
+	// roks-<cluster ID>-<suffix>, in the Cloud Object Storage instance of openShift.imageRegistry.cos, together with a
+	// service key for it. OpenShift only: an IKS cluster has no registry bucket, and the field is refused with
+	// distribution Kubernetes.
+	// Retain asks IBM to keep the bucket: CAPIBM sends IBM's DELETE without deleteOpenShiftRegistryCOSBucket, and
+	// without it IBM was observed to keep the bucket (ROKS 4.22, 2026-11-26, with either persistentStorage value). The
+	// bucket, the images in it and its service key then stay in the instance, and the bucket is billed, until you
+	// delete them.
+	// Delete sends deleteOpenShiftRegistryCOSBucket=true: CAPIBM asks IBM to delete the bucket, with every image in
+	// it, and its service key, and deleted images cannot be recovered. Observed on IBM Cloud (ROKS 4.22, 2026-11-26):
+	// after such a DELETE the instance listed no bucket at the first check, 8 and 15 minutes after IBM stopped listing
+	// the cluster; when IBM deletes it within that time was not measured.
+	// CAPIBM reads this field each time it sends IBM's DELETE, as persistentStorage, so set it before the Cluster is
+	// deleted: a change made after CAPIBM sent its DELETE takes effect only if CAPIBM sends the DELETE again, which it
+	// does when IBM does not show the cluster as deleting 10 minutes later. status.deletionRequest records what the
+	// last DELETE carried.
+	// +optional
+	RegistryBucket RegistryBucketPolicy `json:"registryBucket,omitempty"`
 }
 
 // CertificateAuthoritySpec configures the cluster's certificate authority. A struct, so that later CA options are
@@ -432,6 +476,12 @@ type IBMCloudManagedControlPlaneStatus struct {
 	// setter.go:64).
 	// +optional
 	DeletionRequestTime metav1.Time `json:"deletionRequestTime,omitempty,omitzero"`
+
+	// deletionRequest records what the controller's last DELETE of the IBM cluster asked IBM to delete with it. It is
+	// written together with deletionRequestTime, before the DELETE is sent, and replaced by every later DELETE, so that
+	// the LeftoverResources event names what that DELETE carried, also when spec.deletion was changed after it.
+	// +optional
+	DeletionRequest DeletionRequest `json:"deletionRequest,omitempty,omitzero"`
 
 	// versionUpdateRequest records the latest control plane minor update CAPIBM requested. It is written BEFORE
 	// updateMaster is sent, so that a request whose answer was lost is sent again only after VersionUpdatePendingGrace,
@@ -559,6 +609,22 @@ type CreateIntent struct {
 	// lastUnknownOutcomeTime is when the latest attempt with an unknown outcome was sent.
 	// +optional
 	LastUnknownOutcomeTime metav1.Time `json:"lastUnknownOutcomeTime,omitempty,omitzero"`
+}
+
+// DeletionRequest is what one DELETE of the IBM cluster asked IBM to delete with the cluster: spec.deletion as that
+// DELETE carried it, with an omitted value, or any value other than Delete, recorded as Retain, because that is what
+// the DELETE asked for.
+// +kubebuilder:validation:MinProperties=1
+type DeletionRequest struct {
+	// persistentStorage is what the DELETE asked IBM to do with the cluster's persistent storage: Retain
+	// (deleteResources=false) or Delete (deleteResources=true), as spec.deletion.persistentStorage describes.
+	// +required
+	PersistentStorage PersistentStoragePolicy `json:"persistentStorage,omitempty"`
+
+	// registryBucket is what the DELETE asked IBM to do with the registry bucket of an OpenShift cluster: Retain or
+	// Delete, as spec.deletion.registryBucket describes. Omitted for an IKS cluster, which has no registry bucket.
+	// +optional
+	RegistryBucket RegistryBucketPolicy `json:"registryBucket,omitempty"`
 }
 
 // VersionUpdateRequest is the latest control plane minor update CAPIBM sent.

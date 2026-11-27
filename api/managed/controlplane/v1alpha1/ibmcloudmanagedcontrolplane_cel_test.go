@@ -43,6 +43,7 @@ const (
 	clusterNameRuleMessage     = "ibmCloudClusterName must start with a letter (a-z or A-Z) and contain only letters, digits, '-', '_' and '.'"
 	publicEndpointMessage      = "endpoints.publicServiceEndpoint is immutable"
 	endpointRemovalMessage     = "controlPlaneEndpoint cannot be removed once set"
+	registryBucketIKSMessage   = "deletion.registryBucket is only valid with distribution OpenShift: IKS clusters have no registry bucket"
 	endpointHostPortMessage    = "controlPlaneEndpoint needs both host and port"
 	ovnVersionMessage          = "openShift.networkPlugin OVNKubernetes needs OpenShift 4.20 or later in version"
 	networkPluginMessage       = "openShift.networkPlugin is immutable and cannot be added or removed after creation"
@@ -101,9 +102,9 @@ func openShiftWithCOS(crn string) controlplanev1.OpenShiftSpec {
 
 // TestIBMCloudManagedControlPlaneCreateValidation covers the create-time CEL and OpenAPI rules: the distribution and
 // version pairing with openShift presence, the MAJOR.MINOR grammar, the required COS instance for
-// OpenShift, the IBM name rules, the controlPlaneEndpoint shape (allowed at create for move), the enum of
-// deletion.persistentStorage, the enum of outboundTrafficProtection, and the networkPlugin enum with its OpenShift 4.20
-// floor for OVNKubernetes.
+// OpenShift, the IBM name rules, the controlPlaneEndpoint shape (allowed at create for move), the enums of
+// deletion.persistentStorage and deletion.registryBucket, that deletion.registryBucket is OpenShift only, the enum of
+// outboundTrafficProtection, and the networkPlugin enum with its OpenShift 4.20 floor for OVNKubernetes.
 func TestIBMCloudManagedControlPlaneCreateValidation(t *testing.T) {
 	namespace := newTestNamespace(t, "ibmcmcp-create")
 
@@ -174,6 +175,77 @@ func TestIBMCloudManagedControlPlaneCreateValidation(t *testing.T) {
 				return cp
 			},
 			wantErr: "spec.deletion.persistentStorage",
+		},
+		{
+			name: "roks_registry_bucket_retain_valid",
+			object: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newROKSControlPlane(namespace)
+				cp.Spec.Deletion.RegistryBucket = controlplanev1.RegistryBucketRetain
+				return cp
+			},
+		},
+		{
+			// registryBucket alone satisfies deletion's MinProperties, like persistentStorage alone.
+			name: "roks_registry_bucket_delete_valid",
+			object: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newROKSControlPlane(namespace)
+				cp.Spec.Deletion.RegistryBucket = controlplanev1.RegistryBucketDelete
+				return cp
+			},
+		},
+		{
+			name: "roks_with_both_deletion_options_valid",
+			object: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newROKSControlPlane(namespace)
+				cp.Spec.Deletion = controlplanev1.DeletionSpec{
+					PersistentStorage: controlplanev1.PersistentStorageDelete,
+					RegistryBucket:    controlplanev1.RegistryBucketDelete,
+				}
+				return cp
+			},
+		},
+		{
+			// An IKS cluster has no registry bucket: the field is refused rather than ignored, so that nobody relies
+			// on it there.
+			name: "iks_registry_bucket_delete_rejected",
+			object: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newIKSControlPlane(namespace)
+				cp.Spec.Deletion.RegistryBucket = controlplanev1.RegistryBucketDelete
+				return cp
+			},
+			wantErr: registryBucketIKSMessage,
+		},
+		{
+			// Retain is refused on IKS too: the rule is about the field's presence, not its value.
+			name: "iks_registry_bucket_retain_rejected",
+			object: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newIKSControlPlane(namespace)
+				cp.Spec.Deletion = controlplanev1.DeletionSpec{
+					PersistentStorage: controlplanev1.PersistentStorageDelete,
+					RegistryBucket:    controlplanev1.RegistryBucketRetain,
+				}
+				return cp
+			},
+			wantErr: registryBucketIKSMessage,
+		},
+		{
+			// IBM's own word for the parameter is a boolean; only the two enum values are accepted.
+			name: "registry_bucket_not_in_enum_rejected",
+			object: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newROKSControlPlane(namespace)
+				cp.Spec.Deletion.RegistryBucket = "true"
+				return cp
+			},
+			wantErr: "Unsupported value: \"true\"",
+		},
+		{
+			name: "registry_bucket_lower_case_rejected",
+			object: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newROKSControlPlane(namespace)
+				cp.Spec.Deletion.RegistryBucket = "delete"
+				return cp
+			},
+			wantErr: "spec.deletion.registryBucket",
 		},
 		{
 			name: "kubernetes_with_openshift_major_rejected",
@@ -489,10 +561,11 @@ func TestIBMCloudManagedControlPlaneVersionGrammar(t *testing.T) {
 // TestIBMCloudManagedControlPlaneUpdateValidation covers the transition rules: immutability of distribution,
 // ibmCloudClusterName and imageRegistry; presence symmetry of ibmCloudClusterName; effective-value immutability of
 // endpoints.publicServiceEndpoint; that controlPlaneEndpoint cannot be removed once set but can change (IBM can change a
-// control plane URL and the controller follows it); and that deletion.persistentStorage stays mutable within its enum.
-// The minor step rule (+1 only, never down) needs the old and new values together with the gate and is the validating
-// webhook's job, so here a raise and a lowering both pass CEL. outboundTrafficProtection is mutable in every
-// direction; openShift.networkPlugin can be neither changed, added nor removed.
+// control plane URL and the controller follows it); that deletion.persistentStorage and deletion.registryBucket stay
+// mutable within their enums; and that an IKS control plane cannot gain deletion.registryBucket. The minor step rule
+// (+1 only, never down) needs the old and new values together with the gate and is the validating webhook's job, so
+// here a raise and a lowering both pass CEL. outboundTrafficProtection is mutable in every direction;
+// openShift.networkPlugin can be neither changed, added nor removed.
 func TestIBMCloudManagedControlPlaneUpdateValidation(t *testing.T) {
 	namespace := newTestNamespace(t, "ibmcmcp-update")
 	endpoint := controlplanev1.APIEndpoint{Host: "c111.us-south.containers.cloud.ibm.com", Port: 30101}
@@ -582,6 +655,49 @@ func TestIBMCloudManagedControlPlaneUpdateValidation(t *testing.T) {
 			name:    "persistent_storage_not_in_enum_on_update_rejected",
 			initial: func() *controlplanev1.IBMCloudManagedControlPlane { return newIKSControlPlane(namespace) },
 			update:  func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Deletion.PersistentStorage = "Keep" },
+			wantErr: "Unsupported value: \"Keep\"",
+		},
+		{
+			// deletion.registryBucket is mutable like persistentStorage: CAPIBM reads it only when it sends IBM's DELETE.
+			name:    "registry_bucket_omitted_to_delete_allowed",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane { return newROKSControlPlane(namespace) },
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.Deletion.RegistryBucket = controlplanev1.RegistryBucketDelete
+			},
+		},
+		{
+			name: "registry_bucket_delete_to_retain_allowed",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newROKSControlPlane(namespace)
+				cp.Spec.Deletion.RegistryBucket = controlplanev1.RegistryBucketDelete
+				return cp
+			},
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.Deletion.RegistryBucket = controlplanev1.RegistryBucketRetain
+			},
+		},
+		{
+			name: "registry_bucket_delete_to_omitted_allowed",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newROKSControlPlane(namespace)
+				cp.Spec.Deletion.RegistryBucket = controlplanev1.RegistryBucketDelete
+				return cp
+			},
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Deletion = controlplanev1.DeletionSpec{} },
+		},
+		{
+			// The rule also holds on update: an IKS control plane never gains the field.
+			name:    "registry_bucket_added_to_iks_rejected",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane { return newIKSControlPlane(namespace) },
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.Deletion.RegistryBucket = controlplanev1.RegistryBucketDelete
+			},
+			wantErr: registryBucketIKSMessage,
+		},
+		{
+			name:    "registry_bucket_not_in_enum_on_update_rejected",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane { return newROKSControlPlane(namespace) },
+			update:  func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Deletion.RegistryBucket = "Keep" },
 			wantErr: "Unsupported value: \"Keep\"",
 		},
 		{
@@ -831,6 +947,7 @@ func TestIBMCloudManagedControlPlaneStatusValidation(t *testing.T) {
 				},
 				NonCriticalCreateErrorCodes: []string{"E49df"},
 				DeletionRequestTime:         now,
+				DeletionRequest:             controlplanev1.DeletionRequest{PersistentStorage: controlplanev1.PersistentStorageDelete},
 				VersionUpdateRequest: controlplanev1.VersionUpdateRequest{
 					Version:         "1.37",
 					LastRequestTime: now,
@@ -936,6 +1053,31 @@ func TestIBMCloudManagedControlPlaneStatusValidation(t *testing.T) {
 				VersionUpdateRequest: controlplanev1.VersionUpdateRequest{Version: "1.37", LastRequestTime: now},
 			},
 			wantErr: "status.versionUpdateRequest.attempts: Required value",
+		},
+		{
+			// The record of an OpenShift cluster names both choices of its DELETE.
+			name: "deletion_request_with_both_choices_accepted",
+			status: controlplanev1.IBMCloudManagedControlPlaneStatus{
+				DeletionRequestTime: now,
+				DeletionRequest: controlplanev1.DeletionRequest{PersistentStorage: controlplanev1.PersistentStorageRetain,
+					RegistryBucket: controlplanev1.RegistryBucketDelete},
+			},
+		},
+		{
+			// Every DELETE carries a persistent storage choice, so a record without one is not a record of a DELETE.
+			name: "deletion_request_without_persistent_storage_rejected",
+			status: controlplanev1.IBMCloudManagedControlPlaneStatus{
+				DeletionRequest: controlplanev1.DeletionRequest{RegistryBucket: controlplanev1.RegistryBucketDelete},
+			},
+			wantErr: "status.deletionRequest.persistentStorage: Required value",
+		},
+		{
+			// The record holds what the DELETE asked for, which is always Retain or Delete.
+			name: "deletion_request_with_an_unknown_choice_rejected",
+			status: controlplanev1.IBMCloudManagedControlPlaneStatus{
+				DeletionRequest: controlplanev1.DeletionRequest{PersistentStorage: "delete"},
+			},
+			wantErr: "status.deletionRequest.persistentStorage: Unsupported value",
 		},
 		{
 			name: "create_intent_without_cluster_name_rejected",
