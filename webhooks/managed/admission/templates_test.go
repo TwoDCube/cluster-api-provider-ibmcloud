@@ -139,6 +139,10 @@ type templateRendering struct {
 	// outboundTrafficProtection is the control plane's spec.outboundTrafficProtection: Enabled, IBM's default, unless the
 	// rendering asks for Disabled.
 	outboundTrafficProtection controlplanev1.OutboundTrafficProtectionPolicy
+	// registryBucket is the control plane's spec.deletion.registryBucket: Retain in the ROKS flavors unless the rendering
+	// asks for Delete, so that a cluster from an unmodified template never loses its registry's images, and never set in
+	// the IKS flavors, whose clusters have no registry bucket (the API refuses the field there).
+	registryBucket controlplanev1.RegistryBucketPolicy
 }
 
 // newTemplateRendering returns the variables of one rendering of flavor and what they must produce. Only the required
@@ -167,6 +171,9 @@ func newTemplateRendering(flavor managedTemplateFlavor, clusterName string, setO
 		persistentStorage:         controlplanev1.PersistentStorageRetain,
 		outboundTrafficProtection: controlplanev1.OutboundTrafficProtectionEnabled,
 	}
+	if flavor.distribution == controlplanev1.DistributionOpenShift {
+		r.registryBucket = controlplanev1.RegistryBucketRetain
+	}
 	// The single-zone flavors read only the first slot; setting all three proves that they ignore the others.
 	for i := 1; i <= 3; i++ {
 		r.variables[fmt.Sprintf("IBMCLOUD_ZONE_%d", i)] = fmt.Sprintf("us-south-%d", i)
@@ -193,6 +200,11 @@ func newTemplateRendering(flavor managedTemplateFlavor, clusterName string, setO
 	r.variables["DELETION_PERSISTENT_STORAGE"] = string(r.persistentStorage)
 	r.outboundTrafficProtection = controlplanev1.OutboundTrafficProtectionDisabled
 	r.variables["OUTBOUND_TRAFFIC_PROTECTION"] = string(r.outboundTrafficProtection)
+	// Set for every flavor, so that the IKS flavors are seen to ignore it.
+	r.variables["DELETION_REGISTRY_BUCKET"] = string(controlplanev1.RegistryBucketDelete)
+	if flavor.distribution == controlplanev1.DistributionOpenShift {
+		r.registryBucket = controlplanev1.RegistryBucketDelete
+	}
 	return r
 }
 
@@ -695,9 +707,10 @@ func expectManagedTemplateTopology(g *WithT, flavor managedTemplateFlavor, want 
 	}), "%s must list %d zone(s) with one subnet each in the IBMCloudManagedCluster", flavor.name, flavor.zones)
 
 	wantControlPlane := controlplanev1.IBMCloudManagedControlPlaneSpec{
-		Distribution:              flavor.distribution,
-		Version:                   want.version,
-		Deletion:                  controlplanev1.DeletionSpec{PersistentStorage: want.persistentStorage},
+		Distribution: flavor.distribution,
+		Version:      want.version,
+		Deletion: controlplanev1.DeletionSpec{PersistentStorage: want.persistentStorage,
+			RegistryBucket: want.registryBucket},
 		OutboundTrafficProtection: want.outboundTrafficProtection,
 	}
 	if flavor.distribution == controlplanev1.DistributionOpenShift {

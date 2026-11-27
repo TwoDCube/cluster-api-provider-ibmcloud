@@ -72,10 +72,8 @@ Use the clusterctl flavor templates described in [Topology and flavors](./topolo
 
 Not supported in this release (each one can be added later without breaking the API): worker pool labels and taints,
 adding or removing zones of a pool, cluster autoscaling (IBM's autoscaler add-on is detected and respected, but not
-configured), per-pool subnets and security groups (security groups for the whole cluster are supported), deleting the
-ROKS registry bucket with the cluster (CAPIBM keeps it; it asks IBM to keep or delete the persistent storage as
-[`spec.deletion.persistentStorage`](./deleting.md#persistent-storage) says), private or VPE management endpoints, surge
-rollouts, `MachineDrainRule`, ClusterClass, and per-cluster credentials.
+configured), per-pool subnets and security groups (security groups for the whole cluster are supported), private or
+VPE management endpoints, surge rollouts, `MachineDrainRule`, ClusterClass, and per-cluster credentials.
 
 ## Status at a glance
 
@@ -122,6 +120,7 @@ columns above.
 * [Trust model](./trust-model.md): who can make CAPIBM do what, and what later releases keep compatible.
 * [GitOps](./gitops.md): what to keep in Git, prune protection for pools, unsafe sync settings.
 * [clusterctl move](./clusterctl-move.md): moving managed clusters and the binding proof.
-* [Deleting a cluster](./deleting.md): deletion order and what stays in your VPC.
+* [Deleting a cluster](./deleting.md): deletion order, what CAPIBM asks IBM to delete with the cluster (its persistent
+  storage and, for ROKS, its registry bucket, as `spec.deletion` says) and what stays in your VPC.
 * [Troubleshooting](./troubleshooting.md): symptoms, causes and fixes.
 * [Conditions, events and annotations](./reference.md): every reason, event and annotation.

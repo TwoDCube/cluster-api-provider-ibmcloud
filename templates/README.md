@@ -111,8 +111,8 @@ clusterctl generate cluster my-roks \
 ```
 
 `--flavor <flavor>` instead of `--from` reads the same template from a CAPIBM release. The other two flavors take the
-same variables: `managed-roks` those of `managed-iks` plus `COS_INSTANCE_CRN`, `managed-iks-single-zone` those of
-`managed-roks-single-zone` without `COS_INSTANCE_CRN`.
+same variables: `managed-roks` those of `managed-iks` plus `COS_INSTANCE_CRN` and `DELETION_REGISTRY_BUCKET`,
+`managed-iks-single-zone` those of `managed-roks-single-zone` without them.
 
 ### Variables
 
@@ -135,7 +135,8 @@ same variables: `managed-roks` those of `managed-iks` plus `COS_INSTANCE_CRN`, `
 | `IBMCLOUD_WORKER_FLAVOR` | `cx2.2x4` (IKS), `bx2.4x16` (ROKS) | all | VPC worker flavor; ROKS needs at least 4 vCPU and 16 GB. Immutable: to change it, add a new pool and delete the old one. |
 | `WORKER_UPDATE_POLICY` | `Manual` | all | `Manual`: workers with a newer fix pack are replaced only after `spec.rollout.after` of the pool; `Automatic`: as soon as IBM offers the fix pack. |
 | `OUTBOUND_TRAFFIC_PROTECTION` | `Enabled` | all | IBM's outbound traffic protection of the workers, `spec.outboundTrafficProtection` of the control plane: `Enabled` (IBM's default) blocks their public outbound traffic, so they reach IBM's own services but no public registry; `Disabled` lets them reach public destinations through the public gateways of their subnets. Mutable: CAPIBM changes the cluster when the field changes. |
-| `DELETION_PERSISTENT_STORAGE` | `Retain` | all | What CAPIBM asks IBM to do with the persistent storage of the cluster, such as the VPC Block volumes, VPC File shares and VPC Block snapshots of its persistent volumes, when the Cluster is deleted: `Retain` asks IBM to keep it; `Delete` asks IBM to delete it, and deleted data cannot be recovered; IBM was then observed to delete only the volumes and file shares of storage classes with `reclaimPolicy: Delete` and to keep storage of `reclaimPolicy: Retain` storage classes and VPC Block snapshots, and statically provisioned storage is not the cluster's, so it remains too: check for them after the deletion and delete those you no longer need. Sets `spec.deletion.persistentStorage` of the control plane, which can still be changed before the Cluster is deleted. The ROKS registry bucket is kept either way. |
+| `DELETION_PERSISTENT_STORAGE` | `Retain` | all | What CAPIBM asks IBM to do with the persistent storage of the cluster, such as the VPC Block volumes, VPC File shares and VPC Block snapshots of its persistent volumes, when the Cluster is deleted: `Retain` asks IBM to keep it; `Delete` asks IBM to delete it, and deleted data cannot be recovered; IBM was then observed to delete only the volumes and file shares of storage classes with `reclaimPolicy: Delete` and to keep storage of `reclaimPolicy: Retain` storage classes and VPC Block snapshots, and statically provisioned storage is not the cluster's, so it remains too: check for them after the deletion and delete those you no longer need. Sets `spec.deletion.persistentStorage` of the control plane, which can still be changed before the Cluster is deleted. It does not decide about the ROKS registry bucket: `DELETION_REGISTRY_BUCKET` does. |
+| `DELETION_REGISTRY_BUCKET` | `Retain` | `managed-roks`, `managed-roks-single-zone` | What CAPIBM asks IBM to do with the bucket of the cluster's internal image registry, which IBM created in the COS instance `COS_INSTANCE_CRN` and named `roks-<cluster ID>-<suffix>`, when the Cluster is deleted: `Retain` asks IBM to keep the bucket, its images and its service key; `Delete` asks IBM to delete them, and deleted images cannot be recovered. Sets `spec.deletion.registryBucket` of the control plane, which can still be changed before the Cluster is deleted; the IKS flavors have no registry bucket and do not set it. |
 
 ### Notes
 

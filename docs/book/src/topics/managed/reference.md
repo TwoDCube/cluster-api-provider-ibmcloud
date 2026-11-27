@@ -113,9 +113,13 @@ security groups and its subnet, and what CAPIBM's last `DELETE` asked IBM to do 
 IBM did with it: with `spec.deletion.persistentStorage: Delete` it adds what such a `DELETE` was observed to leave,
 which must be checked (storage of `reclaimPolicy: Retain` storage classes, statically provisioned storage and VPC Block
 snapshots), and the `clusterid:<clusterID>` tag that IBM's storage drivers were seen to put on the volumes and file
-shares; with either value, that whoever deleted the cluster decided if that `DELETE` failed; when CAPIBM sent no
-`DELETE`, only that whoever deleted the cluster decided; CAPIBM never asks IBM to delete the ROKS registry bucket; see
-[Deleting a cluster](./deleting.md#what-stays-behind)), `IBMClusterNotDeleted` (Warning, a same-named IBM cluster the
+shares; for ROKS also what it asked IBM to do with the registry bucket `roks-<clusterID>-*`
+(`spec.deletion.registryBucket`: with `Delete` that IBM was asked to delete the bucket and its service key, with
+`Retain` that CAPIBM did not ask IBM to delete it, and that a bucket IBM keeps stays in the Cloud Object Storage
+instance until you delete it); the choices are those the `DELETE` carried (`status.deletionRequest`), also when
+`spec.deletion` changed afterwards; with either value, that whoever deleted the cluster decided if that `DELETE`
+failed; when CAPIBM sent no `DELETE`, only that whoever deleted the cluster decided;
+see [Deleting a cluster](./deleting.md#what-stays-behind)), `IBMClusterNotDeleted` (Warning, a same-named IBM cluster the
 deletion leaves alone, or a create request of unknown outcome, or one IBM accepted but never listed, whose cluster IBM may still list after the deletion), `AdminCertificateExpiring` (Warning, once 10% of the admin certificate's lifetime is left while IBM still serves it, although IBM issues a new one from 15% left),
 `CARotationCreateRequested` and `CARotationRotateRequested` (Normal, IBM took CAPIBM's request for a new CA or to rotate to it), `CARotationCompleted` (Normal, once
 per rotation CAPIBM drove), `CARotationUnmanagedWorkers` (Warning, once per rotation: the cluster has IBM pools no
@@ -235,6 +239,7 @@ Events: `WorkerPoolAdopted`, `DrainStarted`, `DrainCompleted`, `NodeUncordoned`,
 | `nonCriticalCreateErrorCodes` | IBM's non-critical error codes of the create answer |
 | `masterUpdate` | the last master minor update CAPIBM requested: `version`, `lastRequestTime`, `attempts`, and `acceptedTime`, when CAPIBM first saw IBM take it (a master back on the old minor after that is a failed update, never requested again) |
 | `deletionRequestTime` | when CAPIBM last sent `DELETE` |
+| `deletionRequest` | what CAPIBM's last `DELETE` asked IBM to delete with the cluster: `persistentStorage` and, for ROKS, `registryBucket` (`Retain` or `Delete`), recorded with `deletionRequestTime` before the `DELETE` is sent; the `LeftoverResources` event names these |
 | `certificateAuthority.rotation` | the CA rotation CAPIBM drives or last drove: `requestedAfter` (the `spec.certificateAuthority.rotateAfter` it serves), `startTime` (when IBM's create step began), `createRequestTime` and `createAttempts`, `replaceWorkersCreatedBefore` (the worker cutoff, the end of IBM's create step), `rotateRequestTime`, `completionTime` and `step` (IBM's last status) |
 | `outboundTrafficProtection` | the outbound traffic protection IBM reports, `Enabled` or `Disabled` (the `Outbound` column of `kubectl get ibmcmcp -o wide`); omitted while IBM reports none |
 | `outboundTrafficProtectionChange` | the latest change of the outbound traffic protection CAPIBM requested, written before the request is sent: `value`, `lastRequestTime`, `attempts`, and `acceptedTime` when IBM answered 202; cleared once IBM reports the value |
