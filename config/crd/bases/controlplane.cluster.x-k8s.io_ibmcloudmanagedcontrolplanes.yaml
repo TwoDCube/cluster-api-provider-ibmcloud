@@ -88,6 +88,35 @@ spec:
           spec:
             description: spec is the desired IBM cluster.
             properties:
+              certificateAuthority:
+                description: |-
+                  certificateAuthority configures the rotation of the cluster's certificate authority (CA), which CAPIBM carries out
+                  with IBM's two steps (create a new CA, then rotate to it) and a drained replacement of every worker in between.
+                  Mutable.
+                minProperties: 1
+                properties:
+                  rotateAfter:
+                    description: |-
+                      rotateAfter asks CAPIBM to rotate the cluster's CA. Once this time has passed, CAPIBM makes sure that the cluster's
+                      current CA was created at or after it and that the old CA has been removed; a cluster IBM created at or after it
+                      already has a newer CA and is not rotated, so a template may carry the field. Otherwise CAPIBM rotates: it asks
+                      IBM for a new CA (IBM's "ca create", 30 to 50 minutes), replaces every worker of the Cluster's
+                      IBMCloudManagedMachinePools one at a time and drained, as spec.rollout.after does, so that each comes back with
+                      certificates of the new CA, then asks IBM to rotate to the new CA (IBM's "ca rotate", 30 to 45 minutes), which
+                      removes the old CA and invalidates every certificate it issued. A whole rotation takes two to three hours plus
+                      the worker replacements. CAPIBM refreshes the kubeconfig Secret at every step. Control plane updates wait while
+                      IBM rotates, and a rotation waits for a control plane update in flight. A CA rotation IBM already runs (for
+                      example one started with the CLI) that began while this request was not yet satisfied is finished first; when it
+                      began before this time, CAPIBM starts another one once it has completed (CertificateAuthorityUpToDate says so). A
+                      rotation that begins after the request was satisfied (by the cluster's creation or by an earlier rotation) is not
+                      CAPIBM's: it replaces no worker and sends nothing for it, and CertificateAuthorityUpToDate names the time to set
+                      this field to so that CAPIBM finishes it. A future time schedules the rotation. Removing the field stops CAPIBM
+                      at the next step boundary: it sends nothing more, and IBM finishes the step it runs. Workers of IBM pools no
+                      IBMCloudManagedMachinePool manages are not replaced, and IBM refuses the rotate until they are.
+                      RFC 3339, for example "2026-11-27T09:00:00Z".
+                    format: date-time
+                    type: string
+                type: object
               controlPlaneEndpoint:
                 description: |-
                   controlPlaneEndpoint is the CAPI contract field: the host and port of the IBM control plane URL. The controller
@@ -280,6 +309,75 @@ spec:
             description: status is the observed state.
             minProperties: 1
             properties:
+              certificateAuthority:
+                description: certificateAuthority reports the CA rotation CAPIBM drives
+                  for spec.certificateAuthority.rotateAfter.
+                minProperties: 1
+                properties:
+                  rotation:
+                    description: |-
+                      rotation records the CA rotation CAPIBM drives, or last drove, for spec.certificateAuthority.rotateAfter. It is
+                      written before each IBM request, so that a request whose answer was lost is not sent again at once. After
+                      clusterctl move it starts empty and is derived again from IBM's state, except the start of a rotation that IBM
+                      already shows completed (CertificateAuthorityUpToDate says which date it used then).
+                    minProperties: 1
+                    properties:
+                      completionTime:
+                        description: completionTime is when IBM completed the rotation
+                          (IBM's actionCompletedDate at rotation_complete).
+                        format: date-time
+                        type: string
+                      createAttempts:
+                        description: createAttempts counts the requests for a new
+                          CA CAPIBM sent for requestedAfter.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      createRequestTime:
+                        description: |-
+                          createRequestTime is when CAPIBM last asked IBM for a new CA. CAPIBM asks again only when IBM still shows no new
+                          CA ten minutes later, or an hour after IBM refused the request.
+                        format: date-time
+                        type: string
+                      replaceWorkersCreatedBefore:
+                        description: |-
+                          replaceWorkersCreatedBefore is the cutoff of the worker replacement: every worker of the Cluster's
+                          IBMCloudManagedMachinePools whose Node was created before it is replaced. It is the end of IBM's create step
+                          (IBM's actionCompletedDate while IBM reports ready_for_rotation), because a worker created during the step may
+                          still carry certificates of the old CA.
+                        format: date-time
+                        type: string
+                      requestedAfter:
+                        description: |-
+                          requestedAfter is the spec.certificateAuthority.rotateAfter this record serves. A different rotateAfter starts a
+                          new record.
+                        format: date-time
+                        type: string
+                      rotateRequestTime:
+                        description: |-
+                          rotateRequestTime is when CAPIBM last asked IBM to rotate to the new CA. IBM refuses the rotate until every worker
+                          of the cluster has been replaced; CAPIBM asks again five minutes after the last request.
+                        format: date-time
+                        type: string
+                      startTime:
+                        description: |-
+                          startTime is when IBM's create step of the rotation began: IBM's actionTriggerDate while IBM reports
+                          create_in_progress or ready_for_rotation. The rotation satisfies the request when it began at or after
+                          requestedAfter. A new request for a CA (createRequestTime) leaves the start of the last rotation on record until
+                          IBM shows the new create step, so that a request IBM refused or did not act on is never taken for satisfied.
+                        format: date-time
+                        type: string
+                      step:
+                        description: |-
+                          step is the CA rotation status IBM last reported for the cluster while this record was current:
+                          create_in_progress, ready_for_rotation, rotating or rotation_complete.
+                        maxLength: 32
+                        minLength: 1
+                        type: string
+                    required:
+                    - requestedAfter
+                    type: object
+                type: object
               clusterCRN:
                 description: clusterCRN is the IBM cluster CRN; its account segment
                   builds worker providerIDs.
@@ -294,8 +392,8 @@ spec:
                 type: string
               conditions:
                 description: |-
-                  conditions are Ready, Available, IBMClusterProvisioned, KubeconfigReady, VersionUpToDate, RollingOut,
-                  Deleting and Paused.
+                  conditions are Ready, Available, IBMClusterProvisioned, KubeconfigReady, VersionUpToDate,
+                  CertificateAuthorityUpToDate, RollingOut, Deleting and Paused.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.

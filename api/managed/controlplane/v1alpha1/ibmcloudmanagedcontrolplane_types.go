@@ -171,6 +171,12 @@ type IBMCloudManagedControlPlaneSpec struct {
 	// +optional
 	Deletion DeletionSpec `json:"deletion,omitempty,omitzero"`
 
+	// certificateAuthority configures the rotation of the cluster's certificate authority (CA), which CAPIBM carries out
+	// with IBM's two steps (create a new CA, then rotate to it) and a drained replacement of every worker in between.
+	// Mutable.
+	// +optional
+	CertificateAuthority CertificateAuthoritySpec `json:"certificateAuthority,omitempty,omitzero"`
+
 	// controlPlaneEndpoint is the CAPI contract field: the host and port of the IBM control plane URL. The controller
 	// sets it when the control plane is first ready and keeps it equal to IBM's control plane URL, which IBM can change
 	// during the cluster's life (for example to port 443 when an OpenShift control plane goes from 4.21 to 4.22 in some
@@ -253,6 +259,31 @@ type DeletionSpec struct {
 	PersistentStorage PersistentStoragePolicy `json:"persistentStorage,omitempty"`
 }
 
+// CertificateAuthoritySpec configures the cluster's certificate authority. A struct, so that later CA options are
+// additive.
+// +kubebuilder:validation:MinProperties=1
+type CertificateAuthoritySpec struct {
+	// rotateAfter asks CAPIBM to rotate the cluster's CA. Once this time has passed, CAPIBM makes sure that the cluster's
+	// current CA was created at or after it and that the old CA has been removed; a cluster IBM created at or after it
+	// already has a newer CA and is not rotated, so a template may carry the field. Otherwise CAPIBM rotates: it asks
+	// IBM for a new CA (IBM's "ca create", 30 to 50 minutes), replaces every worker of the Cluster's
+	// IBMCloudManagedMachinePools one at a time and drained, as spec.rollout.after does, so that each comes back with
+	// certificates of the new CA, then asks IBM to rotate to the new CA (IBM's "ca rotate", 30 to 45 minutes), which
+	// removes the old CA and invalidates every certificate it issued. A whole rotation takes two to three hours plus
+	// the worker replacements. CAPIBM refreshes the kubeconfig Secret at every step. Control plane updates wait while
+	// IBM rotates, and a rotation waits for a control plane update in flight. A CA rotation IBM already runs (for
+	// example one started with the CLI) that began while this request was not yet satisfied is finished first; when it
+	// began before this time, CAPIBM starts another one once it has completed (CertificateAuthorityUpToDate says so). A
+	// rotation that begins after the request was satisfied (by the cluster's creation or by an earlier rotation) is not
+	// CAPIBM's: it replaces no worker and sends nothing for it, and CertificateAuthorityUpToDate names the time to set
+	// this field to so that CAPIBM finishes it. A future time schedules the rotation. Removing the field stops CAPIBM
+	// at the next step boundary: it sends nothing more, and IBM finishes the step it runs. Workers of IBM pools no
+	// IBMCloudManagedMachinePool manages are not replaced, and IBM refuses the rotate until they are.
+	// RFC 3339, for example "2026-11-27T09:00:00Z".
+	// +optional
+	RotateAfter metav1.Time `json:"rotateAfter,omitempty,omitzero"`
+}
+
 // APIEndpoint mirrors the CAPI APIEndpoint JSON shape. Both fields are required when it is set, because CAPI copies only
 // a valid endpoint (host and non-zero port, cluster_types.go:1664-1666) and a set endpoint cannot be removed (it is the
 // never-recreate marker), so a partial one could only be replaced, never cleared.
@@ -275,8 +306,8 @@ type APIEndpoint struct {
 // IBMCloudManagedControlPlaneStatus holds the CAPI contract fields first; every other field is a re-derivable cache.
 // +kubebuilder:validation:MinProperties=1
 type IBMCloudManagedControlPlaneStatus struct {
-	// conditions are Ready, Available, IBMClusterProvisioned, KubeconfigReady, VersionUpToDate, RollingOut,
-	// Deleting and Paused.
+	// conditions are Ready, Available, IBMClusterProvisioned, KubeconfigReady, VersionUpToDate,
+	// CertificateAuthorityUpToDate, RollingOut, Deleting and Paused.
 	// +optional
 	// +listType=map
 	// +listMapKey=type
@@ -347,6 +378,10 @@ type IBMCloudManagedControlPlaneStatus struct {
 	// IBM took (acceptedTime) and that then failed is never requested again.
 	// +optional
 	VersionUpdateRequest VersionUpdateRequest `json:"versionUpdateRequest,omitempty,omitzero"`
+
+	// certificateAuthority reports the CA rotation CAPIBM drives for spec.certificateAuthority.rotateAfter.
+	// +optional
+	CertificateAuthority CertificateAuthorityStatus `json:"certificateAuthority,omitempty,omitzero"`
 
 	// state is IBM's cluster state token (deploying, deployed, pending, normal, warning, updating, ...).
 	// +optional
@@ -448,6 +483,66 @@ type VersionUpdateRequest struct {
 	// (VersionUpToDate UpgradeFailed). Empty while CAPIBM does not know that IBM took the request.
 	// +optional
 	AcceptedTime metav1.Time `json:"acceptedTime,omitempty,omitzero"`
+}
+
+// CertificateAuthorityStatus reports the cluster's certificate authority.
+// +kubebuilder:validation:MinProperties=1
+type CertificateAuthorityStatus struct {
+	// rotation records the CA rotation CAPIBM drives, or last drove, for spec.certificateAuthority.rotateAfter. It is
+	// written before each IBM request, so that a request whose answer was lost is not sent again at once. After
+	// clusterctl move it starts empty and is derived again from IBM's state, except the start of a rotation that IBM
+	// already shows completed (CertificateAuthorityUpToDate says which date it used then).
+	// +optional
+	Rotation CertificateAuthorityRotation `json:"rotation,omitempty,omitzero"`
+}
+
+// CertificateAuthorityRotation is one CA rotation as CAPIBM drives it. IBM's dates are recorded at second precision.
+// +kubebuilder:validation:MinProperties=1
+type CertificateAuthorityRotation struct {
+	// requestedAfter is the spec.certificateAuthority.rotateAfter this record serves. A different rotateAfter starts a
+	// new record.
+	// +required
+	RequestedAfter metav1.Time `json:"requestedAfter,omitempty,omitzero"`
+
+	// startTime is when IBM's create step of the rotation began: IBM's actionTriggerDate while IBM reports
+	// create_in_progress or ready_for_rotation. The rotation satisfies the request when it began at or after
+	// requestedAfter. A new request for a CA (createRequestTime) leaves the start of the last rotation on record until
+	// IBM shows the new create step, so that a request IBM refused or did not act on is never taken for satisfied.
+	// +optional
+	StartTime metav1.Time `json:"startTime,omitempty,omitzero"`
+
+	// createRequestTime is when CAPIBM last asked IBM for a new CA. CAPIBM asks again only when IBM still shows no new
+	// CA ten minutes later, or an hour after IBM refused the request.
+	// +optional
+	CreateRequestTime metav1.Time `json:"createRequestTime,omitempty,omitzero"`
+
+	// createAttempts counts the requests for a new CA CAPIBM sent for requestedAfter.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	CreateAttempts int32 `json:"createAttempts,omitempty"`
+
+	// replaceWorkersCreatedBefore is the cutoff of the worker replacement: every worker of the Cluster's
+	// IBMCloudManagedMachinePools whose Node was created before it is replaced. It is the end of IBM's create step
+	// (IBM's actionCompletedDate while IBM reports ready_for_rotation), because a worker created during the step may
+	// still carry certificates of the old CA.
+	// +optional
+	ReplaceWorkersCreatedBefore metav1.Time `json:"replaceWorkersCreatedBefore,omitempty,omitzero"`
+
+	// rotateRequestTime is when CAPIBM last asked IBM to rotate to the new CA. IBM refuses the rotate until every worker
+	// of the cluster has been replaced; CAPIBM asks again five minutes after the last request.
+	// +optional
+	RotateRequestTime metav1.Time `json:"rotateRequestTime,omitempty,omitzero"`
+
+	// completionTime is when IBM completed the rotation (IBM's actionCompletedDate at rotation_complete).
+	// +optional
+	CompletionTime metav1.Time `json:"completionTime,omitempty,omitzero"`
+
+	// step is the CA rotation status IBM last reported for the cluster while this record was current:
+	// create_in_progress, ready_for_rotation, rotating or rotation_complete.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32
+	Step string `json:"step,omitempty"`
 }
 
 // ControlPlaneVersionStatus holds the control plane's versions as IBM reports them (status.controlPlaneVersion).

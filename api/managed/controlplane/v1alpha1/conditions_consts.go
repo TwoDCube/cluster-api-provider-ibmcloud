@@ -187,8 +187,9 @@ const (
 	// IBMCloudManagedControlPlaneKubeconfigReadyCARotationInProgressReason surfaces (with status Unknown) when the kubeconfig
 	// fails the probe or a refresh fails while IBM works on a step of a CA rotation: creating the new CA
 	// (create_in_progress) or rotating to it (rotating), during which IBM refreshes the control plane. A kubeconfig
-	// that passes is True with a note of the same name; while IBM waits for the cluster's owner to run the rotate
-	// (ready_for_rotation), KubeconfigReady follows the probe and notes the wait.
+	// that passes is True with a note of the same name; while IBM waits in ready_for_rotation (CAPIBM replaces the
+	// workers, or a rotation started outside CAPIBM waits for its owner), KubeconfigReady follows the probe and notes
+	// the wait.
 	IBMCloudManagedControlPlaneKubeconfigReadyCARotationInProgressReason = "CARotationInProgress"
 
 	// IBMCloudManagedControlPlaneKubeconfigReadyUserProvidedSecretInvalidReason surfaces when a user-provided Secret lacks
@@ -249,8 +250,8 @@ const (
 
 	// IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason surfaces while a CA rotation blocks the
 	// update: in every step before rotation_complete, as IBM holds control plane updates then, and for a CA rotation
-	// status CAPIBM does not know. The message names the step, and for ready_for_rotation what the cluster's owner runs
-	// next.
+	// status CAPIBM does not know. The message names the step and what comes next: CAPIBM drives the rotation to its
+	// end while spec.certificateAuthority.rotateAfter asks for it (CertificateAuthorityUpToDate reports its progress).
 	IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason = "BlockedByCARotation"
 
 	// IBMCloudManagedControlPlaneVersionUpToDateBlockedByWorkerSkewReason surfaces while workers lag the control plane
@@ -269,6 +270,73 @@ const (
 	// requested (listing the offered versions or the workers); that call is made again at the next poll of the control
 	// plane.
 	IBMCloudManagedControlPlaneVersionUpToDatePermissionDeniedReason = "PermissionDenied"
+)
+
+// CertificateAuthorityUpToDate reports the CA rotation that spec.certificateAuthority.rotateAfter asks for. Like
+// VersionUpToDate it is not part of Ready: a rotation in progress is progress, not a failure.
+const (
+	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition is True when no CA rotation is requested, when the
+	// requested one is scheduled for later, or when the cluster's CA was created at or after
+	// spec.certificateAuthority.rotateAfter and the old CA has been removed. It is False while CAPIBM rotates, and
+	// Unknown while IBM reports a CA rotation status CAPIBM does not know (CAPIBM then sends nothing).
+	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition = "CertificateAuthorityUpToDate"
+
+	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateNoRotationRequestedReason surfaces (True) while
+	// spec.certificateAuthority.rotateAfter is not set. When IBM shows a CA rotation started outside CAPIBM, the message
+	// names its start and says to set rotateAfter to that time to let CAPIBM finish it.
+	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateNoRotationRequestedReason = "NoRotationRequested"
+
+	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotationScheduledReason surfaces (True) while
+	// spec.certificateAuthority.rotateAfter lies in the future; CAPIBM starts the rotation then.
+	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotationScheduledReason = "RotationScheduled"
+
+	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotationCompleteReason surfaces (True) when the request is
+	// satisfied: IBM completed a rotation whose new CA was created at or after spec.certificateAuthority.rotateAfter, or
+	// IBM created the cluster at or after it and never rotated its CA. A CA rotation IBM runs that began after the
+	// request was satisfied (for example one started with the CLI) does not change that: CAPIBM does not drive it, and
+	// the message names it and the time to set rotateAfter to so that CAPIBM does.
+	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotationCompleteReason = "RotationComplete"
+
+	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForVersionUpdateReason surfaces while a control
+	// plane update is in flight and the rotation has not started: a requested control plane update goes first, and IBM
+	// holds control plane updates during a CA rotation.
+	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForVersionUpdateReason = "WaitingForVersionUpdate"
+
+	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCreatingCertificateAuthorityReason surfaces from CAPIBM's
+	// request for a new CA until IBM has created it (create_in_progress, 30 to 50 minutes).
+	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCreatingCertificateAuthorityReason = "CreatingCertificateAuthority"
+
+	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateReplacingWorkersReason surfaces while IBM waits for the
+	// workers to be replaced (ready_for_rotation) and the Cluster's IBMCloudManagedMachinePools still replace workers
+	// whose Nodes are older than the new CA; the message counts the workers left per pool and names a control plane
+	// update IBM shows meanwhile (the pools wait only for one IBM applies now: IBM holds a queued one until the
+	// rotation completes).
+	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateReplacingWorkersReason = "ReplacingWorkers"
+
+	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForUnmanagedWorkersReason surfaces when every
+	// IBMCloudManagedMachinePool has replaced its workers but the cluster has IBM pools that no IBMCloudManagedMachinePool
+	// manages: IBM refuses the rotate until their workers are replaced too. The message names each such pool and its
+	// worker count; replace those workers, or adopt the pools.
+	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForUnmanagedWorkersReason = "WaitingForUnmanagedWorkers"
+
+	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForIBMReason surfaces while IBM does not take the next
+	// step yet: it refused the rotate although every managed worker was replaced (HTTP 400 Effc1, whose description the
+	// message quotes), or the cluster or control plane is in a state in which CAPIBM sends no CA request.
+	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForIBMReason = "WaitingForIBM"
+
+	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotatingCertificateAuthorityReason surfaces from CAPIBM's
+	// rotate request until IBM has completed the rotation (rotating, 30 to 45 minutes).
+	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotatingCertificateAuthorityReason = "RotatingCertificateAuthority"
+
+	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotationRefusedReason surfaces when IBM refused a CA request
+	// with an answer a retry does not fix (for example HTTP 403, a missing Kubernetes Service role); the message names
+	// IBM's code, and CAPIBM asks again an hour after the refused request or after a change of the spec.
+	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotationRefusedReason = "RotationRefused"
+
+	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateUnknownRotationStatusReason surfaces (Unknown) while IBM
+	// reports a CA rotation status CAPIBM does not know, no status after it reported one (its answer when it cannot read
+	// its own dates), or dates CAPIBM cannot read; CAPIBM sends no CA request then (fail safe).
+	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateUnknownRotationStatusReason = "UnknownRotationStatus"
 )
 
 // RollingOut is the CAPI contract condition that CAPI aggregates into the Cluster's RollingOut.

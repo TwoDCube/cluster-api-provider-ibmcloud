@@ -141,6 +141,22 @@ func TestConditionCatalogueIsValid(t *testing.T) {
 			},
 		},
 		{
+			conditionType: controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition,
+			reasons: []string{
+				controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateNoRotationRequestedReason,
+				controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotationScheduledReason,
+				controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotationCompleteReason,
+				controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForVersionUpdateReason,
+				controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCreatingCertificateAuthorityReason,
+				controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateReplacingWorkersReason,
+				controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForUnmanagedWorkersReason,
+				controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForIBMReason,
+				controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotatingCertificateAuthorityReason,
+				controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotationRefusedReason,
+				controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateUnknownRotationStatusReason,
+			},
+		},
+		{
 			conditionType: controlplanev1.IBMCloudManagedControlPlaneRollingOutCondition,
 			reasons: []string{
 				controlplanev1.IBMCloudManagedControlPlaneRollingOutVersionUpdateInProgressReason,
