@@ -289,17 +289,17 @@ func (mr *MockKubernetesServiceMockRecorder) SetOutboundTrafficProtection(ctx, c
 }
 
 // SetWorkerPoolOperatingSystem mocks base method.
-func (m *MockKubernetesService) SetWorkerPoolOperatingSystem(ctx context.Context, clusterID, poolID, operatingSystem string) error {
+func (m *MockKubernetesService) SetWorkerPoolOperatingSystem(ctx context.Context, clusterID, resourceGroupID, poolID, operatingSystem string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SetWorkerPoolOperatingSystem", ctx, clusterID, poolID, operatingSystem)
+	ret := m.ctrl.Call(m, "SetWorkerPoolOperatingSystem", ctx, clusterID, resourceGroupID, poolID, operatingSystem)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // SetWorkerPoolOperatingSystem indicates an expected call of SetWorkerPoolOperatingSystem.
-func (mr *MockKubernetesServiceMockRecorder) SetWorkerPoolOperatingSystem(ctx, clusterID, poolID, operatingSystem any) *gomock.Call {
+func (mr *MockKubernetesServiceMockRecorder) SetWorkerPoolOperatingSystem(ctx, clusterID, resourceGroupID, poolID, operatingSystem any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetWorkerPoolOperatingSystem", reflect.TypeOf((*MockKubernetesService)(nil).SetWorkerPoolOperatingSystem), ctx, clusterID, poolID, operatingSystem)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetWorkerPoolOperatingSystem", reflect.TypeOf((*MockKubernetesService)(nil).SetWorkerPoolOperatingSystem), ctx, clusterID, resourceGroupID, poolID, operatingSystem)
 }
 
 // UpdateControlPlaneVersion mocks base method.

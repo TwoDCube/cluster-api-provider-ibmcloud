@@ -306,7 +306,7 @@ func TestMachinePoolScopeOperatingSystem(t *testing.T) {
 		f := newOSFixture(t, "UBUNTU_18_64", osOld, osOld)
 		f.pool.Generation = 2
 		f.expect()
-		f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, poolTestPoolID, "UBUNTU_18_64").
+		f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, "UBUNTU_18_64").
 			Return(osRefusal(http.StatusBadRequest, "E3c1f", "The operating system 'UBUNTU_18_64' is not supported."))
 		reason := infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyInvalidConfigurationReason
 		g.Expect(f.reconcile().Reason).To(Equal(reason))
@@ -329,7 +329,7 @@ func TestMachinePoolScopeOperatingSystem(t *testing.T) {
 		f := newOSFixture(t, "UBUNTU_18_64", osOld, osOld)
 		f.minorBehind("w0")
 		f.expect()
-		f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, poolTestPoolID, "UBUNTU_18_64").
+		f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, "UBUNTU_18_64").
 			Return(osRefusal(http.StatusBadRequest, "E3c1f", "The operating system 'UBUNTU_18_64' is not supported."))
 		held := "replaced 3 of 4; the next replacement waits until IBM's refusal of spec.operatingSystem is resolved (WorkerPoolReady)"
 		g.Expect(f.reconcile().Kind).To(Equal(OutcomeTerminal))
@@ -349,7 +349,7 @@ func TestMachinePoolScopeOperatingSystem(t *testing.T) {
 		g := NewWithT(t)
 		f := newOSFixture(t, osNew, osOld, osOld)
 		f.expect()
-		f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, poolTestPoolID, osNew).
+		f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, osNew).
 			Return(osRefusal(http.StatusBadGateway, "", ""))
 		g.Expect(f.reconcile().Kind).To(Equal(OutcomeTransient))
 		g.Expect(f.pool.Status.OperatingSystemUpdate.Attempts).To(Equal(int32(1)))
@@ -390,7 +390,7 @@ func TestMachinePoolScopeOperatingSystem(t *testing.T) {
 		f := newOSFixture(t, osNew, osOld, osOld)
 		f.machinePool.Spec.Replicas = ptr.To[int32](6)
 		f.expect()
-		f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, poolTestPoolID, osNew).Return(nil)
+		f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, osNew).Return(nil)
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason)))
 		g.Expect(condition(f.pool, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCondition).Reason).
 			To(Equal(infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyResizingReason))
@@ -408,7 +408,7 @@ func TestMachinePoolScopeOperatingSystem(t *testing.T) {
 		f.ibmPool.AutoscaleEnabled = true
 		f.machinePool.Spec.Replicas = ptr.To[int32](6)
 		f.expect()
-		f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, poolTestPoolID, osNew).Return(nil)
+		f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, osNew).Return(nil)
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason)))
 		ready := condition(f.pool, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCondition)
 		g.Expect(ready.Status).To(Equal(metav1.ConditionTrue))
@@ -433,8 +433,8 @@ func testOSChangeSentOnce(t *testing.T) {
 	g := NewWithT(t)
 	f := newOSFixture(t, osNew, osOld, osOld)
 	f.expect()
-	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, poolTestPoolID, osNew).DoAndReturn(
-		func(context.Context, string, string, string) error {
+	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, osNew).DoAndReturn(
+		func(context.Context, string, string, string, string) error {
 			g.Expect(f.persisted).To(HaveLen(1), "status is persisted before the call")
 			g.Expect(f.pool.Status.OperatingSystemUpdate).To(Equal(infrav1.OperatingSystemUpdateRequest{OperatingSystem: osNew,
 				LastRequestTime: metav1.NewTime(poolTestNow), Attempts: 1}))
@@ -463,7 +463,7 @@ func testOSChangeSentOnce(t *testing.T) {
 
 	// The grace has passed and IBM's pool still has the old one: the request is sent again, counted.
 	f.expect()
-	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, poolTestPoolID, osNew).Return(nil)
+	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, osNew).Return(nil)
 	f.clock.SetTime(poolTestNow.Add(OperatingSystemUpdatePendingGrace))
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason)))
 	g.Expect(f.pool.Status.OperatingSystemUpdate.Attempts).To(Equal(int32(2)))
@@ -516,7 +516,7 @@ func testOSInvalidConfiguration(t *testing.T) {
 	f.pool.Generation = 2
 	refusal := osRefusal(http.StatusBadRequest, "E3c1f", "The operating system 'UBUNTU_18_64' is not supported for version 1.36.")
 	f.expect()
-	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, poolTestPoolID, "UBUNTU_18_64").Return(refusal)
+	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, "UBUNTU_18_64").Return(refusal)
 	wantAt := func(resend string) string {
 		return "IBM refused operating system UBUNTU_18_64 for pool workers (HTTP 400, code E3c1f): The operating system " +
 			"'UBUNTU_18_64' is not supported for version 1.36.; CAPIBM makes no other change to the pool (no growth, scale-down " +
@@ -545,7 +545,7 @@ func testOSInvalidConfiguration(t *testing.T) {
 
 	// An hour after the refused request the same request goes out again, and IBM refuses it again.
 	f.expect()
-	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, poolTestPoolID, "UBUNTU_18_64").Return(refusal)
+	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, "UBUNTU_18_64").Return(refusal)
 	f.clock.Step(time.Minute)
 	g.Expect(f.reconcile()).To(Equal(Terminal(reason, wantAt("2026-11-16T14:00:00Z"))))
 	g.Expect(f.pool.Status.OperatingSystemUpdate.Attempts).To(Equal(int32(2)))
@@ -553,7 +553,7 @@ func testOSInvalidConfiguration(t *testing.T) {
 	// spec.operatingSystem corrected: the new value goes out at once.
 	f.pool.Spec.OperatingSystem, f.pool.Generation = osNew, 3
 	f.expect()
-	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, poolTestPoolID, osNew).Return(nil)
+	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, osNew).Return(nil)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason)))
 	g.Expect(f.pool.Status.OperatingSystemUpdate.Attempts).To(Equal(int32(1)))
 }
@@ -564,7 +564,7 @@ func testOSChangeRefused(t *testing.T) {
 	g := NewWithT(t)
 	f := newOSFixture(t, "RHCOS", "RHEL_9_64", "RHEL_9_64")
 	f.expect()
-	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, poolTestPoolID, "RHCOS").
+	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, "RHCOS").
 		Return(osRefusal(http.StatusForbidden, "", "The worker pool's operating system is not suitable for an upgrade this way."))
 	reason := infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyOperatingSystemChangeRefusedReason
 	outcome := f.reconcile()
@@ -586,7 +586,7 @@ func testOSChangeRefused(t *testing.T) {
 	g.Expect(scope.RolloutRecheckAt()).To(Equal(poolTestNow.Add(time.Hour)))
 
 	f.expect()
-	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, poolTestPoolID, "RHCOS").Return(nil)
+	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, "RHCOS").Return(nil)
 	f.clock.Step(time.Minute)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason)))
 	g.Expect(f.pool.Status.OperatingSystemUpdate.Attempts).To(Equal(int32(2)))
@@ -646,13 +646,13 @@ func testOSResendTransient(t *testing.T) {
 	f := newOSFixture(t, "RHCOS", "RHEL_9_64", "RHEL_9_64")
 	refusedReason := infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyOperatingSystemChangeRefusedReason
 	f.expect()
-	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, poolTestPoolID, "RHCOS").
+	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, "RHCOS").
 		Return(osRefusal(http.StatusForbidden, "", "The worker pool's operating system is not suitable for an upgrade this way."))
 	g.Expect(f.reconcile().Reason).To(Equal(refusedReason))
 
 	// An hour later the resend gets no answer.
 	f.expect()
-	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, poolTestPoolID, "RHCOS").
+	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, "RHCOS").
 		Return(osRefusal(http.StatusBadGateway, "", ""))
 	f.clock.Step(time.Hour)
 	g.Expect(f.reconcile().Kind).To(Equal(OutcomeTransient))
@@ -670,7 +670,7 @@ func testOSResendTransient(t *testing.T) {
 	// The grace of the resend has passed: the request goes out again.
 	f.machinePool.Spec.Replicas = ptr.To[int32](4)
 	f.expect()
-	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, poolTestPoolID, "RHCOS").Return(nil)
+	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, "RHCOS").Return(nil)
 	f.clock.SetTime(poolTestNow.Add(time.Hour + OperatingSystemUpdatePendingGrace))
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason)))
 	g.Expect(f.pool.Status.OperatingSystemUpdate.Attempts).To(Equal(int32(3)))
@@ -685,7 +685,7 @@ func testOSControlPlaneNotDeployed(t *testing.T) {
 	g := NewWithT(t)
 	f := newOSFixture(t, osNew, osOld, osOld)
 	f.expect()
-	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, poolTestPoolID, osNew).Return(osRefusal(
+	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, osNew).Return(osRefusal(
 		http.StatusBadRequest, "Ef9cc", "The cluster could not be updated. The master must be in the deployed state to perform and update."))
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason)))
 	ready := condition(f.pool, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCondition)
@@ -708,7 +708,7 @@ func testOSControlPlaneNotDeployed(t *testing.T) {
 	// The grace has passed: the request goes out again.
 	f.machinePool.Spec.Replicas = ptr.To[int32](4)
 	f.expect()
-	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, poolTestPoolID, osNew).Return(nil)
+	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, osNew).Return(nil)
 	f.clock.SetTime(poolTestNow.Add(OperatingSystemUpdatePendingGrace))
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason)))
 	g.Expect(f.pool.Status.OperatingSystemUpdate.Attempts).To(Equal(int32(2)))
