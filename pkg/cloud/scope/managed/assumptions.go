@@ -159,10 +159,18 @@ const AdoptByEndpointMatch = true
 // spec.creation WithCluster, under its own spec.poolName (IBM was observed to honour a custom workerPool.name), so no
 // pool name is assumed here.
 
-// ROKSWorkerOperatingSystem is the operatingSystem CAPIBM sends for new workers of either distribution: "" means the
-// field is not sent and IBM picks its default. Observed on IBM Cloud: IBM picked UBUNTU_24_64 for IKS 1.36 and RHCOS
-// for ROKS 4.21, the supported defaults, so no compat cluster create is needed for it.
-const ROKSWorkerOperatingSystem = ""
+// OmittedWorkerOperatingSystem is the operatingSystem CAPIBM sends for an IBMCloudManagedMachinePool whose
+// spec.operatingSystem is omitted, in createCluster for the initial pool and in createWorkerPool: "" means the field is
+// not sent and IBM picks its default for the cluster version. Observed on IBM Cloud: IBM picked UBUNTU_24_64 for IKS 1.36
+// and RHCOS for ROKS 4.21. An omitted spec.operatingSystem never changes an existing pool, so a later change of IBM's
+// default replaces no worker. A set spec.operatingSystem is sent as it is; that IBM honours an explicit value at create
+// is not yet verified against IBM Cloud: default, the field as IBM's swagger documents it (VPCCreateClusterWorkerPool,
+// v2VPCCreateWorkerPoolRequest); fallback, IBM refuses the create with a 400, which CAPIBM reports as any refusal of
+// that create: for the initial pool on the control plane's IBMClusterProvisioned (InvalidConfiguration, naming the
+// pool's spec.operatingSystem among the settings IBM checks at create; IBM's description in the IBMCreateRefused event),
+// for a pool added later on its WorkerPoolReady (IBMAPIError, naming spec.operatingSystem among the fields to check;
+// IBM's description in the controller log). Either way the user corrects or removes the field.
+const OmittedWorkerOperatingSystem = ""
 
 // openShiftVersionSuffix marks a ROKS version in IBM requests ("4.21_openshift"). Observed on IBM Cloud: createCluster
 // accepted "4.21_openshift".

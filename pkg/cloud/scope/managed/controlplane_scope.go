@@ -1010,7 +1010,7 @@ func (s *ControlPlaneScope) createCluster(ctx context.Context, name string) Outc
 
 	result, err := clients.kubernetes.CreateCluster(ctx, request)
 	if err != nil {
-		return s.createFailed(ctx, clients, name, err)
+		return s.createFailed(ctx, clients, name, pool, err)
 	}
 	return s.created(name, result)
 }
@@ -1140,8 +1140,11 @@ func (s *ControlPlaneScope) created(name string, result *kubernetesservice.Creat
 //   - ctx is the reconcile context.
 //   - clients are this reconcile's IBM clients.
 //   - name is the effective IBM cluster name.
+//   - initial is the IBMCloudManagedMachinePool the request created the cluster with (initialPool); its settings that
+//     IBM checks only at create are named in the message of a refusal.
 //   - err is CreateCluster's error.
-func (s *ControlPlaneScope) createFailed(ctx context.Context, clients *controlPlaneClients, name string, err error) Outcome {
+func (s *ControlPlaneScope) createFailed(ctx context.Context, clients *controlPlaneClients, name string,
+	initial *infrav1.IBMCloudManagedMachinePool, err error) Outcome {
 	cp := s.ControlPlane
 	class := kubernetesservice.Classify(kubernetesservice.OpCreateCluster, err)
 	createdNothing := cpCreatedNothing(err)
@@ -1176,7 +1179,7 @@ func (s *ControlPlaneScope) createFailed(ctx context.Context, clients *controlPl
 	case kubernetesservice.ClassBadRequest:
 		s.createRefusedEvent(name, err)
 		return s.notProvisioned(controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedInvalidConfigurationReason,
-			s.createRefusedMessage(name, err))
+			s.createRefusedMessage(name, initial, err))
 	default:
 		// createFailed has logged IBM's whole answer already, so classifyCall is reported without reportCall's log.
 		return s.report(ctx, s.classifyCall(&controlPlaneCallError{identity: clients.identity, op: kubernetesservice.OpCreateCluster,
@@ -1264,8 +1267,9 @@ func cpNameHeldMessage(name, resourceGroupID string, first, last time.Time) stri
 //
 // Parameters:
 //   - name is the effective IBM cluster name.
+//   - initial is the initial pool of the request (createOnlySettingsNote); nil names it generically.
 //   - err is CreateCluster's error.
-func (s *ControlPlaneScope) createRefusedMessage(name string, err error) string {
+func (s *ControlPlaneScope) createRefusedMessage(name string, initial *infrav1.IBMCloudManagedMachinePool, err error) string {
 	if errors.Is(err, kubernetesservice.ErrInvalidRequest) {
 		// CAPIBM's own text: the request validation names the field and the accepted form.
 		return fmt.Sprintf("CAPIBM did not send the create request of IBM cluster %s: %v", name, err)
@@ -1285,20 +1289,35 @@ func (s *ControlPlaneScope) createRefusedMessage(name string, err error) string 
 	default:
 		return fmt.Sprintf("IBM Cloud refused to create cluster %s with HTTP %d%s; the %s event and the controller log have IBM's "+
 			"description of the configuration to fix%s", name, apiErr.StatusCode, reference, EventReasonIBMCreateRefused,
-			s.createOnlySettingsNote())
+			s.createOnlySettingsNote(initial))
 	}
 }
 
-// createOnlySettingsNote names, for the message of a create IBM refused as invalid, the create-only settings of this
-// cluster that IBM checks only when it creates the cluster, so that the user knows where to look: OVN-Kubernetes, which
-// IBM accepts only with RHCOS workers on OpenShift 4.20 and later (IBM docs openshift cni.md), and the security groups,
-// which must be groups of the cluster's VPC that IBM can apply next to its own. It is "" when the request carried
-// neither.
-func (s *ControlPlaneScope) createOnlySettingsNote() string {
+// createOnlySettingsNote names, for the message of a create IBM refused as invalid, the settings of this create that IBM
+// checks only when it creates the cluster, so that the user knows where to look: the initial pool's
+// spec.operatingSystem, when it is set (IBM checks the value against the operating systems it offers for the version);
+// OVN-Kubernetes, which IBM accepts only with RHCOS workers on OpenShift 4.20 and later (IBM docs openshift cni.md), so
+// its note names the initial pool's spec.operatingSystem as the field that chooses them; and the security groups, which
+// must be groups of the cluster's VPC that IBM can apply next to its own. It is "" when the request carried none of
+// them.
+//
+// Parameters:
+//   - initial is the IBMCloudManagedMachinePool the request created the cluster with; nil names it as "the initial
+//     pool" and adds no operating system.
+func (s *ControlPlaneScope) createOnlySettingsNote(initial *infrav1.IBMCloudManagedMachinePool) string {
+	pool, operatingSystem := "the initial pool", ""
+	if initial != nil {
+		pool = fmt.Sprintf("IBMCloudManagedMachinePool %s (the initial pool)", initial.Name)
+		operatingSystem = initial.Spec.OperatingSystem
+	}
 	var settings []string
+	if operatingSystem != "" {
+		settings = append(settings, fmt.Sprintf("spec.operatingSystem %s of %s, which IBM checks against the operating systems "+
+			"it offers for the cluster's version", operatingSystem, pool))
+	}
 	if s.ControlPlane != nil && s.ControlPlane.Spec.OpenShift.NetworkPlugin == controlplanev1.NetworkPluginOVNKubernetes {
-		settings = append(settings, "spec.openShift.networkPlugin OVNKubernetes, which IBM accepts only with RHCOS workers "+
-			"(check the operating system of the initial pool)")
+		settings = append(settings, fmt.Sprintf("spec.openShift.networkPlugin OVNKubernetes, which IBM accepts only with RHCOS "+
+			"workers (omit spec.operatingSystem of %s, or set it to RHCOS)", pool))
 	}
 	if s.InfraCluster != nil && len(s.InfraCluster.Spec.SecurityGroups) > 0 {
 		settings = append(settings, fmt.Sprintf("the security groups of IBMCloudManagedCluster %s (status.securityGroups)",

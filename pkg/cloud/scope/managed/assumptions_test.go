@@ -380,7 +380,7 @@ func TestCreateDecisionPoints(t *testing.T) {
 	g := NewWithT(t)
 	// The initial pool's name needs no constant: the pool sent in createCluster is the one with spec.creation
 	// WithCluster, under its own spec.poolName, and IBM was observed to honour a custom pool name.
-	g.Expect(ROKSWorkerOperatingSystem).To(BeEmpty())
+	g.Expect(OmittedWorkerOperatingSystem).To(BeEmpty(), "an omitted spec.operatingSystem sends none: IBM's default applies")
 	// E0007 is resolved like a lost create, never cleared: IBM also answers it while CAPIBM's own earlier create of
 	// the name is in flight (confirmed by the IKS API team).
 	g.Expect(ClearIntentErrorCodes()).To(Equal([]string{"A0656"}))

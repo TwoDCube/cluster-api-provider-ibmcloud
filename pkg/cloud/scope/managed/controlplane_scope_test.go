@@ -676,7 +676,7 @@ func TestControlPlaneCreateRefusedMessage(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-			message := scope.createRefusedMessage("dev", tc.err)
+			message := scope.createRefusedMessage("dev", nil, tc.err)
 			g.Expect(message).To(Equal(tc.want))
 			g.Expect(message).NotTo(ContainSubstring("IBM free text"), "IBM's description stays in the controller log")
 			g.Expect(message).NotTo(ContainSubstring("inc-2"), "IBM's per-answer incident ID never reaches status")
@@ -730,26 +730,45 @@ func TestControlPlaneCreateRefusedEvent(t *testing.T) {
 }
 
 // TestControlPlaneCreateRefusedNamesCreateOnlySettings checks that the message of a create IBM refused as invalid names
-// the settings IBM checks only at create, when the request carried them: OVN-Kubernetes (IBM accepts it only with RHCOS
-// workers) and the security groups of the InfraCluster. IBM's description stays out of the message.
+// the settings IBM checks only at create, when the request carried them: the initial pool's spec.operatingSystem, named
+// with the pool, OVN-Kubernetes (IBM accepts it only with RHCOS workers, so its note names the field that chooses them)
+// and the security groups of the InfraCluster. IBM's description stays out of the message.
 func TestControlPlaneCreateRefusedNamesCreateOnlySettings(t *testing.T) {
 	refusal := &kubernetesservice.APIError{Operation: kubernetesservice.OpCreateCluster, StatusCode: http.StatusBadRequest,
 		Code: "E0000", Description: "synthesized: IBM free text"}
+	initial := func(operatingSystem string) *infrav1.IBMCloudManagedMachinePool {
+		return &infrav1.IBMCloudManagedMachinePool{ObjectMeta: metav1.ObjectMeta{Name: "dev-initial"},
+			Spec: infrav1.IBMCloudManagedMachinePoolSpec{OperatingSystem: operatingSystem}}
+	}
 	for _, tc := range []struct {
 		name           string
 		plugin         controlplanev1.NetworkPlugin
 		securityGroups []infrav1.ResourceIdentifier
+		initial        *infrav1.IBMCloudManagedMachinePool
 		want           []string
 		wantNone       bool
 	}{
-		{name: "neither", plugin: controlplanev1.NetworkPluginCalico, wantNone: true},
-		{name: "OVN-Kubernetes", plugin: controlplanev1.NetworkPluginOVNKubernetes,
+		{name: "neither", plugin: controlplanev1.NetworkPluginCalico, initial: initial(""), wantNone: true},
+		{name: "OVN-Kubernetes names the initial pool's operating system field", plugin: controlplanev1.NetworkPluginOVNKubernetes,
+			initial: initial(""),
 			want: []string{"the request also carried settings IBM checks only at create: spec.openShift.networkPlugin " +
-				"OVNKubernetes, which IBM accepts only with RHCOS workers (check the operating system of the initial pool)"}},
-		{name: "security groups", securityGroups: []infrav1.ResourceIdentifier{{Name: "allow-registry"}},
+				"OVNKubernetes, which IBM accepts only with RHCOS workers (omit spec.operatingSystem of IBMCloudManagedMachinePool " +
+				"dev-initial (the initial pool), or set it to RHCOS)"}},
+		{name: "OVN-Kubernetes without the pool names it generically", plugin: controlplanev1.NetworkPluginOVNKubernetes,
+			want: []string{"OVNKubernetes, which IBM accepts only with RHCOS workers (omit spec.operatingSystem of the initial " +
+				"pool, or set it to RHCOS)"}},
+		{name: "an explicit operating system of the initial pool", plugin: controlplanev1.NetworkPluginCalico,
+			initial: initial("RHEL_9_64"),
+			want: []string{"the request also carried settings IBM checks only at create: spec.operatingSystem RHEL_9_64 of " +
+				"IBMCloudManagedMachinePool dev-initial (the initial pool), which IBM checks against the operating systems it " +
+				"offers for the cluster's version"}},
+		{name: "security groups", securityGroups: []infrav1.ResourceIdentifier{{Name: "allow-registry"}}, initial: initial(""),
 			want: []string{"settings IBM checks only at create: the security groups of IBMCloudManagedCluster dev (status.securityGroups)"}},
-		{name: "both", plugin: controlplanev1.NetworkPluginOVNKubernetes, securityGroups: []infrav1.ResourceIdentifier{{ID: "sg-1"}},
-			want: []string{"OVNKubernetes, which IBM accepts only with RHCOS workers", " and the security groups of IBMCloudManagedCluster dev"}},
+		{name: "all three", plugin: controlplanev1.NetworkPluginOVNKubernetes, securityGroups: []infrav1.ResourceIdentifier{{ID: "sg-1"}},
+			initial: initial("UBUNTU_24_64"),
+			want: []string{"checks only at create: spec.operatingSystem UBUNTU_24_64 of IBMCloudManagedMachinePool dev-initial",
+				" and spec.openShift.networkPlugin OVNKubernetes, which IBM accepts only with RHCOS workers",
+				" and the security groups of IBMCloudManagedCluster dev"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
@@ -759,7 +778,7 @@ func TestControlPlaneCreateRefusedNamesCreateOnlySettings(t *testing.T) {
 				InfraCluster: &infrav1.IBMCloudManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "dev"},
 					Spec: infrav1.IBMCloudManagedClusterSpec{SecurityGroups: tc.securityGroups}},
 			}
-			message := scope.createRefusedMessage("dev", refusal)
+			message := scope.createRefusedMessage("dev", tc.initial, refusal)
 			g.Expect(message).To(HavePrefix("IBM Cloud refused to create cluster dev with HTTP 400 (IBM code E0000)"))
 			g.Expect(message).NotTo(ContainSubstring("IBM free text"))
 			if tc.wantNone {

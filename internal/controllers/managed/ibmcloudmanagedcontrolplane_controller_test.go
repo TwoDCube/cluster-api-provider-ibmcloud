@@ -2148,6 +2148,39 @@ func TestControlPlaneCreate(t *testing.T) {
 		})
 	}
 
+	t.Run("a 400 to a create with an explicit initial pool operating system names that field", func(t *testing.T) {
+		g := NewWithT(t)
+		objs := newCPObjects()
+		withInitialPool(objs)
+		for _, obj := range objs.extra {
+			if pool, ok := obj.(*infrav1.IBMCloudManagedMachinePool); ok {
+				pool.Spec.OperatingSystem = "UBUNTU_18_64"
+			}
+		}
+		f := newCPFixture(t, objs)
+		gomock.InOrder(
+			f.expectLookupByName(nil),
+			f.kube.EXPECT().ListVersions(gomock.Any()).Return(cpOfferedVersions(), nil),
+			f.kube.EXPECT().CreateCluster(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, req kubernetesservice.CreateClusterRequest) (*kubernetesservice.CreateClusterResult, error) {
+					g.Expect(req.WorkerPool.OperatingSystem).To(Equal("UBUNTU_18_64"), "the initial pool's operating system is sent")
+					return nil, ibmError(kubernetesservice.OpCreateCluster, http.StatusBadRequest, "E9999")
+				}).Times(1),
+		)
+
+		result, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		expectRequeue(g, result, 15*time.Minute)
+		condition := expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition,
+			metav1.ConditionFalse, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedInvalidConfigurationReason)
+		g.Expect(condition.Message).To(Equal("IBM Cloud refused to create cluster dev with HTTP 400 (IBM code E9999); the " +
+			"IBMCreateRefused event and the controller log have IBM's description of the configuration to fix; the request " +
+			"also carried settings IBM checks only at create: spec.operatingSystem UBUNTU_18_64 of IBMCloudManagedMachinePool " +
+			cpTestPoolName + " (the initial pool), which IBM checks against the operating systems it offers for the " +
+			"cluster's version"))
+	})
+
 	t.Run("a timed-out attempt 1 is bound after attempt 2 gets E0007", func(t *testing.T) {
 		g := NewWithT(t)
 		objs := newCPObjects()

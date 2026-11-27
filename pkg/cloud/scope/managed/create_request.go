@@ -61,8 +61,9 @@ func (e *ConfigurationError) Error() string {
 // flavor, the VPC, the workers per zone (replicas / zones: IBM's workerCount is per zone) and each zone's subnet from
 // the InfraCluster status; disableOutboundTrafficProtection from spec.outboundTrafficProtection, always sent (true only
 // for Disabled); the IDs of the security groups the InfraCluster resolved (status.securityGroups), only when
-// spec.securityGroups names some; and spec.openShift.networkPlugin, only when set. Taints, labels and the worker
-// operating system are never sent: IBM picks its default OS (observed on IBM Cloud; ROKSWorkerOperatingSystem).
+// spec.securityGroups names some; spec.openShift.networkPlugin, only when set; and the initial pool's
+// spec.operatingSystem, only when set (omitted, IBM picks its default; OmittedWorkerOperatingSystem). Taints and labels
+// are never sent.
 //
 // Guards: the pool has a name; the replicas must divide by the zones; each zone gets at least MinWorkersPerZoneAtCreate
 // workers, and the pool at least MinWorkersAtCreate in total (2 on OpenShift, in total and not per zone, as the IKS API
@@ -162,6 +163,7 @@ func BuildCreateClusterRequest(cp *controlplanev1.IBMCloudManagedControlPlane, c
 			VPCID:              infra.Status.VPC.ID,
 			WorkerCountPerZone: perZone,
 			Zones:              zones,
+			OperatingSystem:    pool.Spec.OperatingSystem,
 		},
 	}, nil
 }

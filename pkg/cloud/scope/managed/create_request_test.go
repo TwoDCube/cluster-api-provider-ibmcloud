@@ -182,12 +182,30 @@ func TestBuildCreateClusterRequestGolden(t *testing.T) {
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(req.NetworkPlugin).To(Equal(kubernetesservice.NetworkPluginCalico))
 	})
+	t.Run("the initial pool's spec.operatingSystem is sent as it is", func(t *testing.T) {
+		g := NewWithT(t)
+		for _, tc := range []struct {
+			objs            func() createRequestObjects
+			operatingSystem string
+		}{
+			{objs: createRequestIKS, operatingSystem: "UBUNTU_24_64"},
+			{objs: createRequestROKS, operatingSystem: "RHCOS"},
+			{objs: createRequestROKS, operatingSystem: "RHEL_9_64"},
+		} {
+			o := tc.objs()
+			o.pool.Spec.OperatingSystem = tc.operatingSystem
+			req, err := o.build()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(req.WorkerPool.OperatingSystem).To(Equal(tc.operatingSystem))
+		}
+	})
 	t.Run("the request passes the service's own validation fields", func(t *testing.T) {
 		g := NewWithT(t)
 		req, err := createRequestIKS().build()
 		g.Expect(err).NotTo(HaveOccurred())
-		// No operating system, taints or labels exist in the request type; IBM picks its default OS (observed on IBM
-		// Cloud).
+		// No taints or labels exist in the request type; an omitted spec.operatingSystem sends none, and IBM picks its
+		// default OS (observed on IBM Cloud).
+		g.Expect(req.WorkerPool.OperatingSystem).To(Equal(OmittedWorkerOperatingSystem))
 		g.Expect(req.WorkerPool.Name).To(Equal("default"))
 		g.Expect(req.WorkerPool.WorkerCountPerZone).To(BeEquivalentTo(2))
 		g.Expect(req.KubeVersion).To(Equal("1.36"))
