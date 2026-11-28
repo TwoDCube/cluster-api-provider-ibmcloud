@@ -1080,7 +1080,9 @@ func TestControlPlaneMasterVersionGuards(t *testing.T) {
 			wantStatus: metav1.ConditionFalse, wantReason: "BlockedByCARotation", wantRequeue: 5 * time.Minute,
 			wantMessage: "IBM created a new CA for cluster iksclusterid00000001 and waits for its rotation (CA rotation status " +
 				"ready_for_rotation): set spec.certificateAuthority.rotateAfter to 2026-11-16T02:00:00Z, when its create step began, to let " +
-				"CAPIBM replace every worker and rotate to the new CA; IBM holds master updates until the rotation completes, so " +
+				"CAPIBM finish it: the workers are replaced (by CAPIBM in pools whose spec.workerUpdates.policy is Automatic, by " +
+				"the pool's spec.rollout.after in Manual pools), and CAPIBM rotates to the new CA; IBM holds master updates until " +
+				"the rotation completes, so " +
 				"the update to 1.37 waits",
 			wantAvailable: []string{"1.37"}},
 		{name: "IBM rotating blocks the request and polls every minute", desired: "1.37",

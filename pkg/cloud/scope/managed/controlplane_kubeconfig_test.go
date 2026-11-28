@@ -598,16 +598,14 @@ func TestCARotationKubeconfigMessages(t *testing.T) {
 			wantProgress: "IBM is creating a new CA for cluster " + id + " (CA rotation status create_in_progress); CAPIBM polls " +
 				"every minute and refreshes the kubeconfig when the create ends"},
 		{name: "ready for rotation, CAPIBM drives it", status: CARotationStatusReadyForRotation, rotateAfter: now.Add(-time.Hour),
-			wantNote: waiting + "CAPIBM replaces every worker of the Cluster's IBMCloudManagedMachinePools and then rotates to " +
-				"the new CA (spec.certificateAuthority.rotateAfter; CertificateAuthorityUpToDate shows the progress); master " +
-				"updates wait until the rotation completes"},
+			wantNote: waiting + caWorkersReplacedBy + ", and then CAPIBM rotates to the new CA (spec.certificateAuthority.rotateAfter; " +
+				"CertificateAuthorityUpToDate shows the progress); master updates wait until the rotation completes"},
 		{name: "ready for rotation, rotateAfter ahead", status: CARotationStatusReadyForRotation, rotateAfter: now.Add(time.Hour),
-			wantNote: waiting + "CAPIBM replaces every worker of the Cluster's IBMCloudManagedMachinePools and rotates to the new " +
-				"CA once spec.certificateAuthority.rotateAfter (2026-11-27T11:00:00Z) has passed; master updates wait until the " +
-				"rotation completes"},
+			wantNote: waiting + "once spec.certificateAuthority.rotateAfter (2026-11-27T11:00:00Z) has passed, " + caWorkersReplacedBy +
+				", and CAPIBM rotates to the new CA; master updates wait until the rotation completes"},
 		{name: "ready for rotation started outside CAPIBM", status: CARotationStatusReadyForRotation,
 			wantNote: waiting + "set spec.certificateAuthority.rotateAfter to 2026-11-26T00:18:14Z, when its create step began, to let CAPIBM " +
-				"replace every worker and rotate to the new CA; master updates wait until the rotation completes"},
+				"finish it: " + caWorkersReplacedBy + ", and CAPIBM rotates to the new CA; master updates wait until the rotation completes"},
 		{name: "rotating", status: CARotationStatusRotating,
 			wantProgress: "IBM is rotating cluster " + id + " to its new CA (CA rotation status rotating); CAPIBM polls every " +
 				"minute and refreshes the kubeconfig when the rotation completes"},

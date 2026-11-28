@@ -1291,7 +1291,8 @@ func TestControlPlaneKubeconfigRefresh(t *testing.T) {
 		g.Expect(written.Data["value"]).NotTo(Equal(value), "the certificate of the new CA is written before the rotate")
 		wantNote := "CARotationWaiting: IBM created a new CA for cluster iksclusterid00000001 and waits for its rotation (CA rotation " +
 			"status ready_for_rotation): set spec.certificateAuthority.rotateAfter to 2026-11-16T02:50:00Z, when its create step began, to let " +
-			"CAPIBM replace every worker and rotate to the new CA; master updates wait until the rotation completes"
+			"CAPIBM finish it: the workers are replaced (by CAPIBM in pools whose spec.workerUpdates.policy is Automatic, by the " +
+			"pool's spec.rollout.after in Manual pools), and CAPIBM rotates to the new CA; master updates wait until the rotation completes"
 		condition := expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition,
 			metav1.ConditionTrue, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyReason)
 		g.Expect(condition.Message).To(Equal(wantNote))

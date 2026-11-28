@@ -89,10 +89,13 @@ func newCARotationFixture(t *testing.T, setup func(objs *cpObjects)) *cpFixture 
 	t.Helper()
 	f := newMasterFixture(t, "1.36", func(objs *cpObjects) {
 		objs.cp.Spec.CertificateAuthority.RotateAfter = metav1.NewTime(caTestRotateAfter)
+		// The pool keeps the Automatic policy, so that CAPIBM replaces its workers for the rotation itself; a Manual pool
+		// waits for its owner's spec.rollout.after (testCARotationWaitsForAManualPool).
 		objs.extra = append(objs.extra, &infrav1.IBMCloudManagedMachinePool{
 			ObjectMeta: metav1.ObjectMeta{Namespace: cpTestNamespace, Name: cpTestName + "-default",
 				Labels: map[string]string{clusterv1.ClusterNameLabel: cpTestName}},
-			Spec:   infrav1.IBMCloudManagedMachinePoolSpec{PoolName: "default", Flavor: "cx2.2x4", Zones: []infrav1.WorkerPoolZone{{Name: "us-south-1"}}},
+			Spec: infrav1.IBMCloudManagedMachinePoolSpec{PoolName: "default", Flavor: "cx2.2x4", Zones: []infrav1.WorkerPoolZone{{Name: "us-south-1"}},
+				WorkerUpdates: infrav1.WorkerUpdatesSpec{Policy: infrav1.WorkerUpdatePolicyAutomatic}},
 			Status: infrav1.IBMCloudManagedMachinePoolStatus{PoolID: caTestPoolID},
 		})
 		if setup != nil {
@@ -200,7 +203,8 @@ func TestControlPlaneCARotation(t *testing.T) {
 		g.Expect(f.caCondition(g, metav1.ConditionFalse, "ReplacingWorkers").Message).To(ContainSubstring(cpTestName + "-default: 1 worker"))
 		upToDate, _ := f.masterConditions()
 		g.Expect(upToDate.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateBlockedByCARotationReason))
-		g.Expect(upToDate.Message).To(ContainSubstring("CAPIBM replaces every worker of the Cluster's IBMCloudManagedMachinePools and then rotates"))
+		g.Expect(upToDate.Message).To(ContainSubstring("the workers are replaced (by CAPIBM in pools whose spec.workerUpdates.policy " +
+			"is Automatic, by the pool's spec.rollout.after in Manual pools), and then CAPIBM rotates"))
 
 		// Every pool done: one rotateCACert, recorded before it goes out.
 		f.setPoolCARotation(cutoff, 0)
@@ -244,6 +248,8 @@ func TestControlPlaneCARotation(t *testing.T) {
 		g.Expect(f.controlPlane().Status.CertificateAuthority.Rotation.CompletionTime.Time).To(BeTemporally("==", completed))
 		g.Expect(f.caEvents()).To(ConsistOf(ContainSubstring("Normal CARotationCompleted IBM completed the CA rotation of cluster")))
 	})
+
+	t.Run("a_Manual_pool_waits_for_its_owner's_rollout.after,_which_lets_the_rotation_go_on", testCARotationWaitsForAManualPool)
 
 	t.Run("Effc1_waits_five_minutes_names_the_unmanaged_pools_and_warns_once", func(t *testing.T) {
 		g := NewWithT(t)
@@ -981,4 +987,58 @@ func TestControlPlaneDayTwoStepsShareTheMaster(t *testing.T) {
 // bindingTimeForTest formats t as the controller's messages do (RFC 3339, UTC).
 func bindingTimeForTest(t time.Time) string {
 	return t.UTC().Format(time.RFC3339)
+}
+
+// testCARotationWaitsForAManualPool follows a rotation through Reconcile whose only pool keeps the Manual policy
+// (Manual stays manual): while IBM waits for the workers, the control plane reads the pool's spec from the cache and
+// reports WaitingForWorkerRollout, naming the pool and the cutoff to set spec.rollout.after after, and sends no rotate
+// (gomock fails the test on RotateCACertificate); once the owner has set spec.rollout.after after the cutoff, the same
+// count is ReplacingWorkers, and once the pool reports none left the rotate goes out as for any pool.
+func testCARotationWaitsForAManualPool(t *testing.T) {
+	g := NewWithT(t)
+	start := caTestRotateAfter.Add(time.Minute)
+	cutoff := start.Add(33 * time.Minute)
+	f := newCARotationFixture(t, func(objs *cpObjects) {
+		objs.cp.Status.CertificateAuthority.Rotation = controlplanev1.CertificateAuthorityRotation{
+			RequestedAfter: metav1.NewTime(caTestRotateAfter), StartTime: metav1.NewTime(start), Step: "ready_for_rotation"}
+		for _, obj := range objs.extra {
+			if pool, ok := obj.(*infrav1.IBMCloudManagedMachinePool); ok {
+				pool.Spec.WorkerUpdates.Policy = ""
+			}
+		}
+	})
+	f.setPoolCARotation(cutoff, 2)
+	ready := caStep("ready_for_rotation", start, cutoff)
+	f.clock.SetTime(cutoff.Add(time.Hour))
+	gomock.InOrder(f.expectObserve(ready), f.expectPools(caIBMPools()))
+	result, err := f.reconcile()
+	g.Expect(err).NotTo(HaveOccurred())
+	expectRequeueWithin(g, result, 330*time.Second)
+	condition := f.caCondition(g, metav1.ConditionFalse, "WaitingForWorkerRollout")
+	g.Expect(condition.Message).To(ContainSubstring("left: " + cpTestName + "-default: 2 workers, waiting for its spec.rollout.after " +
+		"(Manual policy); CAPIBM replaces no worker of a Manual pool on its own: set spec.rollout.after of " + cpTestName +
+		"-default to a time after " + cutoff.UTC().Format(time.RFC3339)))
+
+	// The owner sets spec.rollout.after to now, after the cutoff: the pool replaces its workers, the same count is progress.
+	pool := &infrav1.IBMCloudManagedMachinePool{}
+	g.Expect(f.client.Get(ctx, types.NamespacedName{Namespace: cpTestNamespace, Name: cpTestName + "-default"}, pool)).To(Succeed())
+	pool.Spec.Rollout.After = metav1.NewTime(f.clock.Now())
+	g.Expect(f.client.Update(ctx, pool)).To(Succeed())
+	f.setPoolCARotation(cutoff, 1)
+	f.clock.SetTime(f.clock.Now().Add(5 * time.Minute))
+	gomock.InOrder(f.expectObserve(ready), f.expectPools(caIBMPools()))
+	_, err = f.reconcile()
+	g.Expect(err).NotTo(HaveOccurred())
+	condition = f.caCondition(g, metav1.ConditionFalse, "ReplacingWorkers")
+	g.Expect(condition.Message).To(ContainSubstring("left: " + cpTestName + "-default: 1 worker"))
+	g.Expect(condition.Message).NotTo(ContainSubstring("waiting for its spec.rollout.after"))
+
+	// The pool reports none left: the rotate goes out.
+	f.setPoolCARotation(cutoff, 0)
+	f.clock.SetTime(f.clock.Now().Add(5 * time.Minute))
+	gomock.InOrder(f.expectObserve(ready), f.expectPools(caIBMPools()),
+		f.kube.EXPECT().RotateCACertificate(gomock.Any(), cpIKSClusterID).Return(nil))
+	_, err = f.reconcile()
+	g.Expect(err).NotTo(HaveOccurred())
+	f.caCondition(g, metav1.ConditionFalse, "RotatingCertificateAuthority")
 }
