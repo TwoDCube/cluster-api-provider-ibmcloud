@@ -1650,7 +1650,7 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 				"minors (IBM creates the workers it adds, a scale-up's too, on the master's minor; the Manual policy holds only the " +
 				"workers the pool has, and CAPIBM leaves the pool so)"},
 		// The next master minor is the nearest one IBM's upgrade path lists (status.availableDistributionVersions of the
-		// control plane), and the rule is that of the control plane's BlockedByWorkerSkew row (lowestWorkerMinorUnder).
+		// control plane), and the rule is that of the control plane's BlockedByWorkerSkew row (workerMinorSkewed).
 		{name: "workers that would block the next master minor upgrade say so",
 			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason,
 			modify: func(f *rolloutFixture) {
@@ -1693,8 +1693,9 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 			},
 			wantMessage: "4 of 4 workers run 4.21, below the master's minor 4.22; set spec.rollout.after to roll them, or set " +
 				"spec.workerUpdates.policy: Automatic; the next master minor upgrade waits until they are replaced (BlockedByWorkerSkew)"},
-		// Across a major CAPIBM's default holds any worker below the master's minor (lowestWorkerMinorUnder).
-		{name: "ROKS workers below the master's minor would block a new major IBM lists",
+		// Across OpenShift's major IBM counts 5.0 as one minor above 4.22, in 4.23's place (workerMinorSkewed, MinorsApart;
+		// confirmed by the IKS API team, 2026-11-28): 4.21 workers are two minors below 5.0 and block it.
+		{name: "ROKS workers two minors below a new major IBM lists would block it",
 			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason,
 			modify: func(f *rolloutFixture) {
 				f.cp.Spec.Distribution = controlplanev1.DistributionOpenShift
@@ -1706,6 +1707,109 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 			},
 			wantMessage: "4 of 4 workers run 4.21, below the master's minor 4.22; set spec.rollout.after to roll them, or set " +
 				"spec.workerUpdates.policy: Automatic; the next master minor upgrade waits until they are replaced (BlockedByWorkerSkew)"},
+		// While IBM's path lists no minor above the control plane's, no minor update can be requested, so the pool names
+		// no block whatever its workers run: 4.21 workers, two minors below 5.0, would block any update from it.
+		{name: "ROKS workers under a 5.0 control plane name no block while no newer minor is listed",
+			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason,
+			modify: func(f *rolloutFixture) {
+				f.cp.Spec.Distribution = controlplanev1.DistributionOpenShift
+				f.cp.Status.DistributionVersion = "5.0.2_1560_openshift"
+				for i := range 4 {
+					f.workers[i] = versioned(f.workers[i], "4.21.40_1540_openshift", "5.0.2_1560_openshift")
+				}
+			},
+			wantMessage: "4 of 4 workers run 4.21, below the master's minor 5.0; set spec.rollout.after to roll them, or set " +
+				"spec.workerUpdates.policy: Automatic"},
+		// 4.22 workers are two minors below 5.1 in IBM's count, so they block the update from 5.0 to 5.1.
+		{name: "ROKS 4.22 workers under a 5.0 control plane would block 5.1",
+			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason,
+			modify: func(f *rolloutFixture) {
+				f.cp.Spec.Distribution = controlplanev1.DistributionOpenShift
+				f.cp.Status.DistributionVersion = "5.0.2_1560_openshift"
+				f.cp.Status.AvailableDistributionVersions = []string{"5.1"}
+				for i := range 4 {
+					f.workers[i] = versioned(f.workers[i], "4.22.17_1545_openshift", "5.0.2_1560_openshift")
+				}
+			},
+			wantMessage: "4 of 4 workers run 4.22, below the master's minor 5.0; set spec.rollout.after to roll them, or set " +
+				"spec.workerUpdates.policy: Automatic; the next master minor upgrade waits until they are replaced (BlockedByWorkerSkew)"},
+		// 4.23 stands at 5.0's place in CAPIBM's default count (MinorsApart; not yet verified against IBM Cloud), so 4.23
+		// workers are one minor below 5.1 and block nothing.
+		{name: "ROKS 4.23 workers under a 5.0 control plane do not block 5.1",
+			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason,
+			modify: func(f *rolloutFixture) {
+				f.cp.Spec.Distribution = controlplanev1.DistributionOpenShift
+				f.cp.Status.DistributionVersion = "5.0.2_1560_openshift"
+				f.cp.Status.AvailableDistributionVersions = []string{"5.1"}
+				for i := range 4 {
+					f.workers[i] = versioned(f.workers[i], "4.23.3_1560_openshift", "5.0.2_1560_openshift")
+				}
+			},
+			wantMessage: "4 of 4 workers run 4.23, below the master's minor 5.0; set spec.rollout.after to roll them, or set " +
+				"spec.workerUpdates.policy: Automatic"},
+		// The next update is the nearest listed minor IBM counts as a minor step (nextControlPlaneMinor). For a 4.23
+		// control plane 5.0 stands at its own place (CAPIBM's default count), so the next step is 5.1, two minors above
+		// 4.22 workers, which block it although 5.0 would take them. Whether IBM lists 5.0 for a 4.23 control plane is
+		// not yet known; the row pins what the pool says if it does.
+		{name: "ROKS 4.22 workers under a 4.23 control plane listing 5.0 and 5.1 would block 5.1, the next minor step",
+			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason,
+			modify: func(f *rolloutFixture) {
+				f.cp.Spec.Distribution = controlplanev1.DistributionOpenShift
+				f.cp.Status.DistributionVersion = "4.23.3_1560_openshift"
+				f.cp.Status.AvailableDistributionVersions = []string{"5.0", "5.1"}
+				for i := range 4 {
+					f.workers[i] = versioned(f.workers[i], "4.22.17_1545_openshift", "4.23.3_1560_openshift")
+				}
+			},
+			wantMessage: "4 of 4 workers run 4.22, below the master's minor 4.23; set spec.rollout.after to roll them, or set " +
+				"spec.workerUpdates.policy: Automatic; the next master minor upgrade waits until they are replaced (BlockedByWorkerSkew)"},
+		// With 5.0 alone listed it is the only update the control plane can take, and 4.22 workers are one minor below 5.0
+		// (confirmed by the IKS API team, 2026-11-28), so the pool names no block.
+		{name: "ROKS 4.22 workers under a 4.23 control plane listing 5.0 alone block nothing",
+			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason,
+			modify: func(f *rolloutFixture) {
+				f.cp.Spec.Distribution = controlplanev1.DistributionOpenShift
+				f.cp.Status.DistributionVersion = "4.23.3_1560_openshift"
+				f.cp.Status.AvailableDistributionVersions = []string{"5.0"}
+				for i := range 4 {
+					f.workers[i] = versioned(f.workers[i], "4.22.17_1545_openshift", "4.23.3_1560_openshift")
+				}
+			},
+			wantMessage: "4 of 4 workers run 4.22, below the master's minor 4.23; set spec.rollout.after to roll them, or set " +
+				"spec.workerUpdates.policy: Automatic"},
+		// A major IBM has not placed in its order of minors (none exists as of 2026-11-28): CAPIBM's own default, as in
+		// the control plane's BlockedByWorkerSkew row, holds every worker below the control plane's minor.
+		{name: "ROKS workers below the control plane's minor would block a major IBM has not placed",
+			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason,
+			modify: func(f *rolloutFixture) {
+				f.cp.Spec.Distribution = controlplanev1.DistributionOpenShift
+				f.cp.Status.DistributionVersion = "5.9.1_1600_openshift"
+				f.cp.Status.AvailableDistributionVersions = []string{"6.0"}
+				for i := range 4 {
+					f.workers[i] = versioned(f.workers[i], "5.8.4_1600_openshift", "5.9.1_1600_openshift")
+				}
+			},
+			wantMessage: "4 of 4 workers run 5.8, below the master's minor 5.9; set spec.rollout.after to roll them, or set " +
+				"spec.workerUpdates.policy: Automatic; the next master minor upgrade waits until they are replaced (BlockedByWorkerSkew)"},
+		// Every behind minor is judged, not only the first in ibmversion order: in CAPIBM's default count a 4.24 worker
+		// (a hypothetical minor) would stand one minor below 5.2 and a 5.0 worker two, so the 5.0 workers block 5.2
+		// although the first behind minor, 4.24, would not.
+		{name: "ROKS workers of every behind minor are judged, not only the first",
+			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason,
+			modify: func(f *rolloutFixture) {
+				f.cp.Spec.Distribution = controlplanev1.DistributionOpenShift
+				f.cp.Status.DistributionVersion = "5.1.1_1600_openshift"
+				f.cp.Status.AvailableDistributionVersions = []string{"5.2"}
+				for i := range 2 {
+					f.workers[i] = versioned(f.workers[i], "4.24.2_1580_openshift", "5.1.1_1600_openshift")
+				}
+				for i := 2; i < 4; i++ {
+					f.workers[i] = versioned(f.workers[i], "5.0.4_1580_openshift", "5.1.1_1600_openshift")
+				}
+			},
+			wantMessage: "4 of 4 workers run 4.24 and 5.0, below the master's minor 5.1; set spec.rollout.after to roll them, " +
+				"or set spec.workerUpdates.policy: Automatic; the next master minor upgrade waits until they are replaced " +
+				"(BlockedByWorkerSkew)"},
 		{name: "a scheduled rollout.after names when it takes the minor", wantRecheck: future,
 			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason,
 			modify: func(f *rolloutFixture) {
@@ -2644,6 +2748,49 @@ func TestRecordCARotation(t *testing.T) {
 			}
 			g.Expect(pool.Status.CARotation.WorkersToReplace).To(Equal(tc.want))
 			g.Expect(pool.Status.CARotation.WorkersCreatedBefore.Time).To(BeTemporally("==", cutoff))
+		})
+	}
+}
+
+// TestNextControlPlaneMinor is the decision table of which listed minor a pool judges its workers against: the nearest
+// one IBM counts as a minor step above the control plane's (belowInIBMOrder), the nearest in ibmversion order only
+// when none is a step, the lower of two minors at the same place, and nothing for an empty or unreadable list.
+func TestNextControlPlaneMinor(t *testing.T) {
+	minor := func(major, minor int) ibmversion.Minor { return ibmversion.Minor{Major: major, Minor: minor} }
+	testCases := []struct {
+		name    string
+		d       controlplanev1.Distribution
+		current ibmversion.Minor
+		listed  []string
+		want    ibmversion.Minor
+		wantOK  bool
+	}{
+		{name: "IKS: the nearest listed minor", d: controlplanev1.DistributionKubernetes, current: minor(1, 36),
+			listed: []string{"1.38", "1.37"}, want: minor(1, 37), wantOK: true},
+		{name: "nothing listed", d: controlplanev1.DistributionKubernetes, current: minor(1, 36)},
+		{name: "minors at or below the control plane's and unreadable entries are left out",
+			d: controlplanev1.DistributionKubernetes, current: minor(1, 36), listed: []string{"1.35", "1.36", "garbage"}},
+		{name: "ROKS 4.22 forks: 4.23 and 5.0 stand at the same place, the lower one in ibmversion order is returned",
+			d: controlplanev1.DistributionOpenShift, current: minor(4, 22), listed: []string{"5.0", "4.23"},
+			want: minor(4, 23), wantOK: true},
+		// CAPIBM's default count between 4.23 and OpenShift 5, not yet verified against IBM Cloud (MinorsApart).
+		{name: "ROKS 4.23: 5.0 at its own place is no step, so 5.1 is next", d: controlplanev1.DistributionOpenShift,
+			current: minor(4, 23), listed: []string{"5.0", "5.1"}, want: minor(5, 1), wantOK: true},
+		{name: "ROKS 4.23 with 5.0 alone: the only listed minor is next", d: controlplanev1.DistributionOpenShift,
+			current: minor(4, 23), listed: []string{"5.0"}, want: minor(5, 0), wantOK: true},
+		{name: "ROKS within OpenShift 5", d: controlplanev1.DistributionOpenShift, current: minor(5, 0),
+			listed: []string{"5.2", "5.1"}, want: minor(5, 1), wantOK: true},
+		{name: "a major IBM has not placed follows ibmversion order", d: controlplanev1.DistributionOpenShift,
+			current: minor(5, 9), listed: []string{"6.0", "5.10"}, want: minor(5, 10), wantOK: true},
+		{name: "a major IBM has not placed alone is next", d: controlplanev1.DistributionOpenShift, current: minor(5, 9),
+			listed: []string{"6.0"}, want: minor(6, 0), wantOK: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			got, ok := nextControlPlaneMinor(tc.d, tc.current, tc.listed)
+			g.Expect(ok).To(Equal(tc.wantOK))
+			g.Expect(got).To(Equal(tc.want))
 		})
 	}
 }
