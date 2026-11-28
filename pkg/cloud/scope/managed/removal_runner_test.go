@@ -71,7 +71,7 @@ func newRunnerFixture(t *testing.T) *runnerFixture {
 // cluster and a send function that records the call.
 func (f *runnerFixture) input() removalRunnerInput {
 	scope := f.scope()
-	scope.ControlPlane = f.cp
+	scope.ControlPlane, scope.InfraCluster = f.cp, f.infra
 	pool := ibmPool("workers", 2, "us-south-1", "us-south-2")
 	return removalRunnerInput{
 		scope: scope, clients: &poolClients{identity: credentials.Identity{Description: "the test identity"}, kubernetes: f.ibm},

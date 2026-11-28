@@ -501,18 +501,23 @@ func (s *Service) ResizeWorkerPool(ctx context.Context, clusterID, resourceGroup
 	return nil
 }
 
-// RemoveWorkerPool implements KubernetesService.
-func (s *Service) RemoveWorkerPool(ctx context.Context, clusterID, poolID string) error {
+// RemoveWorkerPool implements KubernetesService. resourceGroupID goes to the SDK as XAuthResourceGroup; an empty one is
+// refused without a request (requireResourceGroup).
+func (s *Service) RemoveWorkerPool(ctx context.Context, clusterID, resourceGroupID, poolID string) error {
 	switch {
 	case clusterID == "":
 		return invalidRequest(OpRemoveWorkerPool, "the cluster ID is empty; pass status.clusterID of the IBMCloudManagedControlPlane")
 	case poolID == "":
 		return invalidRequest(OpRemoveWorkerPool, "the pool ID is empty; pass the ID of a pool that ListWorkerPools returned")
 	}
+	if err := requireResourceGroup(OpRemoveWorkerPool, resourceGroupID); err != nil {
+		return err
+	}
 	ctx, tracker := trackCall(ctx)
 	response, err := s.sdk.RemoveWorkerPool1WithContext(ctx, &kubernetesserviceapiv1.RemoveWorkerPool1Options{
-		Cluster:    core.StringPtr(clusterID),
-		Workerpool: core.StringPtr(poolID),
+		XAuthResourceGroup: core.StringPtr(resourceGroupID),
+		Cluster:            core.StringPtr(clusterID),
+		Workerpool:         core.StringPtr(poolID),
 	})
 	if err != nil {
 		return callError(OpRemoveWorkerPool, tracker, response, err)

@@ -31,7 +31,9 @@ import (
 
 	clusterctlv1 "sigs.k8s.io/cluster-api/cmd/clusterctl/api/v1alpha3"
 	"sigs.k8s.io/cluster-api/controllers/clustercache"
+	"sigs.k8s.io/cluster-api/util/conditions"
 
+	controlplanev1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/controlplane/v1alpha1"
 	infrav1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/v1alpha1"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/util/drain"
@@ -49,6 +51,41 @@ import (
 // object's to remove: another IBMCloudManagedMachinePool still claims the name, or the IBM pool has another flavor.
 const EventPoolNotRemoved = "WorkerPoolNotRemoved"
 
+// MachinePoolIBMClusterNotVisibleReason is the Deleting reason of a pool deletion whose GetCluster IBM answers with 404
+// while the workload cluster still answers with its kubeconfig (clusterGoneForDelete). The pool's Deleting condition
+// defines no such reason of its own; it is the control plane's token for the same finding, so that one token matches it
+// on both kinds.
+const MachinePoolIBMClusterNotVisibleReason = controlplanev1.IBMCloudManagedControlPlaneDeletingIBMClusterNotVisibleReason
+
+// The annotations of a pool deletion whose GetCluster IBM answers with 404 (clusterGoneForDelete): the deletion's
+// memory of that run of 404 answers. The Deleting reason cannot be that memory, because the other reports of the same
+// deletion replace it: a 401, 403 or 400 to GetCluster and a credentials problem report IBMAPIError (ibmProblem,
+// credentialsProblem), and a missing IBMCloudManagedCluster reports WaitingForInfrastructure. A controller restart, a
+// ClusterCache without a connection and every other report leave the answered record alone, and every reconcile of the
+// deletion adds to it (noteWorkloadAnswer), not only the 404 checks. They are annotations, like the control plane's
+// create hold (controlplanev1.CreateHoldAnnotation), so that no status field is spent on them; the reconcile's patch
+// persists them. Only clusterGoneForDelete and noteWorkloadAnswer write them, and observeClusterForDelete removes both
+// once IBM finds the cluster again, which ends the run. Anyone who can edit the pool can change them, as they can
+// remove the finalizer: an edited start only ever lengthens the wait (poolNotFoundSince), and removing the answered
+// record lets the grace period decide again.
+const (
+	// PoolIBMClusterNotFoundSinceAnnotation is the start of the current series of 404 checks (RFC 3339, UTC): the first
+	// check of this deletion that got IBM's 404 since IBM last found the cluster, since a reconcile of the deletion last
+	// reported another reason (notFoundSeriesInterrupted) and since the pool was last paused (poolNotFoundSince).
+	// DeleteLookupGracePeriod runs from it, not from the deletionTimestamp, so that a deletion that ran long before its
+	// first 404 (a drain that a PodDisruptionBudget blocks) still gives the workload cluster the whole grace period to
+	// answer, and not from the first 404 of the run, so that time in which the deletion reported something else or was
+	// paused does not count towards the grace period. Time in which the controller does not reconcile the pool at all
+	// (stopped, or not the leader) still counts; after it, the ClusterCache of the restarted controller must still fail
+	// a try of its own (DecidePoolClusterNotFound).
+	PoolIBMClusterNotFoundSinceAnnotation = "ibmcloudmanagedmachinepool.infrastructure.cluster.x-k8s.io/ibm-cluster-not-found-since"
+	// PoolIBMClusterNotFoundAnsweredAnnotation is when the workload cluster first answered with its kubeconfig in the run
+	// (RFC 3339, UTC): at a reconcile of the deletion, whatever it went on to report, the ClusterCache was connected or
+	// its latest successful probe was not older than the start of the series. Its presence keeps the finalizer, whatever
+	// its value, until IBM finds the cluster again or a human removes the finalizer; a new series keeps it.
+	PoolIBMClusterNotFoundAnsweredAnnotation = "ibmcloudmanagedmachinepool.infrastructure.cluster.x-k8s.io/ibm-cluster-not-found-workload-answered-at"
+)
+
 // ReconcileDelete runs the pool deletion once. It returns the outcome and whether the controller may remove the
 // finalizer. Every skip path decides from management-cluster objects only: no IBM and no workload-cluster call, no
 // credential resolution. A deletion that leaves the IBM pool to another object that still claims it makes no IBM call
@@ -62,6 +99,9 @@ func (s *MachinePoolScope) ReconcileDelete(ctx context.Context) (Outcome, bool) 
 		ctrl.LoggerFrom(ctx).Info("Removing the finalizer without touching the IBM pool", "reason", why)
 		return Done(), true
 	}
+	// Before any step can end the reconcile with another report: an answer of the workload cluster since IBM's 404 must
+	// reach the record also when this reconcile never gets to the 404 check.
+	s.noteWorkloadAnswer(ctx)
 	if others := s.liveClaimants(); len(others) > 0 {
 		reverted, outcome, released := s.releaseOwnDrain(ctx)
 		if !released {
@@ -93,7 +133,7 @@ func (s *MachinePoolScope) ReconcileDelete(ctx context.Context) (Outcome, bool) 
 	if done {
 		return outcome, outcome.Kind == OutcomeDone
 	}
-	workers, err := clients.kubernetes.ListWorkers(ctx, s.ControlPlane.Status.ClusterID)
+	workers, err := clients.kubernetes.ListWorkers(ctx, s.ControlPlane.Status.ClusterID, s.InfraCluster.Spec.ResourceGroup.ID)
 	if err != nil {
 		return s.ibmProblem(clients, kubernetesservice.OpListWorkers,
 			fmt.Sprintf("listing the workers of IBM cluster %s", s.ControlPlane.Status.ClusterID), err), false
@@ -153,8 +193,10 @@ func (s *MachinePoolScope) deleteWithoutClusterID() (Outcome, bool) {
 	return NotDone(IntervalClusterProvisioning, reason), false
 }
 
-// observeClusterForDelete reads the IBM cluster and returns its state. A cluster that is gone (404) or that IBM is
-// deleting takes the pool with it, so the deletion ends.
+// observeClusterForDelete reads the IBM cluster and returns its state. A cluster that IBM is deleting, or that is gone,
+// takes the pool with it, so the deletion ends; a 404 counts as gone only once the workload cluster no longer answers
+// (clusterGoneForDelete). An answer with the cluster ends a run of 404 answers: the record of the run is removed, so
+// that a later 404 starts a new run with its own grace period.
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -164,15 +206,299 @@ func (s *MachinePoolScope) observeClusterForDelete(ctx context.Context, clients 
 	cluster, err := clients.kubernetes.GetCluster(ctx, clusterID, s.InfraCluster.Spec.ResourceGroup.ID)
 	switch {
 	case kubernetesservice.Classify(kubernetesservice.OpGetCluster, err) == kubernetesservice.ClassNotFound:
-		return "", Done(), true
+		return "", s.clusterGoneForDelete(ctx, clusterID, err), true
 	case err != nil:
 		return "", s.ibmProblem(clients, kubernetesservice.OpGetCluster, fmt.Sprintf("reading IBM cluster %s", clusterID), err), true
 	case cluster == nil:
 		return "", Transient(fmt.Errorf("reading IBM cluster %s: IBM Cloud answered without a cluster", clusterID)), true
-	case ClassifyClusterState(cluster.State) == ClusterStateGoneOutOfBand:
+	}
+	s.forgetClusterNotFound()
+	if ClassifyClusterState(cluster.State) == ClusterStateGoneOutOfBand {
 		return "", Done(), true
 	}
 	return cluster.State, Outcome{}, false
+}
+
+// clusterGoneForDelete decides a pool deletion whose GetCluster IBM answered with 404 (ClassNotFound). The request named
+// the IBMCloudManagedCluster's resource group, and IBM's 404 codes do not tell a cluster that is gone from one IBM does
+// not find in that resource group (IBM may answer 404 also for a cluster of another resource group, and for one the
+// credentials cannot see; neither is verified against IBM Cloud yet), so the 404 alone does not prove that the IBM pool
+// went with its cluster. The workload cluster confirms it, as the stored kubeconfig does in the control plane's delete
+// flow (DecidePoolClusterNotFound): while the ClusterCache is connected to the workload cluster, its API server accepted
+// the Cluster's kubeconfig within Cluster API's health probes (Cluster API disconnects at once on a 401 and after
+// consecutive failed probes), so the cluster lives, and removing the finalizer would leave its IBM pool and workers
+// running unmanaged and the drained Nodes cordoned.
+//
+// A cache that is not connected says nothing about why: it has no connection yet after every controller restart,
+// retries a failed connect only every 30 seconds, and disconnects after a network failure of about a minute. So the
+// deletion keeps a record of the run of 404 answers on the pool (PoolIBMClusterNotFoundSinceAnnotation and
+// PoolIBMClusterNotFoundAnsweredAnnotation, which no other report replaces and a restart keeps): once the workload
+// cluster answered in the run, at a 404 check or at any other reconcile of the deletion (noteWorkloadAnswer), the
+// finalizer stays; otherwise it stays for DeleteLookupGracePeriod after the start of the current series of 404 checks,
+// which a 404 check that follows another report (notFoundSeriesInterrupted) or a pause of the pool (poolNotFoundSince)
+// starts again, and after that until the
+// ClusterCache of this controller process has tried to connect to the workload cluster since the start of the series,
+// and failed. Cluster API keeps that health checking state only in memory, so after a restart no earlier try counts,
+// and a deletion whose grace period ran out while the controller was stopped still waits for one. Only then does the
+// cluster count as gone, as IBM deletes a cluster's pools with it. While the finalizer stays, no IBM call is made and
+// Deleting says why and names the ways out. Any other error of the cache is transient.
+//
+// Parameters:
+//   - ctx is the reconcile context.
+//   - clusterID is the IBM cluster ID GetCluster named.
+//   - err is GetCluster's 404; the message names its IBM code, never its description or incident.
+func (s *MachinePoolScope) clusterGoneForDelete(ctx context.Context, clusterID string, err error) Outcome {
+	connected, health, cacheErr := s.workloadView(ctx)
+	if cacheErr != nil {
+		return Transient(fmt.Errorf("getting the workload cluster client of Cluster %s to check whether IBM cluster %s is "+
+			"gone: %w", s.Cluster.Name, clusterID, cacheErr))
+	}
+	answer := "HTTP 404"
+	var apiErr *kubernetesservice.APIError
+	if errors.As(err, &apiErr) && apiErr.Code != "" {
+		answer += ", code " + apiErr.Code
+	}
+	group := s.InfraCluster.Spec.ResourceGroup.ID
+	notVisible := MachinePoolIBMClusterNotVisibleReason
+	now := s.params.Clock.Now()
+	// Read before this check reports: the reason is the previous reconcile's (nothing on the 404 path reports before).
+	since := s.poolNotFoundSince(now, s.notFoundSeriesInterrupted())
+	if answeredSince(connected, health, since) {
+		s.recordWorkloadAnswered(now)
+	}
+	_, seen := s.Pool.Annotations[PoolIBMClusterNotFoundAnsweredAnnotation]
+	graceEnds := since.Add(DeleteLookupGracePeriod)
+	withinGrace := now.Before(graceEnds)
+	checks := fmt.Sprintf("Check that the cluster is in that resource group (spec.resourceGroup.id of IBMCloudManagedCluster "+
+		"%s, which Cluster.spec.infrastructureRef names) and the account and IAM scope of the credentials; if the IBM cluster "+
+		"is gone, or to leave the IBM pool alone, remove the finalizer %s by hand", s.InfraCluster.Name,
+		infrav1.IBMCloudManagedMachinePoolFinalizer)
+	verdict := DecidePoolClusterNotFound(PoolClusterNotFoundInput{
+		Connected:     connected,
+		SeenAnswering: seen,
+		WithinGrace:   withinGrace,
+		ConnectFailed: health.ConsecutiveFailures > 0 && !health.LastProbeTime.Before(since),
+	})
+	switch verdict {
+	case PoolClusterAlive:
+		s.report(notVisible, fmt.Sprintf("IBM Cloud answered %s for IBM cluster %s in resource group %s, but the workload "+
+			"cluster still answers with its kubeconfig, so the cluster is not gone; CAPIBM keeps the finalizer and removes IBM "+
+			"worker pool %s once IBM finds the cluster again. %s", answer, clusterID, group, s.Pool.Spec.PoolName, checks))
+		return NotDone(IntervalTerminalRecheck, notVisible)
+	case PoolClusterNotChecked:
+		s.report(notVisible, fmt.Sprintf("IBM Cloud answered %s for IBM cluster %s in resource group %s; the workload cluster "+
+			"answered with its kubeconfig after IBM's first 404 of this deletion and is not connected now, which does not tell "+
+			"a cluster that is gone from a connection that is not back yet, so CAPIBM keeps the finalizer and removes IBM "+
+			"worker pool %s once IBM finds the cluster again. %s", answer, clusterID, group, s.Pool.Spec.PoolName, checks))
+		return NotDone(IntervalTerminalRecheck, notVisible)
+	case PoolClusterRecheck:
+		waiting := string(ReasonWaitingForWorkloadCluster)
+		message := fmt.Sprintf("IBM Cloud answered %s for IBM cluster %s in resource group %s since %s, and the workload "+
+			"cluster is not connected, so CAPIBM cannot yet tell a cluster that is gone from one IBM does not find in that "+
+			"resource group; it checks again every minute until %s; then, once a connection attempt to the workload cluster "+
+			"has failed since %s, it counts IBM worker pool %s as gone with its cluster", answer, clusterID, group,
+			bindingTime(since), bindingTime(graceEnds), bindingTime(since), s.Pool.Spec.PoolName)
+		if !withinGrace {
+			message = fmt.Sprintf("IBM Cloud answered %s for IBM cluster %s in resource group %s since %s, and the workload "+
+				"cluster is not connected, but this controller has not tried to connect to it since then (as after a restart), "+
+				"so CAPIBM cannot yet tell a cluster that is gone from one IBM does not find in that resource group; it checks "+
+				"again every minute and counts IBM worker pool %s as gone with its cluster once a connection attempt has failed",
+				answer, clusterID, group, bindingTime(since), s.Pool.Spec.PoolName)
+		}
+		s.report(waiting, message)
+		return NotDone(IntervalDelete, waiting)
+	default:
+		ctrl.LoggerFrom(ctx).Info("IBM reports no IBM cluster and the workload cluster is not connected; the pool went with "+
+			"its cluster", "ibmCluster", clusterID, "resourceGroup", group, "notFoundSince", bindingTime(since))
+		return Done()
+	}
+}
+
+// poolNotFoundSince returns the start of the current series of 404 checks of this deletion's GetCluster
+// (PoolIBMClusterNotFoundSinceAnnotation), and starts a series at now, to the second, when none is on record
+// (recordedNotFoundSince), when the previous reconcile interrupted it, or when the pool was paused after the recorded
+// start (pausedAfter, as for the control plane): a paused pool returns from Reconcile before its scope exists, so its
+// Deleting condition keeps the reason of the last 404 check through the pause and notFoundSeriesInterrupted cannot see
+// it. In this process the ClusterCache keeps probing during a pause, but a restart in the middle of it loses what the
+// cache saw, so the pause would otherwise count as checks; starting the series again only lengthens the wait. The
+// answered record stays, and noteWorkloadAnswer, which runs before this check, still compares the cache's last answer
+// with the start before the pause, so an answer seen during the pause is kept.
+//
+// Parameters:
+//   - now is the clock's time.
+//   - interrupted is notFoundSeriesInterrupted: the reconcile before this 404 check reported another reason, so the
+//     recorded start no longer begins a series of consecutive 404 checks and is replaced; the answered record stays.
+func (s *MachinePoolScope) poolNotFoundSince(now time.Time, interrupted bool) time.Time {
+	if since, recorded := s.recordedNotFoundSince(now); recorded && !interrupted && !pausedAfter(s.Pool, since) {
+		return since
+	}
+	since := now.UTC().Truncate(time.Second)
+	metav1.SetMetaDataAnnotation(&s.Pool.ObjectMeta, PoolIBMClusterNotFoundSinceAnnotation, bindingTime(since))
+	return since
+}
+
+// recordedNotFoundSince returns the start of the series of 404 checks on record (PoolIBMClusterNotFoundSinceAnnotation)
+// and whether one is on record that this deletion can have written. A value that does not parse, lies after now, or
+// lies before the pool's deletionTimestamp was not written by this deletion (CAPIBM writes it only while the pool is
+// deleted) and counts as none, so that poolNotFoundSince replaces it by now: an edited value can only lengthen the
+// wait, never shorten it below DeleteLookupGracePeriod from a check that saw the 404. now is the clock's time.
+func (s *MachinePoolScope) recordedNotFoundSince(now time.Time) (time.Time, bool) {
+	since, err := time.Parse(time.RFC3339, s.Pool.Annotations[PoolIBMClusterNotFoundSinceAnnotation])
+	var deleted time.Time
+	if s.Pool.DeletionTimestamp != nil {
+		deleted = s.Pool.DeletionTimestamp.Truncate(time.Second)
+	}
+	if err != nil || since.After(now) || since.Before(deleted) {
+		return time.Time{}, false
+	}
+	return since, true
+}
+
+// notFoundSeriesInterrupted reports whether the reconcile before this 404 check reported something else than a 404
+// check: the pool's Deleting condition, as this reconcile read it, is not True with one of the two reasons
+// clusterGoneForDelete reports (WaitingForWorkloadCluster, IBMClusterNotVisible). A 401, 403 or 400 to GetCluster and a
+// credentials problem report IBMAPIError, a missing IBMCloudManagedCluster WaitingForInfrastructure, and a status that
+// did not reach the API server none: in each case the series of 404 checks was broken, and the grace period starts
+// again at this check (poolNotFoundSince), so that DeleteLookupGracePeriod is never made of time in which the deletion
+// reported something else. Cluster API keeps the ClusterCache's observations only in memory, and noteWorkloadAnswer
+// carries them into the record only at a reconcile, so an answer between the last reconcile of such a report and a
+// controller restart would otherwise be lost while the grace period kept running. A transient failure (a 5xx, a
+// timeout, a 429) reports nothing and does not break the series: the ClusterCache keeps trying in the meantime and
+// noteWorkloadAnswer records what it sees. Using the reason only ever lengthens the wait. The caller reads it before
+// the 404 check reports: nothing on the path from ReconcileDelete to clusterGoneForDelete reports before it.
+func (s *MachinePoolScope) notFoundSeriesInterrupted() bool {
+	deleting := conditions.Get(s.Pool, infrav1.IBMCloudManagedMachinePoolDeletingCondition)
+	if deleting == nil || deleting.Status != metav1.ConditionTrue {
+		return true
+	}
+	return deleting.Reason != string(ReasonWaitingForWorkloadCluster) && deleting.Reason != MachinePoolIBMClusterNotVisibleReason
+}
+
+// noteWorkloadAnswer records, on a reconcile of a pool deletion with a series of 404 checks on record
+// (recordedNotFoundSince), that the workload cluster answered since the series began
+// (PoolIBMClusterNotFoundAnsweredAnnotation), before the reconcile goes on to report whatever it reports: a 401, 403 or
+// 400 to GetCluster, a credentials problem, a missing IBMCloudManagedCluster, a transient failure or the 404 check
+// itself. The ClusterCache keeps probing the
+// workload cluster while the deletion reports something else, but Cluster API keeps what it saw only in memory, so an
+// answer that only the next 404 check would read is lost when the controller restarts before that check. It makes no
+// IBM call and reports nothing; a cache error other than not connected records nothing (the 404 check reports it as
+// transient). ctx is the reconcile context.
+func (s *MachinePoolScope) noteWorkloadAnswer(ctx context.Context) {
+	now := s.params.Clock.Now()
+	since, recorded := s.recordedNotFoundSince(now)
+	if !recorded {
+		return
+	}
+	connected, health, err := s.workloadView(ctx)
+	if err != nil {
+		ctrl.LoggerFrom(ctx).V(4).Info("The ClusterCache could not tell whether the workload cluster answered since IBM's 404",
+			"cause", err.Error())
+		return
+	}
+	if answeredSince(connected, health, since) {
+		s.recordWorkloadAnswered(now)
+	}
+}
+
+// workloadView returns what this controller process's ClusterCache knows of the Cluster's workload cluster: whether it
+// is connected (GetClient returned a client) and its health checking state, in which Cluster API counts every
+// connection attempt and every health probe (cluster-api v1.14.4 controllers/clustercache cluster_accessor.go Connect
+// and HealthCheck), empty until the cache has tried. err is GetClient's error other than ErrClusterNotConnected. ctx is
+// the reconcile context.
+func (s *MachinePoolScope) workloadView(ctx context.Context) (connected bool, health clustercache.HealthCheckingState, err error) {
+	key := client.ObjectKeyFromObject(s.Cluster)
+	_, cacheErr := s.params.ClusterCache.GetClient(ctx, key)
+	if cacheErr != nil && !errors.Is(cacheErr, clustercache.ErrClusterNotConnected) {
+		return false, clustercache.HealthCheckingState{}, cacheErr
+	}
+	return cacheErr == nil, s.params.ClusterCache.GetHealthCheckingState(ctx, key), nil
+}
+
+// answeredSince reports whether the workload cluster answered with its kubeconfig since since: the ClusterCache is
+// connected now, or its latest successful probe is not older than since, which also catches a cache that connected and
+// disconnected again between two reconciles.
+//
+// Parameters:
+//   - connected is whether the ClusterCache is connected now (workloadView).
+//   - health is its health checking state (workloadView).
+//   - since is the start of the series of 404 checks.
+func answeredSince(connected bool, health clustercache.HealthCheckingState, since time.Time) bool {
+	return connected || !health.LastProbeSuccessTime.Before(since)
+}
+
+// recordWorkloadAnswered records in PoolIBMClusterNotFoundAnsweredAnnotation that the workload cluster answered in the
+// current run of 404 answers, at now, unless a record exists: the first answer is kept, so that later checks do not
+// rewrite the pool. now is the clock's time.
+func (s *MachinePoolScope) recordWorkloadAnswered(now time.Time) {
+	if _, recorded := s.Pool.Annotations[PoolIBMClusterNotFoundAnsweredAnnotation]; recorded {
+		return
+	}
+	metav1.SetMetaDataAnnotation(&s.Pool.ObjectMeta, PoolIBMClusterNotFoundAnsweredAnnotation, bindingTime(now))
+}
+
+// forgetClusterNotFound removes the record of a run of 404 answers once IBM answers GetCluster with the cluster: the
+// run is over, and a later 404 starts a new one.
+func (s *MachinePoolScope) forgetClusterNotFound() {
+	delete(s.Pool.Annotations, PoolIBMClusterNotFoundSinceAnnotation)
+	delete(s.Pool.Annotations, PoolIBMClusterNotFoundAnsweredAnnotation)
+}
+
+// PoolClusterNotFoundVerdict is what a pool deletion does when IBM answers its GetCluster with 404
+// (DecidePoolClusterNotFound).
+type PoolClusterNotFoundVerdict string
+
+const (
+	// PoolClusterAlive means: the ClusterCache is connected, so the workload cluster lives; the finalizer stays
+	// (IBMClusterNotVisible) until IBM finds the cluster again or a human removes it.
+	PoolClusterAlive PoolClusterNotFoundVerdict = "Alive"
+	// PoolClusterNotChecked means: the ClusterCache is not connected, but the workload cluster answered earlier in the
+	// run of 404 answers (PoolIBMClusterNotFoundAnsweredAnnotation). The cluster may still run, so the finalizer stays
+	// (IBMClusterNotVisible) until the cache connects again, IBM finds the cluster again, or a human removes it.
+	PoolClusterNotChecked PoolClusterNotFoundVerdict = "NotChecked"
+	// PoolClusterRecheck means: the ClusterCache is not connected and the workload cluster has not answered in the run,
+	// but the evidence that it is gone is not complete: the series of 404 checks is younger than DeleteLookupGracePeriod,
+	// or the ClusterCache of this controller process has not tried to connect since the series began. CAPIBM waits for
+	// the cache (WaitingForWorkloadCluster) and checks again.
+	PoolClusterRecheck PoolClusterNotFoundVerdict = "Recheck"
+	// PoolClusterGone means: the cluster counts as gone, and the pool with it; the finalizer goes.
+	PoolClusterGone PoolClusterNotFoundVerdict = "Gone"
+)
+
+// PoolClusterNotFoundInput is what DecidePoolClusterNotFound judges.
+type PoolClusterNotFoundInput struct {
+	// Connected is true when the ClusterCache returned a client for the workload cluster.
+	Connected bool
+	// SeenAnswering is true when the workload cluster answered earlier in the run of 404 answers
+	// (PoolIBMClusterNotFoundAnsweredAnnotation is on the pool).
+	SeenAnswering bool
+	// WithinGrace is true while the current series of 404 checks began less than DeleteLookupGracePeriod ago
+	// (PoolIBMClusterNotFoundSinceAnnotation).
+	WithinGrace bool
+	// ConnectFailed is true when the ClusterCache of this controller process tried to connect to, or probe, the
+	// workload cluster after the series began, and its latest try failed (its health checking state counts consecutive
+	// failures since a try that is not older than the series).
+	ConnectFailed bool
+}
+
+// DecidePoolClusterNotFound judges a pool deletion whose GetCluster IBM answered with 404, by the ClusterCache's
+// connection to the workload cluster, as DecideNotFoundProbe judges the control plane's stored kubeconfig: a connection
+// shows the cluster alive, and a missing one is inconclusive, because the cache also has none right after a controller
+// restart, while it retries a failed connect, and after a network failure. A deletion that saw the cluster answering in
+// the run of 404 answers keeps its finalizer. Any other waits until the series of 404 checks is DeleteLookupGracePeriod
+// old and this controller's ClusterCache has tried and failed to connect since the series began, so that neither a
+// restart nor a stopped controller turns a cache that has not tried yet into evidence; a cluster that was deleted out
+// of band, whose API server never answers again, then still loses its pools' finalizers. in is what was observed.
+func DecidePoolClusterNotFound(in PoolClusterNotFoundInput) PoolClusterNotFoundVerdict {
+	switch {
+	case in.Connected:
+		return PoolClusterAlive
+	case in.SeenAnswering:
+		return PoolClusterNotChecked
+	case in.WithinGrace || !in.ConnectFailed:
+		return PoolClusterRecheck
+	default:
+		return PoolClusterGone
+	}
 }
 
 // poolToRemove finds the IBM pool to remove. When IBM no longer lists it, or lists it as deleted, the deletion is
@@ -185,7 +511,7 @@ func (s *MachinePoolScope) observeClusterForDelete(ctx context.Context, clients 
 //   - clients are this reconcile's IBM clients.
 func (s *MachinePoolScope) poolToRemove(ctx context.Context, clients *poolClients) (*kubernetesservice.WorkerPool, Outcome, bool) {
 	clusterID := s.ControlPlane.Status.ClusterID
-	pools, err := clients.kubernetes.ListWorkerPools(ctx, clusterID)
+	pools, err := clients.kubernetes.ListWorkerPools(ctx, clusterID, s.InfraCluster.Spec.ResourceGroup.ID)
 	if err != nil {
 		return nil, s.ibmProblem(clients, kubernetesservice.OpListWorkerPools,
 			fmt.Sprintf("listing the worker pools of IBM cluster %s", clusterID), err), true
@@ -464,7 +790,7 @@ func (r *poolRemoval) observe(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	clusterID := r.s.ControlPlane.Status.ClusterID
+	clusterID, resourceGroupID := r.s.ControlPlane.Status.ClusterID, r.s.InfraCluster.Spec.ResourceGroup.ID
 	poolID := r.pool.ID
 	r.runner, err = newRemovalRunner(removalRunnerInput{
 		scope: r.s, clients: r.clients, pool: r.pool,
@@ -472,7 +798,7 @@ func (r *poolRemoval) observe(ctx context.Context) error {
 		call: removalCall{op: kubernetesservice.OpRemoveWorkerPool,
 			action: fmt.Sprintf("removing worker pool %s of IBM cluster %s", r.pool.Name, clusterID),
 			send: func(ctx context.Context) error {
-				return r.clients.kubernetes.RemoveWorkerPool(ctx, clusterID, poolID)
+				return r.clients.kubernetes.RemoveWorkerPool(ctx, clusterID, resourceGroupID, poolID)
 			}},
 		// Deleting is True while the pool is deleted (MachinePoolScope.report). The deletion reads the record only
 		// within DisruptionSettleDelay of its latest call, so the reason alone is the record (refusalRecord.message).
