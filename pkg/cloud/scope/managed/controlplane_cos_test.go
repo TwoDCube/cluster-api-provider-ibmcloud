@@ -340,7 +340,7 @@ func TestControlPlaneResolveCOSInstance(t *testing.T) {
 			wantReason: denied, wantKind: OutcomeTerminal, wantGets: []string{cosTestGUID},
 			wantMessage: []string{"IBM Cloud refused getting Cloud Object Storage instance " + cosTestGUID + " (spec.openShift.imageRegistry.cos.reference.id) " +
 				"with HTTP 403: the credentials of the CAPIBM controller identity need the Viewer platform role (or higher) on the Cloud " +
-				"Object Storage instance, which the Administrator role that IBM's registry needs on it includes"}},
+				"Object Storage instance, which the Administrator platform role that IBM documents for its registry includes"}},
 		{name: "a 401 rebuilds the authenticator", reference: controlplanev1.COSInstanceIdentifier{ID: cosTestGUID},
 			get:        map[string]cosAnswer{cosTestGUID: {status: http.StatusUnauthorized, err: errors.New("Unauthorized")}},
 			wantReason: denied, wantKind: OutcomeNotDone, wantInterval: IntervalSteadyState, wantGets: []string{cosTestGUID},
@@ -652,8 +652,8 @@ func TestCOSServiceOf(t *testing.T) {
 }
 
 // TestCOSInstanceAssumptions keeps the Cloud Object Storage assumptions of assumptions.go equal to the values of the
-// SDK and of the resourcecontroller package they name, and pins the states CAPIBM waits for: a change of any of them is
-// a change of the assumption, not a side effect.
+// SDK and of the resourcecontroller package they name, and pins the states CAPIBM waits for and the role it names: a
+// change of any of them is a change of the assumption, not a side effect.
 func TestCOSInstanceAssumptions(t *testing.T) {
 	g := NewWithT(t)
 	g.Expect(COSServiceID).To(Equal(resourcecontroller.CosResourceID))
@@ -661,4 +661,9 @@ func TestCOSInstanceAssumptions(t *testing.T) {
 	g.Expect(COSInstanceTransitionalStates()).To(ConsistOf(resourcecontrollerv2.ResourceInstanceStateProvisioningConst,
 		resourcecontrollerv2.ResourceInstanceStatePreProvisioningConst))
 	g.Expect(COSInstanceTransitionalStates()).NotTo(ContainElement(cosInstanceActiveState))
+	// The role IBM documents for the registry (IBM's IAM roles page) is the one the 403 messages name, next to the
+	// Viewer role the lookup itself needs, so a change of the assumption reaches every message.
+	g.Expect(registryCOSRole).To(Equal("the Administrator platform role"))
+	g.Expect(cosInstanceRole).To(HavePrefix("the Viewer platform role (or higher) on the Cloud Object Storage instance"))
+	g.Expect(cosInstanceRole).To(ContainSubstring(registryCOSRole + " that IBM documents for its registry"))
 }
