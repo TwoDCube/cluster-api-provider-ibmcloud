@@ -327,10 +327,20 @@ protection as IBM reports it, and setting the field is what makes CAPIBM change 
   either IBM's upgrade path lists nothing newer for the cluster (a master on the newest version), or CAPIBM cannot read
   that path. The `True` `MasterVersionUpToDate` message tells which: while CAPIBM cannot read the path it ends with
   "CAPIBM cannot read IBM's upgrade path for IBM cluster \<id\>[ at \<URL\>]: \<IBM's answer\>, so
-  status.availableDistributionVersions and status.availablePatchVersion keep their last values". Fix what it names (a
-  403: the roles of [IAM permissions](./prerequisites.md#iam-permissions); a private service endpoint URL that answers
-  404: IBM's GraphQL API may not be served on that host, see [Upgrades](./upgrades.md#seeing-that-a-newer-minor-is-available));
-  the list fills in within minutes once the read works.
+  status.availableDistributionVersions and status.availablePatchVersion keep their last values". Fix what it names,
+  then the list fills in within minutes once the read works. The URL is the host of the Kubernetes Service URL CAPIBM
+  is configured with, at `/unsafe/graphql` ([Upgrades](./upgrades.md#seeing-that-a-newer-minor-is-available)):
+  * "IBM answered HTTP 403": the roles of [IAM permissions](./prerequisites.md#iam-permissions).
+  * "IBM answered HTTP \<status\>" with another status, such as 404 or a 5xx: CAPIBM cannot tell IBM's answer from
+    that of a proxy in between, so before suspecting IBM check that a proxy or a path-filtering egress allowlist passes
+    `/unsafe/graphql` on that host ([Network](./prerequisites.md#network)), and that the `containers` entry of
+    `SERVICE_ENDPOINT` names the host you mean.
+  * "IBM gave no usable answer" after a timeout or a connection error: the management cluster cannot reach that host,
+    so check the egress to it, a proxy in between, and `SERVICE_ENDPOINT` (a private service endpoint is reachable
+    only from IBM Cloud or over a private connection).
+  * "IBM gave no usable answer" for an answer CAPIBM cannot read: the host answered, but not with IBM's upgrade path.
+    The controller log's "IBM did not answer the upgrade path of the cluster" entry records the error CAPIBM got; an
+    answer that is not IBM's, such as a proxy's page, points to the proxy again.
 * **The webhook rejects the raise because "a master update to \<minor\> is in progress"**: an
   update in progress cannot be redirected, and CAPIBM chains no second update to it. Wait until
   `status.distributionVersion` reports that minor, then raise `spec.version` to a minor the list holds then.

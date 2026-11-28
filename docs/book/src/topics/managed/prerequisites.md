@@ -100,11 +100,15 @@ To see whose key a cluster uses, run `ibmcloud ks api-key info --cluster <cluste
 * **Management cluster to IBM Cloud.** The manager calls the IAM token service, `https://iam.cloud.ibm.com` (or the
   URL set in `IBMCLOUD_AUTH_URL` at install time), for the access token that every other call carries; when it cannot
   reach IAM, every IBM call fails. With that token it calls `https://containers.cloud.ibm.com/global` (Kubernetes
-  Service), the regional VPC API (`https://<region>.iaas.cloud.ibm.com/v1`) and the Resource Manager API
-  (`https://resource-controller.cloud.ibm.com`), unless `SERVICE_ENDPOINT` moves them
-  ([below](#private-service-endpoints)). An egress allowlist must name all four. Requests to the Kubernetes Service API
-  are limited by the manager flags `--containers-api-qps` (default 10) and `--containers-api-burst` (default 20); IBM
-  allows 200 requests per 10 seconds per source IP address, shared with every other tool behind the same address.
+  Service) and, on the same host, `https://containers.cloud.ibm.com/unsafe/graphql` (its GraphQL API, which serves each
+  cluster's upgrade path), the regional VPC API (`https://<region>.iaas.cloud.ibm.com/v1`) and the Resource Manager
+  API (`https://resource-controller.cloud.ibm.com`), unless `SERVICE_ENDPOINT` moves them
+  ([below](#private-service-endpoints)). An egress allowlist must name all four hosts; one that filters by path must
+  pass both `/global` and `/unsafe/graphql` on the Kubernetes Service host, or CAPIBM cannot read the upgrade path
+  that every control plane minor update needs ([Upgrades](./upgrades.md#seeing-that-a-newer-minor-is-available)).
+  Requests to the Kubernetes Service API are limited by the manager flags `--containers-api-qps` (default 10) and
+  `--containers-api-burst` (default 20); IBM allows 200 requests per 10 seconds per source IP address, shared with
+  every other tool behind the same address.
 * **Management cluster to each master.** CAPIBM probes the cluster's master URL to verify the kubeconfig, and Cluster
   API's ClusterCache and CAPIBM's drain use it too. The management cluster must reach the public master URL (default)
   or, for a private-only cluster, the private one (VPN, Direct Link, Transit Gateway, or running inside IBM Cloud).
@@ -134,6 +138,12 @@ under: a region without a `containers` entry uses `https://containers.cloud.ibm.
 entry `https://<region>.iaas.cloud.ibm.com/v1`. Resource Manager is a global service, so an `rm` entry is not per
 region: CAPIBM uses the first `rm` entry, whatever region it is listed under, for the clusters of every region, and
 `https://resource-controller.cloud.ibm.com` when there is none.
+
+A `containers` entry moves IBM's GraphQL API with it: CAPIBM reads a cluster's upgrade path from the same host, at
+`/unsafe/graphql` (for the entry above, `https://private.us-south.containers.cloud.ibm.com/unsafe/graphql`;
+[Upgrades](./upgrades.md#seeing-that-a-newer-minor-is-available)). IBM serves the GraphQL API on its private service
+endpoint as well (confirmed by IBM's IKS API team). CAPIBM never chooses the private host on its own, because the
+management cluster need not run in IBM Cloud: without a `containers` entry it asks `https://containers.cloud.ibm.com`.
 
 `SERVICE_ENDPOINT` does not move the IAM token requests. Set their URL with `IBMCLOUD_AUTH_URL` at install time
 instead, for example IBM's private IAM endpoint:
