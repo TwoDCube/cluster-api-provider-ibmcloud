@@ -64,7 +64,8 @@ metadata:
   name: "${CLUSTER_NAME}-default"
 spec:
   clusterName: "${CLUSTER_NAME}"
-  # 2 workers in the one zone: 1 is possible but can never replace a worker. See
+  # 2 workers in the one zone: with 1, a replacement leaves the cluster without a worker until IBM's new one is up, and
+  # IBM's ALB budget blocks its drain until nodeDrainTimeoutSeconds is set. No rollout needs a temporary worker. See
   # https://cluster-api-ibmcloud.sigs.k8s.io/topics/managed/topology.html#smaller-topologies-are-not-ha
   replicas: ${WORKER_MACHINE_COUNT:=2}
   template:
@@ -92,7 +93,8 @@ spec:
   zones:
   - name: "${IBMCLOUD_ZONE_1}"
   workerUpdates:
-    # Manual: a newer worker minor or fix pack rolls only after spec.rollout.after; Automatic: CAPIBM rolls both. See
+    # Manual: CAPIBM replaces no worker on its own (a newer minor or fix pack, a new operatingSystem, a CA rotation of
+    # the control plane): spec.rollout.after does; Automatic: CAPIBM replaces them. See
     # https://cluster-api-ibmcloud.sigs.k8s.io/topics/managed/upgrades.html#worker-updates-and-the-update-policy
     policy: "${WORKER_UPDATE_POLICY:=Manual}"
   # To replace every worker on request, set spec.rollout.after; see

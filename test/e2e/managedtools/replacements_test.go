@@ -22,10 +22,11 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-// replaceMessage is CAPIBM's WorkerReplaceRequested message for a worker of pool p1 (the form the pool scope's tests
-// pin: pkg/cloud/scope/managed TestMachinePoolScopeRolloutUpdateFlag).
-func replaceMessage(worker, flag string) string {
-	return "asked IBM to replace worker " + worker + " of pool p1 with update=" + flag + " (CARotationRequested)"
+// replaceMessage is CAPIBM's WorkerReplaceRequested message for a worker of pool p1 replaced for reason (the form the
+// pool scope's tests pin: pkg/cloud/scope/managed TestMachinePoolScopeRolloutUpdateFlag). CAPIBM always sends
+// update=true; the check must still refuse any other flag, should one ever be sent.
+func replaceMessage(worker, flag, reason string) string {
+	return "asked IBM to replace worker " + worker + " of pool p1 with update=" + flag + " (" + reason + ")"
 }
 
 func TestWorkerIDOfProviderID(t *testing.T) {
@@ -59,43 +60,49 @@ func TestWorkerIDOfProviderID(t *testing.T) {
 }
 
 func TestReplaceRequests(t *testing.T) {
-	const want = "with update=false (CARotationRequested)"
+	// The CA rotation lane's two checks: CAPIBM's own replaces of an Automatic pool take IBM's update (any reason), and
+	// the owner's spec.rollout.after replaces a Manual pool's workers.
+	const anyReason, rollout = "with update=true (", "with update=true (RolloutRequested)"
 	workers := []string{"w1", "w2", "w10"}
 
 	t.Run("readings are merged and a message is kept once", func(t *testing.T) {
 		g := NewWithT(t)
 		requests := ReplaceRequests{}
 		// The first reading sees w1's request; by the last one it has expired, and w2's and w10's are there.
-		requests.Record([]string{replaceMessage("w1", "false"), "an unrelated message"}, workers)
-		requests.Record([]string{replaceMessage("w1", "false")}, workers)
-		requests.Record([]string{replaceMessage("w2", "false"), replaceMessage("w10", "false")}, workers)
+		requests.Record([]string{replaceMessage("w1", "true", "CARotationRequested"), "an unrelated message"}, workers)
+		requests.Record([]string{replaceMessage("w1", "true", "CARotationRequested")}, workers)
+		requests.Record([]string{replaceMessage("w2", "true", "PatchAvailable"), replaceMessage("w10", "true", "CARotationRequested")}, workers)
 		g.Expect(requests).To(Equal(ReplaceRequests{
-			"w1":  {replaceMessage("w1", "false")},
-			"w2":  {replaceMessage("w2", "false")},
-			"w10": {replaceMessage("w10", "false")},
+			"w1":  {replaceMessage("w1", "true", "CARotationRequested")},
+			"w2":  {replaceMessage("w2", "true", "PatchAvailable")},
+			"w10": {replaceMessage("w10", "true", "CARotationRequested")},
 		}), "w1 does not also match w10's message")
-		g.Expect(requests.Check(workers, want)).To(Succeed())
+		g.Expect(requests.Check(workers, anyReason)).To(Succeed())
+		g.Expect(requests.Check(workers, rollout)).To(MatchError(ContainSubstring(`does not say "`+rollout+`"`)),
+			"none of them was the owner's rollout")
 	})
 
 	t.Run("a worker the step did not record is left out", func(t *testing.T) {
 		g := NewWithT(t)
 		requests := ReplaceRequests{}
-		requests.Record([]string{replaceMessage("w9", "true")}, workers)
+		requests.Record([]string{replaceMessage("w9", "true", "RolloutRequested")}, workers)
 		g.Expect(requests).To(BeEmpty())
 	})
 
-	t.Run("a missing worker and an update=true are both named", func(t *testing.T) {
+	t.Run("a missing worker and an update=false are both named", func(t *testing.T) {
 		g := NewWithT(t)
 		requests := ReplaceRequests{}
-		requests.Record([]string{replaceMessage("w1", "false"), replaceMessage("w1", "true"), replaceMessage("w10", "false")}, workers)
-		err := requests.Check(workers, want)
-		g.Expect(err).To(MatchError(ContainSubstring(`worker w1: "` + replaceMessage("w1", "true") + `" does not say "` + want + `"`)))
+		requests.Record([]string{replaceMessage("w1", "true", "RolloutRequested"), replaceMessage("w1", "false", "RolloutRequested"),
+			replaceMessage("w10", "true", "RolloutRequested")}, workers)
+		err := requests.Check(workers, rollout)
+		g.Expect(err).To(MatchError(ContainSubstring(`worker w1: "` + replaceMessage("w1", "false", "RolloutRequested") +
+			`" does not say "` + rollout + `"`)))
 		g.Expect(err).To(MatchError(ContainSubstring("no WorkerReplaceRequested event named worker w2")))
 		g.Expect(err.Error()).NotTo(ContainSubstring("worker w10"), "w10's request is fine")
 	})
 
 	t.Run("no worker is refused", func(t *testing.T) {
 		g := NewWithT(t)
-		g.Expect(ReplaceRequests{}.Check(nil, want)).To(MatchError(ContainSubstring("no worker to check")))
+		g.Expect(ReplaceRequests{}.Check(nil, rollout)).To(MatchError(ContainSubstring("no worker to check")))
 	})
 }
