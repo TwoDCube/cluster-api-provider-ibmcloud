@@ -345,9 +345,13 @@ const (
 
 	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForIBMReason surfaces while IBM does not take the next
 	// step yet: it refused the rotate although every managed worker was replaced (HTTP 400 Effc1, whose description the
-	// message quotes), it answered a CA request as busy (HTTP 409, or IBM's codes for a CA rotation step or a control
-	// plane that is not deployed: IBM took nothing, and CAPIBM asks again 10 minutes after a createCA or 5 minutes
-	// after a rotateCACert), or the cluster or control plane is in a state in which CAPIBM sends no CA request.
+	// message quotes); it refused a CA request in a way that CAPIBM retries on its own, so IBM took nothing and CAPIBM
+	// asks again 10 minutes after a createCA or 5 minutes after a rotateCACert (a busy answer: HTTP 409, or IBM's codes
+	// for a CA rotation step or a control plane that is not deployed; HTTP 404 although GetCluster found the cluster a
+	// moment before; HTTP 401 or a refusal of the credentials by the IAM token service, after which CAPIBM rebuilds its
+	// authenticator; HTTP 429; or another 4xx that CAPIBM has no rule for, while a 400, 403 or 422 without one of the
+	// codes above is RotationRefused), and the message names IBM's HTTP status, code and description until then; or the
+	// cluster or control plane is in a state in which CAPIBM sends no CA request.
 	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForIBMReason = "WaitingForIBM"
 
 	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotatingCertificateAuthorityReason surfaces from CAPIBM's
@@ -355,8 +359,10 @@ const (
 	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotatingCertificateAuthorityReason = "RotatingCertificateAuthority"
 
 	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotationRefusedReason surfaces when IBM refused a CA request
-	// with an answer a retry does not fix (for example HTTP 403, a missing Kubernetes Service role); the message names
-	// IBM's code, and CAPIBM asks again an hour after the refused request or after a change of the spec.
+	// with an answer a retry does not fix (HTTP 403, a missing Kubernetes Service role, or a 400 or 422 without one of
+	// the codes WaitingForIBM names), or CAPIBM did not send it because an input was missing; the message names IBM's
+	// HTTP status, code and description (or what was missing), and CAPIBM asks again an hour after the refused request,
+	// or at once after a change of the spec.
 	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotationRefusedReason = "RotationRefused"
 
 	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateUnknownRotationStatusReason surfaces (Unknown) while IBM
