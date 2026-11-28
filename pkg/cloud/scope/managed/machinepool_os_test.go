@@ -200,9 +200,16 @@ func TestMachinePoolScopeOperatingSystem(t *testing.T) {
 		g.Expect(f.pool.Status.WorkerOperatingSystems).To(Equal([]infrav1.WorkerOperatingSystemCount{{OperatingSystem: osNew, Count: 4}}))
 	})
 
-	t.Run("a new spec.operatingSystem is sent once, recorded and persisted first, then waited for", testOSChangeSentOnce)
+	for _, policy := range []infrav1.WorkerUpdatePolicy{"", infrav1.WorkerUpdatePolicyAutomatic} {
+		t.Run("a new spec.operatingSystem is sent once, recorded and persisted first, then waited for, under "+policyName(policy),
+			testOSChangeSentOnce(policy))
+	}
 
-	t.Run("once IBM's pool shows it, every worker on another operating system is replaced, drained, with update=true", testOSReplacements)
+	t.Run("once IBM's pool shows it, every worker on another operating system is replaced under Automatic, drained, with update=true",
+		testOSReplacements)
+
+	t.Run("under Manual the workers on another operating system are reported until spec.rollout.after replaces them",
+		testOSReplacementsUnderManual)
 
 	t.Run("a replacement IBM brings back on the old operating system is not replaced again, and the others are spared",
 		testOSReplacementNotApplied)
@@ -226,9 +233,10 @@ func TestMachinePoolScopeOperatingSystem(t *testing.T) {
 		})
 	}
 
-	t.Run("setting spec.operatingSystem to the pool's finishes a change made by hand", func(t *testing.T) {
+	t.Run("setting spec.operatingSystem to the pool's finishes a change made by hand, under Automatic", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newOSFixture(t, osNew, osNew, osOld)
+		f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
 		f.expect()
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNode))))
 		g.Expect(f.upToDate().Message).To(HavePrefix("replaced 0 of 4 (4 workers still run another operating system than the "+
@@ -253,6 +261,7 @@ func TestMachinePoolScopeOperatingSystem(t *testing.T) {
 	t.Run("a worker that has not joined yet is not replaced for its operating system", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newOSFixture(t, osNew, osNew, osNew)
+		f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
 		f.workers[0].ActualOperatingSystem = osOld
 		g.Expect(f.workload.Delete(context.Background(), &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: sdNodeName("w0")}})).To(Succeed())
 		f.expect()
@@ -267,6 +276,7 @@ func TestMachinePoolScopeOperatingSystem(t *testing.T) {
 	t.Run("without the workload cluster no worker is replaced for its operating system", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newOSFixture(t, osNew, osNew, osOld)
+		f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
 		f.clusterCache = clustercache.NewFakeEmptyClusterCache()
 		f.expect()
 		g.Expect(f.reconcile()).To(Equal(Done()))
@@ -279,6 +289,7 @@ func TestMachinePoolScopeOperatingSystem(t *testing.T) {
 	t.Run("a master update holds the replacements", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newOSFixture(t, osNew, osNew, osOld)
+		f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
 		f.cp.Status.TargetDistributionVersion = "1.36.6_1540"
 		f.expect()
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForControlPlaneUpgrade))))
@@ -428,52 +439,64 @@ func TestMachinePoolScopeOperatingSystem(t *testing.T) {
 
 // testOSChangeSentOnce follows a new spec.operatingSystem: the request is recorded and persisted before it is sent, it
 // is sent once, reported as RollingOut with an event, and not sent again while IBM's pool does not show it yet, until
-// the grace has passed.
-func testOSChangeSentOnce(t *testing.T) {
-	g := NewWithT(t)
-	f := newOSFixture(t, osNew, osOld, osOld)
-	f.expect()
-	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, osNew).DoAndReturn(
-		func(context.Context, string, string, string, string) error {
-			g.Expect(f.persisted).To(HaveLen(1), "status is persisted before the call")
-			g.Expect(f.pool.Status.OperatingSystemUpdate).To(Equal(infrav1.OperatingSystemUpdateRequest{OperatingSystem: osNew,
-				LastRequestTime: metav1.NewTime(poolTestNow), Attempts: 1}))
-			return nil
-		})
-	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason)))
-	g.Expect(f.upToDate().Status).To(Equal(metav1.ConditionFalse))
-	g.Expect(f.upToDate().Message).To(Equal("asked IBM to change the operating system of pool workers from " + osOld + " to " +
-		osNew + "; every worker that runs another operating system is replaced, one at a time and drained, once IBM's pool shows it"))
-	g.Expect(condition(f.pool, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCondition).Status).To(Equal(metav1.ConditionTrue))
-	g.Expect(f.events()).To(ConsistOf("Normal OperatingSystemChangeRequested asked IBM to change the operating system of pool " +
-		"workers from " + osOld + " to " + osNew))
-	g.Expect(f.cordoned()).To(BeEmpty())
+// the grace has passed. The messages say what follows, in the words of the pool's policy: under Automatic CAPIBM
+// replaces the workers, under Manual (also omitted) the owner's spec.rollout.after does.
+//
+// Parameters:
+//   - policy is the pool's spec.workerUpdates.policy.
+func testOSChangeSentOnce(policy infrav1.WorkerUpdatePolicy) func(t *testing.T) {
+	return func(t *testing.T) {
+		g := NewWithT(t)
+		f := newOSFixture(t, osNew, osOld, osOld)
+		f.pool.Spec.WorkerUpdates.Policy = policy
+		replacements := "every worker that runs another operating system is replaced, one at a time and drained,"
+		if policy != infrav1.WorkerUpdatePolicyAutomatic {
+			replacements = "under the Manual policy CAPIBM replaces no worker for it on its own: spec.rollout.after replaces the " +
+				"workers that run another operating system, one at a time and drained,"
+		}
+		f.expect()
+		f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, osNew).DoAndReturn(
+			func(context.Context, string, string, string, string) error {
+				g.Expect(f.persisted).To(HaveLen(1), "status is persisted before the call")
+				g.Expect(f.pool.Status.OperatingSystemUpdate).To(Equal(infrav1.OperatingSystemUpdateRequest{OperatingSystem: osNew,
+					LastRequestTime: metav1.NewTime(poolTestNow), Attempts: 1}))
+				return nil
+			})
+		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason)))
+		g.Expect(f.upToDate().Status).To(Equal(metav1.ConditionFalse))
+		g.Expect(f.upToDate().Message).To(Equal("asked IBM to change the operating system of pool workers from " + osOld + " to " +
+			osNew + "; " + replacements + " once IBM's pool shows it"))
+		g.Expect(condition(f.pool, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCondition).Status).To(Equal(metav1.ConditionTrue))
+		g.Expect(f.events()).To(ConsistOf("Normal OperatingSystemChangeRequested asked IBM to change the operating system of pool " +
+			"workers from " + osOld + " to " + osNew))
+		g.Expect(f.cordoned()).To(BeEmpty())
 
-	// IBM's pool does not show it yet: no second request, the pool reports the pending change.
-	f.expect()
-	f.clock.Step(time.Minute)
-	outcome, scope := f.reconcileScope()
-	g.Expect(outcome).To(Equal(Done()))
-	g.Expect(f.upToDate().Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason))
-	g.Expect(f.upToDate().Message).To(Equal("CAPIBM asked IBM at 2026-11-16T12:00:00Z to change the operating system of pool " +
-		"workers from " + osOld + " to " + osNew + "; IBM's pool does not show it yet (CAPIBM asks again at 2026-11-16T12:15:00Z " +
-		"if it still does not then), and every worker that runs another operating system is replaced, one at a time and " +
-		"drained, once it does"))
-	g.Expect(scope.RolloutRecheckAt()).To(Equal(poolTestNow.Add(OperatingSystemUpdatePendingGrace)))
+		// IBM's pool does not show it yet: no second request, the pool reports the pending change.
+		f.expect()
+		f.clock.Step(time.Minute)
+		outcome, scope := f.reconcileScope()
+		g.Expect(outcome).To(Equal(Done()))
+		g.Expect(f.upToDate().Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason))
+		g.Expect(f.upToDate().Message).To(Equal("CAPIBM asked IBM at 2026-11-16T12:00:00Z to change the operating system of pool " +
+			"workers from " + osOld + " to " + osNew + "; IBM's pool does not show it yet (CAPIBM asks again at 2026-11-16T12:15:00Z " +
+			"if it still does not then), and " + replacements + " once it does"))
+		g.Expect(scope.RolloutRecheckAt()).To(Equal(poolTestNow.Add(OperatingSystemUpdatePendingGrace)))
 
-	// The grace has passed and IBM's pool still has the old one: the request is sent again, counted.
-	f.expect()
-	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, osNew).Return(nil)
-	f.clock.SetTime(poolTestNow.Add(OperatingSystemUpdatePendingGrace))
-	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason)))
-	g.Expect(f.pool.Status.OperatingSystemUpdate.Attempts).To(Equal(int32(2)))
+		// The grace has passed and IBM's pool still has the old one: the request is sent again, counted.
+		f.expect()
+		f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, osNew).Return(nil)
+		f.clock.SetTime(poolTestNow.Add(OperatingSystemUpdatePendingGrace))
+		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason)))
+		g.Expect(f.pool.Status.OperatingSystemUpdate.Attempts).To(Equal(int32(2)))
+	}
 }
 
-// testOSReplacements follows the replacements once IBM's pool shows the new operating system: w0 is drained and
-// replaced with update=true for OperatingSystemChanged, and the progress names the workers left.
+// testOSReplacements follows the replacements of an Automatic pool once IBM's pool shows the new operating system: w0
+// is drained and replaced with update=true for OperatingSystemChanged, and the progress names the workers left.
 func testOSReplacements(t *testing.T) {
 	g := NewWithT(t)
 	f := newOSFixture(t, osNew, osNew, osOld)
+	f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
 	f.pool.Status.OperatingSystemUpdate = infrav1.OperatingSystemUpdateRequest{OperatingSystem: osNew,
 		LastRequestTime: metav1.NewTime(poolTestNow.Add(-time.Minute)), Attempts: 1}
 	replace := f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w0", true).Return(nil)
@@ -504,6 +527,62 @@ func testOSReplacements(t *testing.T) {
 		osNew + "); worker w0: "))
 	g.Expect(f.pool.Status.WorkerOperatingSystems).To(Equal([]infrav1.WorkerOperatingSystemCount{{OperatingSystem: osOld, Count: 3},
 		{OperatingSystem: osNew, Count: 1}}))
+}
+
+// testOSReplacementsUnderManual follows a change of the operating system of a Manual pool (Manual stays manual): once
+// IBM's pool shows it, CAPIBM replaces no worker on its own (gomock fails the test on a ReplaceWorker, and nothing is
+// cordoned) and reports the workers with the time spec.rollout.after must be later than; the owner then sets
+// spec.rollout.after to now, and w0 is drained and replaced with update=true for RolloutRequested, which brings the
+// pool's operating system with IBM's update.
+func testOSReplacementsUnderManual(t *testing.T) {
+	g := NewWithT(t)
+	f := newOSFixture(t, osNew, osNew, osOld)
+	f.pool.Status.OperatingSystemUpdate = infrav1.OperatingSystemUpdateRequest{OperatingSystem: osNew,
+		LastRequestTime: metav1.NewTime(poolTestNow.Add(-time.Minute)), Attempts: 1}
+	f.expect()
+	g.Expect(f.reconcile()).To(Equal(Done()), "nothing is replaced under Manual")
+	g.Expect(f.cordoned()).To(BeEmpty())
+	g.Expect(f.pool.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
+	g.Expect(f.pool.Status.OperatingSystemObservedTime).To(Equal(metav1.NewTime(poolTestNow)), "IBM's pool first seen on osNew now")
+	g.Expect(f.upToDate().Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemUpdateAvailableReason))
+	g.Expect(f.upToDate().Message).To(Equal("4 of 4 workers run another operating system than IBM's pool workers (" + osNew +
+		"), which spec.operatingSystem names; under the Manual policy CAPIBM replaces none of them on its own: set " +
+		"spec.rollout.after to a time after 2026-11-16T12:00:00Z to replace them, one at a time and drained, with IBM's update " +
+		"(which also brings them onto the master's minor and IBM's newest fix pack of it), or set spec.workerUpdates.policy: " +
+		"Automatic"))
+	g.Expect(f.pool.Status.WorkerOperatingSystems).To(Equal([]infrav1.WorkerOperatingSystemCount{{OperatingSystem: osOld, Count: 4}}))
+
+	// Long after the cluster has settled, still nothing is replaced.
+	f.expect()
+	f.clock.Step(DisruptionSettleDelay + time.Minute)
+	g.Expect(f.reconcile()).To(Equal(Done()))
+	g.Expect(f.cordoned()).To(BeEmpty())
+
+	// The owner sets spec.rollout.after to now: every worker on the old operating system is older, and w0 goes first.
+	f.pool.Spec.Rollout.After = metav1.NewTime(f.clock.Now())
+	replace := f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w0", true).Return(nil)
+	gomock.InOrder(append(append(append(f.expect(), f.expect()...), f.expect()...), replace)...)
+	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNode))))
+	g.Expect(f.upToDate().Message).To(HavePrefix("replaced 0 of 4 (4 workers still run another operating system than the pool's " +
+		osNew + "); worker w0 (RolloutRequested): "))
+	g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1"}), "one worker at a time")
+	f.clock.Step(20 * time.Second)
+	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNode))))
+	f.clock.Step(20 * time.Second)
+	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonReplacingWorker))))
+	g.Expect(f.events()).To(ContainElement("Normal WorkerReplaceRequested asked IBM to replace worker w0 of pool workers with " +
+		"update=true (RolloutRequested)"))
+}
+
+// policyName names a spec.workerUpdates.policy in a test name; the omitted policy is "omitted (Manual)".
+//
+// Parameters:
+//   - policy is the policy.
+func policyName(policy infrav1.WorkerUpdatePolicy) string {
+	if policy == "" {
+		return "omitted (Manual)"
+	}
+	return string(policy)
 }
 
 // testOSInvalidConfiguration follows IBM's 400: WorkerPoolReady InvalidConfiguration with IBM's text and a Warning
@@ -592,13 +671,14 @@ func testOSChangeRefused(t *testing.T) {
 	g.Expect(f.pool.Status.OperatingSystemUpdate.Attempts).To(Equal(int32(2)))
 }
 
-// testOSReplacementNotApplied follows a replacement that IBM brings back on the old operating system: w0 is replaced
-// once for OperatingSystemChanged; its replacement w4 joins after IBM's pool showed the new operating system but runs
-// the old one. CAPIBM then replaces neither w4 nor the three workers left (gomock fails the test on a second
-// ReplaceWorker, and nothing is cordoned) and reports OperatingSystemNotApplied instead.
+// testOSReplacementNotApplied follows a replacement that IBM brings back on the old operating system: w0 of an
+// Automatic pool is replaced once for OperatingSystemChanged; its replacement w4 joins after IBM's pool showed the new
+// operating system but runs the old one. CAPIBM then replaces neither w4 nor the three workers left (gomock fails the
+// test on a second ReplaceWorker, and nothing is cordoned) and reports OperatingSystemNotApplied instead.
 func testOSReplacementNotApplied(t *testing.T) {
 	g := NewWithT(t)
 	f := newOSFixture(t, osNew, osNew, osOld)
+	f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
 	replace := f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w0", true).Return(nil)
 	gomock.InOrder(append(append(append(f.expect(), f.expect()...), f.expect()...), replace)...)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNode))))

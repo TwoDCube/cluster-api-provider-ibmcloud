@@ -145,27 +145,30 @@ func TestSummarizeRollout(t *testing.T) {
 			SizePerZone: 2, Zones: 2}, want: RolloutSummary{Workers: 4}},
 		{name: "more workers than IBM's size count all", in: RolloutInput{Workers: readyWorkers(6), SizePerZone: 2, Zones: 2},
 			want: RolloutSummary{Workers: 6}},
-		// The CA rotation's cutoff: every Node older than it is due and listed for the control plane, whatever else makes
-		// it due; a worker without a Node is neither. A pool that is not Automatic keeps its versions through the rotation
-		// (update=false); under Automatic the rotation's replace takes IBM's update.
-		{name: "a CA rotation cutoff recycles and lists every older Node, under Manual without an update",
-			in: RolloutInput{Workers: upToDate, SizePerZone: 2, Zones: 2, CARotationCutoff: after, NodeCreated: older},
-			want: RolloutSummary{Workers: 4, Due: 4, CARotationWorkers: []string{"w0", "w1", "w2", "w3"}, HasNext: true,
-				Next: ReplacementPick{Worker: upToDate[0], Decision: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested,
-					Due: true, DueBecause: WorkerUpdateCARotationRequested, WithoutUpdate: true}}}},
-		{name: "a CA rotation cutoff recycles every older Node under Automatic with the update",
+		// The CA rotation's cutoff: every Node older than it is listed for the control plane, whatever the policy and
+		// whatever else makes it due; a worker without a Node is not. Under Automatic every listed worker is due; under
+		// Manual CAPIBM replaces none on its own (the pool reports them, CARotationWaitingForRollout), and the owner's
+		// rollout.after replaces them.
+		{name: "a CA rotation cutoff lists every older Node and makes none due under Manual",
+			in:   RolloutInput{Workers: upToDate, SizePerZone: 2, Zones: 2, CARotationCutoff: after, NodeCreated: older},
+			want: RolloutSummary{Workers: 4, CARotationWorkers: []string{"w0", "w1", "w2", "w3"}}},
+		{name: "a CA rotation cutoff recycles every older Node under Automatic",
 			in: RolloutInput{Workers: upToDate, SizePerZone: 2, Zones: 2, CARotationCutoff: after, NodeCreated: older,
 				Policy: infrav1.WorkerUpdatePolicyAutomatic},
 			want: RolloutSummary{Workers: 4, Due: 4, CARotationWorkers: []string{"w0", "w1", "w2", "w3"}, HasNext: true,
 				Next: ReplacementPick{Worker: upToDate[0], Decision: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested,
 					Due: true, DueBecause: WorkerUpdateCARotationRequested}}}},
-		{name: "a CA rotation cutoff lists a minor-behind worker too, which under Manual goes for the rotation and keeps its minor",
+		{name: "under Manual a rollout.after after the CA cutoff recycles every worker the rotation waits for",
+			in: RolloutInput{Workers: upToDate, SizePerZone: 2, Zones: 2, CARotationCutoff: after.Add(-30 * time.Minute),
+				RolloutAfter: after, NodeCreated: older},
+			want: RolloutSummary{Workers: 4, Due: 4, CARotationWorkers: []string{"w0", "w1", "w2", "w3"}, HasNext: true,
+				Next: ReplacementPick{Worker: upToDate[0], Decision: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested,
+					Due: true, DueBecause: WorkerUpdateRolloutRequested}}}},
+		{name: "a CA rotation cutoff lists a minor-behind worker too, which under Manual is only reported",
 			in: RolloutInput{Workers: []kubernetesservice.Worker{behind(upToDate[0]), upToDate[1], upToDate[2], upToDate[3]}, SizePerZone: 2, Zones: 2,
 				CARotationCutoff: after, NodeCreated: map[string]time.Time{"w0": after.Add(-time.Hour), "w1": after.Add(time.Minute)}},
-			want: RolloutSummary{Workers: 4, Due: 1, CARotationWorkers: []string{"w0"}, MinorBehind: 1, BehindMinors: []string{"1.35"},
-				MixedMinors: true, HasNext: true,
-				Next: ReplacementPick{Worker: behind(upToDate[0]), Decision: WorkerUpdateDecision{Class: WorkerUpdateMinorBehind,
-					Due: true, DueBecause: WorkerUpdateCARotationRequested, WithoutUpdate: true}}}},
+			want: RolloutSummary{Workers: 4, CARotationWorkers: []string{"w0"}, MinorBehind: 1, BehindMinors: []string{"1.35"},
+				MixedMinors: true}},
 		{name: "a CA rotation cutoff lists a minor-behind worker too, which under Automatic goes for its minor",
 			in: RolloutInput{Workers: []kubernetesservice.Worker{behind(upToDate[0]), upToDate[1], upToDate[2], upToDate[3]}, SizePerZone: 2, Zones: 2,
 				CARotationCutoff: after, NodeCreated: map[string]time.Time{"w0": after.Add(-time.Hour), "w1": after.Add(time.Minute)},
@@ -176,21 +179,36 @@ func TestSummarizeRollout(t *testing.T) {
 					Due: true, DueBecause: WorkerUpdateMinorBehind}}}},
 		{name: "a CA rotation cutoff leaves newer Nodes and workers without a Node alone",
 			in: RolloutInput{Workers: upToDate, SizePerZone: 2, Zones: 2, CARotationCutoff: after,
-				NodeCreated: map[string]time.Time{"w0": after, "w1": after.Add(time.Minute)}},
+				NodeCreated: map[string]time.Time{"w0": after, "w1": after.Add(time.Minute)}, Policy: infrav1.WorkerUpdatePolicyAutomatic},
 			want: RolloutSummary{Workers: 4}},
 		{name: "a worker IBM removes is not listed for the CA rotation",
 			in: RolloutInput{Workers: withState(upToDate, WorkerStateDeleting, "w0"), SizePerZone: 2, Zones: 2, CARotationCutoff: after,
-				NodeCreated: older},
+				NodeCreated: older, Policy: infrav1.WorkerUpdatePolicyAutomatic},
 			want: RolloutSummary{Workers: 4, Due: 3, CARotationWorkers: []string{"w1", "w2", "w3"}, HasNext: true,
 				Next: ReplacementPick{Worker: upToDate[2], Decision: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested,
-					Due: true, DueBecause: WorkerUpdateCARotationRequested, WithoutUpdate: true}}}},
-		{name: "workers on another operating system than the pool's, which spec.operatingSystem names, are due when their " +
-			"Node joined before the change, whatever the policy",
+					Due: true, DueBecause: WorkerUpdateCARotationRequested}}}},
+		// A change of the pool's operating system: under Automatic the workers whose Node joined before it are due; under
+		// Manual they are counted and reported until the owner's rollout.after replaces them.
+		{name: "workers on another operating system than the pool's, which spec.operatingSystem names, are counted and not " +
+			"due under Manual",
 			in: RolloutInput{Workers: osWorkers, SizePerZone: 2, Zones: 2, PoolOperatingSystem: "UBUNTU_24_64",
 				DesiredOperatingSystem: "UBUNTU_24_64", OperatingSystemSince: after, NodeCreated: older},
+			want: RolloutSummary{Workers: 4, OtherOperatingSystem: 2, OperatingSystem: replaceOS}},
+		{name: "under Automatic workers on another operating system whose Node joined before the change are due",
+			in: RolloutInput{Workers: osWorkers, SizePerZone: 2, Zones: 2, PoolOperatingSystem: "UBUNTU_24_64",
+				DesiredOperatingSystem: "UBUNTU_24_64", OperatingSystemSince: after, NodeCreated: older,
+				Policy: infrav1.WorkerUpdatePolicyAutomatic},
 			want: RolloutSummary{Workers: 4, Due: 2, OtherOperatingSystem: 2, OperatingSystem: replaceOS, HasNext: true,
 				Next: ReplacementPick{Worker: osWorkers[0], Decision: WorkerUpdateDecision{
 					Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdateOperatingSystemChanged}}}},
+		{name: "under Manual a passed rollout.after replaces the workers on another operating system with the others",
+			in: RolloutInput{Workers: osWorkers, SizePerZone: 2, Zones: 2, PoolOperatingSystem: "UBUNTU_24_64",
+				DesiredOperatingSystem: "UBUNTU_24_64", OperatingSystemSince: after.Add(-30 * time.Minute), RolloutAfter: after,
+				NodeCreated: older},
+			want: RolloutSummary{Workers: 4, Due: 4, OtherOperatingSystem: 2,
+				OperatingSystem: OperatingSystemRollout{Pool: "UBUNTU_24_64", Replace: true, Since: after.Add(-30 * time.Minute)}, HasNext: true,
+				Next: ReplacementPick{Worker: osWorkers[0], Decision: WorkerUpdateDecision{
+					Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdateRolloutRequested}}}},
 		{name: "with spec.operatingSystem omitted they are counted, never due",
 			in: RolloutInput{Workers: osWorkers, SizePerZone: 2, Zones: 2, PoolOperatingSystem: "UBUNTU_24_64",
 				OperatingSystemSince: after, NodeCreated: older},
@@ -295,6 +313,18 @@ func TestReplaceProgress(t *testing.T) {
 	}
 }
 
+// changeOperatingSystem changes the fixture pool's operating system to osNew: IBM's pool and spec.operatingSystem name
+// it, CAPIBM first saw IBM's pool on it an hour ago (after every Node of the fixture joined), and every worker still
+// runs osOld, so each is to be replaced for its operating system (by CAPIBM under Automatic, by spec.rollout.after under
+// Manual).
+func changeOperatingSystem(f *rolloutFixture) {
+	f.pool.Spec.OperatingSystem, f.ibmPool.OperatingSystem, f.pool.Status.OperatingSystem = osNew, osNew, osNew
+	f.pool.Status.OperatingSystemObservedTime = metav1.NewTime(poolTestNow.Add(-time.Hour))
+	for i := range f.workers {
+		f.workers[i].ActualOperatingSystem, f.workers[i].DesiredOperatingSystem = osOld, osNew
+	}
+}
+
 // withCACutoff makes c's CA rotation wait for the workers (CARotationCutoff in force at poolTestNow): rotateAfter three
 // hours ago, and the record of a rotation in flight in ready_for_rotation with a cutoff two hours ago. c is the control
 // plane; it is changed and returned.
@@ -392,8 +422,9 @@ func TestMasterUpdateHoldsWorkers(t *testing.T) {
 func TestReplaceRefusalMessage(t *testing.T) {
 	g := NewWithT(t)
 	g.Expect(replaceRefusalMessage(ReasonWaitingForClusterMinimum)).To(Equal("IBM refused the replace because the cluster would " +
-		"fall below its minimum workers (E1437); the drained Node stays cordoned, and the replace is requested again at most once " +
-		"every 3 minutes while CAPIBM's own guards allow it"))
+		"fall below its minimum workers (E1437), which IBM does not apply to a replace (it keeps the pool's size); the drained " +
+		"Node stays cordoned, and the replace is requested again at most once every 3 minutes while CAPIBM's own guards allow " +
+		"it; should IBM keep refusing it, add ready workers to the cluster or open an IBM support case"))
 	g.Expect(replaceRefusalMessage(ReasonExternallyAutoscaled)).To(HavePrefix("IBM refused the replace because its cluster autoscaler owns this pool"))
 	g.Expect(replaceRefusalMessage(DisruptionReason(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateExternallyAutoscaledReason))).To(
 		Equal(replaceRefusalMessage(ReasonExternallyAutoscaled)), "the record read back from WorkersUpToDate has the same message")
@@ -414,7 +445,6 @@ func TestUpToDateReason(t *testing.T) {
 		{reason: ReasonWaitingForControlPlaneUpgrade, want: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateWaitingForControlPlaneUpgradeReason},
 		{reason: ReasonWaitingForSettledCluster, want: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateWaitingForSettledClusterReason},
 		{reason: ReasonWaitingForClusterMinimum, want: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateWaitingForClusterMinimumReason},
-		{reason: ReasonWaitingForCapacity, want: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateWaitingForCapacityReason},
 		{reason: ReasonAutoRebalanceDisabled, want: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateAutoRebalanceDisabledReason},
 		{reason: ReasonWaitingForWorkloadCluster, want: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateWaitingForWorkloadClusterReason},
 		{reason: ReasonWaitingForDisruptionToken, want: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateWaitingForDisruptionTokenReason},
@@ -656,6 +686,17 @@ func (f *rolloutFixture) drainedVictim() {
 	f.calls.all()
 }
 
+// setClusterCache makes cache the scope's ClusterCache from the next reconcile on, also once a first reconcile has
+// built the scope parameters (poolFixture.scope keeps them, with the management cluster, across reconciles): the empty
+// fake for a workload cluster that is not connected, the fixture's own for one that is connected (again). cache is the
+// ClusterCache.
+func (f *rolloutFixture) setClusterCache(cache clustercache.ClusterCache) {
+	f.clusterCache = cache
+	if f.params != nil {
+		f.params.ClusterCache = cache
+	}
+}
+
 // afterCall records the replace of w0 in phase WaitingForIBM with the call sent at sentAt, the victim drained.
 func (f *rolloutFixture) afterCall(sentAt time.Time) {
 	f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForIBM)
@@ -813,26 +854,6 @@ func TestMachinePoolScopeRolloutGates(t *testing.T) {
 			},
 			wantMessage: "replaced 0 of 4; worker w0 (MinorBehind): IBMCloudManagedMachinePool other removed workers at " +
 				"2026-11-16T11:59:00Z; the next removal waits until 2026-11-16T12:02:00Z, so that IBM's worker list shows the last one"},
-		{name: "a_1_worker_IKS_cluster_needs_a_second_worker", wantReason: string(ReasonWaitingForCapacity),
-			modify: func(f *rolloutFixture) {
-				f.pool.Spec.Zones = []infrav1.WorkerPoolZone{{Name: "us-south-1"}}
-				f.machinePool.Spec.Replicas = ptr.To[int32](1)
-				f.ibmPool = ibmPool("workers", 1, "us-south-1")
-				f.workers = []kubernetesservice.Worker{behind(poolWorker("w0", "us-south-1", WorkerStateDeployed, "normal"))}
-			},
-			wantMessage: "replaced 0 of 1; worker w0 (MinorBehind): the cluster has 1 ready workers; removing 1 would leave 0, below " +
-				"IBM's minimum of 1 workers for a Kubernetes cluster (E1437); scale MachinePool workers to 2 to allow a rolling replacement"},
-		{name: "a 2-worker ROKS cluster needs a third worker", wantReason: string(ReasonWaitingForCapacity),
-			modify: func(f *rolloutFixture) {
-				f.cp.Spec.Distribution = controlplanev1.DistributionOpenShift
-				f.pool.Spec.Zones = []infrav1.WorkerPoolZone{{Name: "us-south-1"}}
-				f.machinePool.Spec.Replicas = ptr.To[int32](2)
-				f.ibmPool = ibmPool("workers", 2, "us-south-1")
-				f.workers = []kubernetesservice.Worker{behind(poolWorker("w0", "us-south-1", WorkerStateDeployed, "normal")),
-					behind(poolWorker("w2", "us-south-1", WorkerStateDeployed, "normal"))}
-			},
-			wantMessage: "replaced 0 of 2; worker w0 (MinorBehind): the cluster has 2 ready workers; removing 1 would leave 1, below " +
-				"IBM's minimum of 2 workers for a OpenShift cluster (E1437); scale MachinePool workers to 3 to allow a rolling replacement"},
 		{name: "an autoscaled pool", wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateExternallyAutoscaledReason, wantOutcome: Done(),
 			modify: func(f *rolloutFixture) { f.ibmPool.AutoscaleEnabled = true }},
 		{name: "auto-rebalance disabled in the worker's zone", wantReason: string(ReasonAutoRebalanceDisabled),
@@ -926,6 +947,75 @@ func TestMachinePoolScopeRolloutGates(t *testing.T) {
 		g.Expect(f.pool.Status.Disruption.DrainStartTime.Time).To(BeTemporally("==", poolTestNow))
 		g.Expect(f.upToDate().Reason).To(Equal(string(ReasonDrainingNode)))
 	})
+}
+
+// TestMachinePoolScopeRolloutBelowClusterMinimum replaces a worker of a cluster that has only IBM's minimum of workers:
+// a 1-worker IKS cluster and a 2-worker ROKS cluster. IBM's minimum does not hold a replace, which keeps the pool's size
+// (ClusterMinimumHoldsReplace, confirmed by the IKS API team on 2026-11-28), so no gate asks for a temporary extra
+// worker: the replace takes the token, drains, sends ReplaceWorker once, and then waits for the replacement while the
+// cluster runs below its minimum (no ready worker on IKS, one on ROKS), without any hold for it.
+func TestMachinePoolScopeRolloutBelowClusterMinimum(t *testing.T) {
+	testCases := []struct {
+		name string
+		// modify gives the cluster its minimum of workers, all in us-south-1 and a minor behind.
+		modify func(f *rolloutFixture)
+		// readyDuringGap is the number of ready workers while IBM replaces w0.
+		readyDuringGap int
+	}{
+		{name: "a_1_worker_IKS_cluster_replaces_its_only_worker", readyDuringGap: 0, modify: func(f *rolloutFixture) {
+			f.pool.Spec.Zones = []infrav1.WorkerPoolZone{{Name: "us-south-1"}}
+			f.machinePool.Spec.Replicas = ptr.To[int32](1)
+			f.ibmPool = ibmPool("workers", 1, "us-south-1")
+			f.workers = []kubernetesservice.Worker{behind(poolWorker("w0", "us-south-1", WorkerStateDeployed, "normal"))}
+		}},
+		{name: "a_2_worker_ROKS_cluster_replaces_a_worker_without_a_third_one", readyDuringGap: 1, modify: func(f *rolloutFixture) {
+			f.cp.Spec.Distribution = controlplanev1.DistributionOpenShift
+			f.pool.Spec.Zones = []infrav1.WorkerPoolZone{{Name: "us-south-1"}}
+			f.machinePool.Spec.Replicas = ptr.To[int32](2)
+			f.ibmPool = ibmPool("workers", 2, "us-south-1")
+			f.workers = []kubernetesservice.Worker{behind(poolWorker("w0", "us-south-1", WorkerStateDeployed, "normal")),
+				behind(poolWorker("w2", "us-south-1", WorkerStateDeployed, "normal"))}
+		}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			f := newRolloutFixture(t, nil)
+			f.minorBehind("w0")
+			tc.modify(f)
+			replace := f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w0", true).Return(nil)
+			gomock.InOrder(append(append(append(f.expect(), f.expect()...), f.expect()...), replace)...)
+
+			// 1. Every gate passes at the minimum: the token is taken and w0's Node cordoned.
+			g.Expect(f.reconcile()).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNode))))
+			g.Expect(f.cordoned()).To(Equal([]string{sdNodeName("w0")}))
+			g.Expect(f.lease().Spec.HolderIdentity).To(Equal(ptr.To(DisruptionTokenHolder(f.pool))))
+			g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseDraining))
+
+			// 2. and 3. The drain ends, the pre-call gate passes too, and ReplaceWorker goes out once.
+			f.clock.Step(20 * time.Second)
+			g.Expect(f.reconcile()).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNode))))
+			f.clock.Step(20 * time.Second)
+			g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonReplacingWorker))))
+			g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForRemoval))
+
+			// 4. IBM deleted w0 and provisions w4: the cluster runs below its minimum, and the replace just waits for w4.
+			f.addReplacement("provisioning", poolTestNow.Add(2*time.Minute))
+			ready := 0
+			for _, w := range f.workers {
+				if IsWorkerReady(w) {
+					ready++
+				}
+			}
+			g.Expect(ready).To(Equal(tc.readyDuringGap))
+			g.Expect(ready).To(BeNumerically("<", ClusterMinimumWorkers(f.cp.Spec.Distribution)), "the gap is below IBM's minimum")
+			f.expect()
+			f.clock.Step(30 * time.Second)
+			g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonWaitingForReplacement))))
+			g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForReplacement))
+			g.Expect(f.upToDate().Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateWaitingForReplacementReason))
+		})
+	}
 }
 
 // TestMachinePoolScopeRolloutWaitsForTheOtherWorkers follows a rollout in a pool with a worker IBM failed to provision
@@ -1172,7 +1262,9 @@ func TestMachinePoolScopeRolloutCallOutcomes(t *testing.T) {
 
 // TestMachinePoolScopeRolloutAborts checks how a replace is given up: a trigger gone before the call or after a call
 // IBM refused synchronously (LastCallRefused) aborts at once; after any other call attempt the replace waits
-// WorkerStuckAfter; a worker IBM removes out of band is waited out, then the replace aborts without a call.
+// WorkerStuckAfter; a worker IBM removes out of band is waited out, then the replace aborts without a call. Without the
+// workload cluster nothing is given up, and a replace that only spec.rollout.after keeps due makes no IBM call (its
+// first or a repeated one) until the workload cluster dates the victim's Node.
 func TestMachinePoolScopeRolloutAborts(t *testing.T) {
 	automatic := func(t *testing.T) *rolloutFixture {
 		t.Helper()
@@ -1210,6 +1302,24 @@ func TestMachinePoolScopeRolloutAborts(t *testing.T) {
 		g.Expect(f.lease()).To(BeNil())
 		g.Expect(f.pool.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
 		g.Expect(f.upToDate().Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason))
+	})
+	t.Run("the_policy_set_back_to_Manual_before_the_call_gives_up_a_CA_rotation's_replace_and_reports_the_wait", func(t *testing.T) {
+		// Manual stays manual: CAPIBM replaces a worker for a CA rotation only under Automatic, so the victim is no longer
+		// due, and the pool reports the workers the rotation waits for instead.
+		g := NewWithT(t)
+		f := newRolloutFixture(t, nil)
+		f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
+		withCACutoff(f.cp)
+		f.inPhase(infrav1.WorkerDisruptionPhaseDraining)
+		f.drainedVictim()
+		f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyManual
+		f.expect() // no ReplaceWorker: gomock fails the test on one
+		g.Expect(f.reconcile()).To(Equal(Done()), "nothing is left to roll")
+		g.Expect(f.cordoned()).To(BeEmpty())
+		g.Expect(f.lease()).To(BeNil())
+		g.Expect(f.pool.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
+		g.Expect(f.upToDate().Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason))
+		g.Expect(f.pool.Status.CARotation.WorkersToReplace).To(Equal(ptr.To[int32](4)), "the rotation still waits for every worker")
 	})
 	t.Run("E1437_then_the_trigger_goes_away_aborts_at_once", func(t *testing.T) {
 		g := NewWithT(t)
@@ -1313,6 +1423,92 @@ func TestMachinePoolScopeRolloutAborts(t *testing.T) {
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForWorkloadCluster))))
 		g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseDraining), "nothing is given up")
 		g.Expect(f.lease()).NotTo(BeNil())
+	})
+	// Without the workload cluster the victim's Node cannot be dated, and only its creation time says whether a passed
+	// spec.rollout.after asks for it. CAPIBM never clears that field, so a pool that rolled once keeps a passed one that
+	// asks for no worker any more. A replace that CAPIBM picked under Automatic and that the policy set back to Manual
+	// no longer allows must not go out on it, even once the drain and volume-detach time limits have run out: it waits
+	// for the workload cluster, which then dates the Node and gives the replace up.
+	for _, tc := range []struct {
+		name     string
+		modify   func(f *rolloutFixture)
+		wantIdle string
+	}{
+		{name: "a_CA_rotation's_replace", modify: func(f *rolloutFixture) { withCACutoff(f.cp) },
+			wantIdle: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason},
+		{name: "a_CA_rotation's_replace_of_a_worker_a_minor_behind", modify: func(f *rolloutFixture) {
+			withCACutoff(f.cp)
+			f.lagBehind("w0")
+		}, wantIdle: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason},
+		{name: "an_operating_system_replace", modify: changeOperatingSystem,
+			wantIdle: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemUpdateAvailableReason},
+		{name: "a_minor-behind_replace", modify: func(f *rolloutFixture) { f.lagBehind("w0") },
+			wantIdle: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason},
+	} {
+		t.Run("the_policy_set_back_to_Manual_without_the_workload_cluster_holds_"+tc.name+"_until_the_Node_is_dated_then_gives_it_up", func(t *testing.T) {
+			g := NewWithT(t)
+			f := newRolloutFixture(t, nil)
+			f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
+			tc.modify(f)
+			f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForIBM)
+			f.drainedVictim()
+			f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyManual
+			// A rollout.after of an earlier rollout: passed, and older than every Node, so it asks for no worker.
+			f.pool.Spec.Rollout.After = metav1.NewTime(rolloutNodeCreated.Add(-6 * time.Hour))
+			f.machinePool.Spec.Template.Spec.Deletion.NodeDrainTimeoutSeconds = ptr.To[int32](300)
+			f.machinePool.Spec.Template.Spec.Deletion.NodeVolumeDetachTimeoutSeconds = ptr.To[int32](300)
+			connected := f.clusterCache
+			f.clusterCache = clustercache.NewFakeEmptyClusterCache()
+			for range 2 {
+				f.expect() // no ReplaceWorker: gomock fails the test on one
+				g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForWorkloadCluster))))
+				g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM))
+				g.Expect(f.pool.Status.Disruption.IBMRequestTime.IsZero()).To(BeTrue(), "no IBM call")
+				g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWaitingForWorkloadCluster)))
+				g.Expect(f.upToDate().Message).To(ContainSubstring("the workload cluster is not connected, and only " +
+					"spec.rollout.after (" + rfc3339(f.pool.Spec.Rollout.After.Time) + ") can make this worker due"))
+				g.Expect(f.events()).To(BeEmpty())
+				g.Expect(f.lease()).NotTo(BeNil(), "the token stays with the replace")
+				g.Expect(f.cordoned()).To(Equal([]string{sdNodeName("w0")}))
+				f.clock.Step(DisruptionSettleDelay)
+			}
+
+			// The workload cluster is back: the Node is a day old, newer than spec.rollout.after, so the replace is given up.
+			f.setClusterCache(connected)
+			f.expect()
+			g.Expect(f.reconcile()).To(Equal(Done()), "nothing is left to roll")
+			g.Expect(f.cordoned()).To(BeEmpty())
+			g.Expect(f.events()).To(ConsistOf("Normal NodeUncordoned reverted CAPIBM's cordon of 1 Nodes of pool workers: the reason " +
+				"for the removal went away before the IBM call; uncordoning what CAPIBM cordoned"))
+			g.Expect(f.lease()).To(BeNil())
+			g.Expect(f.pool.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
+			g.Expect(f.upToDate().Reason).To(Equal(tc.wantIdle))
+		})
+	}
+	t.Run("without_the_workload_cluster_a_call_IBM_never_took_is_not_sent_again_for_spec.rollout.after_alone", func(t *testing.T) {
+		// The repeat of a call that IBM's listing shows it never took (CallNotTaken) is an IBM call too: while only
+		// spec.rollout.after keeps the victim due it waits for the workload cluster, and it goes out once the Node is
+		// dated older than spec.rollout.after.
+		g := NewWithT(t)
+		f := newRolloutFixture(t, nil)
+		f.pool.Spec.Rollout.After = metav1.NewTime(poolTestNow.Add(-time.Hour))
+		sent := poolTestNow.Add(-DisruptionSettleDelay - time.Minute)
+		f.afterCall(sent)
+		f.machinePool.Spec.Template.Spec.Deletion.NodeDrainTimeoutSeconds = ptr.To[int32](300)
+		f.machinePool.Spec.Template.Spec.Deletion.NodeVolumeDetachTimeoutSeconds = ptr.To[int32](300)
+		connected := f.clusterCache
+		f.clusterCache = clustercache.NewFakeEmptyClusterCache()
+		f.expect() // no ReplaceWorker: gomock fails the test on one
+		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForWorkloadCluster))))
+		g.Expect(f.pool.Status.Disruption.IBMRequestTime.Time).To(BeTemporally("==", sent), "no second call")
+		g.Expect(f.events()).To(BeEmpty())
+
+		f.setClusterCache(connected)
+		f.expect()
+		f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w0", true).Return(nil)
+		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonReplacingWorker))))
+		g.Expect(f.events()).To(ConsistOf("Normal WorkerReplaceRequested asked IBM to replace worker w0 of pool workers with " +
+			"update=true (RolloutRequested)"))
 	})
 }
 
@@ -1506,6 +1702,86 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 			},
 			wantMessage: "spec.rollout.after 2026-11-16T11:59:00Z has passed; CAPIBM replaces every worker of pool workers whose " +
 				"Node is older, and it reads the Nodes through the workload cluster, which is not connected"},
+		// Manual stays manual: a CA rotation the control plane drives replaces no worker of a Manual pool on its own. The pool
+		// reports the workers created before the cutoff and what replaces them; status.caRotation counts them
+		// (TestMachinePoolScopeRolloutManualCARotation).
+		{name: "under Manual a CA rotation reports the workers it waits for and how to replace them",
+			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason,
+			modify: func(f *rolloutFixture) { withCACutoff(f.cp) },
+			wantMessage: "4 of 4 workers of pool workers (workers w0, w1, w2 and 1 more) were created before 2026-11-16T10:00:00Z, the " +
+				"cutoff of the control plane's CA rotation, which IBM finishes only once they are replaced; under the Manual policy " +
+				"CAPIBM replaces none of them on its own: set spec.rollout.after to a time after 2026-11-16T10:00:00Z to replace them, " +
+				"one at a time and drained, with IBM's update (onto the master's minor and IBM's newest fix pack of it), or set " +
+				"spec.workerUpdates.policy: Automatic"},
+		{name: "under Manual a CA rotation names a passed rollout.after that lies before its cutoff",
+			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason,
+			modify: func(f *rolloutFixture) {
+				withCACutoff(f.cp)
+				f.pool.Spec.Rollout.After = metav1.NewTime(rolloutNodeCreated.Add(-time.Minute))
+			},
+			wantMessage: "4 of 4 workers of pool workers (workers w0, w1, w2 and 1 more) were created before 2026-11-16T10:00:00Z, the " +
+				"cutoff of the control plane's CA rotation, which IBM finishes only once they are replaced; under the Manual policy " +
+				"CAPIBM replaces none of them on its own, and spec.rollout.after 2026-11-15T11:59:00Z lies before the cutoff: set " +
+				"spec.rollout.after to a time after 2026-11-16T10:00:00Z to replace them, one at a time and drained, with IBM's update " +
+				"(onto the master's minor and IBM's newest fix pack of it), or set spec.workerUpdates.policy: Automatic"},
+		{name: "under Manual a CA rotation names the rollout.after ahead that replaces the workers", wantRecheck: future,
+			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason,
+			modify: func(f *rolloutFixture) {
+				withCACutoff(f.cp)
+				f.pool.Spec.Rollout.After = metav1.NewTime(future)
+			},
+			wantMessage: "4 of 4 workers of pool workers (workers w0, w1, w2 and 1 more) were created before 2026-11-16T10:00:00Z, the " +
+				"cutoff of the control plane's CA rotation, which IBM finishes only once they are replaced; under the Manual policy " +
+				"CAPIBM replaces none of them on its own: spec.rollout.after replaces them at 2026-11-16T14:00:00Z, one at a time and " +
+				"drained, with IBM's update (onto the master's minor and IBM's newest fix pack of it)"},
+		{name: "under Manual a CA rotation is reported before a minor the policy holds, and counts only older Nodes",
+			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason,
+			modify: func(f *rolloutFixture) {
+				withCACutoff(f.cp)
+				f.lagBehind("w0", "w1")
+				// w3's Node registered again after the cutoff: it no longer counts.
+				g := NewWithT(f.t)
+				node := &corev1.Node{}
+				g.Expect(f.workload.Get(context.Background(), client.ObjectKey{Name: sdNodeName("w3")}, node)).To(Succeed())
+				g.Expect(f.workload.Delete(context.Background(), node)).To(Succeed())
+				newer := victimNode(sdNodeName("w3"), "w3")
+				newer.CreationTimestamp = metav1.NewTime(poolTestNow.Add(-time.Hour))
+				g.Expect(f.workload.Create(context.Background(), newer)).To(Succeed())
+			},
+			wantMessage: "3 of 4 workers of pool workers (workers w0, w1, w2) were created before 2026-11-16T10:00:00Z, the " +
+				"cutoff of the control plane's CA rotation, which IBM finishes only once they are replaced; under the Manual policy " +
+				"CAPIBM replaces none of them on its own: set spec.rollout.after to a time after 2026-11-16T10:00:00Z to replace them, " +
+				"one at a time and drained, with IBM's update (onto the master's minor and IBM's newest fix pack of it), or set " +
+				"spec.workerUpdates.policy: Automatic"},
+		// Manual stays manual: a change of spec.operatingSystem sets the pool's operating system and replaces no worker of
+		// a Manual pool on its own; the pool reports the workers until the owner's rollout.after replaces them.
+		{name: "under Manual workers on another operating system than spec.operatingSystem names are reported with the fix",
+			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemUpdateAvailableReason,
+			modify: changeOperatingSystem,
+			wantMessage: "4 of 4 workers run another operating system than IBM's pool workers (UBUNTU_24_64), which " +
+				"spec.operatingSystem names; under the Manual policy CAPIBM replaces none of them on its own: set spec.rollout.after " +
+				"to a time after 2026-11-16T11:00:00Z to replace them, one at a time and drained, with IBM's update (which also " +
+				"brings them onto the master's minor and IBM's newest fix pack of it), or set spec.workerUpdates.policy: Automatic"},
+		{name: "under Manual workers on another operating system name the rollout.after ahead", wantRecheck: future,
+			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemUpdateAvailableReason,
+			modify: func(f *rolloutFixture) {
+				changeOperatingSystem(f)
+				f.pool.Spec.Rollout.After = metav1.NewTime(future)
+			},
+			wantMessage: "4 of 4 workers run another operating system than IBM's pool workers (UBUNTU_24_64), which " +
+				"spec.operatingSystem names; under the Manual policy CAPIBM replaces none of them on its own: spec.rollout.after " +
+				"replaces every worker whose Node is older at 2026-11-16T14:00:00Z, with IBM's update (which also brings them onto " +
+				"the master's minor and IBM's newest fix pack of it)"},
+		{name: "under Manual workers on another operating system are reported without the workload cluster too",
+			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemUpdateAvailableReason,
+			modify: func(f *rolloutFixture) {
+				changeOperatingSystem(f)
+				f.clusterCache = clustercache.NewFakeEmptyClusterCache()
+			},
+			wantMessage: "4 of 4 workers run another operating system than IBM's pool workers (UBUNTU_24_64), which " +
+				"spec.operatingSystem names; under the Manual policy CAPIBM replaces none of them on its own: set spec.rollout.after " +
+				"to a time after 2026-11-16T11:00:00Z to replace them, one at a time and drained, with IBM's update (which also " +
+				"brings them onto the master's minor and IBM's newest fix pack of it), or set spec.workerUpdates.policy: Automatic"},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1528,25 +1804,38 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 			g.Expect(f.lease()).To(BeNil(), "no token for a pool that rolls nothing")
 		})
 	}
-	t.Run("a_CA_rotation_without_the_workload_cluster_says_what_it_cannot_read_and_keeps_the_pool's_count", func(t *testing.T) {
-		g := NewWithT(t)
-		f := newRolloutFixture(t, nil)
-		withCACutoff(f.cp)
-		f.clusterCache = clustercache.NewFakeEmptyClusterCache()
-		cutoff := f.cp.Status.CertificateAuthority.Rotation.ReplaceWorkersCreatedBefore
-		reported := infrav1.PoolCARotationStatus{WorkersCreatedBefore: cutoff, WorkersToReplace: ptr.To[int32](3)}
-		f.pool.Status.CARotation = reported
-		f.expect() // no ReplaceWorker: gomock fails the test on one
-		outcome := f.reconcile()
-		g.Expect(outcome).To(Equal(Done()), "the pool waits for the workload cluster without a replace")
-		g.Expect(f.upToDate().Status).To(Equal(metav1.ConditionFalse))
-		g.Expect(f.upToDate().Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateWaitingForWorkloadClusterReason))
-		g.Expect(f.upToDate().Message).To(Equal("the control plane rotates the cluster's CA; CAPIBM replaces every worker of pool " +
-			"workers whose Node was created before 2026-11-16T10:00:00Z, and it reads the Nodes through the workload cluster, which " +
-			"is not connected"))
-		g.Expect(f.pool.Status.CARotation).To(Equal(reported), "the last count stays while the Nodes cannot be read")
-		g.Expect(f.lease()).To(BeNil(), "no token without a victim")
-	})
+	// Without the workload cluster the pool cannot date the Nodes: it says so, in the words of its policy, and keeps the
+	// count it last reported, which the control plane waits on.
+	for _, tc := range []struct {
+		policy      infrav1.WorkerUpdatePolicy
+		wantMessage string
+	}{
+		{policy: infrav1.WorkerUpdatePolicyAutomatic, wantMessage: "the control plane rotates the cluster's CA; CAPIBM replaces " +
+			"every worker of pool workers whose Node was created before 2026-11-16T10:00:00Z, and it reads the Nodes through the " +
+			"workload cluster, which is not connected"},
+		{policy: "", wantMessage: "the control plane rotates the cluster's CA, which IBM finishes only once every worker of pool " +
+			"workers whose Node was created before 2026-11-16T10:00:00Z is replaced (under the Manual policy, by " +
+			"spec.rollout.after); CAPIBM counts them through the workload cluster, which is not connected"},
+	} {
+		t.Run("a_CA_rotation_without_the_workload_cluster_says_what_it_cannot_read_and_keeps_the_pool's_count_"+string(tc.policy), func(t *testing.T) {
+			g := NewWithT(t)
+			f := newRolloutFixture(t, nil)
+			withCACutoff(f.cp)
+			f.pool.Spec.WorkerUpdates.Policy = tc.policy
+			f.clusterCache = clustercache.NewFakeEmptyClusterCache()
+			cutoff := f.cp.Status.CertificateAuthority.Rotation.ReplaceWorkersCreatedBefore
+			reported := infrav1.PoolCARotationStatus{WorkersCreatedBefore: cutoff, WorkersToReplace: ptr.To[int32](3)}
+			f.pool.Status.CARotation = reported
+			f.expect() // no ReplaceWorker: gomock fails the test on one
+			outcome := f.reconcile()
+			g.Expect(outcome).To(Equal(Done()), "the pool waits for the workload cluster without a replace")
+			g.Expect(f.upToDate().Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(f.upToDate().Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateWaitingForWorkloadClusterReason))
+			g.Expect(f.upToDate().Message).To(Equal(tc.wantMessage))
+			g.Expect(f.pool.Status.CARotation).To(Equal(reported), "the last count stays while the Nodes cannot be read")
+			g.Expect(f.lease()).To(BeNil(), "no token without a victim")
+		})
+	}
 	t.Run("workersWithUpdateAvailable_counts_the_fix_packs_whatever_the_policy", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newRolloutFixture(t, nil)
@@ -1568,84 +1857,104 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 	})
 }
 
-// TestMachinePoolScopeRolloutUpdateFlag checks the update flag of ReplaceWorker through the scope: a CA rotation's
-// replace on a pool that is not Automatic sends update=false, which keeps the worker's minor (also for a worker a minor
-// behind, and also while a passed spec.rollout.after that asks for no worker any more stays set, as it does on every
-// Manual pool that once took a minor with it), and every other replace sends update=true: under Automatic, and when
-// spec.rollout.after asks for the same worker. While the workload cluster is not connected (the call goes out once the
-// drain and volume-detach time limits have run out), the victim's Node cannot be dated, so CAPIBM cannot tell whether
-// spec.rollout.after asks for it: a CA rotation's replace on a pool that is not Automatic then keeps the minor, which
-// a later spec.rollout.after can still take, while a replace no CA rotation asks for keeps update=true. The event names
-// the flag that was sent.
+// TestMachinePoolScopeRolloutUpdateFlag checks the update flag of ReplaceWorker through the scope: no replace of
+// CAPIBM's keeps a worker's version, so every replace sends update=true, whatever made the worker due: the CA rotation
+// and the change of the operating system of an Automatic pool, and spec.rollout.after on a Manual pool, whose owner set
+// it to replace the workers a CA rotation or a change of the operating system waits for (Manual stays manual: nothing
+// else replaces a worker of such a pool). The same holds while the workload cluster is not connected: a replace that
+// another trigger keeps due calls IBM once the drain and volume-detach time limits have run out, and one that only
+// spec.rollout.after keeps due (every replace of a Manual pool) calls IBM once the workload cluster is back and dates
+// the victim's Node older than spec.rollout.after. The event names the flag and the reason.
 func TestMachinePoolScopeRolloutUpdateFlag(t *testing.T) {
-	// staleRolloutAfter is a passed spec.rollout.after older than every Node of the fixture: it asks for no worker.
-	staleRolloutAfter := metav1.NewTime(rolloutNodeCreated.Add(-7 * 24 * time.Hour))
-	// passedRolloutAfter is a passed spec.rollout.after newer than every Node of the fixture: it asks for every worker.
+	// passedRolloutAfter is a passed spec.rollout.after newer than every Node of the fixture and than the fixture's CA
+	// cutoff: it asks for every worker.
 	passedRolloutAfter := metav1.NewTime(poolTestNow.Add(-time.Minute))
+	// osChange ends the fixture's CA rotation and changes the pool's operating system instead: IBM's pool and
+	// spec.operatingSystem name osNew, CAPIBM first saw IBM's pool on it an hour ago (after every Node of the fixture
+	// joined), and every worker still runs osOld.
+	osChange := func(f *rolloutFixture) {
+		f.cp.Spec.CertificateAuthority.RotateAfter = metav1.Time{}
+		f.cp.Status.CertificateAuthority.Rotation = controlplanev1.CertificateAuthorityRotation{}
+		f.pool.Spec.OperatingSystem, f.ibmPool.OperatingSystem, f.pool.Status.OperatingSystem = osNew, osNew, osNew
+		f.pool.Status.OperatingSystemObservedTime = metav1.NewTime(poolTestNow.Add(-time.Hour))
+		for i := range f.workers {
+			f.workers[i].ActualOperatingSystem, f.workers[i].DesiredOperatingSystem = osOld, osNew
+		}
+	}
+	automatic := func(f *rolloutFixture) { f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic }
 	testCases := []struct {
 		name   string
 		modify func(f *rolloutFixture)
 		// disconnected leaves the workload cluster unconnected, with the drain and volume-detach time limits run out, so
-		// that the call goes out without reading the victim's Node.
+		// that the call can go out without reading the victim's Node.
 		disconnected bool
-		wantUpdate   bool
-		wantEvent    string
+		// heldUntilDated is set for a disconnected replace that only spec.rollout.after keeps due: it makes no IBM call
+		// while the workload cluster is not connected, and calls IBM in the first reconcile after it is back.
+		heldUntilDated bool
+		wantReason     WorkerUpdateClass
 	}{
-		{name: "a CA rotation of a Manual pool replaces without the update",
-			modify:    func(*rolloutFixture) {},
-			wantEvent: "Normal WorkerReplaceRequested asked IBM to replace worker w0 of pool workers with update=false (CARotationRequested)"},
-		{name: "a CA rotation keeps the minor of a Manual worker a minor behind",
-			modify:    func(f *rolloutFixture) { f.lagBehind("w0") },
-			wantEvent: "Normal WorkerReplaceRequested asked IBM to replace worker w0 of pool workers with update=false (CARotationRequested)"},
-		{name: "a CA rotation keeps the minor while a passed rollout.after asks for no worker any more",
+		{name: "a CA rotation of an Automatic pool takes the update", modify: automatic, wantReason: WorkerUpdateCARotationRequested},
+		{name: "a CA rotation of an Automatic pool takes the minor of a worker a minor behind",
 			modify: func(f *rolloutFixture) {
+				automatic(f)
 				f.lagBehind("w0")
-				f.pool.Spec.Rollout.After = staleRolloutAfter
 			},
-			wantEvent: "Normal WorkerReplaceRequested asked IBM to replace worker w0 of pool workers with update=false (CARotationRequested)"},
-		{name: "a CA rotation of an Automatic pool takes the update",
-			modify:     func(f *rolloutFixture) { f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic },
-			wantUpdate: true,
-			wantEvent:  "Normal WorkerReplaceRequested asked IBM to replace worker w0 of pool workers with update=true (CARotationRequested)"},
-		{name: "a CA rotation of a Manual pool takes the update a passed rollout.after asks for",
+			wantReason: WorkerUpdateMinorBehind},
+		{name: "the owner's rollout.after on a Manual pool during a CA rotation takes the update",
+			modify:     func(f *rolloutFixture) { f.pool.Spec.Rollout.After = passedRolloutAfter },
+			wantReason: WorkerUpdateRolloutRequested},
+		{name: "the owner's rollout.after on a Manual pool during a CA rotation takes the minor of a worker a minor behind",
 			modify: func(f *rolloutFixture) {
 				f.lagBehind("w0")
 				f.pool.Spec.Rollout.After = passedRolloutAfter
 			},
-			wantUpdate: true,
-			wantEvent:  "Normal WorkerReplaceRequested asked IBM to replace worker w0 of pool workers with update=true (CARotationRequested)"},
-		{name: "without the workload cluster a CA rotation keeps the minor while a passed rollout.after asks for no worker",
-			disconnected: true,
+			wantReason: WorkerUpdateRolloutRequested},
+		{name: "a change of the operating system of an Automatic pool takes the update",
 			modify: func(f *rolloutFixture) {
-				f.lagBehind("w0")
-				f.pool.Spec.Rollout.After = staleRolloutAfter
+				osChange(f)
+				automatic(f)
 			},
-			wantEvent: "Normal WorkerReplaceRequested asked IBM to replace worker w0 of pool workers with update=false (CARotationRequested)"},
-		{name: "without the workload cluster a CA rotation keeps the minor that a passed rollout.after may ask for",
-			disconnected: true,
+			wantReason: WorkerUpdateOperatingSystemChanged},
+		{name: "the owner's rollout.after on a Manual pool after a change of the operating system takes the update",
 			modify: func(f *rolloutFixture) {
+				osChange(f)
 				f.lagBehind("w0")
 				f.pool.Spec.Rollout.After = passedRolloutAfter
 			},
-			wantEvent: "Normal WorkerReplaceRequested asked IBM to replace worker w0 of pool workers with update=false (CARotationRequested)"},
+			wantReason: WorkerUpdateRolloutRequested},
 		{name: "without the workload cluster a CA rotation of an Automatic pool takes the update",
-			disconnected: true,
+			disconnected: true, modify: automatic, wantReason: WorkerUpdateCARotationRequested},
+		{name: "without the workload cluster the owner's rollout.after on a Manual pool during a CA rotation takes the update once the Node is dated",
+			disconnected: true, heldUntilDated: true,
 			modify: func(f *rolloutFixture) {
 				f.lagBehind("w0")
-				f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
+				f.pool.Spec.Rollout.After = passedRolloutAfter
 			},
-			wantUpdate: true,
-			wantEvent:  "Normal WorkerReplaceRequested asked IBM to replace worker w0 of pool workers with update=true (MinorBehind)"},
-		{name: "without the workload cluster a rollout.after replace without a CA rotation takes the update",
-			disconnected: true,
+			wantReason: WorkerUpdateRolloutRequested},
+		{name: "without the workload cluster a rollout.after replace without a CA rotation takes the update once the Node is dated",
+			disconnected: true, heldUntilDated: true,
 			modify: func(f *rolloutFixture) {
-				f.lagBehind("w0")
 				f.pool.Spec.Rollout.After = passedRolloutAfter
 				f.cp.Spec.CertificateAuthority.RotateAfter = metav1.Time{}
 				f.cp.Status.CertificateAuthority.Rotation = controlplanev1.CertificateAuthorityRotation{}
 			},
-			wantUpdate: true,
-			wantEvent:  "Normal WorkerReplaceRequested asked IBM to replace worker w0 of pool workers with update=true (RolloutRequested)"},
+			wantReason: WorkerUpdateRolloutRequested},
+		{name: "without the workload cluster a rollout.after replace of an Automatic pool that nothing else asks for takes the update once the Node is dated",
+			disconnected: true, heldUntilDated: true,
+			modify: func(f *rolloutFixture) {
+				automatic(f)
+				f.pool.Spec.Rollout.After = passedRolloutAfter
+				f.cp.Spec.CertificateAuthority.RotateAfter = metav1.Time{}
+				f.cp.Status.CertificateAuthority.Rotation = controlplanev1.CertificateAuthorityRotation{}
+			},
+			wantReason: WorkerUpdateRolloutRequested},
+		{name: "without the workload cluster the owner's rollout.after on a Manual pool after a change of the operating system takes the update once the Node is dated",
+			disconnected: true, heldUntilDated: true,
+			modify: func(f *rolloutFixture) {
+				osChange(f)
+				f.pool.Spec.Rollout.After = passedRolloutAfter
+			},
+			wantReason: WorkerUpdateRolloutRequested},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1659,17 +1968,70 @@ func TestMachinePoolScopeRolloutUpdateFlag(t *testing.T) {
 				// finished drain and volume detach without the workload cluster, as in Cluster API.
 				f.machinePool.Spec.Template.Spec.Deletion.NodeDrainTimeoutSeconds = ptr.To[int32](300)
 				f.machinePool.Spec.Template.Spec.Deletion.NodeVolumeDetachTimeoutSeconds = ptr.To[int32](300)
+				connected := f.clusterCache
 				f.clusterCache = clustercache.NewFakeEmptyClusterCache()
+				if tc.heldUntilDated {
+					f.drainedVictim()
+					f.expect() // no ReplaceWorker: gomock fails the test on one
+					g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForWorkloadCluster))))
+					g.Expect(f.pool.Status.Disruption.IBMRequestTime.IsZero()).To(BeTrue())
+					g.Expect(f.events()).To(BeEmpty())
+					f.setClusterCache(connected)
+				}
 			} else {
 				f.drainedVictim()
 			}
 			f.expect()
-			f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w0", tc.wantUpdate).Return(nil).Times(1)
+			// No replace sends update=false: gomock fails the test on ReplaceWorker(..., false).
+			f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w0", true).Return(nil).Times(1)
 			g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonReplacingWorker))))
 			g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForRemoval))
-			g.Expect(f.events()).To(ConsistOf(tc.wantEvent))
+			g.Expect(f.events()).To(ConsistOf("Normal WorkerReplaceRequested asked IBM to replace worker w0 of pool workers with " +
+				"update=true (" + string(tc.wantReason) + ")"))
 		})
 	}
+}
+
+// TestMachinePoolScopeRolloutManualCARotation follows a CA rotation of the control plane on a Manual pool through the
+// scope. Manual stays manual: CAPIBM replaces none of the pool's workers on its own (gomock fails the test on a
+// ReplaceWorker, and nothing is cordoned or leased), however long it waits, while status.caRotation counts every worker
+// whose Node is older than the cutoff, so that the control plane does not rotate, and WorkersUpToDate says so
+// (CARotationWaitingForRollout). Once the owner sets spec.rollout.after to a time after the cutoff, the workers are
+// replaced one at a time and drained, with update=true for RolloutRequested, and the count keeps the worker in flight.
+func TestMachinePoolScopeRolloutManualCARotation(t *testing.T) {
+	g := NewWithT(t)
+	f := newRolloutFixture(t, nil)
+	withCACutoff(f.cp)
+	cutoff := f.cp.Status.CertificateAuthority.Rotation.ReplaceWorkersCreatedBefore
+	for range 3 {
+		f.expect()
+		g.Expect(f.reconcile()).To(Equal(Done()), "a Manual pool replaces nothing for the rotation on its own")
+		g.Expect(f.cordoned()).To(BeEmpty())
+		g.Expect(f.lease()).To(BeNil(), "no token without a victim")
+		g.Expect(f.pool.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
+		g.Expect(f.pool.Status.CARotation.WorkersCreatedBefore.Time).To(BeTemporally("==", cutoff.Time))
+		g.Expect(f.pool.Status.CARotation.WorkersToReplace).To(Equal(ptr.To[int32](4)),
+			"the control plane must not rotate while the workers wait")
+		g.Expect(f.upToDate().Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason))
+		f.clock.Step(DisruptionSettleDelay)
+	}
+
+	// The owner sets spec.rollout.after to now, after the cutoff: every worker is older, and w0 goes first.
+	f.pool.Spec.Rollout.After = metav1.NewTime(f.clock.Now())
+	f.expect()
+	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNode))))
+	g.Expect(f.upToDate().Message).To(HavePrefix("replaced 0 of 4; worker w0 (RolloutRequested): "))
+	g.Expect(f.cordoned()).To(Equal([]string{sdNodeName("w0")}), "one worker at a time")
+	g.Expect(f.pool.Status.CARotation.WorkersToReplace).To(Equal(ptr.To[int32](4)))
+	replace := f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w0", true).Return(nil)
+	gomock.InOrder(append(append(f.expect(), f.expect()...), replace)...)
+	f.clock.Step(20 * time.Second)
+	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNode))))
+	f.clock.Step(20 * time.Second)
+	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonReplacingWorker))))
+	g.Expect(f.events()).To(ContainElement("Normal WorkerReplaceRequested asked IBM to replace worker w0 of pool workers with " +
+		"update=true (RolloutRequested)"))
+	g.Expect(f.pool.Status.CARotation.WorkersToReplace).To(Equal(ptr.To[int32](4)), "w0 counts until its replacement is up")
 }
 
 // TestMachinePoolScopeRolloutTriggers checks which workers a rollout replaces: a passed rollout.after recycles

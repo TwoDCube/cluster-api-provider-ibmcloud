@@ -1595,7 +1595,9 @@ func (ibm *flowIBM) listWorkers(_ context.Context, clusterID string) ([]kubernet
 
 // replaceWorker deletes a worker; once it is deleted, progress provisions its successor: with update=false on the
 // version the worker ran, so that it keeps its minor, otherwise on the newest fix pack of the master minor. The call is
-// recorded as "ReplaceWorker <id>", and a replace without the update also as "ReplaceWorkerWithoutUpdate <id>".
+// recorded as "ReplaceWorker <id>", and a replace without the update also as "ReplaceWorkerWithoutUpdate <id>". CAPIBM
+// sends every replace with update=true; the simulator keeps IBM's update=false behaviour so that the flows can show
+// that no replace keeps a worker's version (no "ReplaceWorkerWithoutUpdate" call is recorded).
 func (ibm *flowIBM) replaceWorker(_ context.Context, _, workerID string, update bool) error {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
@@ -1890,6 +1892,19 @@ func (ibm *flowIBM) liveWorkerIDs() []string {
 	var ids []string
 	for _, w := range ibm.workers {
 		if w.ActualState != managedscope.WorkerStateDeleted {
+			ids = append(ids, w.ID)
+		}
+	}
+	return ids
+}
+
+// liveWorkerIDsOf returns the IDs of the workers of IBM pool poolID that IBM does not list as deleted, in IBM's order.
+func (ibm *flowIBM) liveWorkerIDsOf(poolID string) []string {
+	ibm.mu.Lock()
+	defer ibm.mu.Unlock()
+	var ids []string
+	for _, w := range ibm.workers {
+		if w.PoolID == poolID && w.ActualState != managedscope.WorkerStateDeleted {
 			ids = append(ids, w.ID)
 		}
 	}

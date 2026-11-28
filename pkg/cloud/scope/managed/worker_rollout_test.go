@@ -179,9 +179,16 @@ func TestClassifyWorkerUpdate(t *testing.T) {
 			want: WorkerUpdateDecision{Class: WorkerUpdateUpToDate},
 		},
 		{
-			name:   "a worker on another operating system than its pool is OperatingSystemChanged and due under Manual",
+			// Manual stays manual: the change of spec.operatingSystem sets the pool's operating system, and the owner's
+			// spec.rollout.after replaces the workers.
+			name:   "a worker on another operating system than its pool is OperatingSystemChanged and only reported under Manual",
 			worker: otherOS, policy: manual, nodeCreated: olderNode,
-			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdateOperatingSystemChanged},
+			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged},
+		},
+		{
+			name:   "a worker on another operating system is only reported when the policy is omitted",
+			worker: otherOS, policy: "", nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged},
 		},
 		{
 			name:   "a worker on another operating system than its pool is due under Automatic",
@@ -194,11 +201,16 @@ func TestClassifyWorkerUpdate(t *testing.T) {
 			want: WorkerUpdateDecision{Class: WorkerUpdateMinorBehind, Due: true, DueBecause: WorkerUpdateMinorBehind},
 		},
 		{
-			// Only update=true moves the operating system, and it lands on the master's minor: the change of
-			// spec.operatingSystem is the owner's request.
-			name:   "a minor behind under Manual is due for another operating system, with the update",
+			name:   "a minor behind on another operating system is only reported under Manual",
 			worker: withOS(minorBehind, "UBUNTU_20_64"), policy: manual, nodeCreated: olderNode,
-			want: WorkerUpdateDecision{Class: WorkerUpdateMinorBehind, Due: true, DueBecause: WorkerUpdateOperatingSystemChanged},
+			want: WorkerUpdateDecision{Class: WorkerUpdateMinorBehind},
+		},
+		{
+			// The owner's rollout.after replaces it with update=true, which brings both the pool's operating system and
+			// the master's minor.
+			name:   "a minor behind on another operating system under Manual is due through a passed rollout.after",
+			worker: withOS(minorBehind, "UBUNTU_20_64"), policy: manual, rolloutAfter: passed, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateMinorBehind, Due: true, DueBecause: WorkerUpdateRolloutRequested},
 		},
 		{
 			name:   "another operating system goes before a newer fix pack, also under Automatic",
@@ -206,13 +218,18 @@ func TestClassifyWorkerUpdate(t *testing.T) {
 			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdateOperatingSystemChanged},
 		},
 		{
-			name:   "another operating system makes a Manual patch worker due",
+			name:   "another operating system makes no Manual patch worker due",
 			worker: withOS(patch, "UBUNTU_20_64"), policy: manual, nodeCreated: olderNode,
-			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdateOperatingSystemChanged},
+			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged},
 		},
 		{
-			name:   "another operating system goes before a passed rollout.after",
+			name:   "under Manual a passed rollout.after replaces a worker on another operating system",
 			worker: otherOS, policy: manual, rolloutAfter: passed, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdateRolloutRequested},
+		},
+		{
+			name:   "under Automatic another operating system goes before a passed rollout.after",
+			worker: otherOS, policy: automatic, rolloutAfter: passed, nodeCreated: olderNode,
 			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdateOperatingSystemChanged},
 		},
 		{
@@ -275,22 +292,21 @@ func TestClassifyWorkerUpdate(t *testing.T) {
 			worker: upToDate, policy: automatic, nodeCreated: olderNode,
 			want: WorkerUpdateDecision{Class: WorkerUpdateUpToDate},
 		},
-		// The cutoff of a CA rotation the control plane drives: every older Node is replaced, whatever the policy; a Node
-		// created at or after it, or no Node, is not. With rollout.after too, a Node older than either is due.
+		// The cutoff of a CA rotation the control plane drives: under Automatic every older Node is replaced; under Manual
+		// CAPIBM replaces none on its own, and only a passed rollout.after the Node is older than makes it due. A Node
+		// created at or after the cutoff, or no Node, is never CARotationRequested.
 		{
-			name:   "a Node older than the CA rotation cutoff is CARotationRequested and due under Manual, without an update",
+			name:   "a Node older than the CA rotation cutoff is CARotationRequested and only reported under Manual",
 			worker: upToDate, policy: manual, caCutoff: newerNode, nodeCreated: olderNode,
-			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested, Due: true, DueBecause: WorkerUpdateCARotationRequested,
-				WithoutUpdate: true},
+			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested},
 		},
 		{
-			name:   "a Node older than the CA rotation cutoff is due without an update when the policy is omitted",
+			name:   "a Node older than the CA rotation cutoff is only reported when the policy is omitted",
 			worker: upToDate, policy: "", caCutoff: newerNode, nodeCreated: olderNode,
-			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested, Due: true, DueBecause: WorkerUpdateCARotationRequested,
-				WithoutUpdate: true},
+			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested},
 		},
 		{
-			name:   "a Node older than the CA rotation cutoff is due with the update under Automatic",
+			name:   "a Node older than the CA rotation cutoff is due under Automatic",
 			worker: upToDate, policy: automatic, caCutoff: newerNode, nodeCreated: olderNode,
 			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested, Due: true, DueBecause: WorkerUpdateCARotationRequested},
 		},
@@ -305,17 +321,20 @@ func TestClassifyWorkerUpdate(t *testing.T) {
 			want: WorkerUpdateDecision{Class: WorkerUpdateUpToDate},
 		},
 		{
-			name:   "a Manual patch older than the CA rotation cutoff is due for the rotation, without an update",
+			name:   "a Manual patch older than the CA rotation cutoff is only reported",
 			worker: patch, policy: manual, caCutoff: newerNode, nodeCreated: olderNode,
-			want: WorkerUpdateDecision{Class: WorkerUpdatePatchAvailable, Due: true, DueBecause: WorkerUpdateCARotationRequested,
-				WithoutUpdate: true},
+			want: WorkerUpdateDecision{Class: WorkerUpdatePatchAvailable},
 		},
 		{
-			// A CA rotation never upgrades a Manual pool: update=false keeps the worker's minor.
-			name:   "a Manual worker a minor behind and older than the cutoff is due for the rotation and keeps its minor",
+			// A CA rotation never replaces a worker of a Manual pool on its own, and so never upgrades one.
+			name:   "a Manual worker a minor behind and older than the cutoff is only reported",
 			worker: minorBehind, policy: manual, caCutoff: newerNode, nodeCreated: olderNode,
-			want: WorkerUpdateDecision{Class: WorkerUpdateMinorBehind, Due: true, DueBecause: WorkerUpdateCARotationRequested,
-				WithoutUpdate: true},
+			want: WorkerUpdateDecision{Class: WorkerUpdateMinorBehind},
+		},
+		{
+			name:   "an Automatic patch older than the CA rotation cutoff is due for the patch first",
+			worker: patch, policy: automatic, caCutoff: newerNode, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdatePatchAvailable, Due: true, DueBecause: WorkerUpdatePatchAvailable},
 		},
 		{
 			name:   "an Automatic worker a minor behind and older than the cutoff is due for its minor first",
@@ -323,15 +342,20 @@ func TestClassifyWorkerUpdate(t *testing.T) {
 			want: WorkerUpdateDecision{Class: WorkerUpdateMinorBehind, Due: true, DueBecause: WorkerUpdateMinorBehind},
 		},
 		{
-			// rollout.after asks for the update too, so the one replace that serves both takes it.
-			name:   "the CA rotation goes before a passed rollout.after, whose update the replace takes",
+			// The owner's rollout.after is how a Manual pool's workers are replaced for a CA rotation.
+			name:   "under Manual a passed rollout.after replaces a Node older than the CA cutoff",
 			worker: upToDate, policy: manual, rolloutAfter: passed, caCutoff: newerNode, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested, Due: true, DueBecause: WorkerUpdateRolloutRequested},
+		},
+		{
+			name:   "under Automatic the CA rotation goes before a passed rollout.after",
+			worker: upToDate, policy: automatic, rolloutAfter: passed, caCutoff: newerNode, nodeCreated: olderNode,
 			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested, Due: true, DueBecause: WorkerUpdateCARotationRequested},
 		},
 		{
-			name:   "a Manual worker a minor behind, older than the cutoff and a passed rollout.after, takes the update",
+			name:   "a Manual worker a minor behind, older than the cutoff and a passed rollout.after, is due for the rollout",
 			worker: minorBehind, policy: manual, rolloutAfter: passed, caCutoff: newerNode, nodeCreated: olderNode,
-			want: WorkerUpdateDecision{Class: WorkerUpdateMinorBehind, Due: true, DueBecause: WorkerUpdateCARotationRequested},
+			want: WorkerUpdateDecision{Class: WorkerUpdateMinorBehind, Due: true, DueBecause: WorkerUpdateRolloutRequested},
 		},
 		{
 			name:   "a Node between the cutoff and a later passed rollout.after is due for the rollout",
@@ -339,10 +363,15 @@ func TestClassifyWorkerUpdate(t *testing.T) {
 			want: WorkerUpdateDecision{Class: WorkerUpdateRolloutRequested, Due: true, DueBecause: WorkerUpdateRolloutRequested},
 		},
 		{
-			name:   "a Node between a passed rollout.after and a later cutoff is due for the rotation, without an update",
+			// rollout.after lies before the cutoff, and the Node is not older than it: under Manual nothing replaces it.
+			name:   "under Manual a Node between a passed rollout.after and a later cutoff is only reported",
 			worker: upToDate, policy: manual, rolloutAfter: now.Add(-72 * time.Hour), caCutoff: newerNode, nodeCreated: olderNode,
-			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested, Due: true, DueBecause: WorkerUpdateCARotationRequested,
-				WithoutUpdate: true},
+			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested},
+		},
+		{
+			name:   "under Automatic a Node between a passed rollout.after and a later cutoff is due for the rotation",
+			worker: upToDate, policy: automatic, rolloutAfter: now.Add(-72 * time.Hour), caCutoff: newerNode, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested, Due: true, DueBecause: WorkerUpdateCARotationRequested},
 		},
 		{
 			name: "a deleted worker is never due for the rotation",
@@ -354,24 +383,28 @@ func TestClassifyWorkerUpdate(t *testing.T) {
 			policy: manual, caCutoff: newerNode, nodeCreated: olderNode,
 			want: WorkerUpdateDecision{Class: WorkerUpdateUpToDate},
 		},
-		// A CA rotation and a change of the pool's operating system at once: the operating system goes first, and one
-		// replacement (update=true) serves both; a worker whose operating system is not replaced still goes for the CA.
+		// A CA rotation and a change of the pool's operating system at once: under Automatic the operating system goes
+		// first, and one replacement serves both; a worker whose operating system is not replaced still goes for the CA.
+		// Under Manual neither makes the worker due.
 		{
-			name:   "a worker on another operating system and older than the CA cutoff is due for its operating system",
-			worker: otherOS, policy: manual, caCutoff: newerNode, nodeCreated: olderNode,
+			name:   "under Automatic a worker on another operating system and older than the CA cutoff is due for its operating system",
+			worker: otherOS, policy: automatic, caCutoff: newerNode, nodeCreated: olderNode,
 			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdateOperatingSystemChanged},
 		},
 		{
-			name:   "a worker on another operating system that is not replaced for it is due for the CA rotation",
-			worker: otherOS, osNotReplaced: true, policy: manual, caCutoff: newerNode, nodeCreated: olderNode,
-			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdateCARotationRequested,
-				WithoutUpdate: true},
+			name:   "under Manual a worker on another operating system and older than the CA cutoff is only reported",
+			worker: otherOS, policy: manual, caCutoff: newerNode, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged},
 		},
 		{
-			name:   "a worker on another operating system that joined after the change is due for the CA rotation",
-			worker: otherOS, policy: manual, caCutoff: now.Add(-time.Minute), nodeCreated: newerNode,
-			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdateCARotationRequested,
-				WithoutUpdate: true},
+			name:   "a worker on another operating system that is not replaced for it is due for the CA rotation under Automatic",
+			worker: otherOS, osNotReplaced: true, policy: automatic, caCutoff: newerNode, nodeCreated: olderNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdateCARotationRequested},
+		},
+		{
+			name:   "a worker on another operating system that joined after the change is due for the CA rotation under Automatic",
+			worker: otherOS, policy: automatic, caCutoff: now.Add(-time.Minute), nodeCreated: newerNode,
+			want: WorkerUpdateDecision{Class: WorkerUpdateOperatingSystemChanged, Due: true, DueBecause: WorkerUpdateCARotationRequested},
 		},
 	}
 	for _, tc := range testCases {
@@ -565,16 +598,32 @@ func TestPickReplacement(t *testing.T) {
 			},
 		},
 		{
-			// The CA rotation's replace of a Manual pool keeps the worker's minor (update=false), so a minor behind gives it
-			// no rank: the older version decides, and w1 (1.34) goes before w2 (1.35) by its version alone.
-			name: "under Manual a CA rotation ranks a minor-behind worker by its version only",
+			// Manual stays manual: a CA rotation waits for the owner's rollout.after instead (CARotationWaitingForRollout).
+			name: "under Manual a CA rotation alone makes no worker due",
 			modify: func(in *ReplacementCandidates) {
 				in.CARotationCutoff = now.Add(-time.Hour)
-				in.Workers = []kubernetesservice.Worker{rolloutWorker("w2", "z1", "1.35.9_1530"), rolloutWorker("w1", "z2", "1.34.12_1520"),
-					rolloutWorker("w0", "z1", "")}
-				in.NodeCreated = map[string]time.Time{"w1": now.Add(-48 * time.Hour), "w2": now.Add(-48 * time.Hour)}
+				in.Workers = []kubernetesservice.Worker{rolloutWorker("w2", "z1", "1.35.9_1530"), rolloutWorker("w1", "z2", "1.36.5_1540")}
 			},
-			wantFound: true, wantID: "w1", wantReason: WorkerUpdateCARotationRequested,
+		},
+		{
+			// rollout.after set after the cutoff replaces every worker the rotation waits for; the one a minor behind moves
+			// onto the master's minor and goes first.
+			name: "under Manual a rollout.after during a CA rotation takes a minor-behind worker first",
+			modify: func(in *ReplacementCandidates) {
+				in.CARotationCutoff, in.RolloutAfter = now.Add(-2*time.Hour), now.Add(-time.Hour)
+				in.Workers = []kubernetesservice.Worker{rolloutWorker("w1", "z1", "1.36.5_1540"), rolloutWorker("w2", "z2", "1.35.9_1530")}
+			},
+			wantFound: true, wantID: "w2", wantReason: WorkerUpdateRolloutRequested,
+		},
+		{
+			// Under Automatic the rotation makes the up-to-date workers due; the older version goes first.
+			name: "under Automatic a CA rotation picks the older version first",
+			modify: func(in *ReplacementCandidates) {
+				in.Policy = infrav1.WorkerUpdatePolicyAutomatic
+				in.CARotationCutoff = now.Add(-time.Hour)
+				in.Workers = []kubernetesservice.Worker{rolloutWorker("w1", "z1", "1.36.5_1540"), rolloutWorker("w2", "z2", "1.36.5_1537")}
+			},
+			wantFound: true, wantID: "w2", wantReason: WorkerUpdateCARotationRequested,
 		},
 		{
 			name: "then the oldest version",
@@ -648,9 +697,10 @@ func TestPickReplacement(t *testing.T) {
 			wantFound: true, wantID: "w2", wantReason: WorkerUpdateOperatingSystemChanged,
 		},
 		{
-			name: "a worker on another operating system goes before a RolloutRequested worker",
+			name: "under Automatic a worker on another operating system goes before a RolloutRequested worker",
 			modify: func(in *ReplacementCandidates) {
 				in.OperatingSystem = replacing("UBUNTU_24_64")
+				in.Policy = infrav1.WorkerUpdatePolicyAutomatic
 				in.RolloutAfter = now.Add(-time.Hour)
 				in.Workers = []kubernetesservice.Worker{
 					onOS(rolloutWorker("w1", "z1", "1.36.5_1540"), "UBUNTU_24_64"),
@@ -673,9 +723,10 @@ func TestPickReplacement(t *testing.T) {
 			wantFound: true, wantID: "w2", wantReason: WorkerUpdatePatchAvailable,
 		},
 		{
-			name: "workers on another operating system are replaced one by one, by zone and ID, whatever the policy",
+			name: "under Automatic workers on another operating system are replaced one by one, by zone and ID",
 			modify: func(in *ReplacementCandidates) {
 				in.OperatingSystem = replacing("UBUNTU_24_64")
+				in.Policy = infrav1.WorkerUpdatePolicyAutomatic
 				in.Workers = []kubernetesservice.Worker{
 					onOS(rolloutWorker("w2", "z2", "1.36.5_1540"), "UBUNTU_20_64"),
 					onOS(rolloutWorker("w1", "z1", "1.36.5_1540"), "UBUNTU_24_64"),
@@ -685,9 +736,21 @@ func TestPickReplacement(t *testing.T) {
 			wantFound: true, wantID: "w3", wantReason: WorkerUpdateOperatingSystemChanged,
 		},
 		{
+			// Manual stays manual: the change of spec.operatingSystem replaces no worker on its own.
+			name: "under Manual a worker on another operating system is not picked for it",
+			modify: func(in *ReplacementCandidates) {
+				in.OperatingSystem = replacing("UBUNTU_24_64")
+				in.Workers = []kubernetesservice.Worker{
+					onOS(rolloutWorker("w2", "z2", "1.36.5_1540"), "UBUNTU_20_64"),
+					onOS(rolloutWorker("w3", "z1", "1.35.9_1530"), "UBUNTU_20_64"),
+				}
+			},
+		},
+		{
 			name: "a worker that reports no operating system yet is not picked for it",
 			modify: func(in *ReplacementCandidates) {
 				in.OperatingSystem = replacing("RHCOS")
+				in.Policy = infrav1.WorkerUpdatePolicyAutomatic
 				in.Workers = []kubernetesservice.Worker{onOS(rolloutWorker("w1", "z1", "4.21.40_1540_openshift"), "")}
 				in.MasterMinor = ibmversion.Minor{Major: 4, Minor: 21}
 			},
@@ -704,6 +767,7 @@ func TestPickReplacement(t *testing.T) {
 			name: "a worker on another operating system whose Node joined after the change is not picked for it",
 			modify: func(in *ReplacementCandidates) {
 				in.OperatingSystem = replacing("UBUNTU_24_64")
+				in.Policy = infrav1.WorkerUpdatePolicyAutomatic
 				in.Workers = []kubernetesservice.Worker{onOS(rolloutWorker("w1", "z1", "1.36.5_1540"), "UBUNTU_20_64")}
 				in.NodeCreated = map[string]time.Time{"w1": now.Add(-time.Hour)}
 			},
@@ -768,14 +832,14 @@ func TestPickReplacement(t *testing.T) {
 	}
 }
 
-// TestWorkerUpdateDecisionMovesToMasterMinor pins when a replace brings a worker onto the master's minor: due, a minor
-// behind, and with IBM's update.
+// TestWorkerUpdateDecisionMovesToMasterMinor pins when a replace brings a worker onto the master's minor: due and a minor
+// behind, whatever made it due, because every replace takes IBM's update.
 func TestWorkerUpdateDecisionMovesToMasterMinor(t *testing.T) {
 	g := NewWithT(t)
 	g.Expect(WorkerUpdateDecision{Class: WorkerUpdateMinorBehind, Due: true, DueBecause: WorkerUpdateMinorBehind}.MovesToMasterMinor()).To(BeTrue())
 	g.Expect(WorkerUpdateDecision{Class: WorkerUpdateMinorBehind, Due: true, DueBecause: WorkerUpdateRolloutRequested}.MovesToMasterMinor()).To(BeTrue())
-	g.Expect(WorkerUpdateDecision{Class: WorkerUpdateMinorBehind, Due: true, DueBecause: WorkerUpdateCARotationRequested,
-		WithoutUpdate: true}.MovesToMasterMinor()).To(BeFalse(), "update=false keeps the minor")
+	g.Expect(WorkerUpdateDecision{Class: WorkerUpdateMinorBehind, Due: true, DueBecause: WorkerUpdateCARotationRequested}.MovesToMasterMinor()).
+		To(BeTrue(), "every replace takes IBM's update")
 	g.Expect(WorkerUpdateDecision{Class: WorkerUpdateMinorBehind}.MovesToMasterMinor()).To(BeFalse(), "not due")
 	g.Expect(WorkerUpdateDecision{Class: WorkerUpdatePatchAvailable, Due: true, DueBecause: WorkerUpdatePatchAvailable}.MovesToMasterMinor()).
 		To(BeFalse(), "already on the master's minor")

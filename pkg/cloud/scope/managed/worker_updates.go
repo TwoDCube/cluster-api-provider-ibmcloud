@@ -48,18 +48,16 @@ const (
 	// WorkerUpdateMinorBehind is a worker whose minor (of kubeVersion.actual) is below the master's minor. Like a newer
 	// fix pack, the master's minor follows the pool's spec.workerUpdates.policy: under the Automatic policy such a worker
 	// is replaced for it with update=true, which lands on the master's minor (ReplaceWithUpdateLandsOnMasterMinor). Under
-	// Manual it is only reported (WorkersUpToDate MinorUpdateAvailable) unless another trigger replaces it: a passed
-	// spec.rollout.after that its Node is older than, or a change of spec.operatingSystem, replaces it with update=true,
-	// which lands on the master's minor, and a CA rotation replaces it with update=false, which keeps its minor
-	// (ReplaceWithoutUpdateKeepsMinor).
+	// Manual it is only reported (WorkersUpToDate MinorUpdateAvailable) until a passed spec.rollout.after that its Node
+	// is older than replaces it with update=true, which lands on the master's minor: under Manual nothing else replaces
+	// a worker, neither a change of spec.operatingSystem nor a CA rotation.
 	WorkerUpdateMinorBehind WorkerUpdateClass = "MinorBehind"
 
 	// WorkerUpdatePatchAvailable is a worker for which IBM offers another fix pack of its minor (WorkerHasNewerFixPack;
 	// how IBM moves kubeVersion.target when it publishes a fix pack is not yet verified against IBM Cloud). Under the
 	// Automatic policy such a worker is replaced for it with update=true. Under Manual it is only reported (WorkersUpToDate
-	// PatchUpdateAvailable) unless another trigger replaces it: a passed spec.rollout.after that its Node is older than,
-	// or a change of spec.operatingSystem, with update=true, which takes IBM's fix pack, and a CA rotation with
-	// update=false.
+	// PatchUpdateAvailable) until a passed spec.rollout.after that its Node is older than replaces it with update=true,
+	// which takes IBM's fix pack.
 	WorkerUpdatePatchAvailable WorkerUpdateClass = "PatchAvailable"
 
 	// WorkerUpdateUpToDate is a worker with no update available.

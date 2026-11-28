@@ -328,7 +328,7 @@ func TestRequeueForRollout(t *testing.T) {
 
 func TestIBMCloudManagedMachinePoolReconcileRollout(t *testing.T) {
 	t.Run("one replacement per settled cluster, with update=true, and minor follow for every Automatic pool", testRolloutOnePerSettledCluster)
-	t.Run("a 1-worker IKS cluster waits for capacity", testRolloutWaitsForCapacity)
+	t.Run("a 1-worker IKS cluster replaces its only worker without a temporary second one", testRolloutBelowClusterMinimum)
 	t.Run("the MachinePool version is ignored and reported", testRolloutVersionIgnored)
 	t.Run("Manual with a fix pack reports PatchUpdateAvailable and replaces nothing", testRolloutPatchUpdateAvailable)
 	t.Run("Manual with workers a minor behind reports MinorUpdateAvailable and replaces nothing", testRolloutMinorUpdateAvailable)
@@ -342,6 +342,7 @@ func TestIBMCloudManagedMachinePoolReconcileRollout(t *testing.T) {
 	t.Run("an autoscaled pool reports ExternallyAutoscaled on WorkersUpToDate", testRolloutAutoscaled)
 	t.Run("a 403 to ReplaceWorker reports IBMAPIError on WorkersUpToDate", testRolloutReplaceForbidden)
 	t.Run("a change of spec.operatingSystem is sent once, then the workers are replaced one at a time", testRolloutOperatingSystemChange)
+	t.Run("under Manual a change of spec.operatingSystem replaces no worker until spec.rollout.after", testRolloutOperatingSystemChangeUnderManual)
 }
 
 // testRolloutOnePerSettledCluster follows the replace of w0 through Reconcile while the spare pool's workers are due
@@ -393,10 +394,11 @@ func testRolloutOnePerSettledCluster(t *testing.T) {
 	g.Expect(f.leaseHolder()).To(Equal("workers/pool-uid"))
 }
 
-// testRolloutWaitsForCapacity checks that a 1-worker IKS cluster can roll no worker (a replace would leave fewer ready
-// workers than IBM's minimum of one), and that the message names the MachinePool size that allows a rolling
-// replacement.
-func testRolloutWaitsForCapacity(t *testing.T) {
+// testRolloutBelowClusterMinimum checks through Reconcile that a 1-worker IKS cluster replaces its only worker: IBM's
+// minimum of one worker does not hold a replace, which keeps the pool's size (confirmed by the IKS API team, 2026-11-28),
+// so the replace takes the disruption token and drains the worker's Node at once, and nothing asks for a temporary
+// second worker.
+func testRolloutBelowClusterMinimum(t *testing.T) {
 	g := NewWithT(t)
 	f := newMachinePoolFixture(t)
 	// The workers a minor behind are due only under Automatic; the Manual policy only reports them.
@@ -410,12 +412,13 @@ func testRolloutWaitsForCapacity(t *testing.T) {
 	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID).Return([]kubernetesservice.WorkerPool{{ID: mpTestPoolID, Name: "workers",
 		Flavor: mpTestFlavor, SizePerZone: 1, Zones: []kubernetesservice.WorkerPoolZone{{ID: "us-south-1", WorkerCount: 1, AutobalanceEnabled: true}}}}, nil)
 	f.ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID).Return([]kubernetesservice.Worker{worker}, nil)
-	result := f.reconcileNamed(r, "workers")
-	g.Expect(result.RequeueAfter).To(BeNumerically("~", 2*time.Minute, 15*time.Second), "guardedPoll")
+	f.reconcileNamed(r, "workers")
 	upToDate := f.upToDate("workers")
-	g.Expect(upToDate.Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateWaitingForCapacityReason))
-	g.Expect(upToDate.Message).To(ContainSubstring("scale MachinePool workers to 2 to allow a rolling replacement"))
-	g.Expect(workload.cordoned(t)).To(BeEmpty())
+	g.Expect(upToDate.Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateDrainingNodeReason))
+	g.Expect(upToDate.Message).To(HavePrefix("replaced 0 of 1; worker w0 (MinorBehind): "))
+	g.Expect(workload.cordoned(t)).To(Equal([]string{"10.0.0.1"}), "the only worker's Node")
+	g.Expect(f.leaseHolder()).To(Equal("workers/pool-uid"))
+	g.Expect(f.stored().Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseDraining))
 	g.Expect(conditions.IsTrue(f.stored(), infrav1.IBMCloudManagedMachinePoolReadyCondition)).To(BeTrue(), "the pool itself is ready")
 }
 
@@ -916,10 +919,11 @@ func TestIBMCloudManagedMachinePoolRolloutEnvtest(t *testing.T) {
 	g.Expect(podsOn("10.0.8.2")).To(HaveLen(1), "the other workers' pods were never touched")
 }
 
-// testRolloutOperatingSystemChange follows a change of spec.operatingSystem through Reconcile: the request is persisted
-// in status.operatingSystemUpdate before setWorkerPoolOperatingSystem goes out, it goes out once (no second call while
-// IBM's pool does not show it yet), and once IBM's pool shows the new operating system the workers are replaced one at a
-// time, drained, with update=true, while the spare pool, whose workers run its own operating system, replaces nothing.
+// testRolloutOperatingSystemChange follows a change of spec.operatingSystem of an Automatic pool through Reconcile: the
+// request is persisted in status.operatingSystemUpdate before setWorkerPoolOperatingSystem goes out, it goes out once
+// (no second call while IBM's pool does not show it yet), and once IBM's pool shows the new operating system the workers
+// are replaced one at a time, drained, with update=true, while the spare pool, whose workers run its own operating
+// system, replaces nothing.
 // Then IBM's replacement of w0 comes back on the old operating system: the replace of w0 ends, and no other worker is
 // drained or replaced for its operating system (ReplaceWorker is expected exactly once), with
 // OperatingSystemNotApplied on WorkersUpToDate.
@@ -929,9 +933,12 @@ func testRolloutOperatingSystemChange(t *testing.T) {
 	workload := f.rollingPool(t)
 	r := f.reconciler()
 	f.addSparePool(t)
-	// Only the pool "workers" asks for another operating system; the spare pool has no opinion.
+	// Only the pool "workers" asks for another operating system; the spare pool has no opinion. The pool is Automatic, so
+	// that CAPIBM replaces its workers for it (under Manual the owner's spec.rollout.after does:
+	// testRolloutOperatingSystemChangeUnderManual).
 	workers := f.stored()
 	workers.Spec.OperatingSystem = "UBUNTU_24_64"
+	workers.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
 	g.Expect(f.mgmt.Update(context.Background(), workers)).To(Succeed())
 	ibm := newRoIBM(f)
 	ibm.mu.Lock()
@@ -1016,4 +1023,63 @@ func testRolloutOperatingSystemChange(t *testing.T) {
 	g.Expect(upToDate.Message).To(HavePrefix("worker w4 joined after IBM's pool workers showed UBUNTU_24_64 (" +
 		mpTestNow.Add(time.Minute).Format(time.RFC3339) + ") and still runs another operating system: "))
 	g.Expect(f.stored().Status.WorkerOperatingSystems).To(Equal([]infrav1.WorkerOperatingSystemCount{{OperatingSystem: "UBUNTU_20_64", Count: 4}}))
+}
+
+// testRolloutOperatingSystemChangeUnderManual follows a change of spec.operatingSystem of a Manual pool through
+// Reconcile (Manual stays manual): the request goes out once, and once IBM's pool shows the new operating system CAPIBM
+// replaces no worker on its own (gomock fails the test on an early ReplaceWorker, and nothing is cordoned) and reports
+// OperatingSystemUpdateAvailable with the time spec.rollout.after must be later than; once the owner sets
+// spec.rollout.after to now, w0 is drained and replaced with update=true for RolloutRequested.
+func testRolloutOperatingSystemChangeUnderManual(t *testing.T) {
+	g := NewWithT(t)
+	f := newMachinePoolFixture(t)
+	workload := f.rollingPool(t)
+	r := f.reconciler()
+	workers := f.stored()
+	workers.Spec.OperatingSystem = "UBUNTU_24_64"
+	g.Expect(f.mgmt.Update(context.Background(), workers)).To(Succeed())
+	ibm := newRoIBM(f)
+	ibm.mu.Lock()
+	for i := range ibm.pools {
+		ibm.pools[i].OperatingSystem = "UBUNTU_20_64"
+	}
+	ibm.mu.Unlock()
+	ibm.update(func(w *kubernetesservice.Worker) {
+		w.ActualOperatingSystem, w.DesiredOperatingSystem = "UBUNTU_20_64", "UBUNTU_20_64"
+	})
+	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), mpTestClusterID, mpTestPoolID, "UBUNTU_24_64").Return(nil).Times(1)
+	f.reconcileNamed(r, "workers")
+	g.Expect(f.upToDate("workers").Message).To(ContainSubstring("under the Manual policy CAPIBM replaces no worker for it on its " +
+		"own: spec.rollout.after replaces the workers that run another operating system"))
+
+	// IBM's pool shows it: CAPIBM replaces nothing, however long it waits, and says what replaces the workers.
+	ibm.mu.Lock()
+	ibm.pools[0].OperatingSystem = "UBUNTU_24_64"
+	ibm.mu.Unlock()
+	for _, step := range []time.Duration{30 * time.Second, managedscope.DisruptionSettleDelay + time.Minute} {
+		f.clock.Step(step)
+		f.reconcileNamed(r, "workers")
+		g.Expect(workload.cordoned(t)).To(BeEmpty(), "a Manual pool replaces nothing for its operating system on its own")
+		g.Expect(f.stored().Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
+	}
+	upToDate := f.upToDate("workers")
+	g.Expect(upToDate.Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemUpdateAvailableReason))
+	g.Expect(upToDate.Message).To(Equal("4 of 4 workers run another operating system than IBM's pool workers (UBUNTU_24_64), " +
+		"which spec.operatingSystem names; under the Manual policy CAPIBM replaces none of them on its own: set " +
+		"spec.rollout.after to a time after " + mpTestNow.Add(30*time.Second).Format(time.RFC3339) + " to replace them, one at a " +
+		"time and drained, with IBM's update (which also brings them onto the master's minor and IBM's newest fix pack of " +
+		"it), or set spec.workerUpdates.policy: Automatic"))
+
+	// The owner sets spec.rollout.after to now: w0 is drained and replaced with IBM's update.
+	workers = f.stored()
+	workers.Spec.Rollout.After = metav1.NewTime(f.clock.Now())
+	g.Expect(f.mgmt.Update(context.Background(), workers)).To(Succeed())
+	f.ibm.EXPECT().ReplaceWorker(gomock.Any(), mpTestClusterID, "w0", true).Return(nil).Times(1)
+	for _, step := range []time.Duration{30 * time.Second, 20 * time.Second, 20 * time.Second} {
+		f.clock.Step(step)
+		f.reconcileNamed(r, "workers")
+	}
+	g.Expect(workload.cordoned(t)).To(Equal([]string{"10.0.0.1"}), "one worker at a time")
+	g.Expect(f.drainEvents()).To(ContainElement("Normal WorkerReplaceRequested asked IBM to replace worker w0 of pool workers " +
+		"with update=true (RolloutRequested)"))
 }

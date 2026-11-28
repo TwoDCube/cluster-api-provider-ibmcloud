@@ -33,18 +33,21 @@ import (
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
 )
 
-// This file changes the operating system of an IBMCloudManagedMachinePool's IBM pool. IBM keeps the operating system as
-// a property of the pool that it gives the pool's new and replaced workers; a running worker keeps its own until it is
-// replaced with update=true (IBM's documented procedure: set the pool's operating system, then replace every worker).
-// So a change of spec.operatingSystem is two steps: here, CAPIBM sends setWorkerPoolOperatingSystem once and waits until
-// IBM's pool listing shows the new value; then the worker rollout (machinepool_rollout.go) finds every worker due that
-// runs another operating system than the pool's and whose Node joined before IBM's pool showed it
-// (WorkerUpdateOperatingSystemChanged, PlanOperatingSystemRollout), and replaces them one at a time, drained, through
-// DecideDisruptionStep; a worker IBM created since that still runs another operating system stops those replacements. An
-// omitted spec.operatingSystem means no opinion: CAPIBM sends nothing and replaces no worker for its operating system,
-// so a later change of IBM's default, or a change made outside CAPIBM, replaces no worker. DecideOperatingSystemUpdate
-// is the pure decision; the scope method only gathers its inputs, makes the one IBM call it allows and reports the
-// result.
+// This file changes the operating system of an IBMCloudManagedMachinePool's IBM pool. IBM keeps the operating system
+// as a property of the pool that it gives the pool's new and replaced workers; a running worker keeps its own until it
+// is replaced with update=true (IBM's documented procedure: set the pool's operating system, then replace every
+// worker). So a change of spec.operatingSystem is two steps: here, CAPIBM sends setWorkerPoolOperatingSystem once and
+// waits until IBM's pool listing shows the new value; then the worker rollout (machinepool_rollout.go) finds the
+// workers that run another operating system than the pool's and whose Node joined before IBM's pool showed it
+// (WorkerUpdateOperatingSystemChanged, PlanOperatingSystemRollout). Under the Automatic policy they are due, and
+// CAPIBM replaces them one at a time, drained, through DecideDisruptionStep. Under Manual CAPIBM replaces none on its
+// own (Manual stays manual): the change sets the pool's operating system, the pool reports the workers
+// (WorkersUpToDate OperatingSystemUpdateAvailable), and the owner's spec.rollout.after replaces them the same way. A
+// worker IBM created since that still runs another operating system stops the replacements for the operating system.
+// An omitted spec.operatingSystem means no opinion: CAPIBM sends nothing and replaces no worker for its operating
+// system, so a later change of IBM's default, or a change made outside CAPIBM, replaces no worker.
+// DecideOperatingSystemUpdate is the pure decision; the scope method only gathers its inputs, makes the one IBM call
+// it allows and reports the result.
 
 const (
 	// EventOperatingSystemChangeRequested is the Normal event emitted when IBM accepted a change of a pool's operating
@@ -211,9 +214,9 @@ func (s *MachinePoolScope) reconcileOperatingSystem(ctx context.Context, in scal
 	case OperatingSystemUpdatePending:
 		requested := s.Pool.Status.OperatingSystemUpdate.LastRequestTime.Time
 		rollout.operatingSystemPending = fmt.Sprintf("CAPIBM asked IBM at %s to change the operating system of pool %s "+
-			"from %s to %s; IBM's pool does not show it yet (CAPIBM asks again at %s if it still does not then), and every "+
-			"worker that runs another operating system is replaced, one at a time and drained, once it does",
-			rfc3339(requested), pool.Name, pool.OperatingSystem, desired, rfc3339(decision.Until))
+			"from %s to %s; IBM's pool does not show it yet (CAPIBM asks again at %s if it still does not then), and %s "+
+			"once it does", rfc3339(requested), pool.Name, pool.OperatingSystem, desired, rfc3339(decision.Until),
+			operatingSystemReplacements(s.Pool.Spec.WorkerUpdates.Policy))
 		s.recheckAt(decision.Until)
 		return Outcome{}, false
 	case OperatingSystemUpdateHold:
@@ -281,8 +284,8 @@ func (s *MachinePoolScope) setPoolOperatingSystem(ctx context.Context, in scaleD
 		s.params.Recorder.Eventf(s.Pool, corev1.EventTypeNormal, EventOperatingSystemChangeRequested,
 			"asked IBM to change the operating system of pool %s from %s to %s", pool.Name, pool.OperatingSystem, desired)
 		rollout.setUpToDate(metav1.ConditionFalse, rollingOut, fmt.Sprintf("asked IBM to change the operating system of pool %s "+
-			"from %s to %s; every worker that runs another operating system is replaced, one at a time and drained, once "+
-			"IBM's pool shows it", pool.Name, pool.OperatingSystem, desired))
+			"from %s to %s; %s once IBM's pool shows it", pool.Name, pool.OperatingSystem, desired,
+			operatingSystemReplacements(s.Pool.Spec.WorkerUpdates.Policy)))
 		s.reportPoolReadiness(in)
 		return NotDone(IntervalPoolTransition, rollingOut)
 	case kubernetesservice.ClassMasterNotDeployed, kubernetesservice.ClassCARotationInProgress:
@@ -403,4 +406,19 @@ func ibmExplanation(err error) string {
 		explanation = string([]rune(explanation)[:maxIBMExplanationLength]) + "..."
 	}
 	return explanation
+}
+
+// operatingSystemReplacements says, in the messages of a change of the pool's operating system, what happens to the
+// workers that run another one once IBM's pool shows it: under the Automatic policy CAPIBM replaces them; under Manual
+// (also when the policy is omitted) it replaces none on its own, and the owner's spec.rollout.after does (Manual stays
+// manual, WorkerUpdateOperatingSystemChanged).
+//
+// Parameters:
+//   - policy is the pool's spec.workerUpdates.policy.
+func operatingSystemReplacements(policy infrav1.WorkerUpdatePolicy) string {
+	if policy == infrav1.WorkerUpdatePolicyAutomatic {
+		return "every worker that runs another operating system is replaced, one at a time and drained,"
+	}
+	return "under the Manual policy CAPIBM replaces no worker for it on its own: spec.rollout.after replaces the workers " +
+		"that run another operating system, one at a time and drained,"
 }

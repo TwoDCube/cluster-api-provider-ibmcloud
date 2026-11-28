@@ -1522,7 +1522,6 @@ func TestRolloutDecisionPoints(t *testing.T) {
 	g := NewWithT(t)
 	g.Expect(IBMReplaceDrainForcesAfter).To(Equal(60 * time.Second))
 	g.Expect(ReplaceWithUpdateLandsOnMasterMinor).To(BeTrue(), "confirmed by the IKS API team, 2026-11-27")
-	g.Expect(ReplaceWithoutUpdateKeepsMinor).To(BeTrue(), "observed on IBM Cloud, 2026-11-27")
 	g.Expect(ResizeAddsWorkersOnMasterMinor).To(BeTrue(), "observed on IBM Cloud, 2026-11-27")
 	g.Expect(SurgeSupported).To(BeFalse())
 }
