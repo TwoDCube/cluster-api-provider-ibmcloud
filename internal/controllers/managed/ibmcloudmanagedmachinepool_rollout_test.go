@@ -31,6 +31,7 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	clocktesting "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
 
@@ -77,10 +78,10 @@ type rolloutWorkload struct {
 	refusals map[string]error
 }
 
-// roNodeName is the Node name of a test worker: 10.0.0.1-4 for w0-w3 and 10.0.1.1-2 for o0, o1.
+// roNodeName is the Node name of a test worker: 10.0.0.1-6 for w0-w5 and 10.0.1.1-2 for o0, o1.
 func roNodeName(workerID string) string {
 	return map[string]string{"w0": "10.0.0.1", "w1": "10.0.0.2", "w2": "10.0.0.3", "w3": "10.0.0.4",
-		"o0": "10.0.1.1", "o1": "10.0.1.2", "w4": "10.0.0.5"}[workerID]
+		"o0": "10.0.1.1", "o1": "10.0.1.2", "w4": "10.0.0.5", "w5": "10.0.0.6"}[workerID]
 }
 
 // roProviderID is the provider ID of a test worker.
@@ -343,6 +344,8 @@ func TestIBMCloudManagedMachinePoolReconcileRollout(t *testing.T) {
 	t.Run("a 403 to ReplaceWorker reports IBMAPIError on WorkersUpToDate", testRolloutReplaceForbidden)
 	t.Run("a change of spec.operatingSystem is sent once, then the workers are replaced one at a time", testRolloutOperatingSystemChange)
 	t.Run("under Manual a change of spec.operatingSystem replaces no worker until spec.rollout.after", testRolloutOperatingSystemChangeUnderManual)
+	t.Run("one default surge cycle stores its intent before every IBM call and removes its annotation at the end", testRolloutSurgeCycle)
+	t.Run("maxSurge 0 with maxUnavailable 2 replaces a worker of each zone in one call", testRolloutInPlaceBatch)
 }
 
 // testRolloutOnePerSettledCluster follows the replace of w0 through Reconcile while the spare pool's workers are due
@@ -814,6 +817,8 @@ func TestIBMCloudManagedMachinePoolRolloutEnvtest(t *testing.T) {
 	// would only report them); CAPIBM's order picks ro-w0 first.
 	automatic := client.MergeFrom(pool.DeepCopy())
 	pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
+	// The in-place path, which this envtest keeps as its regression bar; the surge path is the scope's flow tests'.
+	pool.Spec.Rollout = inPlaceRollout()
 	g.Expect(testEnv.Patch(ctx, pool, automatic)).To(Succeed())
 	var mu sync.Mutex
 	workers := make([]kubernetesservice.Worker, 0, 5)
@@ -1066,8 +1071,8 @@ func testRolloutOperatingSystemChangeUnderManual(t *testing.T) {
 	g.Expect(upToDate.Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemUpdateAvailableReason))
 	g.Expect(upToDate.Message).To(Equal("4 of 4 workers run another operating system than IBM's pool workers (UBUNTU_24_64), " +
 		"which spec.operatingSystem names; under the Manual policy CAPIBM replaces none of them on its own: set " +
-		"spec.rollout.after to a time after " + mpTestNow.Add(30*time.Second).Format(time.RFC3339) + " to replace them, one at a " +
-		"time and drained, with IBM's update (which also brings them onto the master's minor and IBM's newest fix pack of " +
+		"spec.rollout.after to a time after " + mpTestNow.Add(30*time.Second).Format(time.RFC3339) + " to replace them, drained, as " +
+		"spec.rollout.strategy says, with IBM's update (which also brings them onto the control plane's minor and IBM's newest fix pack of " +
 		"it), or set spec.workerUpdates.policy: Automatic"))
 
 	// The owner sets spec.rollout.after to now: w0 is drained and replaced with IBM's update.
@@ -1082,4 +1087,142 @@ func testRolloutOperatingSystemChangeUnderManual(t *testing.T) {
 	g.Expect(workload.cordoned(t)).To(Equal([]string{"10.0.0.1"}), "one worker at a time")
 	g.Expect(f.drainEvents()).To(ContainElement("Normal WorkerReplaceRequested asked IBM to replace worker w0 of pool workers " +
 		"with update=true (RolloutRequested)"))
+}
+
+// testRolloutSurgeCycle runs one cycle of the default strategy (maxSurge 1, maxUnavailable 0) through Reconcile and the
+// controller's real patch helper, which the scope tests replace with a fake: before the growth the API server holds
+// status.disruption (Surging, the base, the surge and the watermark) and the surge-cycle annotation; before the removals
+// by name it holds phase WaitingForIBM with ibmRequestTime; before the resize back it holds lastDisruptionTime at that
+// time; and the end of the cycle removes the annotation from the stored object and releases the Cluster's token. Each
+// DoAndReturn reads the stored object, which is what a controller restarted right after the call would read.
+func testRolloutSurgeCycle(t *testing.T) {
+	g := NewWithT(t)
+	f := newMachinePoolFixture(t)
+	// Every Node is a day old, so spec.rollout.after a minute ago makes w0..w3 due under the Manual policy.
+	f.pool.Spec.Rollout = infrav1.PoolRolloutSpec{After: metav1.NewTime(mpTestNow.Add(-time.Minute))}
+	workload := f.rollingPool(t)
+	r := f.reconciler()
+	ibm := newRoIBM(f)
+
+	f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), mpTestClusterID, mpTestPoolID, int64(3)).DoAndReturn(
+		func(context.Context, string, string, int64) error {
+			stored := f.stored()
+			g.Expect(stored.Annotations).To(HaveKey(infrav1.SurgeCycleAnnotation), "the annotation is stored before the growth")
+			g.Expect(stored.Status.Disruption.Operation).To(Equal(infrav1.WorkerDisruptionOperationSurge))
+			g.Expect(stored.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseSurging))
+			g.Expect(stored.Status.Disruption.Surge.BaseSizePerZone).To(Equal(int32(2)))
+			g.Expect(stored.Status.Disruption.Surge.NewestWorkerBefore).To(Equal("w3"))
+			return nil
+		}).Times(1)
+	f.reconcileNamed(r, "workers")
+	g.Expect(f.leaseHolder()).To(Equal("workers/pool-uid"))
+
+	// IBM grows every zone by one: w4 in us-south-1, w5 in us-south-2, deployed with Ready Nodes.
+	ibm.mu.Lock()
+	ibm.pools[0].SizePerZone = 3
+	for i := range ibm.pools[0].Zones {
+		ibm.pools[0].Zones[i].WorkerCount = 3
+	}
+	ibm.workers = append(ibm.workers, roWorker("w4", mpTestPoolID, "us-south-1"), roWorker("w5", mpTestPoolID, "us-south-2"))
+	ibm.mu.Unlock()
+	for _, id := range []string{"w4", "w5"} {
+		g.Expect(workload.client.Create(context.Background(), roNode(id, mpTestNow))).To(Succeed())
+	}
+
+	removed := 0
+	for _, id := range []string{"w0", "w1"} {
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, id).DoAndReturn(func(context.Context, string, string) error {
+			stored := f.stored()
+			g.Expect(stored.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM), "stored before the call")
+			g.Expect(stored.Status.Disruption.IBMRequestTime.Time).To(BeTemporally("==", f.clock.Now()))
+			g.Expect(stored.Annotations).To(HaveKey(infrav1.SurgeCycleAnnotation))
+			removed++
+			return nil
+		}).Times(1)
+	}
+	f.clock.Step(5 * time.Minute)
+	f.reconcileNamed(r, "workers")
+	g.Expect(f.stored().Status.Disruption.WorkerIDs).To(Equal([]string{"w0", "w1"}))
+	for i := 0; i < 5 && removed < 2; i++ {
+		f.clock.Step(20 * time.Second)
+		f.reconcileNamed(r, "workers")
+	}
+	g.Expect(removed).To(Equal(2))
+	g.Expect(f.drainEvents()).To(ContainElement("Normal WorkerRemoveRequested asked IBM to remove worker w0 of pool workers " +
+		"by name for the rolling update (RolloutRequested)"))
+
+	// IBM deletes w0 and w1; the resize back follows the settle delay, with lastDisruptionTime stored first.
+	ibm.setState("w0", "deleted")
+	ibm.setState("w1", "deleted")
+	resizedBack := false
+	f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), mpTestClusterID, mpTestPoolID, int64(2)).DoAndReturn(
+		func(context.Context, string, string, int64) error {
+			stored := f.stored()
+			g.Expect(stored.Status.LastDisruptionTime.Time).To(BeTemporally("==", f.clock.Now()), "the resize back is stored before it is sent")
+			g.Expect(stored.Annotations).To(HaveKey(infrav1.SurgeCycleAnnotation))
+			resizedBack = true
+			return nil
+		}).Times(1)
+	for i := 0; i < 6 && !resizedBack; i++ {
+		f.clock.Step(time.Minute)
+		f.reconcileNamed(r, "workers")
+	}
+	g.Expect(resizedBack).To(BeTrue())
+
+	// IBM shows 2 per zone: the cycle ends, the stored object has neither the record nor the annotation, the token is free.
+	ibm.mu.Lock()
+	ibm.pools[0].SizePerZone = 2
+	ibm.mu.Unlock()
+	f.clock.Step(time.Minute)
+	f.reconcileNamed(r, "workers")
+	stored := f.stored()
+	g.Expect(stored.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
+	g.Expect(stored.Annotations).NotTo(HaveKey(infrav1.SurgeCycleAnnotation))
+	g.Expect(stored.Status.Rollout.RemovedWorkers).To(HaveValue(Equal(int32(2))))
+	g.Expect(f.leaseHolder()).To(BeEmpty())
+	// Only the removed workers' Nodes are cordoned (IBM deletes them with the workers; the fake keeps them).
+	g.Expect(workload.cordoned(t)).To(Equal([]string{roNodeName("w0"), roNodeName("w1")}))
+}
+
+// testRolloutInPlaceBatch follows an in-place batch through Reconcile (completion part B, D-r3rs-46): with maxSurge 0
+// and maxUnavailable 2 the pool's due workers w0 (us-south-1) and w1 (us-south-2) are drained together, and one
+// reconcile sends ReplaceWorker with update=true for both after the persisted WaitingForIBM, as IBM took two
+// concurrent replaceWorker calls on one pool (observed on IBM Cloud 2026-11-29, ConcurrentReplacesAllowed); the spare
+// pool, whose workers are due too, waits for the Cluster's disruption token all along.
+func testRolloutInPlaceBatch(t *testing.T) {
+	g := NewWithT(t)
+	f := newMachinePoolFixture(t)
+	f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
+	zero, two := intstr.FromInt32(0), intstr.FromInt32(2)
+	f.pool.Spec.Rollout.Strategy = infrav1.PoolRolloutStrategy{RollingUpdate: infrav1.PoolRolloutStrategyRollingUpdate{
+		MaxSurge: &zero, MaxUnavailable: &two}}
+	workload := f.rollingPool(t)
+	r := f.reconciler()
+	f.addSparePool(t)
+	newRoIBM(f, "w0", "w1", "w2", "w3", "o0", "o1")
+	persisted := func(context.Context, string, string, bool) error {
+		disruption := f.stored().Status.Disruption
+		g.Expect(disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM), "persisted before the call")
+		g.Expect(disruption.WorkerIDs).To(Equal([]string{"w0", "w1"}))
+		return nil
+	}
+	gomock.InOrder(
+		f.ibm.EXPECT().ReplaceWorker(gomock.Any(), mpTestClusterID, "w0", true).DoAndReturn(persisted),
+		f.ibm.EXPECT().ReplaceWorker(gomock.Any(), mpTestClusterID, "w1", true).DoAndReturn(persisted))
+
+	phases := make([]infrav1.WorkerDisruptionPhase, 0, 3)
+	for _, step := range []time.Duration{0, 20 * time.Second, 20 * time.Second} {
+		f.clock.Step(step)
+		f.reconcileNamed(r, "workers")
+		phases = append(phases, f.stored().Status.Disruption.Phase)
+		f.reconcileNamed(r, "spare")
+		g.Expect(f.storedNamed("spare").Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}), "one pool at a time")
+	}
+	g.Expect(phases).To(Equal([]infrav1.WorkerDisruptionPhase{infrav1.WorkerDisruptionPhaseDraining,
+		infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach, infrav1.WorkerDisruptionPhaseWaitingForRemoval}))
+	g.Expect(workload.cordoned(t)).To(Equal([]string{"10.0.0.1", "10.0.0.2"}), "a worker of each zone")
+	g.Expect(f.drainEvents()).To(ContainElements(
+		"Normal WorkerReplaceRequested asked IBM to replace worker w0 of pool workers with update=true (MinorBehind)",
+		"Normal WorkerReplaceRequested asked IBM to replace worker w1 of pool workers with update=true (MinorBehind)"))
+	g.Expect(f.stored().Status.Rollout.MaxUnavailable).To(HaveValue(Equal(int32(2))))
 }

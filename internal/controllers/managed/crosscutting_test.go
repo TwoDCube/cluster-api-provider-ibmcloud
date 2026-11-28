@@ -520,7 +520,7 @@ const (
 	// markerWaitMessage starts the message of the marker gate (failingGate); the other pools' markers follow it.
 	markerWaitMessage = "Nodes are still drained by IBMCloudManagedMachinePool "
 	// tokenWaitMessage ends the message of the token gate, given when the Lease names another pool (TokenHeldByOther).
-	tokenWaitMessage = ": another pool of the Cluster holds the disruption token; one worker removal runs at a time"
+	tokenWaitMessage = ": another pool of the Cluster holds the disruption token; one pool of the Cluster removes workers at a time"
 )
 
 // twoPoolUpgrade is what upgradeTwoPools saw after the single reconciles of its flow.

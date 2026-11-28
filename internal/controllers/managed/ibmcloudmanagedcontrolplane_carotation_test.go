@@ -112,7 +112,7 @@ func newCARotationFixture(t *testing.T, setup func(objs *cpObjects)) *cpFixture 
 			ObjectMeta: metav1.ObjectMeta{Namespace: cpTestNamespace, Name: cpTestName + "-default",
 				Labels: map[string]string{clusterv1.ClusterNameLabel: cpTestName}},
 			Spec: infrav1.IBMCloudManagedMachinePoolSpec{PoolName: "default", Flavor: "cx2.2x4", Zones: []infrav1.WorkerPoolZone{{Name: "us-south-1"}},
-				WorkerUpdates: infrav1.WorkerUpdatesSpec{Policy: infrav1.WorkerUpdatePolicyAutomatic}},
+				WorkerUpdates: infrav1.WorkerUpdatesSpec{Policy: infrav1.WorkerUpdatePolicyAutomatic}, Rollout: inPlaceRollout()},
 			Status: infrav1.IBMCloudManagedMachinePoolStatus{PoolID: caTestPoolID},
 		})
 		if setup != nil {

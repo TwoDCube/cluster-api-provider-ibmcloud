@@ -474,6 +474,16 @@ func (s *MachinePoolScope) newScaleDownInput(ctx context.Context, clients *poolC
 func (s *MachinePoolScope) reconcileGuardBlocked(ctx context.Context, clients *poolClients, pool *kubernetesservice.WorkerPool,
 	workers []kubernetesservice.Worker, guards PoolGuardResult) Outcome {
 	inFlight := s.Pool.Status.Disruption.Operation
+	if inFlight == "" {
+		// A surge cycle whose status was lost is rebuilt first, as in reconcileSize.
+		if outcome, held := s.resumeSurgeFromAnnotation(pool, workers); held {
+			return outcome
+		}
+		inFlight = s.Pool.Status.Disruption.Operation
+	}
+	if inFlight == infrav1.WorkerDisruptionOperationSurge {
+		return s.settleSurge(ctx, clients, pool, workers, guards)
+	}
 	if inFlight != "" && inFlight != infrav1.WorkerDisruptionOperationScaleDown && inFlight != infrav1.WorkerDisruptionOperationReplace {
 		return s.guardOutcome(guards)
 	}

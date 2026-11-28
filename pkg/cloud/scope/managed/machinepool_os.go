@@ -40,7 +40,8 @@ import (
 // waits until IBM's pool listing shows the new value; then the worker rollout (machinepool_rollout.go) finds the
 // workers that run another operating system than the pool's and whose Node joined before IBM's pool showed it
 // (WorkerUpdateOperatingSystemChanged, PlanOperatingSystemRollout). Under the Automatic policy they are due, and
-// CAPIBM replaces them one at a time, drained, through DecideDisruptionStep. Under Manual CAPIBM replaces none on its
+// CAPIBM replaces them, drained, as spec.rollout.strategy says (machinepool_surge.go, or in place through
+// DecideDisruptionStep). Under Manual CAPIBM replaces none on its
 // own (Manual stays manual): the change sets the pool's operating system, the pool reports the workers
 // (WorkersUpToDate OperatingSystemUpdateAvailable), and the owner's spec.rollout.after replaces them the same way. A
 // worker IBM created since that still runs another operating system stops the replacements for the operating system.
@@ -417,8 +418,8 @@ func ibmExplanation(err error) string {
 //   - policy is the pool's spec.workerUpdates.policy.
 func operatingSystemReplacements(policy infrav1.WorkerUpdatePolicy) string {
 	if policy == infrav1.WorkerUpdatePolicyAutomatic {
-		return "every worker that runs another operating system is replaced, one at a time and drained,"
+		return "every worker that runs another operating system is replaced, drained, as spec.rollout.strategy says,"
 	}
 	return "under the Manual policy CAPIBM replaces no worker for it on its own: spec.rollout.after replaces the workers " +
-		"that run another operating system, one at a time and drained,"
+		"that run another operating system, drained, as spec.rollout.strategy says,"
 }

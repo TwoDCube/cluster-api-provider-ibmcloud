@@ -132,8 +132,73 @@ type poolFixture struct {
 	// persisted records status.disruption at every Persist call; persistErr is what Persist returns.
 	persisted  []infrav1.WorkerDisruptionStatus
 	persistErr error
+	// snapshots record, at every Persist call, the parts of the pool a step persists before an IBM call:
+	// status.disruption, status.rollout, status.lastDisruptionTime and the annotations. landed is the API server's copy:
+	// the pool as the reconcile read it (scope), then the halves of its persists that landed, as Cluster API's patch
+	// helper writes them (metadata and spec in one request, status in another); persistHalf makes one half fail
+	// (persistErr makes both fail). crashAndRestart puts landed back on the pool, as a controller that crashed after an
+	// IBM call would read it.
+	snapshots   []poolSnapshot
+	landed      *poolSnapshot
+	persistHalf persistHalfFailure
 	// transitionalSince is the scope's MachinePoolScopeInput.TransitionalSince, the controller's first-seen times.
 	transitionalSince map[string]time.Time
+}
+
+// poolSnapshot is what one Persist of the pool writes, or what the API server holds after them.
+type poolSnapshot struct {
+	disruption         infrav1.WorkerDisruptionStatus
+	rollout            infrav1.PoolRolloutStatus
+	lastDisruptionTime metav1.Time
+	annotations        map[string]string
+}
+
+// persistHalfFailure names the half of a Persist that fails while the other one lands.
+type persistHalfFailure int
+
+const (
+	// persistBothLand makes both halves land (unless persistErr is set).
+	persistBothLand persistHalfFailure = iota
+	// persistStatusFails lands the metadata (the surge-cycle annotation) and fails the status.
+	persistStatusFails
+	// persistMetadataFails lands the status and fails the metadata.
+	persistMetadataFails
+)
+
+// snapshotOf returns a deep copy of the parts of pool a Persist writes.
+func snapshotOf(pool *infrav1.IBMCloudManagedMachinePool) poolSnapshot {
+	annotations := map[string]string{}
+	for k, v := range pool.Annotations {
+		annotations[k] = v
+	}
+	return poolSnapshot{disruption: *pool.Status.Disruption.DeepCopy(), rollout: *pool.Status.Rollout.DeepCopy(),
+		lastDisruptionTime: pool.Status.LastDisruptionTime, annotations: annotations}
+}
+
+// lastSnapshot returns what the latest Persist wrote; it fails the test when nothing was persisted.
+func (f *poolFixture) lastSnapshot() poolSnapshot {
+	f.t.Helper()
+	if len(f.snapshots) == 0 {
+		f.t.Fatalf("nothing was persisted")
+	}
+	return f.snapshots[len(f.snapshots)-1]
+}
+
+// crashAndRestart puts the API server's copy (landed) back on the pool and forgets the controller's memory
+// (transitionalSince), as a controller that crashed after its latest Persist, before the end of the reconcile, would
+// read the pool when it starts again. Without any persist the pool is left as it is.
+func (f *poolFixture) crashAndRestart() {
+	f.transitionalSince = nil
+	if f.landed == nil {
+		return
+	}
+	f.pool.Status.Disruption = *f.landed.disruption.DeepCopy()
+	f.pool.Status.Rollout = *f.landed.rollout.DeepCopy()
+	f.pool.Status.LastDisruptionTime = f.landed.lastDisruptionTime
+	f.pool.Annotations = map[string]string{}
+	for k, v := range f.landed.annotations {
+		f.pool.Annotations[k] = v
+	}
 }
 
 // newPoolFixture returns the objects of a healthy IKS Cluster with two zones and a pool "workers" of 2 workers per
@@ -251,6 +316,10 @@ func (f *poolFixture) scope() *MachinePoolScope {
 		f.params = &ScopeParams{Client: f.mgmt, APIReader: f.mgmt, Recorder: f.recorder, Resolver: f.resolver,
 			ClientBuilder: f.builder, Clock: f.clock, ClusterCache: f.clusterCache}
 	}
+	// A reconcile reads the pool from the API server, which holds what the previous reconcile patched at its end: the
+	// persists of this reconcile start from it (landed).
+	start := snapshotOf(f.pool)
+	f.landed = &start
 	scope, err := NewMachinePoolScope(f.params, MachinePoolScopeInput{Cluster: f.cluster, MachinePool: f.machinePool,
 		Pool: f.pool, TransitionalSince: f.transitionalSince, ProviderIDDropAfter: 30 * time.Second, Persist: f.persist})
 	if err != nil {
@@ -259,10 +328,27 @@ func (f *poolFixture) scope() *MachinePoolScope {
 	return scope
 }
 
-// persist is the scope's Persist: it records status.disruption as it is when the scope persists.
+// persist is the scope's Persist: it records status.disruption (persisted) and the snapshot of what a Persist writes
+// (snapshots) as they are when the scope persists, and moves the halves that land into the API server's copy (landed):
+// none with persistErr, the metadata only with persistStatusFails, the status only with persistMetadataFails.
 func (f *poolFixture) persist(context.Context) error {
 	f.persisted = append(f.persisted, *f.pool.Status.Disruption.DeepCopy())
-	return f.persistErr
+	snapshot := snapshotOf(f.pool)
+	f.snapshots = append(f.snapshots, snapshot)
+	if f.persistErr != nil {
+		return f.persistErr
+	}
+	switch f.persistHalf {
+	case persistStatusFails:
+		f.landed.annotations = snapshot.annotations
+		return errors.New("patching the status: the API server is down")
+	case persistMetadataFails:
+		f.landed.disruption, f.landed.rollout, f.landed.lastDisruptionTime = snapshot.disruption, snapshot.rollout,
+			snapshot.lastDisruptionTime
+		return errors.New("patching the metadata: the API server is down")
+	}
+	*f.landed = snapshot
+	return nil
 }
 
 // ibmPool returns an IBM pool of the test cluster with sizePerZone workers in each zone.
