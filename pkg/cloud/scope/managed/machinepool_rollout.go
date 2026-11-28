@@ -935,7 +935,7 @@ func (ro *workerRollout) recordRecheck(soakEnds time.Time) {
 // the status patch triggers, and the runner's refusalHold keeps it on WorkersUpToDate for the rest of
 // DisruptionSettleDelay.
 func (ro *workerRollout) newRunner() (*removalRunner, error) {
-	clusterID := ro.s.ControlPlane.Status.ClusterID
+	clusterID, resourceGroupID := ro.s.ControlPlane.Status.ClusterID, ro.s.InfraCluster.Spec.ResourceGroup.ID
 	victim, kubernetes, s := ro.victim, ro.clients.kubernetes, ro.s
 	return newRemovalRunner(removalRunnerInput{
 		scope: s, clients: ro.clients, pool: ro.pool,
@@ -946,7 +946,7 @@ func (ro *workerRollout) newRunner() (*removalRunner, error) {
 				// update=true always: the worker comes back on IBM's newest fix pack of the control plane minor. No
 				// replace of CAPIBM's keeps a worker's version: under Automatic the pool takes IBM's updates anyway,
 				// and under Manual only the owner's spec.rollout.after makes a worker due, which asks for the update.
-				err := kubernetes.ReplaceWorker(ctx, clusterID, victim, true)
+				err := kubernetes.ReplaceWorker(ctx, clusterID, resourceGroupID, victim, true)
 				if err == nil {
 					s.params.Recorder.Eventf(s.Pool, corev1.EventTypeNormal, EventWorkerReplaceRequested,
 						"asked IBM to replace worker %s of pool %s with update=true (%s)", victim, s.Pool.Spec.PoolName, ro.victimClass)

@@ -1314,17 +1314,18 @@ func newFlowIBM(t *testing.T, mock *ksmock.MockKubernetesService, clk clock.Pass
 	mock.EXPECT().GetCluster(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.getCluster).AnyTimes()
 	mock.EXPECT().CreateCluster(gomock.Any(), gomock.Any()).DoAndReturn(ibm.createCluster).AnyTimes()
 	mock.EXPECT().DeleteCluster(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.deleteCluster).AnyTimes()
-	mock.EXPECT().UpdateControlPlaneVersion(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.updateControlPlaneVersion).AnyTimes()
+	mock.EXPECT().ListClusters(gomock.Any()).DoAndReturn(ibm.listClusters).AnyTimes()
+	mock.EXPECT().UpdateControlPlaneVersion(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.updateControlPlaneVersion).AnyTimes()
 	mock.EXPECT().ListVersions(gomock.Any()).DoAndReturn(ibm.listVersions).AnyTimes()
 	mock.EXPECT().ListControlPlaneUpgrades(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.listControlPlaneUpgrades).AnyTimes()
-	mock.EXPECT().GetAdminKubeconfig(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.getAdminKubeconfig).AnyTimes()
-	mock.EXPECT().GetCACertificate(gomock.Any(), gomock.Any()).DoAndReturn(ibm.getCACertificate).AnyTimes()
-	mock.EXPECT().ListWorkerPools(gomock.Any(), gomock.Any()).DoAndReturn(ibm.listWorkerPools).AnyTimes()
+	mock.EXPECT().GetAdminKubeconfig(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.getAdminKubeconfig).AnyTimes()
+	mock.EXPECT().GetCACertificate(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.getCACertificate).AnyTimes()
+	mock.EXPECT().ListWorkerPools(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.listWorkerPools).AnyTimes()
 	mock.EXPECT().CreateWorkerPool(gomock.Any(), gomock.Any()).DoAndReturn(ibm.createWorkerPool).AnyTimes()
-	mock.EXPECT().ResizeWorkerPool(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.resizeWorkerPool).AnyTimes()
-	mock.EXPECT().RemoveWorkerPool(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.removeWorkerPool).AnyTimes()
-	mock.EXPECT().ListWorkers(gomock.Any(), gomock.Any()).DoAndReturn(ibm.listWorkers).AnyTimes()
-	mock.EXPECT().ReplaceWorker(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.replaceWorker).AnyTimes()
+	mock.EXPECT().ResizeWorkerPool(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.resizeWorkerPool).AnyTimes()
+	mock.EXPECT().RemoveWorkerPool(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.removeWorkerPool).AnyTimes()
+	mock.EXPECT().ListWorkers(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.listWorkers).AnyTimes()
+	mock.EXPECT().ReplaceWorker(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.replaceWorker).AnyTimes()
 	mock.EXPECT().CreateCA(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.createCA).AnyTimes()
 	mock.EXPECT().RotateCACertificate(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.rotateCACertificate).AnyTimes()
 	return ibm
@@ -1367,11 +1368,15 @@ func notFound(op kubernetesservice.Operation) error {
 	return &kubernetesservice.APIError{Operation: op, StatusCode: http.StatusNotFound, Code: "A0006", IncidentID: "incident-404"}
 }
 
-// getCluster answers GetCluster by ID or by name.
-func (ibm *flowIBM) getCluster(_ context.Context, idOrName, _ string) (*kubernetesservice.Cluster, error) {
+// getCluster answers GetCluster by ID or by name; a lookup without the flow's resource group fails the flow
+// (resourceGroupRefusal), also before the cluster exists.
+func (ibm *flowIBM) getCluster(_ context.Context, idOrName, resourceGroupID string) (*kubernetesservice.Cluster, error) {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
 	ibm.record("GetCluster " + idOrName)
+	if err := ibm.resourceGroupRefusal(kubernetesservice.OpGetCluster, resourceGroupID); err != nil {
+		return nil, err
+	}
 	if ibm.cluster == nil || (idOrName != ibm.cluster.ID && idOrName != ibm.cluster.Name) {
 		return nil, notFound(kubernetesservice.OpGetCluster)
 	}
@@ -1409,6 +1414,9 @@ func (ibm *flowIBM) createCluster(_ context.Context, req kubernetesservice.Creat
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
 	ibm.record("CreateCluster " + req.Name)
+	if err := ibm.resourceGroupRefusal(kubernetesservice.OpCreateCluster, req.ResourceGroupID); err != nil {
+		return nil, err
+	}
 	if ibm.cluster != nil {
 		ibm.t.Errorf("CreateCluster %s, but IBM cluster %s exists", req.Name, ibm.cluster.Name)
 		return nil, &kubernetesservice.APIError{Operation: kubernetesservice.OpCreateCluster, StatusCode: http.StatusConflict, Code: "E0007"}
@@ -1467,10 +1475,13 @@ func (ibm *flowIBM) controlPlaneMinor() string {
 
 // deleteCluster starts the deletion of the cluster. The flows do not model persistent storage or the registry bucket, so
 // the deletion choices are not recorded; the control plane delete tests check them.
-func (ibm *flowIBM) deleteCluster(_ context.Context, clusterID, _ string, _ kubernetesservice.DeleteClusterOptions) error {
+func (ibm *flowIBM) deleteCluster(_ context.Context, clusterID, resourceGroupID string, _ kubernetesservice.DeleteClusterOptions) error {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
 	ibm.record("DeleteCluster " + clusterID)
+	if err := ibm.resourceGroupRefusal(kubernetesservice.OpDeleteCluster, resourceGroupID); err != nil {
+		return err
+	}
 	if ibm.cluster == nil || clusterID != ibm.cluster.ID {
 		return notFound(kubernetesservice.OpDeleteCluster)
 	}
@@ -1479,10 +1490,13 @@ func (ibm *flowIBM) deleteCluster(_ context.Context, clusterID, _ string, _ kube
 }
 
 // updateControlPlaneVersion starts the control plane update to the newest control plane version of minor.
-func (ibm *flowIBM) updateControlPlaneVersion(_ context.Context, clusterID, minor string) error {
+func (ibm *flowIBM) updateControlPlaneVersion(_ context.Context, clusterID, resourceGroupID, minor string) error {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
 	ibm.record("UpdateControlPlaneVersion " + minor)
+	if err := ibm.resourceGroupRefusal(kubernetesservice.OpUpdateControlPlaneVersion, resourceGroupID); err != nil {
+		return err
+	}
 	if ibm.cluster == nil || clusterID != ibm.cluster.ID || flowControlPlaneFixPacks[minor] == "" {
 		ibm.t.Errorf("UpdateControlPlaneVersion %s %s of an unknown cluster or minor", clusterID, minor)
 		return notFound(kubernetesservice.OpUpdateControlPlaneVersion)
@@ -1508,8 +1522,11 @@ func (ibm *flowIBM) listControlPlaneUpgrades(_ context.Context, clusterID, resou
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
 	ibm.record("ListControlPlaneUpgrades " + clusterID)
-	if ibm.cluster == nil || clusterID != ibm.cluster.ID || resourceGroupID == "" {
-		ibm.t.Errorf("ListControlPlaneUpgrades %s with resource group %q of an unknown cluster", clusterID, resourceGroupID)
+	if err := ibm.resourceGroupRefusal(kubernetesservice.OpListControlPlaneUpgrades, resourceGroupID); err != nil {
+		return nil, err
+	}
+	if ibm.cluster == nil || clusterID != ibm.cluster.ID {
+		ibm.t.Errorf("ListControlPlaneUpgrades %s of an unknown cluster", clusterID)
 		return nil, notFound(kubernetesservice.OpListControlPlaneUpgrades)
 	}
 	current, err := ibmversion.Parse(ibm.cluster.ControlPlaneKubeVersion)
@@ -1533,7 +1550,7 @@ func (ibm *flowIBM) listControlPlaneUpgrades(_ context.Context, clusterID, resou
 // getAdminKubeconfig serves the admin kubeconfig parts of the cluster (GetAdminKubeconfig, the IKS shape with the CA).
 // The flow's control plane omits spec.endpoints.management, so CAPIBM must ask for IBM's default kubeconfig; any other
 // endpoint type is recorded with the call, which the flows' call lists then show.
-func (ibm *flowIBM) getAdminKubeconfig(_ context.Context, clusterID string,
+func (ibm *flowIBM) getAdminKubeconfig(_ context.Context, clusterID, resourceGroupID string,
 	endpoint kubernetesservice.KubeconfigEndpoint) (*kubernetesservice.AdminKubeconfig, error) {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
@@ -1542,22 +1559,31 @@ func (ibm *flowIBM) getAdminKubeconfig(_ context.Context, clusterID string,
 		call += " endpointType=" + string(endpoint)
 	}
 	ibm.record(call)
+	if err := ibm.resourceGroupRefusal(kubernetesservice.OpGetAdminKubeconfig, resourceGroupID); err != nil {
+		return nil, err
+	}
 	return adminAnswer(ibm.creds, true), nil
 }
 
 // getCACertificate serves the cluster CA (GetCACertificate).
-func (ibm *flowIBM) getCACertificate(_ context.Context, clusterID string) (*kubernetesservice.CACertificate, error) {
+func (ibm *flowIBM) getCACertificate(_ context.Context, clusterID, resourceGroupID string) (*kubernetesservice.CACertificate, error) {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
 	ibm.record("GetCACertificate " + clusterID)
+	if err := ibm.resourceGroupRefusal(kubernetesservice.OpGetCACertificate, resourceGroupID); err != nil {
+		return nil, err
+	}
 	return &kubernetesservice.CACertificate{PEM: ibm.creds.ca.pem}, nil
 }
 
 // listWorkerPools lists the pools.
-func (ibm *flowIBM) listWorkerPools(_ context.Context, clusterID string) ([]kubernetesservice.WorkerPool, error) {
+func (ibm *flowIBM) listWorkerPools(_ context.Context, clusterID, resourceGroupID string) ([]kubernetesservice.WorkerPool, error) {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
 	ibm.record("ListWorkerPools " + clusterID)
+	if err := ibm.resourceGroupRefusal(kubernetesservice.OpListWorkerPools, resourceGroupID); err != nil {
+		return nil, err
+	}
 	if ibm.cluster == nil {
 		return nil, notFound(kubernetesservice.OpListWorkerPools)
 	}
@@ -1574,14 +1600,20 @@ func (ibm *flowIBM) createWorkerPool(_ context.Context, req kubernetesservice.Cr
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
 	ibm.record("CreateWorkerPool " + req.Name)
+	if err := ibm.resourceGroupRefusal(kubernetesservice.OpCreateWorkerPool, req.ResourceGroupID); err != nil {
+		return "", err
+	}
 	return ibm.addPool(req.Name, req.Flavor, req.WorkerCountPerZone, req.Zones), nil
 }
 
 // resizeWorkerPool grows a pool; the flows never shrink one.
-func (ibm *flowIBM) resizeWorkerPool(_ context.Context, _, poolID string, sizePerZone int64) error {
+func (ibm *flowIBM) resizeWorkerPool(_ context.Context, _, resourceGroupID, poolID string, sizePerZone int64) error {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
 	ibm.record(fmt.Sprintf("ResizeWorkerPool %s %d", poolID, sizePerZone))
+	if err := ibm.resourceGroupRefusal(kubernetesservice.OpResizeWorkerPool, resourceGroupID); err != nil {
+		return err
+	}
 	for i := range ibm.pools {
 		pool := &ibm.pools[i]
 		if pool.ID != poolID {
@@ -1604,10 +1636,13 @@ func (ibm *flowIBM) resizeWorkerPool(_ context.Context, _, poolID string, sizePe
 }
 
 // removeWorkerPool deletes a pool and its workers.
-func (ibm *flowIBM) removeWorkerPool(_ context.Context, _, poolID string) error {
+func (ibm *flowIBM) removeWorkerPool(_ context.Context, _, resourceGroupID, poolID string) error {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
 	ibm.record("RemoveWorkerPool " + poolID)
+	if err := ibm.resourceGroupRefusal(kubernetesservice.OpRemoveWorkerPool, resourceGroupID); err != nil {
+		return err
+	}
 	ibm.pools = slices.DeleteFunc(ibm.pools, func(p kubernetesservice.WorkerPool) bool { return p.ID == poolID })
 	for i := range ibm.workers {
 		if ibm.workers[i].PoolID == poolID && ibm.workers[i].ActualState != managedscope.WorkerStateDeleted {
@@ -1618,10 +1653,13 @@ func (ibm *flowIBM) removeWorkerPool(_ context.Context, _, poolID string) error 
 }
 
 // listWorkers lists every worker, the deleted ones included (showDeleted=true).
-func (ibm *flowIBM) listWorkers(_ context.Context, clusterID string) ([]kubernetesservice.Worker, error) {
+func (ibm *flowIBM) listWorkers(_ context.Context, clusterID, resourceGroupID string) ([]kubernetesservice.Worker, error) {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
 	ibm.record("ListWorkers " + clusterID)
+	if err := ibm.resourceGroupRefusal(kubernetesservice.OpListWorkers, resourceGroupID); err != nil {
+		return nil, err
+	}
 	if ibm.cluster == nil {
 		return nil, notFound(kubernetesservice.OpListWorkers)
 	}
@@ -1633,10 +1671,13 @@ func (ibm *flowIBM) listWorkers(_ context.Context, clusterID string) ([]kubernet
 // call is recorded as "ReplaceWorker <id>", and a replace without the update also as "ReplaceWorkerWithoutUpdate <id>".
 // CAPIBM sends every replace with update=true; the simulator keeps IBM's update=false behaviour so that the flows can
 // show that no replace keeps a worker's version (no "ReplaceWorkerWithoutUpdate" call is recorded).
-func (ibm *flowIBM) replaceWorker(_ context.Context, _, workerID string, update bool) error {
+func (ibm *flowIBM) replaceWorker(_ context.Context, _, resourceGroupID, workerID string, update bool) error {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
 	ibm.record("ReplaceWorker " + workerID)
+	if err := ibm.resourceGroupRefusal(kubernetesservice.OpReplaceWorker, resourceGroupID); err != nil {
+		return err
+	}
 	if !update {
 		ibm.record("ReplaceWorkerWithoutUpdate " + workerID)
 	}
@@ -1659,18 +1700,18 @@ const flowCASteps = 3
 
 // createCA starts IBM's create step of a CA rotation, as observed on IBM Cloud 2026-11-26: create_in_progress with the
 // request as the trigger date and the control plane refreshed for the whole step. A request without the cluster's
-// resource group is answered as IBM answered it on 2026-11-27 (caResourceGroupRefusal). A createCA while a rotation
-// runs is a test failure: CAPIBM never sends one then. A refusal a flow queued (refuseNextCA) is the answer otherwise,
-// and IBM takes nothing then.
+// resource group is answered as IBM answered it on 2026-11-27 (resourceGroupRefusal). A createCA while a rotation runs
+// is a test failure: CAPIBM never sends one then. A refusal a flow queued (refuseNextCA) is the answer otherwise, and
+// IBM takes nothing then.
 func (ibm *flowIBM) createCA(_ context.Context, clusterID, resourceGroupID string) error {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
 	ibm.record("CreateCA " + clusterID)
+	if err := ibm.resourceGroupRefusal(kubernetesservice.OpCreateCA, resourceGroupID); err != nil {
+		return err
+	}
 	if ibm.cluster == nil || clusterID != ibm.cluster.ID {
 		return notFound(kubernetesservice.OpCreateCA)
-	}
-	if err := ibm.caResourceGroupRefusal(kubernetesservice.OpCreateCA, resourceGroupID); err != nil {
-		return err
 	}
 	if status := ibm.cluster.CARotationStatus; status != "" && status != managedscope.CARotationStatusComplete {
 		ibm.t.Errorf("CreateCA while IBM's CA rotation is in %s", status)
@@ -1685,17 +1726,17 @@ func (ibm *flowIBM) createCA(_ context.Context, clusterID, resourceGroupID strin
 
 // rotateCACertificate starts IBM's rotate step, as observed on IBM Cloud 2026-11-26: 400 Effc1 while a worker IBM
 // created before the end of the create step is left, rotating otherwise. A request without the cluster's resource group
-// is answered like createCA's (caResourceGroupRefusal). A refusal a flow queued (refuseNextCA) comes before the Effc1
+// is answered like createCA's (resourceGroupRefusal). A refusal a flow queued (refuseNextCA) comes before the Effc1
 // check, and IBM takes nothing then.
 func (ibm *flowIBM) rotateCACertificate(_ context.Context, clusterID, resourceGroupID string) error {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
 	ibm.record("RotateCACertificate " + clusterID)
+	if err := ibm.resourceGroupRefusal(kubernetesservice.OpRotateCACertificate, resourceGroupID); err != nil {
+		return err
+	}
 	if ibm.cluster == nil || clusterID != ibm.cluster.ID {
 		return notFound(kubernetesservice.OpRotateCACertificate)
-	}
-	if err := ibm.caResourceGroupRefusal(kubernetesservice.OpRotateCACertificate, resourceGroupID); err != nil {
-		return err
 	}
 	if status := ibm.cluster.CARotationStatus; status != managedscope.CARotationStatusReadyForRotation {
 		ibm.t.Errorf("RotateCACertificate while IBM's CA rotation is in %q", status)
@@ -1714,24 +1755,39 @@ func (ibm *flowIBM) rotateCACertificate(_ context.Context, clusterID, resourceGr
 	return nil
 }
 
-// caResourceGroupRefusal is the simulated IBM's answer to a CA request whose X-Auth-Resource-Group is not the cluster's
-// resource group, nil otherwise; the caller holds mu. Observed on IBM Cloud 2026-11-27 (IKS 1.36 in eu-de, a cluster of
-// a resource group other than the account's default): createCA without the header answered 404 A0006 although the
-// cluster existed, and changed nothing. The simulator is stricter than what was observed: it gives the same answer to
-// rotateCACert and to a wrong non-empty group, neither of which was sent live, because every value but the cluster's
-// is a CAPIBM bug (spec.resourceGroup.id is the group the binding checked). The simulated cluster is always in the
-// Cluster's resource group, never the account's default, so any such request fails the flow, as the live CA lane failed.
+// resourceGroupRefusal is the simulated IBM's answer to a request that names the cluster, or creates it, with an
+// X-Auth-Resource-Group that is not the flow's resource group (testResourceGroupID, spec.resourceGroup.id of every
+// flow's IBMCloudManagedCluster, testInfraSpec), and nil otherwise; the caller holds mu. IBM needs the header on every
+// request that names a cluster, Confirmed by the IKS API team (2026-11-28), and without it IBM answered createCA with
+// 404 A0006 for an existing cluster and changed nothing (observed on IBM Cloud 2026-11-27, IKS 1.36 in eu-de, a cluster
+// of a resource group other than the account's default). The simulator gives that answer to every such request, an
+// empty or a wrong group alike, and fails the flow, because every value but the flow's is a CAPIBM bug. It checks the
+// group whether or not the cluster exists yet, so the lookups before the create, and the create itself, are pinned too:
+// a flow pins the header of every call it makes.
 //
 // Parameters:
-//   - op is the CA operation, for the error.
+//   - op is the operation, for the error.
 //   - resourceGroupID is the resource group the request carried.
-func (ibm *flowIBM) caResourceGroupRefusal(op kubernetesservice.Operation, resourceGroupID string) error {
-	if resourceGroupID == ibm.cluster.ResourceGroupID {
+func (ibm *flowIBM) resourceGroupRefusal(op kubernetesservice.Operation, resourceGroupID string) error {
+	if resourceGroupID == testResourceGroupID {
 		return nil
 	}
-	ibm.t.Errorf("%s sent with resource group %q, not the cluster's %q", op, resourceGroupID, ibm.cluster.ResourceGroupID)
+	ibm.t.Errorf("%s sent with resource group %q, not the flow's %q", op, resourceGroupID, testResourceGroupID)
 	return &kubernetesservice.APIError{Operation: op, StatusCode: http.StatusNotFound, Code: "A0006", IncidentID: "incident-a0006",
 		Description: "The specified cluster could not be found. If applicable, make sure that you target the correct resource group or region."}
+}
+
+// listClusters answers ListClusters, the account-wide listing that names no cluster: the cluster, once created, with
+// its resource group and state, until IBM has deleted it (getCluster then answers 404 too).
+func (ibm *flowIBM) listClusters(context.Context) ([]kubernetesservice.ListedCluster, error) {
+	ibm.mu.Lock()
+	defer ibm.mu.Unlock()
+	ibm.record("ListClusters")
+	if ibm.cluster == nil {
+		return nil, nil
+	}
+	return []kubernetesservice.ListedCluster{{ID: ibm.cluster.ID, Name: ibm.cluster.Name,
+		ResourceGroupID: ibm.cluster.ResourceGroupID, State: ibm.cluster.State}}, nil
 }
 
 // setCAStep sets IBM's caCertRotationStatus and the control plane state that goes with it; the caller holds mu.

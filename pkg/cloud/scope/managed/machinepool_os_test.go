@@ -368,7 +368,7 @@ func TestMachinePoolScopeOperatingSystem(t *testing.T) {
 		// The MachinePool asks for more workers: the growth goes out while the request waits for its grace.
 		f.machinePool.Spec.Replicas = ptr.To[int32](6)
 		f.expect()
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(3)).Return(nil)
+		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(3)).Return(nil)
 		f.clock.Step(time.Minute)
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyResizingReason)))
 	})
@@ -408,7 +408,7 @@ func TestMachinePoolScopeOperatingSystem(t *testing.T) {
 
 		f.ibmPool.OperatingSystem = osNew
 		f.expect()
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(3)).Return(nil)
+		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(3)).Return(nil)
 		f.clock.Step(30 * time.Second)
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyResizingReason)))
 	})
@@ -499,7 +499,7 @@ func testOSReplacements(t *testing.T) {
 	f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
 	f.pool.Status.OperatingSystemUpdate = infrav1.OperatingSystemUpdateRequest{OperatingSystem: osNew,
 		LastRequestTime: metav1.NewTime(poolTestNow.Add(-time.Minute)), Attempts: 1}
-	replace := f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w0", true).Return(nil)
+	replace := f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0", true).Return(nil)
 	gomock.InOrder(append(append(append(f.expect(), f.expect()...), f.expect()...), replace)...)
 
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNode))))
@@ -560,7 +560,7 @@ func testOSReplacementsUnderManual(t *testing.T) {
 
 	// The owner sets spec.rollout.after to now: every worker on the old operating system is older, and w0 goes first.
 	f.pool.Spec.Rollout.After = metav1.NewTime(f.clock.Now())
-	replace := f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w0", true).Return(nil)
+	replace := f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0", true).Return(nil)
 	gomock.InOrder(append(append(append(f.expect(), f.expect()...), f.expect()...), replace)...)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNode))))
 	g.Expect(f.upToDate().Message).To(HavePrefix("replaced 0 of 4 (4 workers still run another operating system than the pool's " +
@@ -679,7 +679,7 @@ func testOSReplacementNotApplied(t *testing.T) {
 	g := NewWithT(t)
 	f := newOSFixture(t, osNew, osNew, osOld)
 	f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
-	replace := f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w0", true).Return(nil)
+	replace := f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0", true).Return(nil)
 	gomock.InOrder(append(append(append(f.expect(), f.expect()...), f.expect()...), replace)...)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNode))))
 	g.Expect(f.pool.Status.OperatingSystemObservedTime).To(Equal(metav1.NewTime(poolTestNow)), "IBM's pool first seen on osNew now")
@@ -743,7 +743,7 @@ func testOSResendTransient(t *testing.T) {
 	// A minute later the pool goes on: the growth the MachinePool asks for goes out.
 	f.machinePool.Spec.Replicas = ptr.To[int32](6)
 	f.expect()
-	f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(3)).Return(nil)
+	f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(3)).Return(nil)
 	f.clock.Step(time.Minute)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyResizingReason)))
 
@@ -781,7 +781,7 @@ func testOSControlPlaneNotDeployed(t *testing.T) {
 	// The pool goes on meanwhile: the growth the MachinePool asks for goes out.
 	f.machinePool.Spec.Replicas = ptr.To[int32](6)
 	f.expect()
-	f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(3)).Return(nil)
+	f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(3)).Return(nil)
 	f.clock.Step(time.Minute)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyResizingReason)))
 
