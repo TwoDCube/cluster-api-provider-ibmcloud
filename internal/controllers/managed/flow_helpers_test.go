@@ -60,6 +60,7 @@ import (
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
 	ksmock "sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice/mock"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/util/drain"
+	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/util/ibmversion"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/util/workloadprobe"
 
 	. "github.com/onsi/gomega"
@@ -1315,6 +1316,7 @@ func newFlowIBM(t *testing.T, mock *ksmock.MockKubernetesService, clk clock.Pass
 	mock.EXPECT().DeleteCluster(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.deleteCluster).AnyTimes()
 	mock.EXPECT().UpdateControlPlaneVersion(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.updateControlPlaneVersion).AnyTimes()
 	mock.EXPECT().ListVersions(gomock.Any()).DoAndReturn(ibm.listVersions).AnyTimes()
+	mock.EXPECT().ListControlPlaneUpgrades(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.listControlPlaneUpgrades).AnyTimes()
 	mock.EXPECT().GetAdminKubeconfig(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.getAdminKubeconfig).AnyTimes()
 	mock.EXPECT().GetCACertificate(gomock.Any(), gomock.Any()).DoAndReturn(ibm.getCACertificate).AnyTimes()
 	mock.EXPECT().ListWorkerPools(gomock.Any(), gomock.Any()).DoAndReturn(ibm.listWorkerPools).AnyTimes()
@@ -1496,6 +1498,36 @@ func (ibm *flowIBM) listVersions(context.Context) (*kubernetesservice.Versions, 
 	ibm.record("ListVersions")
 	return &kubernetesservice.Versions{Kubernetes: []kubernetesservice.ReleaseVersion{
 		{Major: 1, Minor: 36, Patch: 5, Default: true}, {Major: 1, Minor: 37, Patch: 1}}}, nil
+}
+
+// listControlPlaneUpgrades is IBM's upgrade path of the cluster: the control plane fix pack of every minor of
+// flowControlPlaneFixPacks above the control plane's minor (the simulated IBM lists the next minor and beyond; the real
+// one decides per cluster). A request for another cluster, or without the cluster's resource group, fails the test:
+// CAPIBM always sends both.
+func (ibm *flowIBM) listControlPlaneUpgrades(_ context.Context, clusterID, resourceGroupID string) (*kubernetesservice.ControlPlaneUpgrades, error) {
+	ibm.mu.Lock()
+	defer ibm.mu.Unlock()
+	ibm.record("ListControlPlaneUpgrades " + clusterID)
+	if ibm.cluster == nil || clusterID != ibm.cluster.ID || resourceGroupID == "" {
+		ibm.t.Errorf("ListControlPlaneUpgrades %s with resource group %q of an unknown cluster", clusterID, resourceGroupID)
+		return nil, notFound(kubernetesservice.OpListControlPlaneUpgrades)
+	}
+	current, err := ibmversion.Parse(ibm.cluster.ControlPlaneKubeVersion)
+	if err != nil {
+		return nil, err
+	}
+	upgrades := &kubernetesservice.ControlPlaneUpgrades{Versions: []kubernetesservice.ControlPlaneUpgradeVersion{}}
+	for _, version := range flowControlPlaneFixPacks {
+		listed, err := ibmversion.Parse(version)
+		if err != nil {
+			return nil, err
+		}
+		if listed.MinorVersion().Compare(current.MinorVersion()) > 0 {
+			upgrades.Versions = append(upgrades.Versions, kubernetesservice.ControlPlaneUpgradeVersion{Major: listed.Major,
+				Minor: listed.Minor, Patch: listed.Patch, Build: listed.Build})
+		}
+	}
+	return upgrades, nil
 }
 
 // getAdminKubeconfig serves the admin kubeconfig parts of the cluster (GetAdminKubeconfig, the IKS shape with the CA).
