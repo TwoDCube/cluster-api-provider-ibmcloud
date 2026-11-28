@@ -422,7 +422,7 @@ func TestIBMCloudManagedMachinePoolStatusValidation(t *testing.T) {
 					Phase:     infrav1.WorkerDisruptionPhaseWaitingForIBM,
 				},
 			},
-			wantErr: "status.disruption.workerIDs: Required value",
+			wantErr: "workerIDs is required for every operation but Surge",
 		},
 		{
 			name: "disruption_phase_not_in_enum_rejected",
