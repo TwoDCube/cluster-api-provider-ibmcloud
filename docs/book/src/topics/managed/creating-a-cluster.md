@@ -321,8 +321,8 @@ openShift:
 CAPIBM looks the reference up through the IBM Cloud Resource Controller when it is about to create the cluster, before
 it builds the create request: it checks that the reference names one Cloud Object Storage instance that is `active`,
 records it in `status.cosInstance` (CRN, GUID and name) and sends its CRN to IBM. The lookup only reads, and needs the
-Viewer platform role on the instance, which the Administrator role IBM's registry needs on it includes
-([IAM permissions](./prerequisites.md#iam-permissions)). When the reference does not resolve, `IBMClusterProvisioned`
+Viewer platform role on the instance, which the Administrator platform role that IBM documents for its registry
+includes ([IAM permissions](./prerequisites.md#iam-permissions)). When the reference does not resolve, `IBMClusterProvisioned`
 is `False`, `status.cosInstance` is cleared, and nothing is created:
 
 | Reason | When | CAPIBM checks again |
@@ -372,7 +372,8 @@ management cluster's network, which certificate it serves, and what is verified.
 
 * `spec.openShift.imageRegistry.cos` is required and immutable (IBM rejects a ROKS cluster on VPC without it, `E7278`):
   a reference by name, CRN or GUID ([The registry instance](#the-registry-instance-openshift)). The CAPIBM service ID
-  needs the Cloud Object Storage Administrator role on the instance.
+  needs the Cloud Object Storage Administrator platform role on the instance, the role IBM documents for the registry
+  ([IAM permissions](./prerequisites.md#iam-permissions)).
 * Worker flavors need at least 4 vCPU and 16 GB memory (for example `bx2.4x16`; some regions offer only newer flavor
   families, Montreal for example `bxf.4x16`).
 * `entitlement: OCPEntitled` on a pool marks it as covered by an existing OpenShift entitlement (Cloud Pak); it is
