@@ -1047,7 +1047,7 @@ func testRolloutOperatingSystemChangeUnderManual(t *testing.T) {
 	ibm.update(func(w *kubernetesservice.Worker) {
 		w.ActualOperatingSystem, w.DesiredOperatingSystem = "UBUNTU_20_64", "UBUNTU_20_64"
 	})
-	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), mpTestClusterID, mpTestPoolID, "UBUNTU_24_64").Return(nil).Times(1)
+	f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), mpTestClusterID, testResourceGroupID, mpTestPoolID, "UBUNTU_24_64").Return(nil).Times(1)
 	f.reconcileNamed(r, "workers")
 	g.Expect(f.upToDate("workers").Message).To(ContainSubstring("under the Manual policy CAPIBM replaces no worker for it on its " +
 		"own: spec.rollout.after replaces the workers that run another operating system"))

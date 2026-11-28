@@ -1649,7 +1649,19 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 				"1.36.5_1545; set spec.rollout.after to roll them, or set spec.workerUpdates.policy: Automatic; the pool runs several " +
 				"minors (IBM creates the workers it adds, a scale-up's too, on the master's minor; the Manual policy holds only the " +
 				"workers the pool has, and CAPIBM leaves the pool so)"},
+		// The next master minor is the nearest one IBM's upgrade path lists (status.availableDistributionVersions of the
+		// control plane), and the rule is that of the control plane's BlockedByWorkerSkew row (lowestWorkerMinorUnder).
 		{name: "workers that would block the next master minor upgrade say so",
+			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason,
+			modify: func(f *rolloutFixture) {
+				f.cp.Status.AvailableDistributionVersions = []string{"1.37"}
+				for i := range 4 {
+					f.workers[i] = versioned(f.workers[i], "1.34.12_1520", "1.36.5_1545")
+				}
+			},
+			wantMessage: "4 of 4 workers run 1.34, below the master's minor 1.36; set spec.rollout.after to roll them, or set " +
+				"spec.workerUpdates.policy: Automatic; the next master minor upgrade waits until they are replaced (BlockedByWorkerSkew)"},
+		{name: "without a newer minor in IBM's upgrade path no master minor upgrade is named",
 			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason,
 			modify: func(f *rolloutFixture) {
 				for i := range 4 {
@@ -1657,7 +1669,16 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 				}
 			},
 			wantMessage: "4 of 4 workers run 1.34, below the master's minor 1.36; set spec.rollout.after to roll them, or set " +
-				"spec.workerUpdates.policy: Automatic; the next master minor upgrade waits until they are replaced (BlockedByWorkerSkew)"},
+				"spec.workerUpdates.policy: Automatic"},
+		{name: "the nearest listed minor decides, whatever the order and entries at or below the master's",
+			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason,
+			modify: func(f *rolloutFixture) {
+				// 1.39 alone would block 1.35 workers (lowest 1.37); the nearest, 1.37, does not (lowest 1.35).
+				f.cp.Status.AvailableDistributionVersions = []string{"1.39", "1.36", "not-a-minor", "1.37", "1.35"}
+				f.lagBehind("w0", "w1", "w2", "w3")
+			},
+			wantMessage: "4 of 4 workers run 1.35, below the master's minor 1.36; set spec.rollout.after to roll them, or set " +
+				"spec.workerUpdates.policy: Automatic"},
 		// ROKS allows 1 minor of skew (IKS 2): workers one minor behind already block the next master minor upgrade, while IKS
 		// workers one minor behind (the rows above) do not.
 		{name: "ROKS workers one minor behind would block the next master minor upgrade",
@@ -1665,6 +1686,20 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 			modify: func(f *rolloutFixture) {
 				f.cp.Spec.Distribution = controlplanev1.DistributionOpenShift
 				f.cp.Status.DistributionVersion = "4.22.3_1537_openshift"
+				f.cp.Status.AvailableDistributionVersions = []string{"4.23", "5.0"}
+				for i := range 4 {
+					f.workers[i] = versioned(f.workers[i], "4.21.40_1540_openshift", "4.22.3_1540_openshift")
+				}
+			},
+			wantMessage: "4 of 4 workers run 4.21, below the master's minor 4.22; set spec.rollout.after to roll them, or set " +
+				"spec.workerUpdates.policy: Automatic; the next master minor upgrade waits until they are replaced (BlockedByWorkerSkew)"},
+		// Across a major CAPIBM's default holds any worker below the master's minor (lowestWorkerMinorUnder).
+		{name: "ROKS workers below the master's minor would block a new major IBM lists",
+			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason,
+			modify: func(f *rolloutFixture) {
+				f.cp.Spec.Distribution = controlplanev1.DistributionOpenShift
+				f.cp.Status.DistributionVersion = "4.22.3_1537_openshift"
+				f.cp.Status.AvailableDistributionVersions = []string{"5.0"}
 				for i := range 4 {
 					f.workers[i] = versioned(f.workers[i], "4.21.40_1540_openshift", "4.22.3_1540_openshift")
 				}
