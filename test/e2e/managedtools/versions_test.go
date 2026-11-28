@@ -30,9 +30,11 @@ func TestValidateUpgradeStep(t *testing.T) {
 		wantErr string
 	}{
 		{name: "one minor", from: "1.35", to: "1.36"},
-		{name: "two minors", from: "1.35", to: "1.37", wantErr: `IKS_VERSION_UPGRADE_TO "1.37" must be the minor after IKS_VERSION "1.35", that is "1.36"`},
-		{name: "same minor", from: "1.36", to: "1.36", wantErr: `that is "1.37"`},
-		{name: "downgrade", from: "1.36", to: "1.35", wantErr: `that is "1.37"`},
+		// Whether IBM allows the step is IBM's upgrade path's to say, once the cluster exists (expectUpgradeListed).
+		{name: "two minors pass the pre-flight check", from: "1.35", to: "1.37"},
+		{name: "a new major passes the pre-flight check", from: "4.22", to: "5.0"},
+		{name: "same minor", from: "1.36", to: "1.36", wantErr: `IKS_VERSION_UPGRADE_TO "1.36" must be a minor above IKS_VERSION "1.36"`},
+		{name: "downgrade", from: "1.36", to: "1.35", wantErr: `IKS_VERSION_UPGRADE_TO "1.35" must be a minor above IKS_VERSION "1.36"`},
 		{name: "patch in from", from: "1.35.2", to: "1.36", wantErr: `IKS_VERSION: invalid minor version "1.35.2"`},
 		{name: "empty to", from: "1.35", to: "", wantErr: `IKS_VERSION_UPGRADE_TO: invalid minor version ""`},
 	}

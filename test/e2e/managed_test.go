@@ -1203,12 +1203,13 @@ func (l *managedLane) deleteInitialPool(specCtx SpecContext) {
 }
 
 // upgrade sets the initial pool's spec.workerUpdates.policy to Automatic, leaves the added pool on Manual, raises
-// spec.version by one minor and waits for the control plane, then for the workers of the Automatic pool, which follow
-// the control plane's minor on their own, while the spread probe runs. CAPIBM replaces one worker at a time per Cluster
-// (its disruption token), so the follow replaces the initial pool's 3 workers in turn, and while one is replaced, the
-// added pool's worker in its zone keeps the zone's ALB replica running. Each of the 6 workers holds a pinned probe pod,
-// so every replacement must show its drain as an eviction through the Eviction API, and the 3 workers of the Manual
-// pool must keep theirs: the Manual policy holds the control plane's minor (expectManualPoolHeld checks that it keeps
+// spec.version to IKS_VERSION_UPGRADE_TO once IBM's upgrade path lists it for the cluster (expectUpgradeListed) and
+// waits for the control plane, then for the workers of the Automatic pool, which follow the control plane's minor on
+// their own, while the spread probe runs. CAPIBM replaces one worker at a time per Cluster (its disruption token), so
+// the follow replaces the initial pool's 3 workers in turn, and while one is replaced, the added
+// pool's worker in its zone keeps the zone's ALB replica running. Each of the 6 workers holds a pinned probe pod, so
+// every replacement must show its drain as an eviction through the Eviction API, and the 3 workers of the Manual pool
+// must keep theirs: the Manual policy holds the control plane's minor (expectManualPoolHeld checks that it keeps
 // holding it).
 // Once the follow is proven, the step sets the initial pool back to Manual (setPoolPolicy): every later step counts on
 // the initial pool replacing nothing on its own, and under Automatic a worker fix pack IBM publishes during the lane
@@ -1222,6 +1223,7 @@ func (l *managedLane) upgrade(specCtx SpecContext) {
 	waitForProbeHealthy(ctx, workload, "spread", probeReplicas, l.intervals("wait-probe")...)
 	pins := l.pinProbePods(ctx, workloadProxy, workload, iksRollingPools...)
 
+	l.expectUpgradeListed(ctx, c, target)
 	l.setPoolPolicy(ctx, c, initialPoolName, infrav1.WorkerUpdatePolicyAutomatic)
 	held, err := getPool(ctx, c, l.poolKey(extraPoolName))
 	Expect(err).NotTo(HaveOccurred())
@@ -1329,6 +1331,27 @@ func expectManualPoolHolds(ctx context.Context, g Gomega, c client.Client, key c
 	g.Expect(upToDate.Status).To(Equal(metav1.ConditionFalse), "pool %s %s: %s", pool.Name, upToDate.Reason, upToDate.Message)
 	g.Expect(upToDate.Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason),
 		"pool %s: %s", pool.Name, upToDate.Message)
+}
+
+// expectUpgradeListed waits until the control plane's status.controlPlaneVersion.available lists target: the minors
+// IBM's upgrade path lists for the cluster, read by CAPIBM from IBM. Only such a minor is admitted by the control plane's
+// webhook and requested by the controller, so a lane whose IKS_VERSION_UPGRADE_TO IBM does not list fails here, naming
+// the listed minors, instead of in the webhook. The wait also shows that CAPIBM reads IBM's upgrade path live.
+//
+// Parameters:
+//   - ctx bounds the requests and the wait.
+//   - c is a management cluster client with managedScheme.
+//   - target is the minor spec.version is raised to, for example "1.36".
+func (l *managedLane) expectUpgradeListed(ctx context.Context, c client.Client, target string) {
+	Byf("Waiting for IBM's upgrade path of the cluster to list %s (status.controlPlaneVersion.available)", target)
+	eventually(ctx, func(g Gomega) {
+		cp, err := getControlPlane(ctx, c, l.cluster())
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(cp.Status.ControlPlaneVersion.Available).To(ContainElement(target),
+			"status.controlPlaneVersion.available of %s (the minors IBM's upgrade path lists for a %s control plane; "+
+				"VersionUpToDate: %v)", cp.Name, cp.Status.ControlPlaneVersion.Current,
+			conditions.Get(cp, controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateCondition))
+	}, l.intervals("wait-contract")).Should(Succeed())
 }
 
 // expectWorkersOnMinor checks that one pool has followed the control plane: WorkersUpToDate is True for the pool's
