@@ -150,7 +150,10 @@ func deleteResourcesQuery(storage kubernetesservice.PersistentStorage) (string, 
 
 // registryBucketQuery returns IBM's deleteOpenShiftRegistryCOSBucket query value for bucket and whether to send it:
 // nothing for NoRegistryBucket (an IKS cluster has no registry bucket), "false" for Retain, "true" for Delete. Any
-// other value is an error, so that no DELETE deletes the registry's images on a guess.
+// other value is an error, so that no DELETE deletes the registry's images on a guess. "false" is what IBM's CLI sends
+// for `cluster rm -f` without --delete-openshift-registry-cos-bucket, which keeps the bucket; the control plane asks
+// for the same default with no parameter (managed.RegistryBucketOnDelete). Every plan the tooling builds today is
+// Delete.
 //
 // Parameters:
 //   - bucket is the registry bucket choice of the deletion.
