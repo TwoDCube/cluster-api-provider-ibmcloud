@@ -227,7 +227,9 @@ const (
 	// spec.version, whatever patch IBM runs.
 	IBMCloudManagedControlPlaneVersionUpToDateCondition = "VersionUpToDate"
 
-	// IBMCloudManagedControlPlaneVersionUpToDateReason surfaces when the control plane runs the requested minor.
+	// IBMCloudManagedControlPlaneVersionUpToDateReason surfaces when the control plane runs the requested minor. The
+	// message also names the newer minors and the control plane patch IBM's upgrade path lists for the cluster, or says
+	// that CAPIBM cannot read that path and why (status.controlPlaneVersion.available then keeps its last value).
 	IBMCloudManagedControlPlaneVersionUpToDateReason = clusterv1.UpToDateReason
 
 	// IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason surfaces while a requested minor update is in
@@ -248,23 +250,27 @@ const (
 	// sends the update again at the time the message names, never in a tight loop.
 	IBMCloudManagedControlPlaneVersionUpToDateUpgradeCanceledReason = "UpgradeCanceled"
 
-	// IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason surfaces when spec.version is
-	// more than one minor above the control plane.
+	// IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason surfaces when IBM's upgrade path for
+	// the cluster does not list spec.version but lists a minor between the control plane's and spec.version, which the
+	// message names to set first, and when IBM refused updateMaster as a version skip.
 	IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason = "VersionSkipNotAllowed"
 
 	// IBMCloudManagedControlPlaneVersionUpToDateDowngradeNotAllowedReason surfaces when spec.version is
 	// below the control plane minor.
 	IBMCloudManagedControlPlaneVersionUpToDateDowngradeNotAllowedReason = "DowngradeNotAllowed"
 
-	// IBMCloudManagedControlPlaneVersionUpToDateVersionNotAvailableReason surfaces when IBM does not offer the
-	// requested minor.
+	// IBMCloudManagedControlPlaneVersionUpToDateVersionNotAvailableReason surfaces when IBM's upgrade path for
+	// the cluster does not list spec.version and nothing on the way to it (often nothing at all, for a control plane on
+	// the newest version); the message names what IBM lists.
 	IBMCloudManagedControlPlaneVersionUpToDateVersionNotAvailableReason = "VersionNotAvailable"
 
 	// IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason surfaces when, after a raise of
-	// spec.version, IBM refused a call that the update needs before it can be requested (listing the offered
-	// versions or the workers) with an answer that a retry with backoff does not fix, such as HTTP 400 or 404 (HTTP 403
-	// is PermissionDenied). The message names the call and IBM's error code; the call is made again at the next poll of
-	// the control plane.
+	// spec.version, CAPIBM cannot read IBM's upgrade path for the cluster, whatever IBM answered (an error, no answer,
+	// or an answer CAPIBM cannot read, such as versions numbered for the other distribution), because CAPIBM never
+	// requests a version that path did not list; or when IBM
+	// refused listing the workers, which the update needs before it can be requested, with an answer that a retry with
+	// backoff does not fix, such as HTTP 400 or 404 (HTTP 403 is PermissionDenied). The message names the call and IBM's
+	// HTTP status or error code; the call is made again at the next poll of the control plane, or with backoff.
 	IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason = "IBMAPIError"
 
 	// IBMCloudManagedControlPlaneVersionUpToDateUnparsableVersionReason surfaces, with status Unknown, when
