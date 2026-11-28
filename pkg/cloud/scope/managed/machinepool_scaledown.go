@@ -598,11 +598,12 @@ func (sd *scaleDown) newRunner() (*removalRunner, error) {
 //   - target is the size per zone the resize asks IBM for.
 func (sd *scaleDown) resizeCall(target int64) removalCall {
 	clusterID, poolID, kubernetes := sd.s.ControlPlane.Status.ClusterID, sd.pool.ID, sd.clients.kubernetes
+	resourceGroupID := sd.s.InfraCluster.Spec.ResourceGroup.ID
 	return removalCall{
 		op:     kubernetesservice.OpResizeWorkerPool,
 		action: fmt.Sprintf("shrinking worker pool %s of IBM cluster %s to %d workers per zone", sd.pool.Name, clusterID, target),
 		send: func(ctx context.Context) error {
-			return kubernetes.ResizeWorkerPool(ctx, clusterID, poolID, target)
+			return kubernetes.ResizeWorkerPool(ctx, clusterID, resourceGroupID, poolID, target)
 		},
 	}
 }
@@ -624,13 +625,14 @@ func (sd *scaleDown) resizeCall(target int64) removalCall {
 // so a restart never sends one twice within DisruptionSettleDelay.
 func (sd *scaleDown) removeChosenCall() removalCall {
 	clusterID, kubernetes := sd.s.ControlPlane.Status.ClusterID, sd.clients.kubernetes
+	resourceGroupID := sd.s.InfraCluster.Spec.ResourceGroup.ID
 	return removalCall{
 		op: kubernetesservice.OpRemoveWorker,
 		action: fmt.Sprintf("removing the chosen %s of worker pool %s of IBM cluster %s", listWorkers(sd.plan.Victims),
 			sd.pool.Name, clusterID),
 		send: func(ctx context.Context) error {
 			for _, id := range sd.chosen.Remove {
-				err := kubernetes.RemoveWorker(ctx, clusterID, id)
+				err := kubernetes.RemoveWorker(ctx, clusterID, resourceGroupID, id)
 				if err != nil && kubernetesservice.Classify(kubernetesservice.OpRemoveWorker, err) != kubernetesservice.ClassNotFound {
 					return err
 				}

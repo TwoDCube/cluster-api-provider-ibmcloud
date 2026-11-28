@@ -277,8 +277,8 @@ func newScaleDownFixture(t *testing.T, refusals map[string]error) *scaleDownFixt
 // calls for gomock.InOrder.
 func (f *scaleDownFixture) expect() []any {
 	return []any{
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return([]kubernetesservice.WorkerPool{f.ibmPool}, nil),
-		f.ibm.EXPECT().ListWorkers(gomock.Any(), poolTestClusterID).Return(f.workers, nil),
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return([]kubernetesservice.WorkerPool{f.ibmPool}, nil),
+		f.ibm.EXPECT().ListWorkers(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(f.workers, nil),
 	}
 }
 
@@ -538,7 +538,7 @@ func TestMachinePoolScopeScaleDownClusterMinimum(t *testing.T) {
 
 		// 1. IBM refuses the first removal: hold in WaitingForIBM, never an error, and the second victim is not sent.
 		f.expect()
-		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").Return(e1437)
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0").Return(e1437)
 		holds("the refusal")
 		g.Expect(f.ready().Message).To(Equal(refusal))
 		g.Expect(f.persisted).To(HaveLen(1))
@@ -555,7 +555,7 @@ func TestMachinePoolScopeScaleDownClusterMinimum(t *testing.T) {
 		// 3. After DisruptionSettleDelay the removal is sent again while CAPIBM's own gate passes ...
 		f.clock.Step(2 * time.Minute)
 		f.expect()
-		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").Return(e1437)
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0").Return(e1437)
 		holds("the retry")
 		g.Expect(f.pool.Status.Disruption.IBMRequestTime.Time).To(Equal(poolTestNow.Add(4 * time.Minute)))
 
@@ -573,7 +573,7 @@ func TestMachinePoolScopeScaleDownClusterMinimum(t *testing.T) {
 		f.cordonVictims(true)
 		f.ibmPool.AutoscaleEnabled = true
 		f.expect()
-		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").Return(&kubernetesservice.APIError{
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0").Return(&kubernetesservice.APIError{
 			Operation: kubernetesservice.OpRemoveWorker, StatusCode: http.StatusForbidden, Description: "Forbidden. The request will not be permitted."})
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonExternallyAutoscaled))))
 		f.expect()
@@ -600,7 +600,7 @@ func TestMachinePoolScopeScaleDownCallFailures(t *testing.T) {
 		f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 		f.cordonVictims(true)
 		f.expect()
-		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0").
 			Return(apiError(kubernetesservice.OpRemoveWorker, http.StatusInternalServerError, ""))
 		g.Expect(f.reconcile().Kind).To(Equal(OutcomeTransient))
 		g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM))
@@ -616,7 +616,7 @@ func TestMachinePoolScopeScaleDownCallFailures(t *testing.T) {
 		f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 		f.cordonVictims(true)
 		f.expect()
-		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0").
 			Return(apiError(kubernetesservice.OpRemoveWorker, http.StatusForbidden, ""))
 		g.Expect(f.reconcile().Kind).To(Equal(OutcomeTerminal))
 		g.Expect(f.ready().Reason).To(Equal(MachinePoolIBMAPIErrorReason))
@@ -629,7 +629,7 @@ func TestMachinePoolScopeScaleDownCallFailures(t *testing.T) {
 		f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 		f.cordonVictims(true)
 		f.expect()
-		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0").
 			Return(apiError(kubernetesservice.OpRemoveWorker, http.StatusForbidden, "E3e8a"))
 		g.Expect(f.reconcile().Kind).To(Equal(OutcomeTerminal))
 		refused := f.ready().DeepCopy()
@@ -809,8 +809,8 @@ func TestMachinePoolScopeScaleDownWithoutVictims(t *testing.T) {
 		f := newScaleDownFixture(t, nil)
 		f.workers = f.workers[4:]
 		f.expect()
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).DoAndReturn(
-			func(context.Context, string, string, int64) error {
+		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(1)).DoAndReturn(
+			func(context.Context, string, string, string, int64) error {
 				g.Expect(f.persisted).To(HaveLen(1), "lastDisruptionTime is persisted before the call")
 				return nil
 			})
@@ -827,7 +827,7 @@ func TestMachinePoolScopeScaleDownWithoutVictims(t *testing.T) {
 		f := newScaleDownFixture(t, nil)
 		f.workers = f.workers[4:]
 		f.expect()
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).
+		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(1)).
 			Return(apiError(kubernetesservice.OpResizeWorkerPool, http.StatusBadRequest, ClusterMinimumErrorCode))
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForClusterMinimum))))
 		message := f.ready().Message
@@ -841,7 +841,7 @@ func TestMachinePoolScopeScaleDownWithoutVictims(t *testing.T) {
 		f := newScaleDownFixture(t, nil)
 		f.workers = f.workers[4:]
 		f.expect()
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).
+		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(1)).
 			Return(apiError(kubernetesservice.OpResizeWorkerPool, http.StatusForbidden, "E3e8a"))
 		g.Expect(f.reconcile().Kind).To(Equal(OutcomeTerminal))
 		refused := f.ready().DeepCopy()
@@ -914,8 +914,8 @@ func TestMachinePoolScopeScaleDownDrainLimits(t *testing.T) {
 		f.clock.Step(20 * time.Second)
 		f.expect()
 		gomock.InOrder(
-			f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").Return(nil),
-			f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w1").Return(nil),
+			f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0").Return(nil),
+			f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w1").Return(nil),
 		)
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonResizing))))
 		g.Expect(f.events()).To(BeEmpty(), "the timeout is announced once")
@@ -1067,7 +1067,7 @@ func TestMachinePoolScopeScaleDownRefusedThenRaised(t *testing.T) {
 			f.cordonVictims(true)
 			f.ibmPool.AutoscaleEnabled = tc.auto
 			f.expect()
-			f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").Return(tc.err)
+			f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0").Return(tc.err)
 			g.Expect(f.reconcile().Kind).To(Equal(OutcomeNotDone))
 			f.events()
 
@@ -1089,7 +1089,7 @@ func TestMachinePoolScopeScaleDownRefusedThenRaised(t *testing.T) {
 		f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 		f.cordonVictims(true)
 		f.expect()
-		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0").
 			Return(apiError(kubernetesservice.OpRemoveWorker, http.StatusInternalServerError, ""))
 		g.Expect(f.reconcile().Kind).To(Equal(OutcomeTransient))
 		f.events()
@@ -1111,7 +1111,7 @@ func TestMachinePoolScopeScaleDownRefusedThenRaised(t *testing.T) {
 		f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 		f.cordonVictims(true)
 		f.expect()
-		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0").
 			Return(apiError(kubernetesservice.OpRemoveWorker, http.StatusInternalServerError, ""))
 		g.Expect(f.reconcile().Kind).To(Equal(OutcomeTransient))
 
@@ -1129,7 +1129,7 @@ func TestMachinePoolScopeScaleDownRefusedThenRaised(t *testing.T) {
 		f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 		f.cordonVictims(true)
 		f.expect()
-		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0").
 			Return(apiError(kubernetesservice.OpRemoveWorker, http.StatusInternalServerError, ""))
 		g.Expect(f.reconcile().Kind).To(Equal(OutcomeTransient))
 
@@ -1149,7 +1149,7 @@ func TestMachinePoolScopeScaleDownRefusedThenRaised(t *testing.T) {
 		f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 		f.cordonVictims(true)
 		f.expect()
-		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0").
 			Return(apiError(kubernetesservice.OpRemoveWorker, http.StatusInternalServerError, ""))
 		g.Expect(f.reconcile().Kind).To(Equal(OutcomeTransient))
 
@@ -1171,7 +1171,7 @@ func TestMachinePoolScopeScaleDownRefusedThenRaised(t *testing.T) {
 		f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 		f.cordonVictims(true)
 		f.expect()
-		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0").
 			Return(apiError(kubernetesservice.OpRemoveWorker, http.StatusBadRequest, ClusterMinimumErrorCode))
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForClusterMinimum))))
 		// The capacity rule of the pre-call gate reports over the refusal record.
@@ -1205,7 +1205,7 @@ func TestMachinePoolScopeScaleDownRefusedThenRaised(t *testing.T) {
 			f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 			f.cordonVictims(true)
 			f.expect()
-			f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").
+			f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0").
 				Return(apiError(kubernetesservice.OpRemoveWorker, http.StatusBadRequest, ClusterMinimumErrorCode))
 			g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForClusterMinimum))))
 			tc.modify(f)
@@ -1288,7 +1288,7 @@ func TestMachinePoolScopeScaleDownGuardBlocked(t *testing.T) {
 		// it the pool would keep auto-rebalance off in both zones.
 		f.workers = withState(f.workers, WorkerStateDeleted, "w0", "w1")
 		f.expect()
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).Return(nil)
+		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(1)).Return(nil)
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonResizing))))
 		g.Expect(f.lease()).NotTo(BeNil(), "the token is held until IBM's pool shows the size")
 
@@ -1357,7 +1357,7 @@ func TestMachinePoolScopeScaleDownReleasesAnIdleToken(t *testing.T) {
 		f.others = append(f.others, heldLease(DisruptionTokenHolder(f.pool)))
 		f.workers = f.workers[4:]
 		f.expect()
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).Return(nil)
+		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(1)).Return(nil)
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyResizingReason)))
 		g.Expect(f.lease()).To(BeNil())
 	})
@@ -1367,7 +1367,7 @@ func TestMachinePoolScopeScaleDownReleasesAnIdleToken(t *testing.T) {
 		f.others = append(f.others, heldLease(DisruptionTokenHolder(f.pool)))
 		f.machinePool.Spec.Replicas = ptr.To[int32](6)
 		f.expect()
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(3)).Return(nil)
+		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(3)).Return(nil)
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyResizingReason)))
 		g.Expect(f.lease()).To(BeNil())
 	})
@@ -1378,7 +1378,7 @@ func TestMachinePoolScopeScaleDownReleasesAnIdleToken(t *testing.T) {
 		f.others = append(f.others, other, heldLease(DisruptionTokenHolder(other)))
 		f.workers = f.workers[4:]
 		f.expect()
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(1)).Return(nil)
+		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(1)).Return(nil)
 		f.reconcile()
 		g.Expect(f.lease().Spec.HolderIdentity).To(Equal(ptr.To(DisruptionTokenHolder(other))))
 	})
@@ -1402,7 +1402,7 @@ func TestScaleDownRunner(t *testing.T) {
 	newScaleDown := func(f *scaleDownFixture, desired int64) *scaleDown {
 		f.t.Helper()
 		scope := f.scope()
-		scope.ControlPlane = f.cp
+		scope.ControlPlane, scope.InfraCluster = f.cp, f.infra
 		sd, err := scope.newScaleDown(scaleDownInput{clients: &poolClients{kubernetes: f.ibm}, pool: &f.ibmPool, workers: f.workers,
 			desired: desired, workload: workloadNodes{client: f.workload, nodes: readNodes(f.t, f.workload)}})
 		NewWithT(f.t).Expect(err).NotTo(HaveOccurred())
@@ -1424,8 +1424,8 @@ func TestScaleDownRunner(t *testing.T) {
 		g.Expect(runner.call.op).To(Equal(kubernetesservice.OpRemoveWorker))
 		g.Expect(runner.call.action).To(Equal("removing the chosen workers w0, w1 of worker pool workers of IBM cluster " + poolTestClusterID))
 		gomock.InOrder(
-			f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").Return(nil),
-			f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w1").Return(nil),
+			f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0").Return(nil),
+			f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w1").Return(nil),
 		)
 		g.Expect(runner.call.send(context.Background())).To(Succeed())
 		resize := sd.resizeCall(1)
