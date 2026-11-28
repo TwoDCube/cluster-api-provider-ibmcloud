@@ -354,19 +354,23 @@ func (p PersistentStorage) deleteResources() (string, bool) {
 // IBM's deleteOpenShiftRegistryCOSBucket query parameter as a named choice of three: no parameter, false and true.
 // Unlike PersistentStorage its zero value is valid: NoRegistryBucket sends no parameter, as the SDK's own RemoveCluster
 // request does, which is the only choice for an IKS cluster (it has no registry bucket) and the form in which the
-// control plane asks IBM to keep the bucket of a ROKS cluster (managed.RegistryBucketOnDelete), because IBM was observed
-// to keep the bucket without the parameter, while how it handles an explicit false is not yet verified.
+// control plane asks IBM to keep the bucket of a ROKS cluster (managed.RegistryBucketOnDelete), because keeping the
+// bucket is IBM's default without the parameter, as it is the IBM Cloud CLI's `cluster rm -f` without
+// --delete-openshift-registry-cos-bucket (which sends false).
 type RegistryBucket string
 
 const (
 	// NoRegistryBucket sends no deleteOpenShiftRegistryCOSBucket: the choice for a cluster without a registry bucket
-	// (IKS), and for a ROKS cluster whose bucket is to be kept. Observed on IBM Cloud 2026-11-26 (ROKS 4.22, eu-de):
-	// without the parameter IBM kept the registry bucket, with deleteResources=false and true alike.
+	// (IKS), and for a ROKS cluster whose bucket is to be kept, since IBM's default without the parameter keeps the
+	// bucket and its service key (the IKS API team's answer of 2026-11-28 and IBM's CLI reference, cited at
+	// managed.RegistryBucketOnDelete). Observed on IBM Cloud 2026-11-26 (ROKS 4.22, eu-de): without the parameter IBM
+	// kept the registry bucket, with deleteResources=false and true alike.
 	NoRegistryBucket RegistryBucket = ""
 	// RetainRegistryBucket sends deleteOpenShiftRegistryCOSBucket=false: it asks IBM to keep the registry bucket, the
-	// images in it and its service key. IBM's API description documents only true, and that IBM handles false as it
-	// handles the absent parameter is not yet verified against IBM Cloud, so the control plane does not send it until
-	// IBM confirms that (managed.RegistryBucketOnDelete) and keeps a bucket with NoRegistryBucket meanwhile.
+	// images in it and its service key. It is the IBM Cloud CLI's own form of that default: its plugin (container-service
+	// 1.0.905) sends false for `cluster rm -f` without --delete-openshift-registry-cos-bucket, for which IBM's CLI
+	// reference documents that the bucket and its service key are not deleted (managed.RegistryBucketOnDelete). The
+	// control plane sends NoRegistryBucket for the same choice, the form observed on IBM Cloud.
 	RetainRegistryBucket RegistryBucket = "Retain"
 	// DeleteRegistryBucket sends deleteOpenShiftRegistryCOSBucket=true: it asks IBM to delete the registry bucket, with
 	// every image in it, and its service key (IBM's API description of the parameter: "To delete the COS bucket and the
@@ -396,8 +400,8 @@ type DeleteClusterOptions struct {
 	// Delete, never the zero value.
 	PersistentStorage PersistentStorage
 	// RegistryBucket is the choice for the registry bucket, sent as deleteOpenShiftRegistryCOSBucket: NoRegistryBucket
-	// (the zero value, no parameter) for an IKS cluster and for a ROKS cluster whose bucket is to be kept, Delete for a
-	// ROKS cluster whose bucket is to be deleted; RetainRegistryBucket sends an explicit false.
+	// (the zero value, no parameter, IBM's default) for an IKS cluster and for a ROKS cluster whose bucket is to be
+	// kept, Delete for a ROKS cluster whose bucket is to be deleted; RetainRegistryBucket sends an explicit false.
 	RegistryBucket RegistryBucket
 }
 
