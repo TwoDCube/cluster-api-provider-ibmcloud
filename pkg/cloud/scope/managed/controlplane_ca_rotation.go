@@ -20,9 +20,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -216,11 +219,13 @@ type CARotationAction struct {
 //   - Row 3. The request is satisfied: True RotationComplete; the first time CAPIBM sees a rotation it drove completed,
 //     Completed.
 //   - Row 4. IBM reports no rotation, or rotation_complete, and the request is not satisfied: IBM takes no createCA
-//     while a rotation runs, so this is the only row that starts one. In this order: a cluster or control plane IBM
-//     takes no CA request in (CARotationRequestAllowed) is WaitingForIBM; IBM's refusal of the last request is kept
-//     until caRefusalRetry after it (RotationRefused, written for this generation); a createCA sent less than
+//     while a rotation runs, so this is the only row that starts one. In this order: IBM's refusal of the last request
+//     is kept until caRefusalRetry after it (RotationRefused, written for this generation); a createCA sent less than
 //     caCreateGrace ago that IBM does not show yet waits (CreatingCertificateAuthority, or WaitingForIBM while IBM's
-//     busy answer to it is the current condition); a control plane update in flight goes first
+//     answer to it is the current condition: a busy answer, a 404, a 401, a 429 or another 4xx without a row of its
+//     own, CARotationCallOutcome, with IBM's status, code and description), unless IBM refused it with a refusal's hour
+//     that a change of the spec has ended (refusalReleased), which asks again at once; a cluster or control plane IBM
+//     takes no CA request in (CARotationRequestAllowed) is WaitingForIBM; a control plane update in flight goes first
 //     (WaitingForVersionUpdate; IBM holds control plane updates during a rotation, DecideControlPlaneAction row 4);
 //     otherwise CreateCA, recording the request.
 //   - Rows 5 to 7 drive only a rotation that serves the request (drives): one CAPIBM already drives, or one that began
@@ -237,11 +242,12 @@ type CARotationAction struct {
 //     counting what is left per pool, and naming a control plane update IBM shows: the pools wait for one IBM applies
 //     now, not for one it only shows queued, which IBM holds until the rotation has completed
 //     (VersionUpdateHoldsWorkers). Once all are: IBM's refusal is kept as in row 4; a rotateCACert sent less than
-//     caRotateRetry ago waits (IBM may answer Effc1 or a busy answer, whose condition stays until then, or show
-//     rotating at the next look); a cluster IBM takes no CA request in is WaitingForIBM; otherwise RotateCA, recording
-//     the request. IBM pools no IBMCloudManagedMachinePool manages (Unmanaged) do not stop CAPIBM, because a CA
-//     rotation can be urgent: they are named in every message of the step, the caller warns once, and IBM's Effc1 tells
-//     whether their workers still need replacing.
+//     caRotateRetry ago waits (IBM may answer Effc1 or another refusal without a refusal's hour, whose condition stays
+//     until then, or show rotating at the next look), unless a change of the spec has ended IBM's refusal of it, as in
+//     row 4; a cluster IBM takes no CA request in is WaitingForIBM; otherwise RotateCA, recording the request. IBM
+//     pools no IBMCloudManagedMachinePool manages (Unmanaged) do not stop CAPIBM, because a CA rotation can be urgent:
+//     they are named in every message of the step (IBM's refusals of the rotate included, CARotationCallOutcome), the
+//     caller warns once, and IBM's Effc1 tells whether their workers still need replacing.
 //   - Row 7. rotating: RotatingCertificateAuthority, polled every minute.
 //
 // A rotation CAPIBM drives is driven to its end whatever its start, because IBM takes no createCA during a rotation.
@@ -457,33 +463,42 @@ func (in CARotationInput) satisfied(record controlplanev1.CertificateAuthorityRo
 // between, which may still see IBM's rotation_complete of that rotation, decide on its real start and keep the request
 // unsatisfied whatever IBM answered (refused, lost, or not shown yet), and the grace and refusal holds below apply.
 //
+// The holds of the last request come first, before the state check, as in row 6 (decideReady): while one holds, nothing
+// is sent whatever IBM's state, and the condition reports that request, so that a state CAPIBM saw in between neither
+// ends a refusal's hour early nor stays in the condition after IBM has left it. A change of the spec ends a refusal's
+// hour (keptRefusal) and with it the grace of the refused request (refusalReleased), so the request goes out at once
+// instead of the grace text "IBM does not show the create step yet" for a request IBM refused.
+//
 // Parameters:
 //   - record: the record so far.
 //   - why: the sentence that says why the request is not satisfied.
 func (in CARotationInput) decideStart(record controlplanev1.CertificateAuthorityRotation, why string) CARotationAction {
 	c := in.Cluster
 	creating := controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCreatingCertificateAuthorityReason
-	if allowed, state := CARotationRequestAllowed(c); !allowed {
-		return CARotationAction{Record: record, Poll: IntervalSteadyState, Condition: caCondition(metav1.ConditionFalse,
-			controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForIBMReason,
-			fmt.Sprintf("%s; IBM reports %s, and CAPIBM asks IBM for a new CA once IBM reports the control plane deployed and a "+
-				"cluster state that allows control plane updates", capitalize(why), state))}
-	}
 	if refusal, until, ok := in.keptRefusal(record.CreateRequestTime.Time); ok {
 		return CARotationAction{Record: record, Poll: IntervalSteadyState, RecheckAt: until, Condition: refusal}
 	}
-	if sent := record.CreateRequestTime.Time; !sent.IsZero() && in.Now.Before(sent.Add(caCreateGrace)) {
+	if sent := record.CreateRequestTime.Time; !sent.IsZero() && in.Now.Before(sent.Add(caCreateGrace)) && !in.refusalReleased() {
 		again := sent.Add(caCreateGrace)
 		action := CARotationAction{Record: record, Poll: IntervalCARotation, RecheckAt: again, Condition: caCondition(metav1.ConditionFalse,
 			creating, fmt.Sprintf("CAPIBM asked IBM for a new CA of cluster %s at %s; IBM does not show the create step yet, "+
 				"and CAPIBM asks again at %s if it still does not", c.ID, bindingTime(sent), bindingTime(again)))}
 		if in.Current != nil && in.Current.Status == metav1.ConditionFalse &&
 			in.Current.Reason == controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForIBMReason {
-			// IBM answered that request as busy (CARotationCallOutcome): its answer is the better report until the next
-			// request, as for the rotate (decideReady).
+			// IBM refused that request without a refusal's hour (CARotationCallOutcome: a busy answer, a 404, a 401, a 429 or
+			// another 4xx without a row of its own; IBM took nothing): its answer, with IBM's status, code and description,
+			// is the report until the next request, as for the rotate (decideReady). Within the grace the condition can be
+			// WaitingForIBM only by that answer: the decision's own WaitingForIBM below comes only after the grace, and every
+			// request writes CreatingCertificateAuthority before it is sent.
 			action.Poll, action.Condition = IntervalSteadyState, caCondition(metav1.ConditionFalse, in.Current.Reason, in.Current.Message)
 		}
 		return action
+	}
+	if allowed, state := CARotationRequestAllowed(c); !allowed {
+		return CARotationAction{Record: record, Poll: IntervalSteadyState, Condition: caCondition(metav1.ConditionFalse,
+			controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForIBMReason,
+			fmt.Sprintf("%s; IBM reports %s, and CAPIBM asks IBM for a new CA once IBM reports the control plane deployed and a "+
+				"cluster state that allows control plane updates", capitalize(why), state))}
 	}
 	if in.VersionUpdateRequest != "" {
 		return CARotationAction{Record: record, Poll: IntervalSteadyState, Condition: caCondition(metav1.ConditionFalse,
@@ -559,7 +574,7 @@ func (in CARotationInput) decideReady(record controlplanev1.CertificateAuthority
 		action.Poll, action.RecheckAt, action.Condition = IntervalSteadyState, until, refusal
 		return action
 	}
-	if sent := record.RotateRequestTime.Time; !sent.Before(cutoff) && in.Now.Before(sent.Add(caRotateRetry)) {
+	if sent := record.RotateRequestTime.Time; !sent.Before(cutoff) && in.Now.Before(sent.Add(caRotateRetry)) && !in.refusalReleased() {
 		// A rotate of this rotation was sent a moment ago: IBM shows rotating at the next look, or refused it with Effc1,
 		// whose condition stays until the next attempt.
 		action.Poll, action.RecheckAt = IntervalSteadyState, sent.Add(caRotateRetry)
@@ -570,7 +585,8 @@ func (in CARotationInput) decideReady(record controlplanev1.CertificateAuthority
 			controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForIBMReason,
 			controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForUnmanagedWorkersReason,
 		}, in.Current.Reason) {
-			// IBM's answer to that request (Effc1) is the better report until the next one.
+			// IBM's answer to that request (Effc1, or a refusal without a refusal's hour: a busy answer, a 404, a 401, a 429
+			// or another 4xx without a row of its own, CARotationCallOutcome) is the report until the next one.
 			action.Condition = caCondition(metav1.ConditionFalse, in.Current.Reason, in.Current.Message)
 		}
 		return action
@@ -750,6 +766,20 @@ func (in CARotationInput) earlyStartNote(start time.Time) string {
 		bindingTime(start), bindingTime(in.RotateAfter), bindingTime(start))
 }
 
+// refusalReleased reports whether the current condition is IBM's refusal of the last CA request with a refusal's hour
+// (RotationRefused) that a change of the spec has ended: it was written for an older generation, so keptRefusal no
+// longer keeps it. The refusal's message promises that CAPIBM asks again at once after a change of the spec, and the
+// request's own hold (caCreateGrace, caRotateRetry) must not delay that: the hold protects a request IBM may have taken,
+// and a refused request is in nobody's hands. Within that hold a RotationRefused can only be IBM's answer to the
+// request on record, because every request writes CreatingCertificateAuthority or RotatingCertificateAuthority before
+// it is sent and only CARotationCallOutcome writes RotationRefused, after the answer.
+func (in CARotationInput) refusalReleased() bool {
+	current := in.Current
+	return current != nil && current.Status == metav1.ConditionFalse &&
+		current.Reason == controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotationRefusedReason &&
+		current.ObservedGeneration != in.Generation
+}
+
 // keptRefusal returns IBM's refusal of the last CA request, as the current condition records it (RotationRefused,
 // written for this generation), while caRefusalRetry after the request has not passed, and the time it ends; ok is false
 // when no refusal holds.
@@ -883,44 +913,80 @@ func plural(n int, noun string) string {
 type CARotationCallResult struct {
 	// Accepted is true when IBM took the request (any 2xx): the caller emits the step's Normal event.
 	Accepted bool
-	// Condition replaces the condition of the decision; its Type is empty when the decision's stays.
+	// Condition replaces the condition of the decision; its Type is empty when the decision's stays. It is set exactly
+	// for a refusal (caRequestRefused), also when Handled is false.
 	Condition metav1.Condition
 	// Terminal is true for an answer a retry does not fix (RotationRefused): the outcome is Terminal.
 	Terminal bool
-	// RecheckAt is when the request is sent again: the end of the retry or of the refusal hold.
+	// RecheckAt is when the request is sent again: the end of the request's hold (caCreateGrace, caRotateRetry) or of
+	// the refusal hold (caRefusalRetry); the zero time when the decision's condition stays.
 	RecheckAt time.Time
-	// Handled is false for an answer the caller hands to its common error handling (401, 429, 5xx, a lost answer, a 404).
+	// Handled is false for an answer whose outcome the caller's common error handling picks (caCallFailed: a 401
+	// rebuilds the authenticator, a 429 waits for Retry-After, anything else goes to controller-runtime's backoff).
+	// Condition and RecheckAt still apply when they are set.
 	Handled bool
 }
 
+// caMaxIBMDescription is the longest description of IBM's that a CertificateAuthorityUpToDate message quotes, in
+// characters; a longer one is cut there and ends in "...". The descriptions IBM was observed to send are under 300
+// characters (the error fixtures of kubernetesservice), so the cut only guards the condition against an unusual answer.
+const caMaxIBMDescription = 400
+
 // CARotationCallOutcome maps IBM's answer to a CA request to what the step reports. It is pure.
 //
+// The CA step sends a request only on the answer of this reconcile's GetCluster, which found the cluster
+// (reconcileCARotation runs only for a bound cluster that exists). So any answer is IBM's answer about the request, and
+// a refusal is reported as one: every refusal (caRequestRefused: an answer that says IBM took nothing, or a request that
+// was not sent because CAPIBM's own check or the IAM token service refused it) sets the condition with IBM's status,
+// code and description (caIBMReference; for a request that was not sent, why), so that the condition never keeps the
+// decision's "IBM does not show the step yet" text for a request IBM refused, and no other answer sets it. The
+// message never carries IBM's incident ID, which changes with every answer. For the rotate, every refusal's message
+// ends with the IBM pools no IBMCloudManagedMachinePool manages (unmanagedNote of action.Unmanaged), as every other
+// message of row 6 does: the decision keeps a refusal's message until the next request, and the note in it tells the
+// decision that the caller has warned about those pools already (WarnUnmanaged), so the Warning is not emitted again
+// at every reconcile of the hold. The rows:
+//
 //   - Success: Accepted; the decision's condition stays.
+//   - No refusal (ClassTransient: a 5xx, IBM's internal error E0004 whatever its status, a lost or undecodable answer;
+//     or an answer outside 4xx that no row classifies, for example a 3xx): not Handled, and no condition. IBM may have
+//     taken the request, so the decision's condition stays (CreatingCertificateAuthority or
+//     RotatingCertificateAuthority: a request that may be in flight, which also holds the outbound traffic protection
+//     step, caStepInFlight); the record holds the next request for its hold, and the controller log has IBM's answer.
 //   - 400 Effc1 to the rotate (ClassWorkersNotReplaced): IBM wants more workers replaced. WaitingForUnmanagedWorkers when
 //     the cluster has IBM pools no IBMCloudManagedMachinePool manages, else WaitingForIBM, quoting IBM's description;
 //     the rotate is sent again caRotateRetry after this request. Never terminal.
 //   - IBM's busy answers (ClassControlPlaneNotDeployed: Ef9cc; ClassCARotationInProgress: E27fd;
-//     ClassOperationInProgress: any other 409): IBM took nothing. WaitingForIBM with IBM's status and code and what
-//     they mean, never terminal; the request is sent again when its hold ends, caCreateGrace after a createCA and
-//     caRotateRetry after a rotateCACert, for which its record already holds it. A busy control plane is no refusal:
-//     CAPIBM's other day-2 requests (a control plane update, an outbound traffic protection change) and IBM's own
-//     control plane patches refresh the control plane, and a CA request that meets such a refresh waits for it, not for
-//     an hour.
-//   - 403, 400 and a request kubernetesservice refused to send (ClassPermissionDenied, ClassBadRequest):
-//     RotationRefused, Terminal, sent again caRefusalRetry after this request or after a spec change. The message names
-//     IBM's code, never its incident ID, so a repeated refusal writes the same condition.
-//   - Anything else (401, 429, 5xx, a lost answer, 404): not Handled; the record holds the next request for
-//     caCreateGrace or caRotateRetry, and the caller's common handling retries (a 404 is reported by the next
-//     GetCluster through the binding).
+//     ClassOperationInProgress: any other 409): IBM took nothing. WaitingForIBM with IBM's answer and what it means,
+//     never terminal; the request is sent again when its hold ends, caCreateGrace after a createCA and caRotateRetry
+//     after a rotateCACert, for which its record already holds it. A busy control plane is no refusal: CAPIBM's other
+//     day-2 requests (a control plane update, an outbound traffic protection change) and IBM's own control plane
+//     patches refresh the control plane, and a CA request that meets such a refresh waits for it, not for an hour.
+//   - 404 (ClassNotFound): IBM did not find the cluster for the request although this reconcile's GetCluster found it
+//     in resourceGroupID, which the binding checked and the request carried as X-Auth-Resource-Group. WaitingForIBM with
+//     IBM's answer, never terminal, sent again when the request's hold ends, as after a busy answer: the record holds
+//     it (the same retry as a lost answer's), and the steady poll looks at IBM in between. IBM took nothing: observed on
+//     IBM Cloud 2026-11-27 for createCA (404 A0006 without the header, caCertRotationStatus unchanged); for rotateCACert
+//     the same is assumed. A cluster that is really gone (deleted between the GetCluster and the request) is reported by
+//     the next reconcile's GetCluster through the binding, and the CA step does not run then.
+//   - 403, a 400 or 422 that no row above names, and a request kubernetesservice refused to send
+//     (ClassPermissionDenied, ClassBadRequest): RotationRefused, Terminal, sent again caRefusalRetry after this request
+//     or at once after a spec change (the decision ends the request's own hold for such a refusal of an older
+//     generation, refusalReleased). The message names IBM's code and description, or, for a request that was not sent,
+//     kubernetesservice's reason.
+//   - 401 (IBM's, or the IAM token service's refusal before the request was sent), 429, and another 4xx without a row of
+//     its own (ClassUnknown with a 4xx status, for example 405): WaitingForIBM with the answer and the end of the
+//     request's hold, but not Handled: the caller's common handling picks the outcome (caCallFailed), and the record
+//     holds the next request until the hold ends.
 //
 // Parameters:
 //   - op: kubernetesservice.OpCreateCA or OpRotateCACertificate.
 //   - err: IBM's answer; nil for success.
 //   - action: the decision that sent the request; its Record holds the request time and its Unmanaged the IBM pools
-//     no IBMCloudManagedMachinePool manages.
+//     no IBMCloudManagedMachinePool manages, which every refusal's message names (only a decision of row 6 sets it).
 //   - clusterID: the IBM cluster ID, for the message.
-//   - identityDescription: credentials.Identity.Description of the identity the call used, for a 403.
-//   - resourceGroupID: the resource group the roles are needed on, for a 403.
+//   - identityDescription: credentials.Identity.Description of the identity the call used, for a 401 or a 403.
+//   - resourceGroupID: the resource group the request carried (spec.resourceGroup.id, which the binding checked against
+//     the cluster this reconcile's GetCluster found), for a 404, and the one the roles are needed on, for a 403.
 //
 // It returns an error when op is neither CA operation or the action carries no request time for it.
 func CARotationCallOutcome(op kubernetesservice.Operation, err error, action CARotationAction, clusterID, identityDescription,
@@ -942,47 +1008,146 @@ func CARotationCallOutcome(op kubernetesservice.Operation, err error, action CAR
 	if sent.IsZero() {
 		return CARotationCallResult{}, fmt.Errorf("CARotationCallOutcome needs the request time of %s in the decision's record", op)
 	}
-	reference := cpIBMCode(err)
+	reference := caIBMReference(err)
 	refused := controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotationRefusedReason
-	switch class := kubernetesservice.Classify(op, err); class {
-	case kubernetesservice.ClassNone:
+	waiting := controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForIBMReason
+	// refusal is the condition of every refusal: the message ends with the IBM pools no IBMCloudManagedMachinePool
+	// manages, which only a rotate's decision names ("" otherwise), so that a kept refusal names them as every message
+	// of row 6 does and the decision does not warn about them again (WarnUnmanaged reads caUnmanagedNote).
+	unmanaged := unmanagedNote(action.Unmanaged)
+	refusal := func(reason, message string) metav1.Condition {
+		return caCondition(metav1.ConditionFalse, reason, message+unmanaged)
+	}
+	// waitFor is the result of a refusal after which the request is sent again when its own hold ends; handled says
+	// whether this function picks the outcome (the caller's NotDone at the steady poll) or the caller's common handling
+	// does (caCallFailed).
+	waitFor := func(message string, handled bool) CARotationCallResult {
+		return CARotationCallResult{Handled: handled, RecheckAt: sent.Add(hold), Condition: refusal(waiting, message)}
+	}
+	again := bindingTime(sent.Add(hold))
+	switch class := kubernetesservice.Classify(op, err); {
+	case class == kubernetesservice.ClassNone:
 		return CARotationCallResult{Accepted: true, Handled: true}, nil
-	case kubernetesservice.ClassWorkersNotReplaced:
-		again := sent.Add(caRotateRetry)
-		reason := controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForIBMReason
-		message := fmt.Sprintf("Every worker of the cluster's IBMCloudManagedMachinePools was replaced for the new CA, but IBM "+
-			"refused the rotate of cluster %s with HTTP 400%s: %q; CAPIBM asks again at %s", clusterID, reference,
-			ibmDescription(err), bindingTime(again))
+	case !caRequestRefused(op, err):
+		// Not a refusal: IBM may have taken the request (a 5xx, a lost answer, IBM's internal error E0004 whatever its
+		// status, or an answer outside 4xx without a row), so the decision's condition stays.
+		return CARotationCallResult{}, nil
+	case class == kubernetesservice.ClassWorkersNotReplaced:
+		// IBM's fixed description, quoted after the code as before caIBMReference existed: the text the book and the
+		// opt-in e2e lane quote.
+		retry := sent.Add(caRotateRetry)
+		reason := waiting
 		if len(action.Unmanaged) > 0 {
 			reason = controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForUnmanagedWorkersReason
-			message += unmanagedNote(action.Unmanaged)
 		}
-		return CARotationCallResult{Handled: true, RecheckAt: again, Condition: caCondition(metav1.ConditionFalse, reason, message)}, nil
-	case kubernetesservice.ClassControlPlaneNotDeployed, kubernetesservice.ClassCARotationInProgress, kubernetesservice.ClassOperationInProgress:
-		again := sent.Add(hold)
-		message := fmt.Sprintf("IBM Cloud answered CAPIBM's request %s with HTTP %d%s: %s, so IBM took nothing; CAPIBM asks "+
-			"again at %s", what, cpIBMStatus(err), reference, busyAnswerMeaning(class), bindingTime(again))
-		return CARotationCallResult{Handled: true, RecheckAt: again, Condition: caCondition(metav1.ConditionFalse,
-			controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForIBMReason, message)}, nil
-	case kubernetesservice.ClassPermissionDenied:
-		again := sent.Add(caRefusalRetry)
+		return CARotationCallResult{Handled: true, RecheckAt: retry, Condition: refusal(reason, fmt.Sprintf("Every worker of the "+
+			"cluster's IBMCloudManagedMachinePools was replaced for the new CA, but IBM refused the rotate of cluster %s with "+
+			"HTTP 400%s: %q; CAPIBM asks again at %s", clusterID, cpIBMCode(err), ibmDescription(err), bindingTime(retry)))}, nil
+	case class == kubernetesservice.ClassControlPlaneNotDeployed, class == kubernetesservice.ClassCARotationInProgress,
+		class == kubernetesservice.ClassOperationInProgress:
+		return waitFor(fmt.Sprintf("IBM Cloud answered CAPIBM's request %s with HTTP %d%s: %s, so IBM took nothing; CAPIBM asks "+
+			"again at %s", what, cpIBMStatus(err), reference, busyAnswerMeaning(class), again), true), nil
+	case class == kubernetesservice.ClassNotFound:
+		return waitFor(fmt.Sprintf("IBM Cloud answered CAPIBM's request %s with HTTP %d%s, although GetCluster found the cluster "+
+			"in resource group %s a moment before and the request targeted that resource group; IBM took nothing, and CAPIBM "+
+			"asks again at %s (a cluster that is gone is reported by IBMClusterProvisioned)", what, cpIBMStatus(err), reference,
+			resourceGroupID, again), true), nil
+	case class == kubernetesservice.ClassPermissionDenied:
+		retry := sent.Add(caRefusalRetry)
 		message := cpPermissionDeniedMessage(identityDescription, what, reference, resourceGroupID) +
-			fmt.Sprintf("; CAPIBM asks again at %s or after a change of the spec", bindingTime(again))
-		return CARotationCallResult{Handled: true, Terminal: true, RecheckAt: again,
-			Condition: caCondition(metav1.ConditionFalse, refused, message)}, nil
-	case kubernetesservice.ClassBadRequest:
-		again := sent.Add(caRefusalRetry)
-		message := fmt.Sprintf("IBM Cloud refused %s with HTTP %d%s; the controller log has IBM's description; CAPIBM asks again "+
-			"at %s or after a change of the spec", what, cpIBMStatus(err), reference, bindingTime(again))
-		return CARotationCallResult{Handled: true, Terminal: true, RecheckAt: again,
-			Condition: caCondition(metav1.ConditionFalse, refused, message)}, nil
+			fmt.Sprintf("; CAPIBM asks again at %s or after a change of the spec", bindingTime(retry))
+		return CARotationCallResult{Handled: true, Terminal: true, RecheckAt: retry, Condition: refusal(refused, message)}, nil
+	case class == kubernetesservice.ClassBadRequest:
+		retry := sent.Add(caRefusalRetry)
+		answer := fmt.Sprintf("IBM Cloud refused %s with HTTP %d%s", what, cpIBMStatus(err), reference)
+		if errors.Is(err, kubernetesservice.ErrInvalidRequest) {
+			// Nothing was sent, so there is no answer of IBM's: kubernetesservice's own reason says what is wrong.
+			answer = fmt.Sprintf("CAPIBM did not send its request %s: %v", what, err)
+		}
+		return CARotationCallResult{Handled: true, Terminal: true, RecheckAt: retry, Condition: refusal(refused,
+			fmt.Sprintf("%s; CAPIBM asks again at %s or after a change of the spec", answer, bindingTime(retry)))}, nil
+	case class == kubernetesservice.ClassUnauthorized:
+		message := credentialsRejection(identityDescription, what, err) + reference
+		if !errors.Is(err, kubernetesservice.ErrCredentialsRejected) {
+			message += "; IBM took nothing"
+		}
+		return waitFor(fmt.Sprintf("%s; CAPIBM rebuilds its authenticator and asks again at %s; check that the API key of %s is "+
+			"valid and not deleted", message, again, identityDescription), false), nil
+	case class == kubernetesservice.ClassRateLimited:
+		return waitFor(fmt.Sprintf("IBM Cloud answered CAPIBM's request %s with HTTP %d%s: IBM limits the rate of requests, so IBM "+
+			"took nothing; CAPIBM asks again at %s, and not before IBM's Retry-After", what, cpIBMStatus(err), reference, again), false), nil
 	default:
-		return CARotationCallResult{}, nil
+		// Another 4xx, which no row of kubernetesservice classifies (ClassUnknown; caRequestRefused let only a 4xx of
+		// that class through): a refusal all the same.
+		return waitFor(fmt.Sprintf("IBM Cloud answered CAPIBM's request %s with HTTP %d%s, an answer CAPIBM has no rule for; IBM "+
+			"took nothing, and CAPIBM asks again at %s", what, cpIBMStatus(err), reference, again), false), nil
 	}
 }
 
-// ibmDescription returns IBM's description of an answer, "" when err is not one; it is quoted only for Effc1, whose
-// text is fixed and says what to do.
+// caRequestRefused reports whether err, the answer to the CA request op, is a refusal, so that IBM took nothing. It
+// decides by kubernetesservice's class of the answer (Classify), as CARotationCallOutcome does, so that the two agree
+// for every answer: CARotationCallOutcome sets the condition exactly when this returns true.
+//
+//   - A refusal: every class that names one (Effc1, a busy answer, a 404, a 400 or 422, a 401, a 403, a 429), which
+//     includes a request that was never sent because kubernetesservice refused it (ErrInvalidRequest, ClassBadRequest)
+//     or the IAM token service rejected the credentials (ErrCredentialsRejected, ClassUnauthorized); and another
+//     answer of IBM's with an HTTP 4xx status that no row classifies (ClassUnknown), a client error on which IBM does
+//     not act.
+//   - No refusal: success; ClassTransient, for which IBM may have taken the request: a 5xx, IBM's internal error E0004
+//     whatever its status (kubernetesservice classifies it Transient also with a 4xx status), a lost answer and one
+//     kubernetesservice could not decode; and an answer outside 4xx that no row classifies (for example a 3xx).
+//
+// Parameters:
+//   - op: kubernetesservice.OpCreateCA or OpRotateCACertificate; the classes depend on the operation (Effc1 is a row of
+//     the rotate only).
+//   - err: the error CreateCA or RotateCACertificate returned; nil is no refusal.
+func caRequestRefused(op kubernetesservice.Operation, err error) bool {
+	switch kubernetesservice.Classify(op, err) {
+	case kubernetesservice.ClassNone, kubernetesservice.ClassTransient:
+		return false
+	case kubernetesservice.ClassUnknown:
+		status := cpIBMStatus(err)
+		return status >= http.StatusBadRequest && status < http.StatusInternalServerError
+	default:
+		return true
+	}
+}
+
+// caIBMReference returns IBM's code and description of an answer for a CertificateAuthorityUpToDate message, to follow
+// the HTTP status: ` (IBM code A0006, "The specified cluster could not be found. ...")`, only the one IBM sent, or ""
+// when IBM sent neither or err is not one of IBM's answers. The description is folded to one line and cut at
+// caMaxIBMDescription characters; the incident ID is never included, because it changes with every answer. IBM sends
+// the same description for the same refusal, so a repeated refusal writes the same condition; and the CA step writes a
+// refusal only when a request is answered (at most once per caRotateRetry, caCreateGrace or caRefusalRetry), and the
+// decision keeps that condition unchanged until the next request, so even a description that changed would cost one
+// status write per request, not one per reconcile.
+//
+// Parameters:
+//   - err: the error a KubernetesService method returned.
+func caIBMReference(err error) string {
+	var apiErr *kubernetesservice.APIError
+	if !errors.As(err, &apiErr) {
+		return ""
+	}
+	var parts []string
+	if apiErr.Code != "" {
+		parts = append(parts, "IBM code "+apiErr.Code)
+	}
+	if description := strings.Join(strings.Fields(apiErr.Description), " "); description != "" {
+		if utf8.RuneCountInString(description) > caMaxIBMDescription {
+			description = string([]rune(description)[:caMaxIBMDescription]) + "..."
+		}
+		parts = append(parts, strconv.Quote(description))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(parts, ", ") + ")"
+}
+
+// ibmDescription returns IBM's description of an answer, "" when err is not one. Only the Effc1 message quotes it
+// this way, after the code (IBM's text is fixed and says what to do); every other refusal names IBM's description
+// through caIBMReference.
 //
 // Parameters:
 //   - err: the error a KubernetesService method returned.
@@ -1279,7 +1444,12 @@ func (s *ControlPlaneScope) sendCARequest(ctx context.Context, c *kubernetesserv
 		}
 		return step
 	default:
-		return caRotationStep{outcome: s.caCallFailed(ctx, failure)}
+		// The common handling picks the outcome; a refusal (a 401, a 429, another 4xx without a row) still replaces the
+		// decision's condition, which would otherwise keep saying that IBM may show the step yet.
+		if result.Condition.Type != "" {
+			conditions.Set(cp, result.Condition)
+		}
+		return caRotationStep{outcome: s.caCallFailed(ctx, failure), recheckAt: result.RecheckAt}
 	}
 }
 
@@ -1314,9 +1484,10 @@ func caWaitOutcome(action CARotationAction) Outcome {
 // caCallFailed returns how to go on after an IBM call of the CA rotation step that CARotationCallOutcome leaves to the
 // common handling, by its class: a 401 rebuilds only this identity's authenticator and retries at the steady interval;
 // a 429 waits for the rate-limit backoff; a definitive answer to the pool listing (403, 400, 404) is logged and looked at
-// again at the next poll; anything else (5xx, a lost answer) goes to controller-runtime's backoff. The record holds the
-// next request for its grace or retry whatever the class, so none of them resends a CA request early. It writes no
-// condition: the decision's stays.
+// again at the next poll; anything else (5xx, a lost answer, a 4xx without a row) goes to controller-runtime's backoff.
+// The record holds the next request for its grace or retry whatever the class, so none of them resends a CA request
+// early. It writes no condition: its callers do (sendCARequest the refusal CARotationCallOutcome names, or keeps the
+// decision's; caRotationPoolsFailed the listing's).
 //
 // Parameters:
 //   - ctx carries the reconcile's logger.

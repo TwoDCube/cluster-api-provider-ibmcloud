@@ -326,10 +326,13 @@ func Classify(op Operation, err error) ErrorClass {
 func classifyOperation(op Operation, apiErr *APIError) ErrorClass {
 	switch op {
 	case OpCreateCA, OpRotateCACertificate:
-		// A 404 G0004 for a cluster IBM does not know (observed on IBM Cloud 2026-11-26) is ClassNotFound like every 404,
-		// which the control plane's next GetCluster reports. IBM's answer to a createCA while a rotation runs is not yet
-		// verified against IBM Cloud; CAPIBM sends createCA only for a cluster without a rotation or after
-		// rotation_complete, and classifies any refusal by its status after the rows of classifyCARequest.
+		// A 404 is ClassNotFound like every 404, whatever its code: G0004 for a cluster IBM does not know (observed on IBM
+		// Cloud 2026-11-26), and A0006 for an existing cluster outside the account's default resource group when the
+		// request lacked X-Auth-Resource-Group (observed on IBM Cloud 2026-11-27). The class does not tell the two apart,
+		// so a caller does not read a 404 to a CA request as a missing cluster: its own GetCluster says whether the
+		// cluster exists. IBM's answer to a createCA while a rotation runs is not yet verified against IBM Cloud; CAPIBM
+		// sends createCA only for a cluster without a rotation or after rotation_complete, and classifies any refusal by
+		// its status after the rows of classifyCARequest.
 		return classifyCARequest(op, apiErr)
 	case OpCreateCluster:
 		return classifyCreateCluster(apiErr)
