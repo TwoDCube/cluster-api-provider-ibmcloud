@@ -318,6 +318,29 @@ func COSInstanceTransitionalStates() []string {
 	return []string{"provisioning", "pre_provisioning"}
 }
 
+// registryCOSRole is the IAM role on the Cloud Object Storage instance of spec.openShift.imageRegistry.cos that IBM
+// documents for the internal registry of a ROKS cluster, as CAPIBM's messages name it (cosInstanceRole) and the IAM page
+// of the book asks for it: the Administrator platform role. IBM's documentation names no other role for the registry:
+//   - IBM's IAM roles page (https://cloud.ibm.com/docs/openshift?topic=openshift-iam-platform-access-roles#cluster-create-permissions,
+//     last updated 2026-07-07) requires it on "an individual instance or all instances" to create a cluster;
+//   - IBM's troubleshooting page for the bucket (https://cloud.ibm.com/docs/openshift?topic=openshift-ts_cos_bucket_cluster_create,
+//     last updated 2026-08-25) names a creator without it, and an API key of the region and resource group without
+//     permissions to the instance, as reasons why IBM could not create the bucket and its IAM service key.
+//
+// Not yet verified against IBM Cloud: that the same role is all IBM needs to delete the bucket and its service key
+// (spec.deletion.registryBucket Delete, deleteOpenShiftRegistryCOSBucket=true). IBM documents no role for that
+// deletion: neither its CLI reference of cluster rm and --delete-openshift-registry-cos-bucket
+// (https://cloud.ibm.com/docs/openshift?topic=openshift-kubernetes-service-cli#cluster-rm-cli) nor its Removing clusters
+// page (https://cloud.ibm.com/docs/openshift?topic=openshift-remove) names one, and Cloud Object Storage's IAM page
+// (https://cloud.ibm.com/docs/cloud-object-storage?topic=cloud-object-storage-iam#iam-roles) lists removing a bucket
+// under the Writer service access role without saying which credentials IBM's own deletion uses. The deletions observed
+// on IBM Cloud 2026-11-26 (eu-de and ca-mon, ROKS 4.22) ran with a test key scoped to one resource group, whose Cloud
+// Object Storage roles were not recorded, so they do not narrow it. Default: the Administrator platform role, the only
+// role IBM documents for the registry bucket and its service key. Fallback: the role that IBM's refusal, or a bucket
+// the ROKS e2e lane still lists after its deletion, shows to be missing, named here (one line) and on the IAM page of
+// the book.
+const registryCOSRole = "the Administrator platform role"
+
 // MinWorkersAtCreate returns the smallest total number of workers CAPIBM accepts for the initial worker pool of
 // createCluster, across all its zones: 1 for Kubernetes and 2 for OpenShift. An unknown distribution gets the stricter
 // 2. Confirmed by the IKS API team (2026-11-23): "2 total", which is an OpenShift requirement (OpenShift needs at least

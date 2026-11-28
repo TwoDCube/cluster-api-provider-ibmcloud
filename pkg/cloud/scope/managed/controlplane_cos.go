@@ -54,10 +54,10 @@ const (
 	cosShownMatches = 3
 
 	// cosInstanceRole is what a 403 message asks for: the Resource Controller shows an instance to credentials with a
-	// platform role on it, and the Administrator role that IBM's registry needs on the instance (the IAM page of the
-	// book) includes Viewer.
-	cosInstanceRole = "the Viewer platform role (or higher) on the Cloud Object Storage instance, which the Administrator " +
-		"role that IBM's registry needs on it includes"
+	// platform role on it, and registryCOSRole, the role that IBM documents for its registry on the instance (the IAM
+	// page of the book), includes Viewer.
+	cosInstanceRole = "the Viewer platform role (or higher) on the Cloud Object Storage instance, which " + registryCOSRole +
+		" that IBM documents for its registry includes"
 
 	// cosCRNSegments and the indexes below describe the CRN of an instance:
 	// crn:v1:<cname>:<ctype>:<service-name>:<location>:<scope>:<service-instance>:<resource-type>:<resource>, with an
