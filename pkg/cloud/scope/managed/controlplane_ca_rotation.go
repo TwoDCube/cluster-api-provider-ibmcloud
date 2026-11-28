@@ -769,9 +769,9 @@ func (in CARotationInput) decideReady(record controlplanev1.CertificateAuthority
 	record, needsWorkers := in.withWorkerListing(record, CARotationStatusReadyForRotation)
 	replacing := fmt.Sprintf("IBM created a new CA for cluster %s (CA rotation status %s) and rotates to it once every worker IBM "+
 		"created before %s, also one that never joined as a Node, is replaced: CAPIBM replaces those of pools whose "+
-		"spec.workerUpdates.policy is Automatic, "+
-		"one at a time and drained, and those of Manual pools once the pool's spec.rollout.after asks for them, then asks IBM "+
-		"to rotate", c.ID, CARotationStatusReadyForRotation, bindingTime(cutoff))
+		"spec.workerUpdates.policy is Automatic, drained, as each pool's spec.rollout.strategy says, and those of Manual "+
+		"pools once the pool's spec.rollout.after asks for them, then asks IBM to rotate", c.ID,
+		CARotationStatusReadyForRotation, bindingTime(cutoff))
 	if needsWorkers {
 		// No cutoff without the listing (see above); a cutoff on record without one is dropped, so that no pool counts
 		// for it any longer.
@@ -1096,9 +1096,9 @@ func (in CARotationInput) workersLeft(cutoff, from time.Time) caWorkersLeft {
 // waitingForRolloutNote is the part of a ReplacingWorkers or WaitingForWorkerRollout message that tells the owner how
 // the Manual pools that wait for them get their workers replaced; "" when no pool waits. CAPIBM never replaces the
 // workers of a Manual pool on its own, for a CA rotation neither: the owner's spec.rollout.after, set to a time after
-// the rotation's rollout time (caRotationRolloutFrom), replaces every worker the rotation counts (one at a time,
-// drained, with IBM's update), and the Automatic policy would let CAPIBM replace them (and take IBM's updates from then
-// on).
+// the rotation's rollout time (caRotationRolloutFrom), replaces every worker the rotation counts (drained, as the
+// pool's spec.rollout.strategy says, with IBM's update), and the Automatic policy would let CAPIBM replace them (and
+// take IBM's updates from then on).
 //
 // Parameters:
 //   - waiting: caWorkersLeft.waiting.
@@ -1109,8 +1109,9 @@ func waitingForRolloutNote(waiting []string, cutoff, from time.Time) string {
 		return ""
 	}
 	return fmt.Sprintf("; CAPIBM replaces no worker of a Manual pool on its own: set spec.rollout.after of %s to a time "+
-		"after %s, which replaces the workers one at a time and drained (with IBM's update, onto the control plane's minor), or "+
-		"set spec.workerUpdates.policy: Automatic", strings.Join(waiting, ", "), caRolloutFromText(cutoff, from))
+		"after %s, which replaces the workers, drained, as the pool's spec.rollout.strategy says (with IBM's update, onto "+
+		"the control plane's minor), or set spec.workerUpdates.policy: Automatic", strings.Join(waiting, ", "),
+		caRolloutFromText(cutoff, from))
 }
 
 // caRolloutFromText names the rotation's rollout time (caRotationRolloutFrom) in the messages that ask the owner of a

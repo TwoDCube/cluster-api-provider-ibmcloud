@@ -1040,7 +1040,7 @@ func TestControlPlaneVersionSkewNamesThePools(t *testing.T) {
 		"IBMCloudManagedMachinePool held (spec.workerUpdates.policy Manual) keeps its workers on their minor: set its " +
 		"spec.rollout.after to replace them onto the control plane's minor, or set its spec.workerUpdates.policy: Automatic; " +
 		"IBMCloudManagedMachinePool follows (spec.workerUpdates.policy Automatic) replaces its workers onto the control plane's minor, " +
-		"one at a time once the disruption checks allow it"))
+		"as spec.rollout.strategy says once the disruption checks allow it"))
 }
 
 // TestControlPlaneVersionSkewPoolListFailure checks the failure path of the skew guard's pool listing: when the

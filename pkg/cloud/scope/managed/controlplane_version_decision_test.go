@@ -1507,7 +1507,8 @@ func TestDecideControlPlaneActionSkewNamesThePools(t *testing.T) {
 				"minor: IBMCloudManagedMachinePools a-manual, z-manual (spec.workerUpdates.policy Manual) keep their workers on " +
 				"their minor: set their spec.rollout.after to replace them onto the control plane's minor, or set their " +
 				"spec.workerUpdates.policy: Automatic; IBMCloudManagedMachinePool auto (spec.workerUpdates.policy Automatic) " +
-				"replaces its workers onto the control plane's minor, one at a time once the disruption checks allow it; IBM pools p-d, " +
+				"replaces its workers onto the control plane's minor, as spec.rollout.strategy says once the disruption checks allow it; " +
+				"IBM pools p-d, " +
 				"p-x, which no IBMCloudManagedMachinePool manages: replace their workers yourself with `ibmcloud ks worker " +
 				"replace --update`"},
 		{name: "a pool without a poolID makes no IBM pool unmanaged",
