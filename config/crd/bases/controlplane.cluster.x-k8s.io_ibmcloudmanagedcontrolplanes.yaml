@@ -57,7 +57,8 @@ spec:
       name: Endpoint
       priority: 1
       type: string
-    - description: Newer minors IBM offers for the master (informational)
+    - description: Minors IBM's upgrade path lists for the master, the only ones spec.version
+        can be raised to
       jsonPath: .status.availableDistributionVersions
       name: Upgrades
       priority: 1
@@ -419,8 +420,14 @@ spec:
                 description: |-
                   version is the IBM product minor, MAJOR.MINOR without a "v" prefix: "1.36" for Kubernetes, "4.21" for
                   OpenShift. IBM deploys the newest patch of that minor and applies later master patches itself; a patch cannot be
-                  chosen, and CAPIBM never requests or tracks master patches (it reports them in status). Raise it by exactly one
-                  minor to upgrade the master; it can never go down. The controller never writes this field.
+                  chosen, and CAPIBM never requests or tracks master patches (it reports them in status). To upgrade the master, raise
+                  it to a minor that IBM's upgrade path lists for this cluster, which status.availableDistributionVersions shows (for
+                  example 1.37 for a 1.36 master, or 4.23 or 5.0 for an OpenShift 4.22 master); CAPIBM requests no other. While a
+                  master update to a newer minor is in progress (status.targetDistributionVersion names that minor, or CAPIBM's
+                  request waits with MasterVersionUpToDate UpgradePending), it can only be set to that update's minor or back to the
+                  master's: an update in progress cannot be redirected, and CAPIBM runs no unattended upgrade chains, so the next
+                  minor is chosen once status.distributionVersion reports the new one. It can never go down. The controller never
+                  writes this field.
 
                   This is the CAPI contract's spec.version, deliberately not in the contract's Kubernetes "vX.Y.Z" form: the value
                   is what IBM accepts and lists, minor-only as CAPA's AWSManagedControlPlane accepts "1.29", and for OpenShift an
@@ -441,9 +448,10 @@ spec:
             type: object
             x-kubernetes-validations:
             - message: distribution Kubernetes needs a 1.x version and no openShift;
-                distribution OpenShift needs a 4.x version and openShift.imageRegistry.cos
+                distribution OpenShift needs an OpenShift version (not a 1.x Kubernetes
+                version) and openShift.imageRegistry.cos
               rule: 'self.distribution == ''Kubernetes'' ? (self.version.startsWith(''1.'')
-                && !has(self.openShift)) : (self.version.startsWith(''4.'') && has(self.openShift))'
+                && !has(self.openShift)) : (!self.version.startsWith(''1.'') && has(self.openShift))'
             - message: ibmCloudClusterName cannot be added or removed after creation
               rule: has(self.ibmCloudClusterName) == has(oldSelf.ibmCloudClusterName)
             - message: 'endpoints.publicServiceEndpoint is immutable: IBM cannot switch
@@ -477,13 +485,16 @@ spec:
             properties:
               availableDistributionVersions:
                 description: |-
-                  availableDistributionVersions lists the minors newer than the master's that IBM offers for this distribution,
-                  MAJOR.MINOR in ascending order, for example ["1.37", "1.38"] or ["4.22"]. It is informational only: the master
-                  stays up to date (MasterVersionUpToDate True) while it runs spec.version, whatever this list holds,
-                  and nothing is updated until spec.version is raised, one step at a time. The list comes from IBM's
-                  list of offered versions, which the controller reads at most once an hour per set of credentials and region, so
-                  a new minor shows up here within about an hour. It is empty (omitted) when IBM offers nothing newer or the
-                  controller has not read IBM's list yet; when IBM cannot be asked, the previous list is kept.
+                  availableDistributionVersions lists the minors above the master's that IBM's upgrade path lists for this cluster,
+                  the minors spec.version can be raised to, MAJOR.MINOR in ascending order, for example ["1.37"], or ["4.23", "5.0"]
+                  for an OpenShift 4.22 master. It never makes the master outdated: the master stays up to date
+                  (MasterVersionUpToDate True) while it runs spec.version, whatever this list holds, and nothing is updated until
+                  spec.version is raised to one of them. It gates that raise: the admission webhook admits a spec.version above the
+                  master's minor only when this list holds it, so while the list is empty no raise is admitted. The controller reads
+                  IBM's upgrade path at most once an hour per cluster, and again whenever the master's version changes, so a minor
+                  IBM starts to list shows up here within about an hour. It is empty (omitted) when IBM lists nothing newer or the
+                  controller has not read IBM's upgrade path yet; when IBM cannot be asked, the previous list is kept, and the True
+                  MasterVersionUpToDate message says that CAPIBM cannot read the path and why.
                 items:
                   maxLength: 8
                   minLength: 3
@@ -491,6 +502,17 @@ spec:
                 maxItems: 16
                 type: array
                 x-kubernetes-list-type: set
+              availablePatchVersion:
+                description: |-
+                  availablePatchVersion is the newest master patch of the master's minor that IBM's upgrade path lists for this
+                  cluster above distributionVersion, in IBM's form, for example "1.37.2_1530" or "4.22.17_1540_openshift". It is
+                  informational only: IBM applies master patches itself, CAPIBM never requests one, and the master stays up to date
+                  (MasterVersionUpToDate True) while it runs spec.version. It is read with availableDistributionVersions, is
+                  empty (omitted) when IBM lists no newer patch or the controller has not read IBM's upgrade path yet, and when IBM
+                  cannot be asked the previous value is kept until the master runs it.
+                maxLength: 64
+                minLength: 1
+                type: string
               certificateAuthority:
                 description: certificateAuthority reports the CA rotation CAPIBM drives
                   for spec.certificateAuthority.rotateAfter.

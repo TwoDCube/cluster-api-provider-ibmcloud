@@ -296,6 +296,43 @@ func TestIBMCloudManagedControlPlaneCreateValidation(t *testing.T) {
 			wantErr: distributionRuleMessage,
 		},
 		{
+			// IBM's versions fork after OpenShift 4.22 into 4.23 and 5.0: the schema names no OpenShift major, IBM's
+			// upgrade path of the cluster (and its offered versions at create) decides.
+			name: "openshift_major_five_accepted",
+			object: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newROKSControlPlane(namespace)
+				cp.Spec.Version = "5.0"
+				return cp
+			},
+		},
+		{
+			name: "openshift_minor_after_the_fork_accepted",
+			object: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newROKSControlPlane(namespace)
+				cp.Spec.Version = "4.23"
+				return cp
+			},
+		},
+		{
+			// "10.1" does not start with "1.": a major of two digits is never taken for Kubernetes.
+			name: "openshift_major_ten_accepted",
+			object: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newROKSControlPlane(namespace)
+				cp.Spec.Version = "10.1"
+				return cp
+			},
+		},
+		{
+			// The OVN-Kubernetes rule admits every OpenShift major after 4.
+			name: "openshift_major_five_with_ovn_kubernetes_accepted",
+			object: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newROKSControlPlane(namespace)
+				cp.Spec.Version = "5.0"
+				cp.Spec.OpenShift.NetworkPlugin = controlplanev1.NetworkPluginOVNKubernetes
+				return cp
+			},
+		},
+		{
 			// IBM rejects a ROKS create on VPC without a COS instance (HTTP 400, E7278), so the schema rejects it first.
 			name: "openshift_without_cos_rejected",
 			object: func() *controlplanev1.IBMCloudManagedControlPlane {
@@ -1190,6 +1227,7 @@ func TestIBMCloudManagedControlPlaneStatusValidation(t *testing.T) {
 				TargetDistributionVersion:       "1.36.5_1537",
 				DistributionVersionEndOfSupport: "2027-06-30",
 				AvailableDistributionVersions:   []string{"1.37", "1.38"},
+				AvailablePatchVersion:           "1.36.6_1550",
 				OutboundTrafficProtection:       controlplanev1.OutboundTrafficProtectionEnabled,
 				OutboundTrafficProtectionChange: controlplanev1.OutboundTrafficProtectionChange{
 					Value:           controlplanev1.OutboundTrafficProtectionDisabled,
@@ -1354,6 +1392,26 @@ func TestIBMCloudManagedControlPlaneStatusValidation(t *testing.T) {
 				AvailableDistributionVersions: []string{"1.37.1_1517"},
 			},
 			wantErr: "status.availableDistributionVersions[0]: Too long",
+		},
+		{
+			// The OpenShift fork after 4.22 lists a minor of a new major.
+			name: "available_distribution_versions_of_the_openshift_fork_accepted",
+			status: controlplanev1.IBMCloudManagedControlPlaneStatus{
+				AvailableDistributionVersions: []string{"4.23", "5.0"},
+			},
+		},
+		{
+			name: "available_patch_version_of_an_openshift_master_accepted",
+			status: controlplanev1.IBMCloudManagedControlPlaneStatus{
+				AvailablePatchVersion: "4.22.17_1545_openshift",
+			},
+		},
+		{
+			name: "available_patch_version_beyond_the_bound_rejected",
+			status: controlplanev1.IBMCloudManagedControlPlaneStatus{
+				AvailablePatchVersion: strings.Repeat("1", 65),
+			},
+			wantErr: "status.availablePatchVersion: Too long",
 		},
 	}
 

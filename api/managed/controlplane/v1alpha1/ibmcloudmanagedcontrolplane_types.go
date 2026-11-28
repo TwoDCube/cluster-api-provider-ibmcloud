@@ -161,17 +161,6 @@ const (
 	RegistryBucketDelete RegistryBucketPolicy = "Delete"
 )
 
-// TODO: the distribution rule below admits only OpenShift 4.x, and the spec.version documentation says to raise
-// it by exactly one minor. IBM's OpenShift line forks after 4.22 into 4.23 and 5.0, so the next version is no longer
-// the next minor in IBM's /versions list but a node of an upgrade graph. IBM's per-cluster upgrade-path endpoint
-// lists it; today that is the GraphQL endpoint https://containers.cloud.ibm.com/unsafe/graphql, which CAPIBM does not
-// call (nothing under /unsafe is a stable API). The IKS API team confirmed (2026-11-23) that the endpoint becomes a
-// stable API, the same without /unsafe, once OpenShift 4.23 and 5.0 are generally available, and that everything should
-// use it to determine the next version. Then, for both distributions, admit OpenShift 5.x here, describe the step as
-// "a version IBM's upgrade-path endpoint offers this cluster" and check spec.version against that endpoint instead of
-// the one-minor rule (see the TODO on ibmversion.Minor.Next for the code that assumes the next minor). Until then the
-// one-minor rule stays.
-
 // IBMCloudManagedControlPlaneSpec is one IKS or ROKS cluster on VPC Gen2. Its version is the CAPI contract's
 // spec.version, filled with the IBM product minor rather than a Kubernetes semantic version: IBM selects the patch, so
 // the only version a user controls is the minor ("1.36", "4.21"), and for OpenShift that minor is an OpenShift one.
@@ -184,8 +173,12 @@ const (
 // IKS API team, 2026-11-23: for example from a NodePort to port 443 when an OpenShift master goes from 4.21 to 4.22 in
 // some regions), and the controller keeps the field equal to it. The deletion.registryBucket rule is spec-level because
 // it compares the field with distribution; distribution is immutable, so the rule needs no transition form. The
-// openShift.networkPlugin OVNKubernetes rule is spec-level because it compares the field with version.
-// +kubebuilder:validation:XValidation:rule="self.distribution == 'Kubernetes' ? (self.version.startsWith('1.') && !has(self.openShift)) : (self.version.startsWith('4.') && has(self.openShift))",message="distribution Kubernetes needs a 1.x version and no openShift; distribution OpenShift needs a 4.x version and openShift.imageRegistry.cos"
+// openShift.networkPlugin OVNKubernetes rule is spec-level because it compares the field with version. The distribution
+// rule tells the two products apart by version only (Kubernetes is 1.x, OpenShift any other major): it does not name
+// OpenShift's majors, because IBM's versions fork after OpenShift 4.22 into 4.23 and 5.0, and IBM's upgrade path of
+// each cluster, not the API, says which version comes next (Confirmed by the IKS API team, 2026-11-23); which versions
+// a new cluster can be created with is IBM's list of offered versions, which the controller checks before it creates.
+// +kubebuilder:validation:XValidation:rule="self.distribution == 'Kubernetes' ? (self.version.startsWith('1.') && !has(self.openShift)) : (!self.version.startsWith('1.') && has(self.openShift))",message="distribution Kubernetes needs a 1.x version and no openShift; distribution OpenShift needs an OpenShift version (not a 1.x Kubernetes version) and openShift.imageRegistry.cos"
 // +kubebuilder:validation:XValidation:rule="has(self.ibmCloudClusterName) == has(oldSelf.ibmCloudClusterName)",message="ibmCloudClusterName cannot be added or removed after creation"
 // +kubebuilder:validation:XValidation:rule="(has(self.endpoints) && has(self.endpoints.publicServiceEndpoint) ? self.endpoints.publicServiceEndpoint : 'Enabled') == (has(oldSelf.endpoints) && has(oldSelf.endpoints.publicServiceEndpoint) ? oldSelf.endpoints.publicServiceEndpoint : 'Enabled')",message="endpoints.publicServiceEndpoint is immutable: IBM cannot switch a cluster between public and private-only"
 // +kubebuilder:validation:XValidation:rule="(has(self.endpoints) && has(self.endpoints.management) ? self.endpoints.management : 'Default') == (has(oldSelf.endpoints) && has(oldSelf.endpoints.management) ? oldSelf.endpoints.management : 'Default')",message="endpoints.management is immutable: Cluster API copies spec.controlPlaneEndpoint into the Cluster only once, so the endpoint CAPIBM manages the cluster through is chosen at creation"
@@ -200,8 +193,14 @@ type IBMCloudManagedControlPlaneSpec struct {
 
 	// version is the IBM product minor, MAJOR.MINOR without a "v" prefix: "1.36" for Kubernetes, "4.21" for
 	// OpenShift. IBM deploys the newest patch of that minor and applies later master patches itself; a patch cannot be
-	// chosen, and CAPIBM never requests or tracks master patches (it reports them in status). Raise it by exactly one
-	// minor to upgrade the master; it can never go down. The controller never writes this field.
+	// chosen, and CAPIBM never requests or tracks master patches (it reports them in status). To upgrade the master, raise
+	// it to a minor that IBM's upgrade path lists for this cluster, which status.availableDistributionVersions shows (for
+	// example 1.37 for a 1.36 master, or 4.23 or 5.0 for an OpenShift 4.22 master); CAPIBM requests no other. While a
+	// master update to a newer minor is in progress (status.targetDistributionVersion names that minor, or CAPIBM's
+	// request waits with MasterVersionUpToDate UpgradePending), it can only be set to that update's minor or back to the
+	// master's: an update in progress cannot be redirected, and CAPIBM runs no unattended upgrade chains, so the next
+	// minor is chosen once status.distributionVersion reports the new one. It can never go down. The controller never
+	// writes this field.
 	//
 	// This is the CAPI contract's spec.version, deliberately not in the contract's Kubernetes "vX.Y.Z" form: the value
 	// is what IBM accepts and lists, minor-only as CAPA's AWSManagedControlPlane accepts "1.29", and for OpenShift an
@@ -629,19 +628,33 @@ type IBMCloudManagedControlPlaneStatus struct {
 	// +kubebuilder:validation:MaxLength=32
 	DistributionVersionEndOfSupport string `json:"distributionVersionEndOfSupport,omitempty"`
 
-	// availableDistributionVersions lists the minors newer than the master's that IBM offers for this distribution,
-	// MAJOR.MINOR in ascending order, for example ["1.37", "1.38"] or ["4.22"]. It is informational only: the master
-	// stays up to date (MasterVersionUpToDate True) while it runs spec.version, whatever this list holds,
-	// and nothing is updated until spec.version is raised, one step at a time. The list comes from IBM's
-	// list of offered versions, which the controller reads at most once an hour per set of credentials and region, so
-	// a new minor shows up here within about an hour. It is empty (omitted) when IBM offers nothing newer or the
-	// controller has not read IBM's list yet; when IBM cannot be asked, the previous list is kept.
+	// availableDistributionVersions lists the minors above the master's that IBM's upgrade path lists for this cluster,
+	// the minors spec.version can be raised to, MAJOR.MINOR in ascending order, for example ["1.37"], or ["4.23", "5.0"]
+	// for an OpenShift 4.22 master. It never makes the master outdated: the master stays up to date
+	// (MasterVersionUpToDate True) while it runs spec.version, whatever this list holds, and nothing is updated until
+	// spec.version is raised to one of them. It gates that raise: the admission webhook admits a spec.version above the
+	// master's minor only when this list holds it, so while the list is empty no raise is admitted. The controller reads
+	// IBM's upgrade path at most once an hour per cluster, and again whenever the master's version changes, so a minor
+	// IBM starts to list shows up here within about an hour. It is empty (omitted) when IBM lists nothing newer or the
+	// controller has not read IBM's upgrade path yet; when IBM cannot be asked, the previous list is kept, and the True
+	// MasterVersionUpToDate message says that CAPIBM cannot read the path and why.
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=16
 	// +kubebuilder:validation:items:MinLength=3
 	// +kubebuilder:validation:items:MaxLength=8
 	AvailableDistributionVersions []string `json:"availableDistributionVersions,omitempty"`
+
+	// availablePatchVersion is the newest master patch of the master's minor that IBM's upgrade path lists for this
+	// cluster above distributionVersion, in IBM's form, for example "1.37.2_1530" or "4.22.17_1540_openshift". It is
+	// informational only: IBM applies master patches itself, CAPIBM never requests one, and the master stays up to date
+	// (MasterVersionUpToDate True) while it runs spec.version. It is read with availableDistributionVersions, is
+	// empty (omitted) when IBM lists no newer patch or the controller has not read IBM's upgrade path yet, and when IBM
+	// cannot be asked the previous value is kept until the master runs it.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	AvailablePatchVersion string `json:"availablePatchVersion,omitempty"`
 
 	// outboundTrafficProtection is the outbound traffic protection IBM last reported for the cluster: Enabled or
 	// Disabled. It is omitted while IBM reports none (the OutboundTrafficProtectionUpToDate condition is Unknown then).
@@ -898,7 +911,7 @@ type MasterStatus struct {
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp",description="Time duration since creation of IBMCloudManagedControlPlane"
 // +kubebuilder:printcolumn:name="ID",type="string",priority=1,JSONPath=".status.clusterID",description="IBM cluster ID"
 // +kubebuilder:printcolumn:name="Endpoint",type="string",priority=1,JSONPath=".spec.controlPlaneEndpoint.host",description="Control plane endpoint host"
-// +kubebuilder:printcolumn:name="Upgrades",type="string",priority=1,JSONPath=".status.availableDistributionVersions",description="Newer minors IBM offers for the master (informational)"
+// +kubebuilder:printcolumn:name="Upgrades",type="string",priority=1,JSONPath=".status.availableDistributionVersions",description="Minors IBM's upgrade path lists for the master, the only ones spec.version can be raised to"
 // +kubebuilder:printcolumn:name="Outbound",type="string",priority=1,JSONPath=".status.outboundTrafficProtection",description="Outbound traffic protection IBM reports (Enabled blocks public egress of the workers)"
 
 // IBMCloudManagedControlPlane is an IBM Cloud Kubernetes Service or Red Hat OpenShift on IBM Cloud cluster (VPC Gen2).
