@@ -170,6 +170,7 @@ func newMachinePoolFixture(t *testing.T) *machinePoolFixture {
 			PoolName: "workers",
 			Flavor:   mpTestFlavor,
 			Zones:    []infrav1.WorkerPoolZone{{Name: "us-south-1"}, {Name: "us-south-2"}},
+			Rollout:  inPlaceRollout(),
 		},
 		// Earlier reconciles added the finalizer and recorded that the pool is not paused: each of them only does that and
 		// returns (CAPI's EnsureFinalizer and EnsurePausedCondition contracts), which the skeleton tests cover separately.
@@ -863,7 +864,7 @@ func createEnvtestPool(t *testing.T, namespace, name, poolName string, zones ...
 		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name, Labels: labels, OwnerReferences: []metav1.OwnerReference{{
 			APIVersion: clusterv1.GroupVersion.String(), Kind: "MachinePool", Name: name, UID: machinePool.UID,
 		}}},
-		Spec: infrav1.IBMCloudManagedMachinePoolSpec{PoolName: poolName, Flavor: mpTestFlavor, Zones: poolZones},
+		Spec: infrav1.IBMCloudManagedMachinePoolSpec{PoolName: poolName, Flavor: mpTestFlavor, Zones: poolZones, Rollout: inPlaceRollout()},
 	}
 	g.Expect(testEnv.Create(ctx, pool)).To(Succeed())
 	return client.ObjectKeyFromObject(pool)

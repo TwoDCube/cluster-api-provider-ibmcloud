@@ -79,10 +79,11 @@ var machinePoolOwnedConditions = []string{
 // IBMCloudManagedMachinePoolReconciler reconciles IBMCloudManagedMachinePool objects, the InfraMachinePool of a managed
 // (IKS or ROKS) cluster: one IBM worker pool. It adopts or creates the pool, publishes its workers as
 // spec.providerIDList and grows it, shrinks it by removing the workers it chooses by name after draining them, replaces
-// its workers one at a time, drained, to take the control plane minor and IBM fix packs as spec.workerUpdates.policy
-// says (Automatic: on its own; Manual: only reported), to honour spec.rollout.after and spec.operatingSystem and for a
-// CA rotation the control plane drives, and on a stand-alone deletion drains every Node of the pool before it removes
-// the IBM pool; every IBM call goes through the scope, with the credentials resolved from the Cluster's
+// its workers, drained, as spec.rollout.strategy says, to take the control plane minor and IBM fix packs as
+// spec.workerUpdates.policy says
+// (Automatic: on its own; Manual: only reported), to honour spec.rollout.after and spec.operatingSystem and for a CA
+// rotation the control plane drives, and on a stand-alone deletion drains every Node of the pool before it removes the
+// IBM pool; every IBM call goes through the scope, with the credentials resolved from the Cluster's
 // IBMCloudManagedCluster.
 type IBMCloudManagedMachinePoolReconciler struct {
 	// Client is the manager's client.

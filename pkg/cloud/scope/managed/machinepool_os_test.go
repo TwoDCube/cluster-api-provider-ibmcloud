@@ -227,7 +227,7 @@ func TestMachinePoolScopeOperatingSystem(t *testing.T) {
 			g.Expect(f.upToDate().Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemUpdateAvailableReason))
 			g.Expect(f.upToDate().Message).To(Equal("3 of 4 workers run another operating system than IBM's pool workers (" + osNew +
 				"), and spec.operatingSystem is omitted (no opinion), so CAPIBM does not replace them for it; set " +
-				"spec.operatingSystem: " + osNew + " to have CAPIBM replace them, one at a time and drained"))
+				"spec.operatingSystem: " + osNew + " to have CAPIBM replace them, drained, as spec.rollout.strategy says"))
 			g.Expect(f.cordoned()).To(BeEmpty(), "no request and no replacement for a pool changed outside CAPIBM")
 			g.Expect(f.pool.Status.OperatingSystemUpdate).To(Equal(infrav1.OperatingSystemUpdateRequest{}))
 		})
@@ -449,10 +449,10 @@ func testOSChangeSentOnce(policy infrav1.WorkerUpdatePolicy) func(t *testing.T) 
 		g := NewWithT(t)
 		f := newOSFixture(t, osNew, osOld, osOld)
 		f.pool.Spec.WorkerUpdates.Policy = policy
-		replacements := "every worker that runs another operating system is replaced, one at a time and drained,"
+		replacements := "every worker that runs another operating system is replaced, drained, as spec.rollout.strategy says,"
 		if policy != infrav1.WorkerUpdatePolicyAutomatic {
 			replacements = "under the Manual policy CAPIBM replaces no worker for it on its own: spec.rollout.after replaces the " +
-				"workers that run another operating system, one at a time and drained,"
+				"workers that run another operating system, drained, as spec.rollout.strategy says,"
 		}
 		f.expect()
 		f.ibm.EXPECT().SetWorkerPoolOperatingSystem(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, osNew).DoAndReturn(
@@ -547,7 +547,7 @@ func testOSReplacementsUnderManual(t *testing.T) {
 	g.Expect(f.upToDate().Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemUpdateAvailableReason))
 	g.Expect(f.upToDate().Message).To(Equal("4 of 4 workers run another operating system than IBM's pool workers (" + osNew +
 		"), which spec.operatingSystem names; under the Manual policy CAPIBM replaces none of them on its own: set " +
-		"spec.rollout.after to a time after 2026-11-16T12:00:00Z to replace them, one at a time and drained, with IBM's update " +
+		"spec.rollout.after to a time after 2026-11-16T12:00:00Z to replace them, drained, as spec.rollout.strategy says, with IBM's update " +
 		"(which also brings them onto the control plane's minor and IBM's newest fix pack of it), or set spec.workerUpdates.policy: " +
 		"Automatic"))
 	g.Expect(f.pool.Status.WorkerOperatingSystems).To(Equal([]infrav1.WorkerOperatingSystemCount{{OperatingSystem: osOld, Count: 4}}))

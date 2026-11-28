@@ -36,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
@@ -326,6 +327,7 @@ func (f *managedFlow) poolManifest(name, poolName string, creation infrav1.PoolC
 			Flavor:        mpTestFlavor,
 			Zones:         []infrav1.WorkerPoolZone{{Name: flowZone}},
 			WorkerUpdates: infrav1.WorkerUpdatesSpec{Policy: policy},
+			Rollout:       inPlaceRollout(),
 		},
 	}
 }
@@ -2040,4 +2042,13 @@ func (ibm *flowIBM) liveWorkerIDsOf(poolID string) []string {
 		}
 	}
 	return ids
+}
+
+// inPlaceRollout is spec.rollout with the in-place strategy (maxSurge 0, maxUnavailable 1): one worker replaced at a
+// time with replaceWorker, the behaviour these controller tests were written for and keep as the regression bar of the
+// in-place path. The surge path, the default, is covered by the scope's flow tests (machinepool_surge_test.go).
+func inPlaceRollout() infrav1.PoolRolloutSpec {
+	zero, one := intstr.FromInt32(0), intstr.FromInt32(1)
+	return infrav1.PoolRolloutSpec{Strategy: infrav1.PoolRolloutStrategy{
+		RollingUpdate: infrav1.PoolRolloutStrategyRollingUpdate{MaxSurge: &zero, MaxUnavailable: &one}}}
 }

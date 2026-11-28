@@ -241,6 +241,13 @@ func TestSummarizeRollout(t *testing.T) {
 				return
 			}
 			g.Expect(err).NotTo(HaveOccurred())
+			// DueWorkers lists every due worker in PickReplacement's order: Next first, as many as Due counts.
+			g.Expect(got.DueWorkers).To(HaveLen(got.Due))
+			if got.Due > 0 {
+				g.Expect(got.DueWorkers[0]).To(Equal(got.Next))
+				g.Expect(slices.IsSortedFunc(got.DueWorkers, compareReplacementOrder)).To(BeTrue())
+			}
+			got.DueWorkers = nil
 			g.Expect(got).To(Equal(tc.want))
 		})
 	}
@@ -275,8 +282,8 @@ func TestReplaceProgress(t *testing.T) {
 		wantErr string
 	}{
 		{name: "before the call nothing is removed and the zone is one short", in: ReplaceProgressInput{Workers: readyWorkers(4),
-			StillPublished: true}, want: ReplaceProgressResult{Waiting: []string{"w1", "w2", "w3"}}},
-		{name: "IBM removes the victim", in: ReplaceProgressInput{Workers: withState(readyWorkers(4), WorkerStateDeleting, "w0"), StillPublished: true,
+			StillPublished: []string{"w0"}}, want: ReplaceProgressResult{Waiting: []string{"w1", "w2", "w3"}}},
+		{name: "IBM removes the victim", in: ReplaceProgressInput{Workers: withState(readyWorkers(4), WorkerStateDeleting, "w0"), StillPublished: []string{"w0"},
 			NodeReadySince: ready}, want: ReplaceProgressResult{Progress: RemovalProgress{Removing: true}}},
 		{name: "the victim is no longer published: removed, no replacement yet",
 			in:   ReplaceProgressInput{Workers: withState(readyWorkers(4), WorkerStateDeleted, "w0"), NodeReadySince: ready},
@@ -303,10 +310,10 @@ func TestReplaceProgress(t *testing.T) {
 		// H10: a worker that never joined and that the CA rotation counts and replaces anyway (w2, no Node) is waited for by no
 		// replace, so that two such workers of one pool do not hold each other for good; it still fills its place.
 		{name: "a worker without a Node that the rollout does not replace holds the replace from starting",
-			in:   ReplaceProgressInput{Workers: readyWorkers(4), StillPublished: true, NodeReadySince: withoutNode(ready, "w2")},
+			in:   ReplaceProgressInput{Workers: readyWorkers(4), StillPublished: []string{"w0"}, NodeReadySince: withoutNode(ready, "w2")},
 			want: ReplaceProgressResult{Waiting: []string{"w2"}}},
 		{name: "a worker that never joined and that the CA rotation replaces holds no replace from starting",
-			in: ReplaceProgressInput{Workers: readyWorkers(4), StillPublished: true, NodeReadySince: withoutNode(ready, "w2"),
+			in: ReplaceProgressInput{Workers: readyWorkers(4), StillPublished: []string{"w0"}, NodeReadySince: withoutNode(ready, "w2"),
 				ReplacedWithoutNode: []string{"w2"}},
 			want: ReplaceProgressResult{}},
 		{name: "nor from completing, and it fills its place in the victim's zone",
@@ -323,7 +330,62 @@ func TestReplaceProgress(t *testing.T) {
 		{name: "the replacement of such a worker is waited for like any other",
 			in:   ReplaceProgressInput{Workers: replaced, NodeReadySince: withoutNode(ready, "w2", "w4"), ReplacedWithoutNode: []string{"w2"}},
 			want: ReplaceProgressResult{Progress: RemovalProgress{Removing: true, Removed: true, ReplacementCreated: true}, Waiting: []string{"w4"}}},
-		{name: "the victim is required", in: ReplaceProgressInput{Victim: "-"}, wantErr: "needs PoolID and Victim"},
+		// An in-place batch (maxUnavailable 2): w0 in us-south-1 and w1 in us-south-2.
+		{name: "a batch before the call: nothing removed, every worker that is no victim waits for its Node",
+			in:   ReplaceProgressInput{Victims: []string{"w0", "w1"}, Workers: readyWorkers(4), StillPublished: []string{"w0", "w1"}},
+			want: ReplaceProgressResult{Waiting: []string{"w2", "w3"}}},
+		{name: "a batch whose first victim IBM removes is not yet removing",
+			in: ReplaceProgressInput{Victims: []string{"w0", "w1"}, Workers: withState(readyWorkers(4), WorkerStateDeleting, "w0"),
+				StillPublished: []string{"w0", "w1"}, NodeReadySince: ready}},
+		// Before CAPIBM's call (BeforeCall) a victim IBM removes or no longer lists was removed without CAPIBM's call: one
+		// is enough to report the batch as removing, and its own removal as removed (completeB review round 1).
+		{name: "before the call, one victim of a batch that IBM removes is removed out of band",
+			in: ReplaceProgressInput{Victims: []string{"w0", "w1"}, Workers: withState(readyWorkers(4), WorkerStateDeleting, "w1"),
+				StillPublished: []string{"w0", "w1"}, BeforeCall: true, NodeReadySince: ready},
+			want: ReplaceProgressResult{Progress: RemovalProgress{Removing: true}, RemovedWithoutCall: []string{"w1"}}},
+		{name: "before the call, the out-of-band victim is removed once it is no longer published",
+			in: ReplaceProgressInput{Victims: []string{"w0", "w1"}, Workers: withState(readyWorkers(4), WorkerStateDeleted, "w1"),
+				StillPublished: []string{"w0"}, BeforeCall: true, NodeReadySince: ready},
+			want: ReplaceProgressResult{Progress: RemovalProgress{Removing: true, Removed: true}, RemovedWithoutCall: []string{"w1"}}},
+		{name: "before the call, a victim IBM no longer lists is removed out of band",
+			in: ReplaceProgressInput{Victims: []string{"w0", "w1"}, Workers: slices.Delete(readyWorkers(4), 1, 2),
+				StillPublished: []string{"w0"}, BeforeCall: true, NodeReadySince: ready, Zones: 2},
+			want: ReplaceProgressResult{Progress: RemovalProgress{Removing: true, Removed: true}, RemovedWithoutCall: []string{"w1"}}},
+		{name: "before the call, a batch IBM removes nothing of reads as after it",
+			in:   ReplaceProgressInput{Victims: []string{"w0", "w1"}, Workers: readyWorkers(4), StillPublished: []string{"w0", "w1"}, BeforeCall: true},
+			want: ReplaceProgressResult{Waiting: []string{"w2", "w3"}}},
+		{name: "after the call, a batch with one victim deleted still waits for the other",
+			in: ReplaceProgressInput{Victims: []string{"w0", "w1"}, Workers: withState(readyWorkers(4), WorkerStateDeleted, "w1"),
+				StillPublished: []string{"w0"}, NodeReadySince: ready}},
+		{name: "a batch IBM removes completely",
+			in: ReplaceProgressInput{Victims: []string{"w0", "w1"}, Workers: withState(readyWorkers(4), WorkerStateDeleting, "w0", "w1"),
+				StillPublished: []string{"w0", "w1"}, NodeReadySince: ready},
+			want: ReplaceProgressResult{Progress: RemovalProgress{Removing: true}}},
+		{name: "a batch with one replacement created waits for the other zone",
+			in: ReplaceProgressInput{Victims: []string{"w0", "w1"}, Workers: append(withState(readyWorkers(4), WorkerStateDeleted, "w0", "w1"),
+				poolWorker("w4", "us-south-1", WorkerStateDeployed, "normal")), NodeReadySince: ready},
+			want: ReplaceProgressResult{Progress: RemovalProgress{Removing: true, Removed: true}}},
+		{name: "a batch with both replacements deployed and Ready is done",
+			in: ReplaceProgressInput{Victims: []string{"w0", "w1"}, Workers: append(withState(readyWorkers(4), WorkerStateDeleted, "w0", "w1"),
+				poolWorker("w4", "us-south-1", WorkerStateDeployed, "normal"), poolWorker("w5", "us-south-2", WorkerStateDeployed, "normal")),
+				NodeReadySince: map[string]time.Time{"w2": poolTestNow.Add(-time.Hour), "w3": poolTestNow.Add(-time.Hour),
+					"w4": poolTestNow.Add(-time.Hour), "w5": poolTestNow.Add(-time.Hour)}},
+			want: ReplaceProgressResult{Progress: RemovalProgress{Removing: true, Removed: true, ReplacementCreated: true, ReplacementReady: true}}},
+		{name: "two victims of one zone need two replacements there",
+			in: ReplaceProgressInput{Victims: []string{"w0", "w2"}, Workers: append(withState(readyWorkers(4), WorkerStateDeleted, "w0", "w2"),
+				poolWorker("w4", "us-south-1", "provisioning", "")), NodeReadySince: ready},
+			want: ReplaceProgressResult{Progress: RemovalProgress{Removing: true, Removed: true}, Waiting: []string{"w4"}}},
+		{name: "two victims of one zone with both replacements created",
+			in: ReplaceProgressInput{Victims: []string{"w0", "w2"}, Workers: append(withState(readyWorkers(4), WorkerStateDeleted, "w0", "w2"),
+				poolWorker("w4", "us-south-1", "provisioning", ""), poolWorker("w6", "us-south-1", "provisioning", "")), NodeReadySince: ready},
+			want: ReplaceProgressResult{Progress: RemovalProgress{Removing: true, Removed: true, ReplacementCreated: true},
+				Waiting: []string{"w4", "w6"}}},
+		{name: "a batch with a victim IBM no longer lists needs the whole pool back",
+			in: ReplaceProgressInput{Victims: []string{"w0", "w1"}, Workers: append(withState(readyWorkers(4)[1:], WorkerStateDeleted, "w1"),
+				poolWorker("w5", "us-south-2", WorkerStateDeployed, "normal")), NodeReadySince: ready, Zones: 2},
+			want: ReplaceProgressResult{Progress: RemovalProgress{Removing: true, Removed: true}, Waiting: []string{"w5"}}},
+		{name: "the victim is required", in: ReplaceProgressInput{Victims: []string{}}, wantErr: "needs PoolID and Victims"},
+		{name: "an empty victim ID is rejected", in: ReplaceProgressInput{Victims: []string{"w0", ""}}, wantErr: "needs PoolID and Victims"},
 		{name: "the clock is required", in: ReplaceProgressInput{Now: time.Time{}}, wantErr: "Now is not set"},
 		{name: "a negative soak is rejected", in: ReplaceProgressInput{MinReadySeconds: -1}, wantErr: "none may be negative"},
 	}
@@ -332,11 +394,8 @@ func TestReplaceProgress(t *testing.T) {
 			g := NewWithT(t)
 			in := tc.in
 			in.PoolID, in.SizePerZone = poolTestPoolID, 2
-			switch in.Victim {
-			case "":
-				in.Victim = "w0"
-			case "-":
-				in.Victim = ""
+			if in.Victims == nil {
+				in.Victims = []string{"w0"}
 			}
 			if tc.name != "the clock is required" {
 				in.Now = poolTestNow
@@ -921,8 +980,8 @@ func TestMachinePoolScopeRolloutGates(t *testing.T) {
 			modify: func(f *rolloutFixture) {
 				f.others = append(f.others, heldLease("other/uid-other"), poolObject("other", "other"))
 			},
-			wantMessage: "replaced 0 of 4; worker w0 (MinorBehind): another pool of the Cluster holds the disruption token; one worker " +
-				"removal runs at a time"},
+			wantMessage: "replaced 0 of 4; worker w0 (MinorBehind): another pool of the Cluster holds the disruption token; one pool of " +
+				"the Cluster removes workers at a time"},
 		{name: "another pool's drain-owner marker on a Node", wantReason: string(ReasonWaitingForDisruptionToken),
 			modify: func(f *rolloutFixture) {
 				f.others = append(f.others, poolObject("other", "other"))
@@ -1903,7 +1962,7 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 			wantMessage: "4 of 4 workers of pool workers (workers w0, w1, w2 and 1 more) were created before 2026-11-16T10:00:00Z, the " +
 				"cutoff of the control plane's CA rotation, which IBM finishes only once they are replaced; under the Manual policy " +
 				"CAPIBM replaces none of them on its own: set spec.rollout.after to a time after 2026-11-16T10:00:00Z to replace them, " +
-				"one at a time and drained, with IBM's update (onto the control plane's minor and IBM's newest fix pack of it), or set " +
+				"drained, as spec.rollout.strategy says, with IBM's update (onto the control plane's minor and IBM's newest fix pack of it), or set " +
 				"spec.workerUpdates.policy: Automatic"},
 		{name: "under Manual a CA rotation names a passed rollout.after that lies before its cutoff",
 			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason,
@@ -1914,7 +1973,7 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 			wantMessage: "4 of 4 workers of pool workers (workers w0, w1, w2 and 1 more) were created before 2026-11-16T10:00:00Z, the " +
 				"cutoff of the control plane's CA rotation, which IBM finishes only once they are replaced; under the Manual policy " +
 				"CAPIBM replaces none of them on its own, and spec.rollout.after 2026-11-15T11:59:00Z lies before the cutoff: set " +
-				"spec.rollout.after to a time after 2026-11-16T10:00:00Z to replace them, one at a time and drained, with IBM's update " +
+				"spec.rollout.after to a time after 2026-11-16T10:00:00Z to replace them, drained, as spec.rollout.strategy says, with IBM's update " +
 				"(onto the control plane's minor and IBM's newest fix pack of it), or set spec.workerUpdates.policy: Automatic"},
 		// H10: a listing the control plane took after the cutoff also holds workers IBM created in between, so a Manual
 		// pool's spec.rollout.after replaces the listed workers only at or after the listing's time, which the message
@@ -1933,9 +1992,9 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 				"cutoff of the control plane's CA rotation, which IBM finishes only once they are replaced; under the Manual policy " +
 				"CAPIBM replaces none of them on its own, and spec.rollout.after 2026-11-15T11:59:00Z lies before 2026-11-16T10:10:00Z, " +
 				"when CAPIBM listed the cluster's workers for the rotation: set spec.rollout.after to a time after 2026-11-16T10:10:00Z " +
-				"(when CAPIBM listed the cluster's workers for the rotation; the cutoff is 2026-11-16T10:00:00Z) to replace them, one " +
-				"at a time and drained, with IBM's update (onto the control plane's minor and IBM's newest fix pack of it), or set " +
-				"spec.workerUpdates.policy: Automatic"},
+				"(when CAPIBM listed the cluster's workers for the rotation; the cutoff is 2026-11-16T10:00:00Z) to replace them, " +
+				"drained, as spec.rollout.strategy says, with IBM's update (onto the control plane's minor and IBM's newest fix pack " +
+				"of it), or set spec.workerUpdates.policy: Automatic"},
 		{name: "under Manual a CA rotation names the rollout.after ahead that replaces the workers", wantRecheck: future,
 			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason,
 			modify: func(f *rolloutFixture) {
@@ -1944,8 +2003,8 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 			},
 			wantMessage: "4 of 4 workers of pool workers (workers w0, w1, w2 and 1 more) were created before 2026-11-16T10:00:00Z, the " +
 				"cutoff of the control plane's CA rotation, which IBM finishes only once they are replaced; under the Manual policy " +
-				"CAPIBM replaces none of them on its own: spec.rollout.after replaces them at 2026-11-16T14:00:00Z, one at a time and " +
-				"drained, with IBM's update (onto the control plane's minor and IBM's newest fix pack of it)"},
+				"CAPIBM replaces none of them on its own: spec.rollout.after replaces them at 2026-11-16T14:00:00Z, drained, as " +
+				"spec.rollout.strategy says, with IBM's update (onto the control plane's minor and IBM's newest fix pack of it)"},
 		{name: "under Manual a CA rotation is reported before a minor the policy holds, and counts only older Nodes",
 			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason,
 			modify: func(f *rolloutFixture) {
@@ -1963,7 +2022,7 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 			wantMessage: "3 of 4 workers of pool workers (workers w0, w1, w2) were created before 2026-11-16T10:00:00Z, the " +
 				"cutoff of the control plane's CA rotation, which IBM finishes only once they are replaced; under the Manual policy " +
 				"CAPIBM replaces none of them on its own: set spec.rollout.after to a time after 2026-11-16T10:00:00Z to replace them, " +
-				"one at a time and drained, with IBM's update (onto the control plane's minor and IBM's newest fix pack of it), or set " +
+				"drained, as spec.rollout.strategy says, with IBM's update (onto the control plane's minor and IBM's newest fix pack of it), or set " +
 				"spec.workerUpdates.policy: Automatic"},
 		// Manual stays manual: a change of spec.operatingSystem sets the pool's operating system and replaces no worker of
 		// a Manual pool on its own; the pool reports the workers until the owner's rollout.after replaces them.
@@ -1972,7 +2031,7 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 			modify: changeOperatingSystem,
 			wantMessage: "4 of 4 workers run another operating system than IBM's pool workers (UBUNTU_24_64), which " +
 				"spec.operatingSystem names; under the Manual policy CAPIBM replaces none of them on its own: set spec.rollout.after " +
-				"to a time after 2026-11-16T11:00:00Z to replace them, one at a time and drained, with IBM's update (which also " +
+				"to a time after 2026-11-16T11:00:00Z to replace them, drained, as spec.rollout.strategy says, with IBM's update (which also " +
 				"brings them onto the control plane's minor and IBM's newest fix pack of it), or set spec.workerUpdates.policy: Automatic"},
 		{name: "under Manual workers on another operating system name the rollout.after ahead", wantRecheck: future,
 			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemUpdateAvailableReason,
@@ -1992,7 +2051,7 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 			},
 			wantMessage: "4 of 4 workers run another operating system than IBM's pool workers (UBUNTU_24_64), which " +
 				"spec.operatingSystem names; under the Manual policy CAPIBM replaces none of them on its own: set spec.rollout.after " +
-				"to a time after 2026-11-16T11:00:00Z to replace them, one at a time and drained, with IBM's update (which also " +
+				"to a time after 2026-11-16T11:00:00Z to replace them, drained, as spec.rollout.strategy says, with IBM's update (which also " +
 				"brings them onto the control plane's minor and IBM's newest fix pack of it), or set spec.workerUpdates.policy: Automatic"},
 	}
 	for _, tc := range testCases {
@@ -2209,7 +2268,7 @@ func TestMachinePoolScopeRolloutUpdateFlag(t *testing.T) {
 // ReplaceWorker, and nothing is cordoned or leased), however long it waits, while status.caRotation counts every worker
 // whose Node is older than the cutoff, so that the control plane does not rotate, and WorkersUpToDate says so
 // (CARotationWaitingForRollout). Once the owner sets spec.rollout.after to a time after the cutoff, the workers are
-// replaced one at a time and drained, with update=true for RolloutRequested, and the count keeps the worker in flight.
+// replaced drained, as spec.rollout.strategy says, with update=true for RolloutRequested, and the count keeps the worker in flight.
 func TestMachinePoolScopeRolloutManualCARotation(t *testing.T) {
 	g := NewWithT(t)
 	f := newRolloutFixture(t, nil)
@@ -2498,7 +2557,8 @@ func TestMachinePoolScopeRolloutDispatch(t *testing.T) {
 		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForWorkloadCluster))))
 		g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseDraining))
 		g.Expect(f.upToDate().Message).To(Equal("rolling out pool workers; worker w0 (RolloutRequested): the workload cluster is "+
-			"not connected; the Nodes stay cordoned and no IBM call is made"), "the victim keeps its classification")
+			"not connected; CAPIBM drains no Node, keeps any cordon it set and makes no IBM call until it is"),
+			"the victim keeps its classification")
 	})
 }
 
@@ -2804,6 +2864,12 @@ func TestRecordCARotation(t *testing.T) {
 			disruption: replace, want: ptr.To[int32](2)},
 		{name: "a replace in flight whose victim is still listed is not counted twice", cutoff: cutoff, countsKnown: true,
 			listed: []string{"w0", "w1"}, disruption: replace, want: ptr.To[int32](2)},
+		{name: "every victim of an in-place batch IBM removes counts once", cutoff: cutoff, countsKnown: true, listed: []string{"w2"},
+			disruption: infrav1.WorkerDisruptionStatus{Operation: infrav1.WorkerDisruptionOperationReplace,
+				Phase: infrav1.WorkerDisruptionPhaseWaitingForRemoval, WorkerIDs: []string{"w0", "w1"}}, want: ptr.To[int32](3)},
+		{name: "a batch victim still listed is not counted twice", cutoff: cutoff, countsKnown: true, listed: []string{"w1", "w2"},
+			disruption: infrav1.WorkerDisruptionStatus{Operation: infrav1.WorkerDisruptionOperationReplace,
+				Phase: infrav1.WorkerDisruptionPhaseWaitingForRemoval, WorkerIDs: []string{"w0", "w1"}}, want: ptr.To[int32](3)},
 		{name: "unknown counts keep the last report", cutoff: cutoff, countsKnown: false, listed: []string{"w1"}, want: ptr.To[int32](3)},
 		{name: "no cutoff removes the report", countsKnown: true, listed: []string{"w1"}},
 	}

@@ -46,10 +46,13 @@ import (
 // replaces no worker on its own, and all four are only reported (MinorUpdateAvailable, PatchUpdateAvailable,
 // OperatingSystemUpdateAvailable, CARotationWaitingForRollout) until spec.rollout.after recycles the workers (CAPI
 // MachineDeployment semantics), which the owner sets. IBM's only way to update a VPC worker is to replace it (IBM
-// deletes the old worker before it creates the new one, as observed on IBM Cloud), so each due worker is one Replace
-// removal of the state machine that DecideDisruptionStep drives: the gates, the drain of its Node, the pre-call gate,
-// ReplaceWorker with update=true (whatever made the worker due), the wait for IBM's removal and for the replacement,
-// one worker per Cluster at a time. IBM's cluster minimum holds no replace (ClusterMinimumHoldsReplace): a replace
+// deletes the old worker before it creates the new one, as observed on IBM Cloud), so on the in-place path (maxSurge
+// 0) due workers are replaced by Replace removals of the state machine that DecideDisruptionStep drives: the gates, the
+// drain of their Nodes, the pre-call gate, ReplaceWorker with update=true (whatever made a worker due), the wait for
+// IBM's removal and for the replacements, one pool of the Cluster at a time. One such removal replaces a batch of up to
+// maxUnavailable due workers spread across the zones (PickReplacementBatch, ConcurrentReplacesAllowed), one worker when
+// maxUnavailable is 1. The surge path (maxSurge above 0, machinepool_surge.go) replaces them by growing the pool and
+// removing them by name instead. IBM's cluster minimum holds no replace (ClusterMinimumHoldsReplace): a replace
 // keeps the pool's size, so the cluster may run below the minimum until the replacement is up. Workers IBM adds to a
 // lagging pool (a scale-up) come on the control plane's minor (ResizeAddsWorkersOnControlPlaneMinor); the rollout
 // reports such a mixed pool and changes nothing about it. ClassifyWorkerUpdate and PickReplacement decide which worker
@@ -176,6 +179,11 @@ type RolloutSummary struct {
 	// Next is the worker PickReplacement replaces next; HasNext is false when no worker is due.
 	Next    ReplacementPick
 	HasNext bool
+
+	// DueWorkers are every due worker of the pool that IBM is not removing, in PickReplacement's order
+	// (compareReplacementOrder): Next is the first, and Due counts them. The rolling update strategy takes them as they
+	// come (machinepool_surge.go); which workers are due is the classifier's alone.
+	DueWorkers []ReplacementPick
 }
 
 // Replaced is the "replaced k of n" count of the progress: the pool's workers that are no longer due.
@@ -221,6 +229,7 @@ func SummarizeRollout(in RolloutInput) (RolloutSummary, error) {
 		}
 		if decision.Due {
 			summary.Due++
+			summary.DueWorkers = append(summary.DueWorkers, ReplacementPick{Worker: w, Decision: decision})
 		}
 		if CreatedBeforeCARotationCutoff(w, in.CARotationCutoff, in.CARotationListing, in.NodeCreated[w.ID], in.NodesListed) {
 			summary.CARotationWorkers = append(summary.CARotationWorkers, w.ID)
@@ -241,6 +250,7 @@ func SummarizeRollout(in RolloutInput) (RolloutSummary, error) {
 		}
 	}
 	slices.Sort(summary.CARotationWorkers)
+	slices.SortFunc(summary.DueWorkers, compareReplacementOrder)
 	summary.MinorBehind, summary.BehindMinors, summary.MixedMinors = summarizeMinors(in)
 	summary.Workers = max(listed, int(in.SizePerZone)*in.Zones)
 	return summary, nil
@@ -285,7 +295,7 @@ func summarizeMinors(in RolloutInput) (int, []string, bool) {
 	return count, minors, onControlPlaneMinor
 }
 
-// ReplaceProgressInput is the input of ReplaceProgress: the latest IBM listing, the Nodes, and the worker being
+// ReplaceProgressInput is the input of ReplaceProgress: the latest IBM listing, the Nodes, and the workers being
 // replaced.
 type ReplaceProgressInput struct {
 	// Workers are every worker of the cluster from one ListWorkers call (all pools, showDeleted=true).
@@ -294,19 +304,26 @@ type ReplaceProgressInput struct {
 	// PoolID is the IBM pool ID, status.poolID. Required.
 	PoolID string
 
-	// Victim is the worker being replaced, status.disruption.workerIDs[0]. Required.
-	Victim string
+	// Victims are the workers being replaced, status.disruption.workerIDs: one, or an in-place batch of up to
+	// maxUnavailable (PickReplacementBatch). At least one is required.
+	Victims []string
 
-	// SizePerZone is IBM's workerCount of the pool: the victim's zone is back at full size once it holds that many
-	// workers other than the victim. Zones is the number of zones of the pool; the whole pool must be back at
-	// SizePerZone × Zones when IBM no longer lists the victim, so that its zone is not known.
+	// SizePerZone is IBM's workerCount of the pool: a victim's zone is back at full size once it holds that many
+	// workers that are no victim. Zones is the number of zones of the pool; the whole pool must be back at
+	// SizePerZone × Zones when IBM no longer lists a victim, so that its zone is not known.
 	SizePerZone int64
 	Zones       int
 
-	// StillPublished is true while the victim's provider ID is in spec.providerIDList after this reconcile's
-	// BuildProviderIDList: it leaves the list once IBM lists the worker deleted or two listings poolTransitionPoll apart
-	// omit it, which is when its removal counts as complete.
-	StillPublished bool
+	// StillPublished are the victims whose provider ID is still in spec.providerIDList after this reconcile's
+	// BuildProviderIDList: an ID leaves the list once IBM lists the worker deleted or two listings poolTransitionPoll
+	// apart omit it, which is when its removal counts as complete.
+	StillPublished []string
+
+	// BeforeCall is true while CAPIBM has sent no ReplaceWorker for the victims (status.disruption.ibmRequestTime is
+	// zero). A victim IBM removes or no longer lists then was removed without CAPIBM (a person's `ibmcloud ks worker rm`
+	// or `ibmcloud ks worker replace`, or IBM's autorecovery), which Progress reports for any one victim
+	// (ReplaceProgress).
+	BeforeCall bool
 
 	// NodeReadySince maps a worker ID to the time its Node became Ready (nodeReadySince); a worker without an entry has
 	// no Node that is Ready.
@@ -337,54 +354,80 @@ type ReplaceProgressResult struct {
 	// otherwise. The caller rechecks then instead of only at its poll interval.
 	ReadyAt time.Time
 
-	// Waiting are the workers of the pool, sorted, that keep ReplacementReady false: not deployed and normal (in the
+	// Waiting are the workers of the pool, sorted, that keep ReplacementReady false: not deployed and normal (in a
 	// victim's zone), or without a Node that has been Ready for minReadySeconds, except the workers of
 	// ReplaceProgressInput.ReplacedWithoutNode. The condition message names them. Before the replace starts they are the
 	// workers that keep it from starting (DisruptionGates.OthersAvailable).
 	Waiting []string
+
+	// RemovedWithoutCall are the victims, sorted, that IBM removes or no longer lists while BeforeCall: removed without
+	// a CAPIBM call. Empty after the call, and while IBM removes no victim.
+	RemovedWithoutCall []string
 }
 
-// ReplaceProgress says how far IBM has got with the replace of one worker (the phases WaitingForRemoval and
-// WaitingForReplacement). It is pure.
+// ReplaceProgress says how far IBM has got with the replace of the victims (the phases WaitingForRemoval and
+// WaitingForReplacement): one worker, or an in-place batch. It is pure.
 //
-// Progress.Removing holds once IBM removes the victim (WorkerBeingRemoved) or no longer lists it; Progress.Removed once
-// the victim is no longer published (StillPublished). The replacement is created once the victim's zone holds
-// SizePerZone workers of the pool other than the victim that IBM does not list as deleted, and ready once, in
-// addition, each of them is deployed and normal and every worker of the pool has a Node that has been Ready for
-// MinReadySeconds: the next worker starts only after that. When IBM no longer lists the victim, its zone is not known
-// and the whole pool must be back at its size. A worker of ReplacedWithoutNode is waited for by neither check.
+// Progress.Removing holds once IBM removes every victim (WorkerBeingRemoved) or no longer lists it; Progress.Removed once
+// no victim is published any more (StillPublished). Before CAPIBM's call (BeforeCall) a victim IBM removes or no longer
+// lists was removed without a CAPIBM call (RemovedWithoutCall), and one such victim is enough: Progress.Removing then
+// holds, and Progress.Removed once no such victim is published any more, so that DecideDisruptionStep waits that removal
+// out and gives the whole batch up (decideRemovedOutOfBand), as for a replace of one worker. Following the rest of the
+// batch instead would send ReplaceWorker for its other victims: a removal by name turns IBM's auto-rebalance off in its
+// zone (observed on IBM Cloud 2026-11-26 and 2026-11-29), so another victim of that zone would be deleted without a
+// replacement, and the batch would wait without end, the Cluster's disruption token held, for a replacement of the
+// removed victim that a removal by name never brings. The replacements are created once every victim's zone holds
+// SizePerZone workers of the pool that are no victim and that IBM does not list as deleted, and ready once, in
+// addition, each of them is deployed and normal and every worker of the pool that is no victim has a Node that has been
+// Ready for MinReadySeconds: the next batch starts only after that. When IBM no longer lists a victim, its zone is not
+// known and the whole pool must be back at its size. Two victims of one zone need that zone back at SizePerZone workers
+// that are neither: IBM created both replacements of one zone together, as soon as the first old worker was deleted
+// (observed on IBM Cloud 2026-11-29, eu-de, IKS 1.36.5_1540). A worker of ReplacedWithoutNode is waited for by neither
+// check.
 //
 // Parameters:
 //   - in: the observation; see ReplaceProgressInput.
 //
 // It returns an error naming the field to fix when in is invalid.
 func ReplaceProgress(in ReplaceProgressInput) (ReplaceProgressResult, error) {
-	switch {
-	case in.PoolID == "" || in.Victim == "":
-		return ReplaceProgressResult{}, errors.New("ReplaceProgressInput needs PoolID and Victim; pass status.poolID and " +
-			"status.disruption.workerIDs[0]")
-	case in.Now.IsZero():
-		return ReplaceProgressResult{}, errors.New("ReplaceProgressInput.Now is not set; pass the controller clock's current time")
-	case in.MinReadySeconds < 0 || in.SizePerZone < 0 || in.Zones < 0:
-		return ReplaceProgressResult{}, fmt.Errorf("ReplaceProgressInput has MinReadySeconds %d, SizePerZone %d and Zones %d; "+
-			"none may be negative", in.MinReadySeconds, in.SizePerZone, in.Zones)
+	if err := in.validate(); err != nil {
+		return ReplaceProgressResult{}, err
 	}
-	victim, listed := workerByID(in.Workers, in.Victim)
-	result := ReplaceProgressResult{Progress: RemovalProgress{
-		Removing: !listed || WorkerBeingRemoved(victim),
-		Removed:  !in.StillPublished,
-	}}
-	inZone, inPool := 0, 0
+	var result ReplaceProgressResult
+	victimZones := map[string]bool{}
+	anyUnlisted := false
+	var removing []string
+	for _, id := range in.Victims {
+		victim, listed := workerByID(in.Workers, id)
+		if !listed {
+			anyUnlisted = true
+			removing = append(removing, id)
+			continue
+		}
+		victimZones[victim.Zone] = true
+		if WorkerBeingRemoved(victim) {
+			removing = append(removing, id)
+		}
+	}
+	published := func(id string) bool { return slices.Contains(in.StillPublished, id) }
+	if in.BeforeCall && len(removing) > 0 {
+		result.RemovedWithoutCall = slices.Sorted(slices.Values(removing))
+		result.Progress = RemovalProgress{Removing: true, Removed: !slices.ContainsFunc(removing, published)}
+	} else {
+		result.Progress = RemovalProgress{Removing: len(removing) == len(in.Victims), Removed: len(in.StillPublished) == 0}
+	}
+	inZone := make(map[string]int64, len(victimZones))
+	inPool := int64(0)
 	for _, w := range in.Workers {
-		if w.PoolID != in.PoolID || w.ID == in.Victim || w.ActualState == WorkerStateDeleted {
+		if w.PoolID != in.PoolID || slices.Contains(in.Victims, w.ID) || w.ActualState == WorkerStateDeleted {
 			continue
 		}
 		inPool++
 		// A worker that never joined and that the rollout replaces anyway is waited for by no replace (it holds no
 		// capacity), but it fills its place in the zone.
 		replacedAnyway := slices.Contains(in.ReplacedWithoutNode, w.ID)
-		if listed && w.Zone == victim.Zone {
-			inZone++
+		if victimZones[w.Zone] {
+			inZone[w.Zone]++
 			if !IsWorkerReady(w) && !replacedAnyway {
 				result.Waiting = append(result.Waiting, w.ID)
 			}
@@ -393,14 +436,29 @@ func ReplaceProgress(in ReplaceProgressInput) (ReplaceProgressResult, error) {
 			result.addNodeWait(w.ID, in)
 		}
 	}
-	if listed {
-		result.Progress.ReplacementCreated = int64(inZone) >= in.SizePerZone
-	} else {
-		result.Progress.ReplacementCreated = int64(inPool) >= in.SizePerZone*int64(in.Zones)
+	created := !anyUnlisted || inPool >= in.SizePerZone*int64(in.Zones)
+	for zone := range victimZones {
+		created = created && inZone[zone] >= in.SizePerZone
 	}
+	result.Progress.ReplacementCreated = created
 	result.Waiting = slices.Compact(slices.Sorted(slices.Values(result.Waiting)))
 	result.Progress.ReplacementReady = result.Progress.ReplacementCreated && len(result.Waiting) == 0
 	return result, nil
+}
+
+// validate returns an error naming the field of in to fix: PoolID and at least one victim, none of them empty, are
+// required, Now must be set, and no count may be negative.
+func (in ReplaceProgressInput) validate() error {
+	switch {
+	case in.PoolID == "" || len(in.Victims) == 0 || slices.Contains(in.Victims, ""):
+		return errors.New("ReplaceProgressInput needs PoolID and Victims; pass status.poolID and status.disruption.workerIDs")
+	case in.Now.IsZero():
+		return errors.New("ReplaceProgressInput.Now is not set; pass the controller clock's current time")
+	case in.MinReadySeconds < 0 || in.SizePerZone < 0 || in.Zones < 0:
+		return fmt.Errorf("ReplaceProgressInput has MinReadySeconds %d, SizePerZone %d and Zones %d; none may be negative",
+			in.MinReadySeconds, in.SizePerZone, in.Zones)
+	}
+	return nil
 }
 
 // addNodeWait records the worker as waiting while its Node is not Ready or has been Ready for less than
@@ -601,19 +659,32 @@ type workerRollout struct {
 	// ReplaceProgress know which Nodes are Ready, and only then may the report name the workers it waits for.
 	nodesRead bool
 
-	// victim is the worker being replaced or replaced next; "" when no worker is due and none is in flight.
-	victim string
-	// victimClass is why the victim is replaced (WorkerUpdateDecision.DueBecause), or its class when it is no longer due.
-	victimClass WorkerUpdateClass
-	// triggerActive is DisruptionObservation.TriggerActive: the victim is listed and still due.
+	// victims are the workers being replaced or replaced next, sorted: one, or an in-place batch of up to batchLimit;
+	// none when no worker is due and none is in flight.
+	victims []string
+	// classes says why each victim is replaced (WorkerUpdateDecision.DueBecause), or its class when it is no longer due.
+	classes map[string]WorkerUpdateClass
+	// due are the victims that are still due (classifyVictims); a victim that is not listed, deleted or no longer due has
+	// no entry.
+	due map[string]bool
+	// dropped are the victims of the batch in flight that are no longer due and whose replace IBM did not take
+	// (NarrowReplaceBatch): run uncordons them and leaves them out of the batch (narrow) before anything else, or, while
+	// the workload cluster is not connected, holds the IBM call until it can (holdForNarrowing). They are still among
+	// victims until then.
+	dropped []string
+	// batchLimit is the most workers a new in-place batch takes (PickReplacementBatch): the strategy's resolved
+	// maxUnavailable on the in-place path while concurrentReplacesAllowed, else 1. It also bounds how many marked Nodes a
+	// lost status may resume as one batch.
+	batchLimit int64
+	// triggerActive is DisruptionObservation.TriggerActive: a victim the batch keeps is listed and still due.
 	triggerActive bool
-	// needsNodeDate is true while the workload cluster is not connected and only spec.rollout.after keeps the victim due
-	// (classifyVictim): only the creation time of its Node, which is read there, says whether it does, so the replace
+	// needsNodeDate is true while the workload cluster is not connected and only spec.rollout.after keeps a victim due
+	// (classifyVictims): only the creation time of its Node, which is read there, says whether it does, so the replace
 	// makes no IBM call (holdForNodeDate) until the workload cluster is connected.
 	needsNodeDate bool
-	// resumed is true when the replace resumes from the victim's drain-owner marker because status.disruption was lost.
+	// resumed is true when the replace resumes from the victims' drain-owner markers because status.disruption was lost.
 	resumed bool
-	// replacement is IBM's progress with the victim's replace.
+	// replacement is IBM's progress with the victims' replace.
 	replacement ReplaceProgressResult
 	// token is the Cluster's disruption token; runner carries out the shared steps. Both nil without a victim.
 	token  *DisruptionToken
@@ -627,10 +698,34 @@ type workerRollout struct {
 	// requested and IBM's pool listing does not show yet (machinepool_os.go); "" when none is pending. While no worker is
 	// due, reportIdle reports it instead of an up-to-date pool.
 	operatingSystemPending string
+	// desired is the size per zone the MachinePool asks for (scaleDownInput.desired).
+	desired int64
+	// inPlaceLimit is true on the in-place path (maxSurge 0) with maxUnavailable above 1 while concurrentReplacesAllowed
+	// is false: CAPIBM then replaces one worker at a time (inPlaceLimitNote).
+	inPlaceLimit bool
+}
+
+// concurrentReplacesAllowed is ConcurrentReplacesAllowed as the in-place path reads it. It is a variable only so that the
+// tests can run the fallback (batches of one worker whatever maxUnavailable says); production code never writes it.
+var concurrentReplacesAllowed = ConcurrentReplacesAllowed
+
+// InPlaceBatchLimit returns the most workers one in-place batch replaces at once for strategy: its resolved
+// maxUnavailable on the in-place path (maxSurge 0) while ConcurrentReplacesAllowed, else 1. The surge path never
+// starts an in-place batch, and a strategy that could not be resolved replaces nothing, so both get 1, which only
+// bounds the resume of a lost status. It is pure.
+//
+// Parameters:
+//   - strategy: spec.rollout.strategy resolved for the pool's size (ResolveRolloutStrategy).
+//   - concurrent: ConcurrentReplacesAllowed (concurrentReplacesAllowed).
+func InPlaceBatchLimit(strategy ResolvedStrategy, concurrent bool) int64 {
+	if strategy.Surges() || !concurrent {
+		return 1
+	}
+	return max(strategy.MaxUnavailable, 1)
 }
 
 // newWorkerRollout observes the worker rollout of the pool: the Nodes of the pool's workers when a decision needs
-// them, the summary, the victim, and, with a victim, IBM's progress with it, the token and the runner. It also
+// them, the summary, the victims, and, with victims, IBM's progress with them, the token and the runner. It also
 // records the time the rollout decision changes without a watched change (MachinePoolScope.RolloutRecheckAt).
 //
 // Parameters:
@@ -638,8 +733,11 @@ type workerRollout struct {
 //   - in are the observations of reconcileSize (newScaleDownInput).
 //   - triggerGone treats the replace in flight as no longer wanted: a failing pool guard leaves the pool without a valid
 //     spec, and every failing guard forbids an IBM mutation.
-func (s *MachinePoolScope) newWorkerRollout(ctx context.Context, in scaleDownInput, triggerGone bool) (*workerRollout, error) {
-	ro := &workerRollout{s: s, clients: in.clients, pool: in.pool, workers: in.workers, workload: in.workload, marked: in.marked}
+//   - batchLimit is the most workers a new in-place batch takes (InPlaceBatchLimit); at least 1. A batch in flight
+//     keeps the workers it recorded whatever it says now.
+func (s *MachinePoolScope) newWorkerRollout(ctx context.Context, in scaleDownInput, triggerGone bool, batchLimit int64) (*workerRollout, error) {
+	ro := &workerRollout{s: s, clients: in.clients, pool: in.pool, workers: in.workers, workload: in.workload, marked: in.marked,
+		desired: in.desired, batchLimit: max(batchLimit, 1)}
 	ro.caCutoff, _ = CARotationCutoff(s.ControlPlane, s.params.Clock.Now())
 	ro.caListing = CARotationListingOf(s.ControlPlane, s.params.Clock.Now())
 	var err error
@@ -666,15 +764,15 @@ func (s *MachinePoolScope) newWorkerRollout(ctx context.Context, in scaleDownInp
 	// leaves status.caRotation as it is while the counts are not known.
 	ro.countsKnown = ro.workload.client != nil || (!ro.datesNeeded() && !ro.operatingSystemNeedsNodes())
 	ro.recordCARotation()
-	ro.chooseVictim(in, created)
-	if ro.victim == "" {
+	ro.chooseVictims(in, created)
+	if len(ro.victims) == 0 {
 		ro.recordRecheck(time.Time{})
 		return ro, nil
 	}
 	if !ro.nodesRead && ro.workload.client != nil && s.Pool.Status.Disruption.Operation == "" && !ro.resumed {
-		// A replace starts only while every other worker of the pool has a Node that is Ready for minReadySeconds
-		// (DisruptionGates.OthersAvailable), so its Gated step needs their Nodes too. The listing of every Node of this
-		// reconcile (readWorkloadNodes) has them, so no further workload-cluster read is made.
+		// A replace starts only while every worker of the pool that is no victim has a Node that is Ready for
+		// minReadySeconds (DisruptionGates.OthersAvailable), so its Gated step needs their Nodes too. The listing of every
+		// Node of this reconcile (readWorkloadNodes) has them, so no further workload-cluster read is made.
 		nodes, ro.nodesRead = ro.listedPoolNodes(), true
 	}
 	ro.triggerActive = ro.triggerActive && !triggerGone
@@ -687,7 +785,7 @@ func (s *MachinePoolScope) newWorkerRollout(ctx context.Context, in scaleDownInp
 	if ro.runner, err = ro.newRunner(); err != nil {
 		return nil, err
 	}
-	// The victim comes from its Node's drain-owner marker because status.disruption was lost: the drain is not
+	// The victims come from their Nodes' drain-owner markers because status.disruption was lost: the drain is not
 	// announced again (removalRunner.record).
 	ro.runner.resumed = ro.resumed
 	return ro, nil
@@ -815,10 +913,16 @@ func (ro *workerRollout) datesNeeded() bool {
 // recordCARotation writes status.caRotation, the pool's part of a CA rotation the control plane drives: while there is
 // a cutoff and the summary knows the Nodes' creation times, the cutoff and the number of the pool's workers still to
 // replace for it, which is every worker IBM created before it (RolloutSummary.CARotationWorkers: by its Node or by
-// IBM's listing at the rotation's start, so also the workers that never joined, which IBM's rotate counts) plus a
-// replace of this pool in flight whose victim is no longer listed among them (IBM removes it, and its replacement has
-// no Node yet), so that the control plane does not ask IBM to rotate while a replace runs. Without a cutoff the field
-// is removed. While the counts are not known (the workload cluster is not connected) the field is left as it is: the
+// IBM's listing at the rotation's start, so also the workers that never joined, which IBM's rotate counts) plus every
+// victim of a replace of this pool in flight (one worker or an in-place batch) that is no longer listed among them (IBM
+// removes it, and its replacement has no Node yet), so that the control plane does not ask IBM to rotate while a
+// replace runs, plus every victim of a surge cycle in flight, older than the cycle, that IBM does not list as deleted
+// and that is no longer counted among them. IBM's own check (Effc1) did not count a worker IBM was already removing
+// (observed on IBM Cloud 2026-11-29, eu-de, IKS 1.36.5_1537: rotateCACert was accepted 8 seconds after the last old
+// worker's removeWorker), but CAPIBM counts such a victim until IBM lists it deleted, about a minute later: a single
+// observation does not make the earlier rotate request safe, and the later one costs a control plane poll at most.
+// Without a cutoff the field is removed. While the counts are not known (the workload cluster is not connected) the
+// field is left as it is: the
 // control plane then waits on the last count, which only a newer Node, never an older one, could have changed.
 func (ro *workerRollout) recordCARotation() {
 	status := &ro.s.Pool.Status
@@ -828,9 +932,21 @@ func (ro *workerRollout) recordCARotation() {
 	case ro.countsKnown:
 		left := len(ro.summary.CARotationWorkers)
 		disruption := status.Disruption
-		if disruption.Operation == infrav1.WorkerDisruptionOperationReplace && len(disruption.WorkerIDs) > 0 &&
-			!slices.Contains(ro.summary.CARotationWorkers, disruption.WorkerIDs[0]) {
-			left++
+		if disruption.Operation == infrav1.WorkerDisruptionOperationReplace {
+			for _, id := range disruption.WorkerIDs {
+				if !slices.Contains(ro.summary.CARotationWorkers, id) {
+					left++
+				}
+			}
+		}
+		if disruption.Operation == infrav1.WorkerDisruptionOperationSurge {
+			for _, id := range disruption.WorkerIDs {
+				w, listed := workerByID(ro.workers, id)
+				if listed && w.ActualState != WorkerStateDeleted && !surgeWorkerOfCycle(id, disruption.Surge.NewestWorkerBefore) &&
+					!slices.Contains(ro.summary.CARotationWorkers, id) {
+					left++
+				}
+			}
 		}
 		status.CARotation = infrav1.PoolCARotationStatus{WorkersCreatedBefore: metav1.NewTime(ro.caCutoff),
 			WorkersToReplace: ptr.To(clampInt32(int64(left)))}
@@ -861,43 +977,56 @@ func (ro *workerRollout) rolloutInput(created map[string]time.Time) RolloutInput
 		CARotationListing: ro.caListing, NodeCreated: created, NodesListed: ro.workload.client != nil, Now: ro.s.params.Clock.Now()}
 }
 
-// chooseVictim picks the worker the rollout works on: the replace in flight (status.disruption), a replace whose status
-// was lost and whose victim's Node still carries this pool's drain-owner marker (as after a controller restart or a
-// clusterctl move), or the next due worker (PickReplacement). A lost status resumes as a replace only when exactly one
-// Node of the pool is marked, the MachinePool asks for no fewer workers than IBM's pool has, and that worker is still
-// due; any other marked set is a scale-down's, which the scale-down resumes or gives up. It also decides whether the
-// trigger of the replace is active: the victim is listed, not deleted, and still due.
+// chooseVictims picks the workers the rollout works on: the replace in flight (status.disruption: one worker or an
+// in-place batch), a replace whose status was lost and whose victims' Nodes still carry this pool's drain-owner marker
+// (as after a controller restart or a clusterctl move), or the next batch of due workers (PickReplacementBatch: up to
+// batchLimit, spread across the zones; one worker, PickReplacement's pick, when batchLimit is 1). A lost status resumes
+// as a replace only when at least one and at most batchLimit Nodes of the pool are marked, the MachinePool asks for no
+// fewer workers than IBM's pool has, and every marked worker is still due; any other marked set is a scale-down's, which
+// the scale-down resumes or gives up. It also decides whether the trigger of the replace is active (classifyVictims).
 //
 // Parameters:
 //   - in are the observations of reconcileSize.
 //   - created are the creation times of the workers' Nodes.
-func (ro *workerRollout) chooseVictim(in scaleDownInput, created map[string]time.Time) {
+func (ro *workerRollout) chooseVictims(in scaleDownInput, created map[string]time.Time) {
 	disruption := ro.s.Pool.Status.Disruption
 	switch {
 	case disruption.Operation == infrav1.WorkerDisruptionOperationReplace && len(disruption.WorkerIDs) > 0:
-		ro.victim = disruption.WorkerIDs[0]
-	case disruption.Operation == "" && len(in.marked) == 1 && in.desired >= ro.pool.SizePerZone:
-		ro.victim, ro.resumed = in.marked[0], true
+		ro.victims = sortedCopy(disruption.WorkerIDs)
+	case disruption.Operation == "" && len(in.marked) > 0 && int64(len(in.marked)) <= ro.batchLimit &&
+		in.desired >= ro.pool.SizePerZone:
+		ro.victims, ro.resumed = sortedCopy(in.marked), true
 	case ro.summary.HasNext:
-		ro.victim, ro.victimClass, ro.triggerActive = ro.summary.Next.Worker.ID, ro.summary.Next.Decision.DueBecause, true
+		// SummarizeRollout validated the inputs PickReplacementBatch reads, and batchLimit is at least 1.
+		batch, _ := PickReplacementBatch(ro.summary.DueWorkers, ro.batchLimit)
+		ro.classes, ro.due = make(map[string]WorkerUpdateClass, len(batch)), make(map[string]bool, len(batch))
+		for _, pick := range batch {
+			ro.victims = append(ro.victims, pick.Worker.ID)
+			ro.classes[pick.Worker.ID], ro.due[pick.Worker.ID] = pick.Decision.DueBecause, true
+		}
+		slices.Sort(ro.victims)
+		ro.triggerActive = len(ro.victims) > 0
 		return
 	default:
 		return
 	}
-	ro.classifyVictim(created)
-	if ro.resumed && !ro.triggerActive {
-		ro.victim, ro.resumed = "", false
+	ro.classifyVictims(created)
+	if ro.resumed && (len(ro.due) != len(ro.victims) || len(ro.dropped) > 0) {
+		ro.victims, ro.resumed, ro.classes, ro.due, ro.dropped = nil, false, nil, nil, nil
+		ro.triggerActive, ro.needsNodeDate = false, false
 	}
 }
 
-// classifyVictim decides whether the victim of a replace in flight, or of one resumed from its marker, is still due
-// (TriggerActive), and why. While the workload cluster is not connected the victim's Node cannot be read; its creation
-// time never changes, and it was before spec.rollout.after, the CA rotation's cutoff, or the time IBM's pool showed its
-// operating system (status.operatingSystemObservedTime) when the victim was picked for that reason, so the victim keeps
-// that classification for as long as a trigger stays (earliestTrigger): spec.rollout.after set and passed, the CA
-// rotation's cutoff in force, or the operating system replaced (OperatingSystemRollout.Replace). A rollout.after removed
-// meanwhile, a CA rotation that moved on or whose rotateAfter was removed, or a spec.operatingSystem removed still ends
-// the trigger, and so does a policy set back to Manual, which ends every trigger but spec.rollout.after.
+// classifyVictims decides, for a replace in flight or one resumed from its markers, which victims are still due, why
+// (classes), which victims the batch drops (NarrowReplaceBatch: no longer due, and IBM did not take their replace), and
+// whether the trigger of the replace is active: a victim the batch keeps is still due. While the workload cluster is not
+// connected a victim's Node cannot be read; its creation time never changes, and it was before spec.rollout.after, the
+// CA rotation's cutoff, or the time IBM's pool showed its operating system (status.operatingSystemObservedTime) when the
+// victim was picked for that reason, so the victim keeps that classification for as long as a trigger stays
+// (earliestTrigger): spec.rollout.after set and passed, the CA rotation's cutoff in force, or the operating system
+// replaced (OperatingSystemRollout.Replace). A rollout.after removed meanwhile, a CA rotation that moved on or whose
+// rotateAfter was removed, or a spec.operatingSystem removed still ends the trigger, and so does a policy set back to
+// Manual, which ends every trigger but spec.rollout.after.
 //
 // That made-up Node time is older than any spec.rollout.after that has passed, whether or not the real Node is, and
 // CAPIBM never clears the field: a pool that rolled once keeps a passed one that asks for no worker any more, so
@@ -911,51 +1040,100 @@ func (ro *workerRollout) chooseVictim(in scaleDownInput, created map[string]time
 //
 // Parameters:
 //   - created are the creation times of the workers' Nodes.
-func (ro *workerRollout) classifyVictim(created map[string]time.Time) {
-	w, listed := workerByID(ro.workers, ro.victim)
-	if !listed || w.ActualState == WorkerStateDeleted {
-		return
-	}
+func (ro *workerRollout) classifyVictims(created map[string]time.Time) {
 	in := ro.rolloutInput(created)
-	nodeCreated := created[ro.victim]
-	madeUp := false
-	if trigger := earliestTrigger(in); ro.workload.client == nil && !trigger.IsZero() {
-		nodeCreated, madeUp = trigger.Add(-time.Nanosecond), true
+	trigger := earliestTrigger(in)
+	ro.classes, ro.due = make(map[string]WorkerUpdateClass, len(ro.victims)), make(map[string]bool, len(ro.victims))
+	needsDate := map[string]bool{}
+	for _, id := range ro.victims {
+		w, listed := workerByID(ro.workers, id)
+		if !listed || w.ActualState == WorkerStateDeleted {
+			continue
+		}
+		nodeCreated := created[id]
+		madeUp := false
+		if ro.workload.client == nil && !trigger.IsZero() {
+			nodeCreated, madeUp = trigger.Add(-time.Nanosecond), true
+		}
+		decision, err := classifyWorker(workerClassification{worker: w, controlPlaneMinor: in.ControlPlaneMinor,
+			operatingSystem: ro.summary.OperatingSystem, policy: in.Policy, rolloutAfter: in.RolloutAfter, caCutoff: in.CARotationCutoff,
+			caListing: in.CARotationListing, nodeCreated: nodeCreated, nodesListed: in.NodesListed, now: in.Now})
+		if err != nil {
+			// The policy and the clock were validated by SummarizeRollout; an error here leaves the victim not due.
+			continue
+		}
+		ro.classes[id] = decision.Class
+		if decision.Due {
+			ro.classes[id], ro.due[id] = decision.DueBecause, true
+			// The victim stays due, so the replace is not given up (abort needs the workload cluster anyway), and a call IBM
+			// may have taken is still followed; only a new IBM call waits.
+			needsDate[id] = madeUp && decision.DueBecause == WorkerUpdateRolloutRequested
+		}
 	}
-	decision, err := classifyWorker(workerClassification{worker: w, controlPlaneMinor: in.ControlPlaneMinor,
-		operatingSystem: ro.summary.OperatingSystem, policy: in.Policy, rolloutAfter: in.RolloutAfter, caCutoff: in.CARotationCutoff,
-		caListing: in.CARotationListing, nodeCreated: nodeCreated, nodesListed: in.NodesListed, now: in.Now})
-	if err != nil {
-		// The policy and the clock were validated by SummarizeRollout; an error here leaves the trigger inactive.
-		return
+	keep, drop := NarrowReplaceBatch(ReplaceBatchInput{Victims: ro.victims, Workers: ro.workers, Due: ro.due,
+		Sent: ro.s.Pool.Status.Disruption.IBMRequestTime.Time, Now: in.Now})
+	ro.dropped = drop
+	for _, id := range keep {
+		ro.triggerActive = ro.triggerActive || ro.due[id]
+		ro.needsNodeDate = ro.needsNodeDate || needsDate[id]
 	}
-	ro.victimClass, ro.triggerActive = decision.DueBecause, decision.Due
-	if !decision.Due {
-		ro.victimClass = decision.Class
-	}
-	// The victim stays due, so the replace is not given up (abort needs the workload cluster anyway), and a call IBM may
-	// have taken is still followed; only a new IBM call waits.
-	ro.needsNodeDate = madeUp && decision.DueBecause == WorkerUpdateRolloutRequested
 }
 
 // holdForNodeDate is the decision that replaces the IBM call (StepCallIBM, the first call or one repeated after
 // DisruptionSettleDelay) of a replace that only spec.rollout.after keeps due while the workload cluster is not connected
 // (needsNodeDate). It holds in phase WaitingForIBM with the Nodes as they are (WaitingForWorkloadCluster), rechecked at
-// guardedPoll; once the workload cluster is connected the victim's Node is dated, and the replace goes on while a
-// trigger keeps the victim due, or is given up (its Node not older than spec.rollout.after, and nothing else asking for
-// it under the pool's policy). This costs a replace that the owner did ask for little: it
-// could not complete without the workload cluster anyway, because its replacement's Node is only seen there (the
-// replace waits in WaitingForReplacement until then). It is deterministic, so a repeated reconcile writes no status.
+// guardedPoll; once the workload cluster is connected the victims' Nodes are dated, and the replace goes on while a
+// trigger keeps a victim due, or is given up (their Nodes not older than spec.rollout.after, and nothing else asking for
+// them under the pool's policy). This costs a replace that the owner did ask for little: it could not complete without
+// the workload cluster anyway, because its replacements' Nodes are only seen there (the replace waits in
+// WaitingForReplacement until then). It is deterministic, so a repeated reconcile writes no status.
 func (ro *workerRollout) holdForNodeDate() DisruptionDecision {
 	return DisruptionDecision{Step: StepHold, Phase: infrav1.WorkerDisruptionPhaseWaitingForIBM,
 		Reason: ReasonWaitingForWorkloadCluster, Message: fmt.Sprintf("the workload cluster is not connected, and only "+
-			"spec.rollout.after (%s) can make this worker due, which the creation time of its Node decides: no IBM call is "+
-			"made until CAPIBM reads it there, then the replace goes on or is given up; the drained Nodes stay cordoned",
-			rfc3339(ro.s.Pool.Spec.Rollout.After.Time))}
+			"spec.rollout.after (%s) can make %s due, which the creation time of its Node decides: no IBM call is made "+
+			"until CAPIBM reads it there, then the replace goes on or is given up; the drained Nodes stay cordoned",
+			rfc3339(ro.s.Pool.Spec.Rollout.After.Time), verbFor(len(ro.victims), "this worker", "these workers"))}
 }
 
-// observeReplace computes IBM's progress with the victim's replace (ReplaceProgress) from this reconcile's listing, the
-// published provider IDs and the Nodes, and records when the replacement's soak ends.
+// holdForNarrowing is the decision that replaces the IBM call of an in-place batch while victims it drops
+// (ro.dropped: no longer due, and IBM did not take their replace) cannot be uncordoned because the workload cluster is
+// not connected. ReplaceWorker would replace them with the others, and a worker that is not due is never replaced, so
+// no IBM call is made until narrow has uncordoned them and left them out of the batch. It holds in phase WaitingForIBM
+// with the Nodes as they are (WaitingForWorkloadCluster). It is deterministic, so a repeated reconcile writes no status.
+func (ro *workerRollout) holdForNarrowing() DisruptionDecision {
+	return DisruptionDecision{Step: StepHold, Phase: infrav1.WorkerDisruptionPhaseWaitingForIBM,
+		Reason: ReasonWaitingForWorkloadCluster, Message: fmt.Sprintf("%s no longer due, and the workload cluster is not "+
+			"connected, so CAPIBM cannot uncordon %s yet: no IBM call is made until it is connected, then the other workers "+
+			"of the batch are replaced; the drained Nodes stay cordoned", listWorkers(ro.dropped)+" "+verbFor(len(ro.dropped), "is", "are"),
+			verbFor(len(ro.dropped), "it", "them"))}
+}
+
+// narrow leaves the victims the in-place batch drops (ro.dropped: no longer due, and IBM did not take their replace,
+// NarrowReplaceBatch) out of the batch while the workload cluster is connected: it uncordons their Nodes (only CAPIBM's
+// own changes), emits NodeUncordoned, and records the batch without them, so that the other victims go on and a worker
+// that is not due is never replaced. It requeues at once to decide the narrowed batch on a fresh listing. Without the
+// workload cluster nothing is narrowed (holdForNarrowing holds the IBM call instead). ctx is the reconcile context.
+func (ro *workerRollout) narrow(ctx context.Context) Outcome {
+	nodes := VictimNodes(ro.workload.nodes, ro.account, ro.s.ControlPlane.Status.ClusterID, ro.dropped)
+	reverted, err := uncordonNodes(ctx, ro.workload.client, ro.s.params.Clock, ro.s.Pool, nodes)
+	if err != nil {
+		return Transient(fmt.Errorf("uncordoning %s of pool %s, which the replace no longer takes: %w", listWorkers(ro.dropped),
+			ro.s.Pool.Spec.PoolName, err))
+	}
+	kept := slices.DeleteFunc(slices.Clone(ro.victims), func(id string) bool { return slices.Contains(ro.dropped, id) })
+	ro.s.Pool.Status.Disruption.WorkerIDs = kept
+	if reverted > 0 {
+		ro.s.params.Recorder.Eventf(ro.s.Pool, corev1.EventTypeNormal, EventNodeUncordoned,
+			"reverted CAPIBM's cordon of %d Nodes of pool %s: %s no longer due and IBM did not take %s replace; the replace "+
+				"goes on with %s", reverted, ro.s.Pool.Spec.PoolName, listWorkers(ro.dropped)+" "+verbFor(len(ro.dropped), "is", "are"),
+			verbFor(len(ro.dropped), "its", "their"), listWorkers(kept))
+	}
+	ctrl.LoggerFrom(ctx).Info("The worker replace leaves workers out that are no longer due", "dropped", ro.dropped, "kept", kept)
+	return NotDone(IntervalDrainRetry, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason)
+}
+
+// observeReplace computes IBM's progress with the victims' replace (ReplaceProgress) from this reconcile's listing, the
+// published provider IDs and the Nodes, and records when the replacements' soak ends.
 //
 // Parameters:
 //   - nodes are the Nodes of the pool's workers, by worker ID (readNodes).
@@ -967,15 +1145,19 @@ func (ro *workerRollout) observeReplace(nodes map[string]*corev1.Node) error {
 		}
 	}
 	clusterID := ro.s.ControlPlane.Status.ClusterID
-	progress, err := ReplaceProgress(ReplaceProgressInput{Workers: ro.workers, PoolID: ro.pool.ID, Victim: ro.victim,
+	published := slices.DeleteFunc(slices.Clone(ro.victims), func(id string) bool {
+		return !slices.Contains(ro.s.Pool.Spec.ProviderIDList, ProviderID(ro.account, clusterID, id))
+	})
+	progress, err := ReplaceProgress(ReplaceProgressInput{Workers: ro.workers, PoolID: ro.pool.ID, Victims: ro.victims,
 		SizePerZone: ro.pool.SizePerZone, Zones: len(scaleDownZones(ro.pool, ro.s.Pool)),
-		StillPublished:      slices.Contains(ro.s.Pool.Spec.ProviderIDList, ProviderID(ro.account, clusterID, ro.victim)),
+		StillPublished:      published,
+		BeforeCall:          ro.s.Pool.Status.Disruption.IBMRequestTime.IsZero(),
 		NodeReadySince:      readySince,
 		MinReadySeconds:     ptr.Deref(ro.s.MachinePool.Spec.Template.Spec.MinReadySeconds, 0),
 		ReplacedWithoutNode: ro.summary.ReplacedWithoutNode,
 		Now:                 ro.s.params.Clock.Now()})
 	if err != nil {
-		return fmt.Errorf("observing the replace of worker %s of pool %s: %w", ro.victim, ro.s.Pool.Spec.PoolName, err)
+		return fmt.Errorf("observing the replace of %s of pool %s: %w", listWorkers(ro.victims), ro.s.Pool.Spec.PoolName, err)
 	}
 	ro.replacement = progress
 	ro.recordRecheck(progress.ReadyAt)
@@ -996,9 +1178,8 @@ func (ro *workerRollout) recordRecheck(soakEnds time.Time) {
 	ro.s.rolloutRecheckAt = at
 }
 
-// newRunner builds the replace's runner (removal_runner.go): the victim and its Node, ReplaceWorker with update=true
-// (IBM's newest fix pack of the control plane's minor, ReplaceWithUpdateLandsOnControlPlaneMinor) whatever made the
-// victim due, reports on WorkersUpToDate in the rollout's words (reportUpToDate), IBM's refusal recorded there with
+// newRunner builds the replace's runner (removal_runner.go): the victims and their Nodes, the replace call
+// (replaceCall), reports on WorkersUpToDate in the rollout's words (reportUpToDate), IBM's refusal recorded there with
 // replaceRefusalMessage, which only a refusal writes (lastCallRefused tells it apart from the pre-call gate's holds
 // that way), and the cluster state the control plane observed. IBM's answers that the common error handling
 // classifies (a 403 for a missing Kubernetes Service role, a 401, a 400) are reported on WorkersUpToDate too, with the
@@ -1007,29 +1188,50 @@ func (ro *workerRollout) recordRecheck(soakEnds time.Time) {
 // the status patch triggers, and the runner's refusalHold keeps it on WorkersUpToDate for the rest of
 // DisruptionSettleDelay.
 func (ro *workerRollout) newRunner() (*removalRunner, error) {
-	clusterID, resourceGroupID := ro.s.ControlPlane.Status.ClusterID, ro.s.InfraCluster.Spec.ResourceGroup.ID
-	victim, kubernetes, s := ro.victim, ro.clients.kubernetes, ro.s
+	clusterID, s := ro.s.ControlPlane.Status.ClusterID, ro.s
 	return newRemovalRunner(removalRunnerInput{
 		scope: s, clients: ro.clients, pool: ro.pool,
-		operation: infrav1.WorkerDisruptionOperationReplace, victims: []string{victim}, clusterState: s.ControlPlane.Status.State,
-		call: removalCall{op: kubernetesservice.OpReplaceWorker,
-			action: fmt.Sprintf("replacing worker %s of IBM cluster %s", victim, clusterID),
-			send: func(ctx context.Context) error {
-				// update=true always: the worker comes back on IBM's newest fix pack of the control plane minor. No
-				// replace of CAPIBM's keeps a worker's version: under Automatic the pool takes IBM's updates anyway,
-				// and under Manual only the owner's spec.rollout.after makes a worker due, which asks for the update.
-				err := kubernetes.ReplaceWorker(ctx, clusterID, resourceGroupID, victim, true)
-				if err == nil {
-					s.params.Recorder.Eventf(s.Pool, corev1.EventTypeNormal, EventWorkerReplaceRequested,
-						"asked IBM to replace worker %s of pool %s with update=true (%s)", victim, s.Pool.Spec.PoolName, ro.victimClass)
-				}
-				return err
-			}},
+		operation: infrav1.WorkerDisruptionOperationReplace, victims: ro.victims, clusterState: s.ControlPlane.Status.State,
+		call: ro.replaceCall(),
 		refusal: refusalRecord{condition: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCondition, status: metav1.ConditionFalse,
 			message: replaceRefusalMessage},
 		report: ro.reportUpToDate, reportCallError: ro.reportCallError, workload: ro.workload.client,
-		victimNodes: VictimNodes(ro.workload.nodes, ro.account, clusterID, []string{victim}),
+		victimNodes: VictimNodes(ro.workload.nodes, ro.account, clusterID, ro.victims),
 	})
+}
+
+// replaceCall is the replace's IBM call of StepCallIBM: one ReplaceWorker with update=true (IBM's newest fix pack of the
+// control plane's minor, ReplaceWithUpdateLandsOnControlPlaneMinor) per victim that IBM still lists, is not removing
+// yet in this reconcile's listing and that is still due, in ID order, so that a call repeated after a partial failure
+// sends only what is missing and a worker that is not due is never replaced. IBM took two such calls on one pool at
+// once, in one zone and in two (ConcurrentReplacesAllowed). A 404 does not stop the call, so the next victim is still
+// sent: IBM answers 404 for a worker it already deleted or does not know (the removeWorker answers E0117 and E0011,
+// observed on IBM Cloud 2026-11-26); a 404 is never taken as the replace, though: a victim IBM still lists with no
+// removal DisruptionSettleDelay after the call goes back to this call (retakeUntaken). Any other answer stops the call
+// there and is returned, and DisruptionCallOutcome maps it (a refusal holds with the Nodes cordoned). Every
+// ReplaceWorker is preceded by the persisted ibmRequestTime of the runner's sendCall, so a restart never sends one
+// twice within DisruptionSettleDelay. Each replace IBM accepted is announced (WorkerReplaceRequested) with why the
+// worker is due.
+func (ro *workerRollout) replaceCall() removalCall {
+	clusterID, kubernetes, s := ro.s.ControlPlane.Status.ClusterID, ro.clients.kubernetes, ro.s
+	return removalCall{op: kubernetesservice.OpReplaceWorker,
+		action: fmt.Sprintf("replacing %s of IBM cluster %s", listWorkers(ro.victims), clusterID),
+		send: func(ctx context.Context) error {
+			for _, id := range ro.callVictims() {
+				// update=true always: the worker comes back on IBM's newest fix pack of the control plane's minor. No replace
+				// of CAPIBM's keeps a worker's version: under Automatic the pool takes IBM's updates anyway, and under Manual
+				// only the owner's spec.rollout.after makes a worker due, which asks for the update.
+				err := kubernetes.ReplaceWorker(ctx, clusterID, id, true)
+				switch {
+				case err == nil:
+					s.params.Recorder.Eventf(s.Pool, corev1.EventTypeNormal, EventWorkerReplaceRequested,
+						"asked IBM to replace worker %s of pool %s with update=true (%s)", id, s.Pool.Spec.PoolName, ro.classes[id])
+				case kubernetesservice.Classify(kubernetesservice.OpReplaceWorker, err) != kubernetesservice.ClassNotFound:
+					return err
+				}
+			}
+			return nil
+		}}
 }
 
 // reportCallError reports IBM's answer to ReplaceWorker that the common error handling classified (the runner's
@@ -1050,7 +1252,7 @@ func (ro *workerRollout) reportCallError(reason, message string) {
 // removal that never recorded itself is released (MachinePoolScope.releaseIdleToken): no other step of the pool would
 // release it.
 func (ro *workerRollout) reconcile(ctx context.Context, readiness Outcome) Outcome {
-	if ro.victim == "" {
+	if len(ro.victims) == 0 {
 		if err := ro.s.releaseIdleToken(ctx, ro.workload, ro.marked); err != nil {
 			return Transient(err)
 		}
@@ -1202,8 +1404,13 @@ func rolloutOutcome(rollout, readiness Outcome) Outcome {
 	return rollout
 }
 
-// run observes, decides and carries out one step of the replace. ctx is the reconcile context.
+// run observes, decides and carries out one step of the replace. An in-place batch that drops victims (no longer due,
+// replace not taken by IBM) first leaves them out (narrow) while the workload cluster is connected, so that the
+// decision is taken for the narrowed batch. ctx is the reconcile context.
 func (ro *workerRollout) run(ctx context.Context) Outcome {
+	if len(ro.dropped) > 0 && ro.workload.client != nil {
+		return ro.narrow(ctx)
+	}
 	o, err := ro.observation(ctx)
 	if err != nil {
 		return Transient(err)
@@ -1254,7 +1461,6 @@ func (ro *workerRollout) observation(ctx context.Context) (DisruptionObservation
 	if ro.preCall, err = ro.runner.preCallGate(ro.check); err != nil {
 		return DisruptionObservation{}, err
 	}
-	victim, _ := workerByID(ro.workers, ro.victim)
 	controlPlaneHolds, _ := VersionUpdateHoldsWorkers(ro.s.ControlPlane, ro.s.params.Clock.Now())
 	o := DisruptionObservation{
 		Operation:                infrav1.WorkerDisruptionOperationReplace,
@@ -1271,22 +1477,122 @@ func (ro *workerRollout) observation(ctx context.Context) (DisruptionObservation
 			ControlPlaneUpdating: controlPlaneHolds,
 			Disruption:           gate,
 			Autoscaled:           ro.pool.AutoscaleEnabled,
-			AutobalanceEnabled:   zoneAutobalance(ro.pool, victim.Zone),
-			// Before the replace, ReplaceProgress's waiting workers are the other workers of the pool that are not yet
-			// what the replace waits for before it completes. Without the Nodes (not connected) nothing is known, which
+			AutobalanceEnabled:   ro.victimZonesAutobalance(),
+			// Before the replace, ReplaceProgress's waiting workers are the workers of the pool that are no victim and not
+			// yet what the replace waits for before it completes. Without the Nodes (not connected) nothing is known, which
 			// fails closed.
 			OthersAvailable:    ro.nodesRead && len(ro.replacement.Waiting) == 0,
 			UnavailableWorkers: ro.replacement.Waiting,
 			OtherDrainOwners:   owners,
 		},
-		PreCallGate: ro.preCall,
+		PreCallGate: ro.preCallGate(),
 		IBM:         ro.replacement.Progress,
 	}
 	if ro.s.Pool.Status.Disruption.Operation == infrav1.WorkerDisruptionOperationReplace {
 		o.Phase = ro.s.Pool.Status.Disruption.Phase
+		if ro.retakeUntaken() {
+			// IBM never took the call for some victims: the replace is before its call again for them.
+			o.Phase = infrav1.WorkerDisruptionPhaseWaitingForIBM
+		}
 	}
 	o.Drain, err = ro.drainProgress(ctx, o)
 	return o, err
+}
+
+// victimZonesAutobalance is DisruptionGates.AutobalanceEnabled for the replace: IBM's auto-rebalance is on in the zone of
+// every victim (zoneAutobalance), because a replace in a zone without it creates no replacement (observed on IBM Cloud
+// 2026-11-26). A victim IBM does not list has no known zone and fails it (fail safe).
+func (ro *workerRollout) victimZonesAutobalance() bool {
+	for _, id := range ro.victims {
+		w, _ := workerByID(ro.workers, id)
+		if !zoneAutobalance(ro.pool, w.Zone) {
+			return false
+		}
+	}
+	return len(ro.victims) > 0
+}
+
+// callVictims returns the victims replaceCall sends ReplaceWorker for, in ID order: the ones IBM still lists, is not
+// removing yet in this reconcile's listing, and that are still due.
+func (ro *workerRollout) callVictims() []string {
+	var send []string
+	for _, id := range ro.victims {
+		if w, listed := workerByID(ro.workers, id); listed && !WorkerBeingRemoved(w) && ro.due[id] {
+			send = append(send, id)
+		}
+	}
+	return send
+}
+
+// preCallGate is DisruptionObservation.PreCallGate for the replace: the runner's pre-call gate of this reconcile
+// (ro.preCall: the cluster state and CheckDisruption without the settle delay), then the auto-rebalance of the zones the
+// call would send ReplaceWorker to (callZonesAutobalance).
+func (ro *workerRollout) preCallGate() DisruptionCheckResult {
+	if !ro.preCall.Allowed {
+		return ro.preCall
+	}
+	return ro.callZonesAutobalance()
+}
+
+// callZonesAutobalance is the auto-rebalance part of the replace's pre-call gate: allowed when IBM's auto-rebalance is
+// on in the zone of every victim the call would send (callVictims), else a hold with reason AutoRebalanceDisabled
+// naming the zones, which DecideDisruptionStep keeps in WaitingForIBM with the drained Nodes cordoned until a person
+// turns it back on. The Gated step checked the same for every victim (victimZonesAutobalance), but a long drain can
+// outlive that check: a worker of a victim's zone that a person removes by name meanwhile (`ibmcloud ks worker rm`)
+// turns that zone's auto-rebalance off (observed on IBM Cloud 2026-11-26 and 2026-11-29), and a replace sent there
+// would delete the victim without a replacement and leave the replace waiting for one without end, the Cluster's
+// disruption token held. A replace of one worker gets the same gate.
+func (ro *workerRollout) callZonesAutobalance() DisruptionCheckResult {
+	var zones, victims []string
+	for _, id := range ro.callVictims() {
+		w, _ := workerByID(ro.workers, id)
+		if !zoneAutobalance(ro.pool, w.Zone) {
+			victims = append(victims, id)
+			if !slices.Contains(zones, w.Zone) {
+				zones = append(zones, w.Zone)
+			}
+		}
+	}
+	if len(zones) == 0 {
+		return DisruptionCheckResult{Allowed: true}
+	}
+	slices.Sort(zones)
+	return DisruptionCheckResult{Reason: ReasonAutoRebalanceDisabled, Message: fmt.Sprintf("IBM auto-rebalance is disabled "+
+		"in %s of %s, so a replace would create no replacement there (a worker removed by name, for example with "+
+		"`ibmcloud ks worker rm`, turns it off); run `ibmcloud ks worker-pool rebalance` for this pool to enable it, and "+
+		"the replace goes on", listZones(zones), listWorkers(victims))}
+}
+
+// untaken returns the victims IBM still lists without a removal (not WorkerBeingRemoved), sorted: the victims whose
+// replace IBM has not taken (yet).
+func (ro *workerRollout) untaken() []string {
+	var untaken []string
+	for _, id := range ro.victims {
+		if w, listed := workerByID(ro.workers, id); listed && !WorkerBeingRemoved(w) {
+			untaken = append(untaken, id)
+		}
+	}
+	return untaken
+}
+
+// settledAfterCall reports whether a ReplaceWorker was sent and at least DisruptionSettleDelay has passed since, so that
+// IBM's listing shows every replace IBM took.
+func (ro *workerRollout) settledAfterCall() bool {
+	sent := ro.s.Pool.Status.Disruption.IBMRequestTime.Time
+	return !sent.IsZero() && !ro.s.params.Clock.Now().Before(sent.Add(DisruptionSettleDelay))
+}
+
+// retakeUntaken reports whether a replace recorded in phase WaitingForRemoval goes back to its call for victims IBM never
+// took: the call is DisruptionSettleDelay or more old and IBM still lists a victim with no removal. IBM marks a replace it
+// accepted at once (callNotTaken), so such a victim was not replaced by the call: for example IBM answered 404 for a
+// worker its listing still shows, which replaceCall does not stop on, or the call of an in-place batch stopped after its
+// first ReplaceWorker. Waiting in WaitingForRemoval, which only reads whether the victims are removed, would then wait
+// for ever with the Nodes cordoned and the token held. Back in WaitingForIBM, DecideDisruptionStep sends the call again
+// for those victims only (behind the drain re-check and the pre-call gate) while one is still due, and NarrowReplaceBatch
+// leaves out the ones that are not.
+func (ro *workerRollout) retakeUntaken() bool {
+	return ro.s.Pool.Status.Disruption.Phase == infrav1.WorkerDisruptionPhaseWaitingForRemoval && ro.settledAfterCall() &&
+		len(ro.untaken()) > 0
 }
 
 // drainProgress is DisruptionObservation.Drain for the replace: the runner's checkDrain, except that while the workload
@@ -1313,8 +1619,8 @@ func (ro *workerRollout) drainProgress(ctx context.Context, o DisruptionObservat
 	return progress, nil
 }
 
-// check is CheckDisruption for one replace (removedReady = 1: a replace takes one ready worker away for a while, so
-// rules 1 and 2 apply). IBM's cluster minimum does not hold a replace (ClusterMinimumHoldsReplace): a 1-worker IKS or
+// check is CheckDisruption for the replace (removedReady = the victims: a replace takes each of them away for a while,
+// so rules 1 and 2 apply). IBM's cluster minimum does not hold a replace (ClusterMinimumHoldsReplace): a 1-worker IKS or
 // a 2-worker ROKS cluster replaces its workers with a gap and needs no temporary extra worker. skipSettleDelay selects
 // the pre-call gate. Both get the controller's first-seen times, so that a worker IBM has left transitional for longer
 // than WorkerStuckAfter is reported as WorkerOperationStuck while it still holds the rollout (CheckDisruption rule 1),
@@ -1333,39 +1639,37 @@ func (ro *workerRollout) check(skipSettleDelay bool) (DisruptionCheckResult, err
 		Workers:           ro.workers,
 		TransitionalSince: ro.s.firstSeen,
 		Pools:             pools,
-		RemovedReady:      1,
+		RemovedReady:      max(len(ro.victims), 1),
 		SkipSettleDelay:   skipSettleDelay,
 	})
 }
 
 // lastCallRefused is DisruptionObservation.LastCallRefused for the replace: a ReplaceWorker was sent, WorkersUpToDate
 // still records IBM's synchronous refusal of it (the runner's recordedRefusal, whose record needs
-// replaceRefusalMessage, which no other step writes), and IBM shows no effect of it: the victim is listed and IBM is
-// not removing it. A replace whose trigger went away after such a refusal is then given up at once. Without the record
-// (a later step reported over it, or its status patch was lost) this is false, and the replace waits for IBM as after
-// any other call attempt: until IBM removes the victim, however long that takes, or until callNotTaken shows that IBM
-// never took the call.
+// replaceRefusalMessage, which no other step writes), and IBM shows no effect of it: every victim is listed and IBM is
+// removing none of them (an in-place batch whose call stopped at a refusal after IBM took a first victim is followed,
+// not given up). A replace whose trigger went away after such a refusal is then given up at once. Without the record (a
+// later step reported over it, or its status patch was lost) this is false, and the replace waits for IBM as after any
+// other call attempt: until IBM removes the victims, however long that takes, or until callNotTaken shows that IBM never
+// took the call.
 func (ro *workerRollout) lastCallRefused() bool {
-	victim, listed := workerByID(ro.workers, ro.victim)
-	return !ro.s.Pool.Status.Disruption.IBMRequestTime.IsZero() && listed && !WorkerBeingRemoved(victim) &&
+	return !ro.s.Pool.Status.Disruption.IBMRequestTime.IsZero() && len(ro.untaken()) == len(ro.victims) &&
 		ro.runner.recordedRefusal() != ""
 }
 
 // callNotTaken is DisruptionObservation.CallNotTaken for the replace: a ReplaceWorker was sent DisruptionSettleDelay or
-// more ago, and IBM's listing still shows the victim with no removal (no lifecycle.pendingOperation, not deleting or
+// more ago, and IBM's listing still shows every victim with no removal (no lifecycle.pendingOperation, not deleting or
 // deleted). Observed on IBM Cloud 2026-11-26, IKS 1.36 in eu-de: IBM set the victim's pendingOperation to "delete"
 // (and desiredState to "deleted") within seconds of replaceWorker's 204, before it drained or deleted the worker, and
-// kept it until the worker was deleting; so a victim without it DisruptionSettleDelay after the call was never taken,
-// for example after a server error or a timeout whose request never reached IBM. A replace whose trigger went away is
-// then given up at once (uncordon, token released) instead of waiting for ever for a removal IBM never received; while
-// the trigger holds, the replace is sent again (DecideDisruptionStep never repeats it within DisruptionSettleDelay).
+// kept it until the worker was deleting (the same for both workers of two concurrent replaces, observed on IBM Cloud
+// 2026-11-29, eu-de, IKS 1.36.5_1540); so a victim without it DisruptionSettleDelay after the call was never taken, for
+// example after a server error or a timeout whose request never reached IBM. A replace whose trigger went away is then
+// given up at once (uncordon, token released) instead of waiting for ever for a removal IBM never received; while the
+// trigger holds, the replace is sent again (DecideDisruptionStep never repeats it within DisruptionSettleDelay). When
+// IBM took some victims of a batch but not all, the call is neither "not taken" nor finished: the victims IBM did not
+// take are sent again while still due (retakeUntaken) or left out of the batch (NarrowReplaceBatch).
 func (ro *workerRollout) callNotTaken() bool {
-	sent := ro.s.Pool.Status.Disruption.IBMRequestTime.Time
-	if sent.IsZero() || ro.s.params.Clock.Now().Before(sent.Add(DisruptionSettleDelay)) {
-		return false
-	}
-	victim, listed := workerByID(ro.workers, ro.victim)
-	return listed && !WorkerBeingRemoved(victim)
+	return ro.settledAfterCall() && len(ro.victims) > 0 && len(ro.untaken()) == len(ro.victims)
 }
 
 // zoneAutobalance returns autobalanceEnabled of the zone of IBM's pool; false when IBM does not list the zone, so that
@@ -1410,9 +1714,14 @@ func (ro *workerRollout) apply(ctx context.Context, d DisruptionDecision) Outcom
 		runner.record(d.Phase)
 		return runner.wait(d, IntervalGuarded)
 	case StepCallIBM:
-		if ro.needsNodeDate {
-			// Only spec.rollout.after keeps the victim due, and only the workload cluster can date its Node.
+		if ro.needsNodeDate || len(ro.dropped) > 0 {
+			// Only spec.rollout.after keeps a victim due, and only the workload cluster can date its Node; or victims the
+			// batch drops are still cordoned, and only the workload cluster lets CAPIBM uncordon them (run narrows first
+			// while it is connected).
 			hold := ro.holdForNodeDate()
+			if len(ro.dropped) > 0 {
+				hold = ro.holdForNarrowing()
+			}
 			runner.record(hold.Phase)
 			return runner.wait(hold, IntervalGuarded)
 		}
@@ -1440,25 +1749,25 @@ func (ro *workerRollout) apply(ctx context.Context, d DisruptionDecision) Outcom
 	}
 }
 
-// abort carries out StepAbort: the worker is no longer due before the IBM call, or after a call IBM refused, or IBM
-// removed it out of band. It uncordons what CAPIBM cordoned (only CAPIBM's changes: a cordon a human set stays),
-// emits NodeUncordoned and releases the token. The replace needs the workload cluster for that: while it is not
+// abort carries out StepAbort: no victim is due any more before the IBM call, or after a call IBM refused or never took,
+// or IBM removed the victims out of band. It uncordons what CAPIBM cordoned (only CAPIBM's changes: a cordon a human set
+// stays), emits NodeUncordoned and releases the token. The replace needs the workload cluster for that: while it is not
 // connected, nothing is given up. ctx is the reconcile context; d is the decision.
 func (ro *workerRollout) abort(ctx context.Context, d DisruptionDecision) Outcome {
-	reverted, outcome, held := ro.runner.uncordon(ctx, ro.account, []string{ro.victim}, ro.s.Pool.Status.Disruption.Phase, false)
+	reverted, outcome, held := ro.runner.uncordon(ctx, ro.account, ro.victims, ro.s.Pool.Status.Disruption.Phase, false)
 	if held {
 		return outcome
 	}
 	if reverted > 0 {
 		ro.s.params.Recorder.Eventf(ro.s.Pool, corev1.EventTypeNormal, EventNodeUncordoned,
-			"reverted CAPIBM's cordon of %d Nodes of pool %s: %s", reverted, ro.s.Pool.Spec.PoolName, d.Message)
+			"reverted CAPIBM's cordon of %d Nodes of pool %s: %s%s", reverted, ro.s.Pool.Spec.PoolName, d.Message, ro.outOfBandNote())
 	}
 	return ro.finish(ctx, d.Message)
 }
 
 // finish ends the replace: it releases the token, clears status.disruption, sets Draining False and reports
-// WorkersUpToDate for the workers left. With more workers due it waits guardedPoll, so that the next worker starts
-// from idle after the settle delay.
+// WorkersUpToDate for the workers left. With more workers due it waits guardedPoll, so that the next worker (or batch)
+// starts from idle after the settle delay.
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -1471,7 +1780,7 @@ func (ro *workerRollout) finish(ctx context.Context, givenUp string) Outcome {
 	conditions.Set(ro.s.Pool, metav1.Condition{Type: infrav1.IBMCloudManagedMachinePoolDrainingCondition,
 		Status: metav1.ConditionFalse, Reason: infrav1.IBMCloudManagedMachinePoolNotDrainingReason})
 	if givenUp != "" {
-		ctrl.LoggerFrom(ctx).Info("The worker replace ends without replacing the worker", "worker", ro.victim, "reason", givenUp)
+		ctrl.LoggerFrom(ctx).Info("The worker replace ends without replacing the workers", "workers", ro.victims, "reason", givenUp)
 	}
 	// The summary of this reconcile counts the workers still due: a completed victim is deleted or gone, and one that is
 	// given up counts only while it is still due, as it will be picked again.
@@ -1486,8 +1795,8 @@ func (ro *workerRollout) finish(ctx context.Context, givenUp string) Outcome {
 }
 
 // reportUpToDate reports a decision on WorkersUpToDate=False (the runner's report of the replace, which adds the
-// Draining condition): the step's reason as WorkersUpToDate names it (upToDateReason), with the progress and the worker
-// in the message. A decision without a reason leaves WorkersUpToDate as it is. d is the decision.
+// Draining condition): the step's reason as WorkersUpToDate names it (upToDateReason), with the progress and the workers
+// in the message (victimsText). A decision without a reason leaves WorkersUpToDate as it is. d is the decision.
 func (ro *workerRollout) reportUpToDate(d DisruptionDecision) {
 	if d.Reason == "" {
 		return
@@ -1504,11 +1813,49 @@ func (ro *workerRollout) reportUpToDate(d DisruptionDecision) {
 	if d.Reason == ReasonWaitingForReplacement {
 		detail += ro.replacementDetail()
 	}
-	worker := "worker " + ro.victim
-	if ro.victimClass != "" {
-		worker += " (" + string(ro.victimClass) + ")"
+	detail += ro.outOfBandNote()
+	ro.setUpToDate(metav1.ConditionFalse, reason, fmt.Sprintf("%s; %s: %s", ro.progress(ro.summary.Replaced()), ro.victimsText(), detail))
+}
+
+// maxNamedVictims is the most victims victimsText names; it counts the others, with the same bound as listWorkers.
+const maxNamedVictims = 3
+
+// victimsText names the victims of the replace with why each is replaced, for example "worker w0 (MinorBehind)" or
+// "workers w0 (MinorBehind) and w1 (PatchAvailable)"; a victim with no class (IBM no longer lists it) is named alone.
+// It names at most maxNamedVictims of them and counts the rest ("workers w0 (MinorBehind), w1 (MinorBehind),
+// w2 (MinorBehind) and 497 more"), as listWorkers does: an in-place batch holds up to maxUnavailable workers (500, or
+// 100% of the pool, status.disruption.workerIDs), every WorkersUpToDate message of the replace carries this text, and a
+// message longer than the condition's 32768 characters would make the API server refuse every status write of the pool,
+// so that the batch could never record its next step (with an IBM worker ID of about 60 characters, naming every
+// victim passes that at about 435 of them). It is deterministic: the victims are sorted.
+func (ro *workerRollout) victimsText() string {
+	named := make([]string, 0, min(len(ro.victims), maxNamedVictims+1))
+	for _, id := range ro.victims[:min(len(ro.victims), maxNamedVictims)] {
+		if class := ro.classes[id]; class != "" {
+			id += " (" + string(class) + ")"
+		}
+		named = append(named, id)
 	}
-	ro.setUpToDate(metav1.ConditionFalse, reason, fmt.Sprintf("%s; %s: %s", ro.progress(ro.summary.Replaced()), worker, detail))
+	if more := len(ro.victims) - len(named); more > 0 {
+		named = append(named, fmt.Sprintf("%d more", more))
+	}
+	return verbFor(len(ro.victims), "worker ", "workers ") + joinWords(named)
+}
+
+// outOfBandNote names, for an in-place batch of which IBM removes or removed some victims but not all without a CAPIBM
+// call (ReplaceProgressResult.RemovedWithoutCall), those victims and why the whole batch is given up; "" otherwise (one
+// victim, or every victim of the batch, which DecideDisruptionStep's own message covers). Before CAPIBM's call such a
+// removal is a person's or IBM's own, and DecideDisruptionStep waits it out and gives the batch up
+// (decideRemovedOutOfBand): no decision before the call reads it otherwise. It is deterministic.
+func (ro *workerRollout) outOfBandNote() string {
+	removed := ro.replacement.RemovedWithoutCall
+	if len(removed) == 0 || len(removed) == len(ro.victims) {
+		return ""
+	}
+	return fmt.Sprintf(" (IBM removes %s without a CAPIBM call: a person's `ibmcloud ks worker rm` or `ibmcloud ks "+
+		"worker replace`, or IBM's autorecovery; CAPIBM sends no replace for the other workers of the batch, because a "+
+		"removal by name turns IBM's auto-rebalance off in its zone, and gives the whole batch up once IBM has removed %s)",
+		listWorkers(removed), verbFor(len(removed), "it", "them"))
 }
 
 // replacementDetail is the part of the WaitingForReplacement message that says what the replace waits for: the workers
@@ -1530,15 +1877,28 @@ func (ro *workerRollout) replacementDetail() string {
 
 // progress is the progress part of a rollout message: "replaced <k> of <n>" (reason RollingOut), or, while the Nodes'
 // creation times cannot be read, only that the pool is rolling out; either way followed by the count of workers that
-// still run another operating system than the pool's while CAPIBM replaces them for it (operatingSystemNote).
+// still run another operating system than the pool's while CAPIBM replaces them for it (operatingSystemNote), and, on
+// the in-place path with maxUnavailable above 1 while ConcurrentReplacesAllowed is switched off, that CAPIBM replaces one
+// worker at a time (inPlaceLimitNote).
 //
 // Parameters:
 //   - replaced is k.
 func (ro *workerRollout) progress(replaced int) string {
 	if !ro.countsKnown {
-		return "rolling out pool " + ro.s.Pool.Spec.PoolName + ro.operatingSystemNote()
+		return "rolling out pool " + ro.s.Pool.Spec.PoolName + ro.operatingSystemNote() + ro.inPlaceLimitNote()
 	}
-	return fmt.Sprintf("replaced %d of %d", max(replaced, 0), ro.summary.Workers) + ro.operatingSystemNote()
+	return fmt.Sprintf("replaced %d of %d", max(replaced, 0), ro.summary.Workers) + ro.operatingSystemNote() + ro.inPlaceLimitNote()
+}
+
+// inPlaceLimitNote says, on the in-place path (maxSurge 0) with maxUnavailable above 1, that CAPIBM replaces one worker at
+// a time because ConcurrentReplacesAllowed is switched off in this CAPIBM (its fallback); "" otherwise, also in every
+// release that keeps it on, where a batch replaces up to maxUnavailable workers at once.
+func (ro *workerRollout) inPlaceLimitNote() string {
+	if !ro.inPlaceLimit {
+		return ""
+	}
+	return " (in place one worker at a time whatever maxUnavailable says: replacements of several workers of one pool at " +
+		"once are switched off in this CAPIBM, ConcurrentReplacesAllowed)"
 }
 
 // operatingSystemNote says how many workers of the pool a change of its operating system still has to replace, for
@@ -1695,7 +2055,7 @@ func (ro *workerRollout) caRotationWaitingMessage() string {
 	after := ro.s.Pool.Spec.Rollout.After.Time
 	switch {
 	case after.After(ro.s.params.Clock.Now()) && !after.Before(from):
-		return message + fmt.Sprintf(": spec.rollout.after replaces them at %s, one at a time and drained, with IBM's update "+
+		return message + fmt.Sprintf(": spec.rollout.after replaces them at %s, drained, as spec.rollout.strategy says, with IBM's update "+
 			"(onto the control plane's minor and IBM's newest fix pack of it)", rfc3339(after))
 	case !after.IsZero() && from.After(ro.caCutoff):
 		message += fmt.Sprintf(", and spec.rollout.after %s lies before %s, when CAPIBM listed the cluster's workers for the "+
@@ -1703,7 +2063,7 @@ func (ro *workerRollout) caRotationWaitingMessage() string {
 	case !after.IsZero():
 		message += fmt.Sprintf(", and spec.rollout.after %s lies before the cutoff", rfc3339(after))
 	}
-	return message + fmt.Sprintf(": set spec.rollout.after to a time after %s to replace them, one at a time and drained, "+
+	return message + fmt.Sprintf(": set spec.rollout.after to a time after %s to replace them, drained, as spec.rollout.strategy says, "+
 		"with IBM's update (onto the control plane's minor and IBM's newest fix pack of it), or set spec.workerUpdates.policy: "+
 		"Automatic", caRolloutFromText(ro.caCutoff, from))
 }
@@ -1724,7 +2084,7 @@ func (ro *workerRollout) operatingSystemUpdateAvailable(other int) string {
 	switch {
 	case desired == "":
 		return fmt.Sprintf("%s, and spec.operatingSystem is omitted (no opinion), so CAPIBM does not replace them for it; set "+
-			"spec.operatingSystem: %s to have CAPIBM replace them, one at a time and drained", head, plan.Pool)
+			"spec.operatingSystem: %s to have CAPIBM replace them, drained, as spec.rollout.strategy says", head, plan.Pool)
 	case plan.Replace:
 		// spec.operatingSystem names the pool's, and the pool is Manual.
 		after := ro.s.Pool.Spec.Rollout.After.Time
@@ -1734,7 +2094,7 @@ func (ro *workerRollout) operatingSystemUpdateAvailable(other int) string {
 				"brings them onto the control plane's minor and IBM's newest fix pack of it)", head, rfc3339(after))
 		}
 		return fmt.Sprintf("%s, which spec.operatingSystem names; under the Manual policy CAPIBM replaces none of them on "+
-			"its own: set spec.rollout.after to a time after %s to replace them, one at a time and drained, with IBM's "+
+			"its own: set spec.rollout.after to a time after %s to replace them, drained, as spec.rollout.strategy says, with IBM's "+
 			"update (which also brings them onto the control plane's minor and IBM's newest fix pack of it), or set "+
 			"spec.workerUpdates.policy: Automatic", head, rfc3339(plan.Since))
 	}
@@ -1979,12 +2339,14 @@ func rfc3339(t time.Time) string {
 //   - in are the observations of the guard path (newScaleDownInput).
 //   - guards is PoolGuards' answer; it is blocked.
 func (s *MachinePoolScope) settleReplace(ctx context.Context, in scaleDownInput, guards PoolGuardResult) Outcome {
-	rollout, err := s.newWorkerRollout(ctx, in, true)
+	// A batch limit of 1: no new batch starts under a failing guard, and a lost status with several marked Nodes is left
+	// to the scale-down, which gives it up (uncordons) under the guard as well.
+	rollout, err := s.newWorkerRollout(ctx, in, true, 1)
 	if err != nil {
 		return Transient(err)
 	}
 	outcome := Done()
-	if rollout.victim != "" {
+	if len(rollout.victims) > 0 {
 		outcome = rollout.run(ctx)
 	}
 	guarded := s.guardOutcome(guards)

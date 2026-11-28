@@ -1583,13 +1583,17 @@ func TestIsVersionUpdateCanceled(t *testing.T) {
 }
 
 // TestRolloutDecisionPoints pins the rollout decision points: how long IBM's own replace drain honours budgets, what
-// IBM's replace and resize give a worker below the control plane's minor, and SurgeSupported.
+// IBM's replace and resize give a worker below the control plane's minor, and the surge path's switches.
 func TestRolloutDecisionPoints(t *testing.T) {
 	g := NewWithT(t)
 	g.Expect(IBMReplaceDrainForcesAfter).To(Equal(60 * time.Second))
 	g.Expect(ReplaceWithUpdateLandsOnControlPlaneMinor).To(BeTrue(), "confirmed by the IKS API team, 2026-11-27")
 	g.Expect(ResizeAddsWorkersOnControlPlaneMinor).To(BeTrue(), "observed on IBM Cloud, 2026-11-27")
-	g.Expect(SurgeSupported).To(BeFalse())
+	g.Expect(SurgeSupported).To(BeTrue(), "the surge path of spec.rollout.strategy; observed on IBM Cloud, 2026-11-29")
+	g.Expect(WorkerIDOrderIsAge).To(BeTrue(), "IBM documents it; observed on IBM Cloud, 2026-11-26 and 2026-11-29")
+	g.Expect(SurgeDuringCARotation).To(BeTrue(), "observed on IBM Cloud, 2026-11-29 (R3-probe CEU-3)")
+	g.Expect(RemoveWorkerTakesFailedWorkers).To(BeTrue(), "not yet verified against IBM Cloud for a failed worker")
+	g.Expect(ConcurrentReplacesAllowed).To(BeTrue(), "observed on IBM Cloud, 2026-11-29 (R3-probe SV-4)")
 }
 
 // TestOperatingSystemDecisionPoints pins the decision points of a change of a pool's operating system.

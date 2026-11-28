@@ -794,9 +794,9 @@ func (s *MachinePoolScope) reconcileSize(ctx context.Context, clients *poolClien
 	if err != nil {
 		return Transient(err)
 	}
-	rollout, err := s.newWorkerRollout(ctx, input, false)
-	if err != nil {
-		return Transient(err)
+	rollout, strategy, outcome, stop := s.prepareRollout(ctx, input)
+	if stop {
+		return outcome
 	}
 	inFlight := s.Pool.Status.Disruption.Operation
 	replacing := inFlight == infrav1.WorkerDisruptionOperationReplace || rollout.resumed
@@ -832,7 +832,118 @@ func (s *MachinePoolScope) reconcileSize(ctx context.Context, clients *poolClien
 		rollout.reportHeldByScaleDown()
 		return s.reconcileScaleDown(ctx, input)
 	}
-	return rollout.reconcile(ctx, s.reportReadiness(pool, workers, desired))
+	return s.rolloutStep(ctx, rollout, strategy, replacing)
+}
+
+// rolloutStep runs the rollout once the pool's size needs nothing: after WorkerPoolReady reports the pool's readiness,
+// the surge path when the strategy surges and a worker is due, else the in-place path (a replace, or the idle report).
+// The strategy is consulted only while nothing is in flight: a replace in flight (recorded, or resumed from its Node
+// marker) finishes in place whatever the strategy now says.
+//
+// Parameters:
+//   - ctx is the reconcile context.
+//   - rollout is this reconcile's worker rollout.
+//   - strategy is spec.rollout.strategy resolved for the pool's size.
+//   - replacing is true while a replace is in flight.
+func (s *MachinePoolScope) rolloutStep(ctx context.Context, rollout *workerRollout, strategy ResolvedStrategy, replacing bool) Outcome {
+	desired := rollout.desired
+	readiness := s.reportReadiness(rollout.pool, rollout.workers, desired)
+	if !replacing && rollout.surges(strategy) {
+		return rolloutOutcome(s.reconcileSurge(ctx, rollout, strategy, desired, false), readiness)
+	}
+	return rollout.reconcile(ctx, readiness)
+}
+
+// prepareRollout rebuilds a surge cycle whose status was lost from its annotation, observes the worker rollout,
+// resolves spec.rollout.strategy for the pool's size and publishes status.rollout. It returns stop true with the
+// outcome when the pool must wait (the annotation holds it, an observation failed, or the strategy holds a value CEL
+// would reject: an object stored past CEL), and with the cycle's outcome when a surge cycle is in flight: it handles
+// the MachinePool's size itself (a growth is folded into the cycle, a shrink waits until the cycle ended at its base),
+// so nothing else of the pool is routed. status.rollout publishes the strategy resolved for the MachinePool's size (what
+// the next cycle needs), while a cycle in flight runs with it resolved against its own base (ResolveCycleStrategy), so
+// that a change of the MachinePool during the cycle does not change what its percentages mean. A lost surge cycle is
+// rebuilt before anything is routed: the pool is above
+// its base then, which the scale-down would otherwise take for a smaller MachinePool, and its drained victims carry
+// this pool's markers, which the scale-down would otherwise resume.
+//
+// Parameters:
+//   - ctx is the reconcile context.
+//   - input are the observations of reconcileSize (newScaleDownInput).
+func (s *MachinePoolScope) prepareRollout(ctx context.Context, input scaleDownInput) (*workerRollout, ResolvedStrategy, Outcome, bool) {
+	if outcome, held := s.resumeSurgeFromAnnotation(input.pool, input.workers); held {
+		return nil, ResolvedStrategy{}, outcome, true
+	}
+	// The strategy is resolved before the rollout is observed, because the size of a new in-place batch (and of a lost
+	// one the markers may resume) is its maxUnavailable; a value CEL would reject still holds the pool below, after the
+	// observation, so that status.caRotation is recorded as on every other reconcile.
+	strategy, strategyErr := ResolveRolloutStrategy(s.Pool.Spec.Rollout.Strategy, input.desired, len(scaleDownZones(input.pool, s.Pool)))
+	batchLimit := int64(1)
+	if strategyErr == nil {
+		batchLimit = InPlaceBatchLimit(strategy, concurrentReplacesAllowed)
+	}
+	rollout, err := s.newWorkerRollout(ctx, input, false, batchLimit)
+	if err != nil {
+		return nil, ResolvedStrategy{}, Transient(err), true
+	}
+	if strategyErr != nil {
+		reason := string(ReasonRolloutInvalidConfiguration)
+		s.setUpToDate(metav1.ConditionFalse, reason, strategyErr.Error()+"; CAPIBM replaces no worker of the pool until it is fixed")
+		return nil, ResolvedStrategy{}, NotDone(IntervalGuarded, reason), true
+	}
+	s.publishRollout(strategy, rollout.summary, rollout.countsKnown)
+	rollout.inPlaceLimit = !strategy.Surges() && strategy.MaxUnavailable > 1 && !concurrentReplacesAllowed
+	if s.Pool.Status.Disruption.Operation == infrav1.WorkerDisruptionOperationSurge {
+		// The spec's values were validated above; only the base can fail here, and a record the API and the annotation
+		// parser both reject is no state to act on.
+		cycle, err := ResolveCycleStrategy(s.Pool.Spec.Rollout.Strategy, s.Pool.Status.Disruption.Surge,
+			len(scaleDownZones(input.pool, s.Pool)))
+		if err != nil {
+			return nil, ResolvedStrategy{}, Transient(fmt.Errorf("resolving the rolling update strategy of pool %s for "+
+				"its cycle in flight: %w", s.Pool.Spec.PoolName, err)), true
+		}
+		outcome := s.reconcileSurge(ctx, rollout, cycle, input.desired, false)
+		return rollout, strategy, rolloutOutcome(outcome, s.reportReadiness(input.pool, input.workers, input.desired)), true
+	}
+	return rollout, strategy, Outcome{}, false
+}
+
+// publishRollout writes status.rollout: the strategy resolved for the pool's size, the due workers, and the progress
+// counts, also while nothing is due, because the owner needs the resolved maxSurgePerZone (the extra IBM quota and subnet
+// addresses per zone a rollout needs) before setting spec.rollout.after on a Manual pool.
+//
+// dueWorkers is written only from a count CAPIBM could make (countsKnown): while the workload cluster is not connected
+// and a due reason needs the Nodes' creation times, the summary's empty due list says nothing about the rollout, so the
+// last count stays (absent until there is one). removedWorkers and completedCycles count the latest rollout: they
+// restart at 0 when a rollout begins (RolloutBegins: due workers after the last published count was none, with no surge
+// cycle or in-place replacement in flight; a scale-down or a pool deletion in flight does not hold it back, since the
+// count published during it would otherwise hide the start from every later reconcile) and keep their values once it
+// has ended, so that status.rollout shows what the last rollout did and the next rollout's first cycle is cycle 1
+// again. Restarting them whenever the summary has nothing due would take a single reconcile without the workload
+// cluster between two cycles for the end of the rollout, number the next cycle 1 again, and clear the totals of a
+// finished rollout seconds after its last cycle (the status write that ends it triggers the next reconcile).
+//
+// Parameters:
+//   - strategy is spec.rollout.strategy resolved for the pool's size.
+//   - summary is this reconcile's rollout summary.
+//   - countsKnown is workerRollout.countsKnown: false while the summary cannot tell which workers are due.
+func (s *MachinePoolScope) publishRollout(strategy ResolvedStrategy, summary RolloutSummary, countsKnown bool) {
+	rollout := &s.Pool.Status.Rollout
+	rollout.MaxSurgePerZone = ptr.To(clampInt32(strategy.MaxSurgePerZone))
+	rollout.MaxUnavailable = ptr.To(clampInt32(strategy.MaxUnavailable))
+	inFlight := s.Pool.Status.Disruption.Operation
+	begins := RolloutBegins(rollout.DueWorkers, summary.Due, inFlight)
+	if countsKnown {
+		rollout.DueWorkers = ptr.To(clampInt32(int64(summary.Due)))
+	}
+	if inFlight != infrav1.WorkerDisruptionOperationSurge || rollout.SurgeWorkers == nil {
+		rollout.SurgeWorkers = ptr.To[int32](0)
+	}
+	if rollout.RemovedWorkers == nil || begins {
+		rollout.RemovedWorkers = ptr.To[int32](0)
+	}
+	if rollout.CompletedCycles == nil || begins {
+		rollout.CompletedCycles = ptr.To[int32](0)
+	}
 }
 
 // growPool asks IBM for more workers per zone (growth is not disruptive and runs at once) when the cluster state
@@ -886,6 +997,23 @@ func (s *MachinePoolScope) reportReadiness(pool *kubernetesservice.WorkerPool, w
 	desiredTotal := desired * int64(len(s.Pool.Spec.Zones))
 	counts := fmt.Sprintf("%d of %d workers of pool %s are ready; MachinePool %s asks for %d", ready, total, pool.Name,
 		s.MachinePool.Name, desiredTotal)
+	if surge := s.Pool.Status.Disruption.Surge; s.Pool.Status.Disruption.Operation == infrav1.WorkerDisruptionOperationSurge &&
+		surge.BaseSizePerZone > 0 {
+		// A rolling update cycle grows the pool above the MachinePool's size on purpose and returns to its base: the pool
+		// is judged against the base, so that a cycle does not flip WorkerPoolReady.
+		base := int64(surge.BaseSizePerZone)
+		baseTotal := base * int64(len(s.Pool.Spec.Zones))
+		if int64(ready) >= baseTotal {
+			s.setWorkerPoolReady(metav1.ConditionTrue, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyReason,
+				fmt.Sprintf("IBM's pool %s asks for %d workers per zone during a rolling update cycle that adds %d per zone and "+
+					"returns to %d; %s", pool.Name, pool.SizePerZone, surge.SurgePerZone, base, counts))
+			return Done()
+		}
+		reason := infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyProvisioningReason
+		s.report(reason, fmt.Sprintf("a rolling update cycle of pool %s returns it to %d workers per zone; %s", pool.Name,
+			base, counts))
+		return NotDone(IntervalPoolTransition, reason)
+	}
 	switch {
 	case pool.SizePerZone != desired:
 		reason := infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyResizingReason

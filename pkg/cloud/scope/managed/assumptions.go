@@ -2034,31 +2034,146 @@ const ReplaceWithUpdateLandsOnControlPlaneMinor = true
 // ResizeAddsWorkersOnControlPlaneMinor records which version IBM gives a worker that resizeWorkerPool adds while the
 // pool's workers run a minor below the control plane's: the control plane's minor. A pool that the Manual policy keeps
 // on its minor therefore becomes mixed when it grows (a larger MachinePool): the Manual policy holds the workers the
-// pool has, not the ones IBM adds. No replace needs a growth (ClusterMinimumHoldsReplace), so CAPIBM never asks for
-// one. CAPIBM reports such a pool (WorkersUpToDate MinorUpdateAvailable says that it runs several minors, and why) and
-// never "fixes" it: it neither replaces the new workers back nor holds the growth. It is also why a surge
-// (SurgeSupported) lands where a replace with update=true does, on the control plane's minor. Observed on IBM Cloud
-// 2026-11-27 (eu-de, IKS 1.36 workers under a 1.37 control plane): resizeWorkerPool from 2 to 3 workers created the new
-// worker with kubeVersion desired = target = 1.37.1_1521 in its first listing, 2 seconds after IBM's 202, and it
-// deployed with actual 1.37.1_1521 and a v1.37.1 kubelet, while the two older workers kept 1.36.5_1540; IBM's pool has
-// no version field.
+// pool has, not the ones IBM adds. The surge path of a rolling update asks for a growth (SurgeSupported), which lands
+// where a replace with update=true does; a growth of the MachinePool does too. CAPIBM
+// reports such a pool (WorkersUpToDate MinorUpdateAvailable says that it runs several minors, and why) and never
+// "fixes" it: it neither replaces the new workers back nor holds the growth. It is also why a surge (SurgeSupported)
+// lands where a replace with update=true does, on the control plane's minor. Observed on IBM Cloud 2026-11-27 (eu-de,
+// IKS 1.36 workers under a 1.37 control plane): resizeWorkerPool from 2 to 3 workers created the new worker with
+// kubeVersion desired = target = 1.37.1_1521 in its first listing, 2 seconds after IBM's 202, and it deployed with
+// actual 1.37.1_1521 and a v1.37.1 kubelet, while the two older workers kept 1.36.5_1540; IBM's pool has no version
+// field.
+// Observed on IBM Cloud 2026-11-29 (eu-de, IKS cx2.2x4, a pool of 1.36.5_1540 workers under a 1.37.1_1517 control plane
+// during a CA rotation): the same, the resize's worker had desired = target = 1.37.1_1521 from its first listing and was
+// deployed and its v1.37.1 Node Ready 4.2 minutes after the 202.
 // Not yet verified against IBM Cloud: the same on OpenShift and for a pool two minors behind; default: true; fallback:
 // false only drops the explanation from the message (no decision reads it).
 const ResizeAddsWorkersOnControlPlaneMinor = true
 
-// SurgeSupported gates a later spec.rollout.maxSurgePerZone, which is not implemented yet: a surge grows the pool by
-// maxSurgePerZone workers per zone, waits for them, then drains and removes the outdated workers by name with the
-// removal of a scale-down (PlanChosenRemoval, which takes any victim set), never by IBM's resize order, as the IKS API
-// team asked on 2026-11-23, and finally resizes the pool back to the size its zones hold (ScaleDownSettleResize).
-// Observed on IBM Cloud 2026-11-26 (IKS 1.36, eu-de): that sequence, run by hand (grow by one per zone, wait about 4.3
-// minutes for the new workers, drain and remove the two old ones by name, resize back), left exactly the two new
-// workers and changed nothing afterwards. Observed on IBM Cloud 2026-11-27 (eu-de, IKS 1.36 workers under a 1.37
-// control plane): a growth creates its workers on the control plane's minor (ResizeAddsWorkersOnControlPlaneMinor), so
-// a surge is an update to the control plane's minor, as every replace of CAPIBM's is (update=true), and may serve any
-// of them; under the Manual policy only the owner's spec.rollout.after would start one.
-// Not yet verified against IBM Cloud: whether a growth creates its workers on a newer fix pack than the old workers run
-// (none was offered during the test); default false; fallback: keep surge off.
-const SurgeSupported = false
+// SurgeSupported switches the surge path of a pool's rolling update (spec.rollout.strategy with maxSurge above 0) on:
+// a surge cycle grows IBM's pool by maxSurge workers per zone (resizeWorkerPool), waits until the new workers are
+// available, drains and removes the due workers by name (removeWorker), never by IBM's resize order, and resizes the
+// pool back to the size its zones hold, which removes no worker and turns IBM's auto-rebalance back on
+// (ScaleDownSettleResize). Confirmed by the IKS API team (2026-11-23) for the direction: "We should not rely on
+// magic, target removing an individual worker" (F1, F3), so every removal names its worker. Observed on IBM Cloud
+// 2026-11-26 (eu-de, IKS 1.36, cx2.2x4): the sequence run by hand (grow by one per zone, about 4.3 minutes until the new
+// workers were deployed, normal and their Nodes Ready; drain and remove the two old workers by name, 42 to 51 seconds
+// each; resize back) left exactly the two new workers and changed nothing afterwards; 3 of 3 resizes to the size the
+// zones held removed nothing and turned autobalanceEnabled on in every zone; a resize to 1 per zone with
+// autobalanceEnabled off in an empty zone turned it on and IBM added a worker to that zone at once (the refill a cycle
+// with maxUnavailable extras relies on). Observed on IBM Cloud 2026-11-27 (eu-de, IKS 1.36 workers under a 1.37 control
+// plane): a growth creates its workers on the control plane's minor (ResizeAddsWorkersOnControlPlaneMinor), as a
+// replacement with update=true does. Confirmed by the IKS API team (2026-11-28) for G5: a replacement may take the
+// cluster below its minimum, which only the in-place path does; a surge never takes the pool's available workers below
+// the desired workers minus maxUnavailable.
+//
+// The live probes of round 3 settled the rest. Observed on IBM Cloud 2026-11-29 (eu-de, cx2.2x4/IKS 1.36.5_1540, a
+// pool of 1 worker per zone in three zones):
+//   - a resize from 1 to 2 per zone answered 202 and IBM listed one new worker in every zone within 1.1 seconds; the
+//     three were deployed after 3 min 39 s to 3 min 56 s and their Nodes Ready after at most 4 min 12 s;
+//   - a resize while removals by name had left zones short with auto-rebalance off, also to the unchanged size, turned
+//     auto-rebalance on in every zone and added exactly one worker to each short zone, nothing to a full one, and
+//     removed none;
+//   - the resize back of a cycle with maxUnavailable extras (to 1 per zone while the zones held 1, 0 and 1, every zone
+//     with auto-rebalance off) added one worker to the empty zone only and removed none in the 49 minutes watched;
+//   - a removal by name of a worker a minute after IBM first listed it deployed answered 204 and the worker was deleted
+//     28.6 seconds later;
+//   - a resize beyond the free addresses of a zone's subnet answered 202; IBM listed the new worker in that zone and kept
+//     it provision_pending, retried it about every 92 seconds and never failed it (lifecycle.messageDetails "The subnet
+//     ... has no available IPv4 addresses."), and the cluster stayed normal: such a cycle is never SurgeRefused nor
+//     SurgeWorkerFailed, it is given back as SurgeWorkerStuck at SurgeReadyDeadline with IBM's message and its details
+//     (Worker.MessageDetails), and the Surging message names such a worker from DisruptionSettleDelay after the resize on;
+//     IBM took an address freed meanwhile at its next attempt by itself.
+//
+// Observed on IBM Cloud 2026-11-29 (eu-de, ROKS 4.21.35_1537_openshift, bx2.4x16): the same sequence on OpenShift (a
+// resize from 2 to 3, the old worker drained and removed by name, the resize back to 2) removed none afterwards and
+// turned auto-rebalance back on; removeWorker kept the size per zone, turned the zone's auto-rebalance off and got no
+// replacement in 10 minutes. Observed on IBM Cloud 2026-11-29 (eu-de, IKS cx2.2x4/1.36.5_1537 and, after its update,
+// 1.37.1_1517): resizes and removals by name were taken during every step of a CA rotation (SurgeDuringCARotation).
+// Not yet verified against IBM Cloud, each with its default and fallback:
+//   - that a growth gets IBM's newest worker fix pack of the control plane's minor when the pool's workers run an older
+//     one: every probed pool already ran IBM's newest (the surge workers got it: 1.36.5_1540 on IKS, 4.21.40_1540 on
+//     ROKS, and 1.37.1_1521 under a control plane a minor ahead), so a pool one fix pack behind could not be produced;
+//     default yes; fallback: a surge worker that comes on an older one than the newest when the cycle began, or on
+//     another operating system, is given back and the surge path holds (SurgeNotApplied, SurgeWorkerNotApplied), naming
+//     the in-place setting;
+//   - that IBM never leaves a zone of a growth without its new worker (every probe listed one in every zone at once);
+//     default yes; fallback: a zone without its new worker SurgeReadyDeadline after the resize gives the cycle's workers
+//     back (SurgeWorkerStuck, naming the zone).
+//
+// At run time a cycle never resizes above its base for workers IBM added after the removal (they are above the
+// watermark, the cycle's own, and are removed by name in one more round, status.disruption.surge.extraRemovalRounds);
+// should IBM add workers again after that round, the cycle holds before its resize back (WaitingForPoolSize, the
+// disruption token released) until every zone holds the base again. No probe saw IBM add such a worker.
+//
+// false makes every pool whose maxSurge resolves above 0 hold with WorkersUpToDate SurgeNotSupported, which names the
+// in-place setting; it never switches to the in-place path on its own.
+const SurgeSupported = true
+
+// WorkerIDOrderIsAge says that IBM's worker IDs grow with the worker's age, so that every worker of a pool with a higher
+// ID than the pool's newest worker when a surge cycle began is the cycle's own (status.disruption.surge
+// .newestWorkerBefore, compareWorkerIDs). IBM documents it for the order of a resize down ("IDs for workers on classic
+// and VPC clusters correlate with age", worker-pool-scaledown.md:35-42). Observed on IBM Cloud 2026-11-26 (eu-de, IKS
+// 1.36): the workers of a resize got IDs ...5e3 and ...68a after ...493, and a replacement ...e39 after ...b2e, each a
+// fixed-width hexadecimal counter after the pool's common prefix. Observed on IBM Cloud 2026-11-29 (eu-de, IKS
+// 1.36.5_1540): the IDs of 16 of 16 workers created by a create, resizes, replacements and a second pool rose with
+// their creation time; the counter is shared by the cluster's pools, and workers created together are not ordered by
+// zone. Read by the surge cycle's watermark. Fallback false:
+// no worker counts as the cycle's own, so a zone gives back nothing of its own and a zone without a due worker keeps its
+// surge worker; the cycle then holds before its resize back (WaitingForPoolSize: it never resizes the pool above its
+// base, where the normal scale-down would remove a worker in its own order, nor removes a worker it cannot tell its
+// own) until a person removes the workers above the base.
+const WorkerIDOrderIsAge = true
+
+// SurgeDuringCARotation says whether a surge cycle may run while the control plane's CA rotation waits for the workers
+// (IBM's caCertRotationStatus ready_for_rotation): its resize and its removals by name are the worker replacements the
+// rotation asks for. Observed on IBM Cloud 2026-11-29 (eu-de, IKS cx2.2x4/1.36.5_1537): IBM took resizeWorkerPool
+// (202) in create_in_progress, ready_for_rotation and rotating, also while it refreshed the control plane, and
+// removeWorker (204) at ready_for_rotation; the new workers were deployed and normal after about 4.2 minutes, the
+// removal turned the zone's auto-rebalance off, and the resize back to the size the zone held removed none and turned it
+// on again. The same during a second rotation under a 1.37.1_1517 control plane. A rotate request IBM had refused with
+// Effc1 was accepted once the cycle's removal of the old worker was taken, so the cycle's removals are the replacements
+// the rotation counts. false would make a surge cycle wait while a rotation waits for the workers (the in-place setting,
+// maxSurge 0, then replaces them); an IBM refusal of the growth is SurgeRefused, and of a removal the removal runner's
+// refusal, either way.
+const SurgeDuringCARotation = true
+
+// RemoveWorkerTakesFailedWorkers says whether removeWorker removes a worker in a definitive failed state
+// (provision_failed, deploy_failed), which a surge cycle's give-back sends for its own failed workers. Observed on IBM
+// Cloud 2026-11-26 (eu-de, IKS 1.36) for a provisioning worker (204, deleted 2 minutes later) and for deployed workers.
+// Observed on IBM Cloud 2026-11-29 (eu-de, IKS 1.36.5_1540) for the worker a SurgeWorkerStuck give-back removes: a
+// worker IBM had kept provision_pending for 30 minutes (no free subnet address) answered 204 and was deleted 46 seconds
+// later. Not yet verified against IBM Cloud for a failed one: no probe could produce provision_failed or deploy_failed
+// (IBM kept even the worker without an address pending). Default true: the give-back removes failed surge
+// workers by name, and IBM's refusal is reported by the removal runner with IBM's code and retried as for any removal.
+// Fallback false: the give-back leaves failed workers out and removes the cycle's other workers; the failed worker then
+// keeps its zone above the base, so the cycle holds before its resize back with WorkersUpToDate SurgeWorkerFailed naming
+// the worker and the `ibmcloud ks worker rm` command (the disruption token released, the record and the surge-cycle
+// annotation kept) until a person removes it; once IBM lists it deleted the cycle resizes the pool back and ends. The
+// surge flow reads it through removeWorkerTakesFailedWorkers, which its tests set to false to run the fallback.
+const RemoveWorkerTakesFailedWorkers = true
+
+// ConcurrentReplacesAllowed says whether the in-place path of a rolling update (maxSurge 0) may have several replaceWorker
+// calls of one pool in flight at once: up to maxUnavailable due workers, spread across the zones, form one batch
+// (PickReplacementBatch). Observed on IBM Cloud 2026-11-29 (eu-de, cx2.2x4/IKS 1.36.5_1540, a pool of 2 workers per
+// zone): two replaceWorker calls with update=true sent in the same millisecond were both answered 204, without an error
+// code, for two workers of one zone and for two workers of different zones (2 of 2 pairs); each was replaced in its own
+// zone, no other worker was touched, and replaceWorker never turned a zone's auto-rebalance off. IBM began the second
+// deletion only around when the first worker was deleted, so a batch of two took about 5 minutes against about 4 for one
+// replacement, and in one zone both workers were cordoned at once and the zone had no Ready Node for 3 min 21 s: the
+// batch takes one worker of each zone before a second of any, the zones with the most due workers left first, so that
+// a batch takes two workers of one zone only when maxUnavailable asks for more workers than the zones that still have
+// due workers.
+//
+// Not yet verified against IBM Cloud: more than two replaceWorker calls of one pool at once, which a batch sends with
+// maxUnavailable above 2 (up to 500, or 100% of the pool), and any concurrent replaceWorker on ROKS: the probe sent two,
+// on IKS only. Default true for them as well. Fallback, at run time: replaceCall stops at IBM's first answer that is
+// neither a success nor a 404, which the removal runner reports with IBM's code, and every victim IBM did not take is
+// sent again once the call is DisruptionSettleDelay old and no worker of the cluster is changing any more
+// (retakeUntaken, CheckDisruption rule 1), so a limit of IBM's makes a batch slower and never replaces a worker twice.
+// Should IBM refuse concurrent calls for good, false makes every batch one worker, whatever maxUnavailable says
+// (WorkersUpToDate then says so).
+const ConcurrentReplacesAllowed = true
 
 // Operating system changes.
 
