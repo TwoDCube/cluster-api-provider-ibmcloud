@@ -17,6 +17,7 @@ limitations under the License.
 package v1alpha1_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -1184,6 +1185,16 @@ func TestIBMCloudManagedControlPlaneUpdateValidation(t *testing.T) {
 	}
 }
 
+// listedWorkerIDs returns n distinct worker IDs in IBM's form, sorted, for a listing of the cluster's workers. n is the
+// number of IDs.
+func listedWorkerIDs(n int) []string {
+	ids := make([]string, 0, n)
+	for i := range n {
+		ids = append(ids, fmt.Sprintf("kube-d0000000000000000000-mycluster-default-%08d", i))
+	}
+	return ids
+}
+
 // TestIBMCloudManagedControlPlaneStatusValidation proves that the status schema accepts every field the CAPI control plane
 // contract and the controller write, and enforces the bounds the controller relies on.
 func TestIBMCloudManagedControlPlaneStatusValidation(t *testing.T) {
@@ -1247,9 +1258,11 @@ func TestIBMCloudManagedControlPlaneStatusValidation(t *testing.T) {
 					CreateRequestTime:           now,
 					CreateAttempts:              1,
 					ReplaceWorkersCreatedBefore: now,
-					RotateRequestTime:           now,
-					CompletionTime:              now,
-					Step:                        "rotation_complete",
+					Workers: controlplanev1.CertificateAuthorityRotationWorkers{ListTime: now, Step: "create_in_progress",
+						IDs: []string{"kube-d0000000000000000000-mycluster-default-0000015f"}},
+					RotateRequestTime: now,
+					CompletionTime:    now,
+					Step:              "rotation_complete",
 				}},
 			},
 		},
@@ -1286,6 +1299,70 @@ func TestIBMCloudManagedControlPlaneStatusValidation(t *testing.T) {
 					RequestedAfter: now, Step: "CA certificate rotation complete."}},
 			},
 			wantErr: "status.certificateAuthority.rotation.step: Too long",
+		},
+		{
+			// IBM's listing of the workers at the rotation's start (H10) names the step it was taken in: only the two steps
+			// in which CAPIBM lists them, because the pools read the listing differently in each.
+			name: "ca_rotation_workers_of_another_step_rejected",
+			status: controlplanev1.IBMCloudManagedControlPlaneStatus{
+				CertificateAuthority: controlplanev1.CertificateAuthorityStatus{Rotation: controlplanev1.CertificateAuthorityRotation{
+					RequestedAfter: now, Workers: controlplanev1.CertificateAuthorityRotationWorkers{ListTime: now, Step: "rotating"}}},
+			},
+			wantErr: "status.certificateAuthority.rotation.workers.step: Unsupported value",
+		},
+		{
+			name: "ca_rotation_workers_without_list_time_rejected",
+			status: controlplanev1.IBMCloudManagedControlPlaneStatus{
+				CertificateAuthority: controlplanev1.CertificateAuthorityStatus{Rotation: controlplanev1.CertificateAuthorityRotation{
+					RequestedAfter: now, Workers: controlplanev1.CertificateAuthorityRotationWorkers{Step: "create_in_progress"}}},
+			},
+			wantErr: "status.certificateAuthority.rotation.workers.listTime: Required value",
+		},
+		{
+			name: "ca_rotation_workers_with_a_duplicate_id_rejected",
+			status: controlplanev1.IBMCloudManagedControlPlaneStatus{
+				CertificateAuthority: controlplanev1.CertificateAuthorityStatus{Rotation: controlplanev1.CertificateAuthorityRotation{
+					RequestedAfter: now, Workers: controlplanev1.CertificateAuthorityRotationWorkers{ListTime: now,
+						Step: "ready_for_rotation", IDs: []string{"w1", "w1"}}}},
+			},
+			wantErr: "status.certificateAuthority.rotation.workers.ids[1]: Duplicate value",
+		},
+		{
+			// The record holds up to CARotationMaxListedWorkers IDs (twice the 500 workers IBM documents per cluster); the
+			// controller records a longer listing without IDs, so the API refuses more.
+			name: "ca_rotation_workers_with_1000_ids_accepted",
+			status: controlplanev1.IBMCloudManagedControlPlaneStatus{
+				CertificateAuthority: controlplanev1.CertificateAuthorityStatus{Rotation: controlplanev1.CertificateAuthorityRotation{
+					RequestedAfter: now, Workers: controlplanev1.CertificateAuthorityRotationWorkers{ListTime: now,
+						Step: "create_in_progress", IDs: listedWorkerIDs(1000)}}},
+			},
+		},
+		{
+			name: "ca_rotation_workers_with_1001_ids_rejected",
+			status: controlplanev1.IBMCloudManagedControlPlaneStatus{
+				CertificateAuthority: controlplanev1.CertificateAuthorityStatus{Rotation: controlplanev1.CertificateAuthorityRotation{
+					RequestedAfter: now, Workers: controlplanev1.CertificateAuthorityRotationWorkers{ListTime: now,
+						Step: "create_in_progress", IDs: listedWorkerIDs(1001)}}},
+			},
+			wantErr: "status.certificateAuthority.rotation.workers.ids: Too many",
+		},
+		{
+			name: "ca_rotation_workers_with_an_empty_id_rejected",
+			status: controlplanev1.IBMCloudManagedControlPlaneStatus{
+				CertificateAuthority: controlplanev1.CertificateAuthorityStatus{Rotation: controlplanev1.CertificateAuthorityRotation{
+					RequestedAfter: now, Workers: controlplanev1.CertificateAuthorityRotationWorkers{ListTime: now,
+						Step: "create_in_progress", IDs: []string{""}}}},
+			},
+			wantErr: "status.certificateAuthority.rotation.workers.ids[0]: Invalid value",
+		},
+		{
+			name: "ca_rotation_workers_with_an_id_longer_than_128_rejected",
+			status: controlplanev1.IBMCloudManagedControlPlaneStatus{
+				CertificateAuthority: controlplanev1.CertificateAuthorityStatus{Rotation: controlplanev1.CertificateAuthorityRotation{
+					RequestedAfter: now, Workers: controlplanev1.CertificateAuthorityRotationWorkers{ListTime: now,
+						Step: "create_in_progress", IDs: []string{strings.Repeat("w", 129)}}}},
+			},
+			wantErr: "status.certificateAuthority.rotation.workers.ids[0]: Too long",
 		},
 		{
 			name: "outbound_traffic_protection_change_without_attempts_rejected",
