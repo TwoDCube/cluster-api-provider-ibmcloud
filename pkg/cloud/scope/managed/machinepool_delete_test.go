@@ -36,6 +36,7 @@ import (
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	clusterctlv1 "sigs.k8s.io/cluster-api/cmd/clusterctl/api/v1alpha3"
 	"sigs.k8s.io/cluster-api/controllers/clustercache"
+	"sigs.k8s.io/cluster-api/util/conditions"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/v1alpha1"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
@@ -100,8 +101,8 @@ func newDeleteFixture(t *testing.T, refusals map[string]error) *deleteFixture {
 // answering the fixture's workers.
 func (f *deleteFixture) expectIBM(pools ...kubernetesservice.WorkerPool) {
 	f.ibm.EXPECT().GetCluster(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(&kubernetesservice.Cluster{ID: poolTestClusterID, State: "normal"}, nil)
-	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(pools, nil)
-	f.ibm.EXPECT().ListWorkers(gomock.Any(), poolTestClusterID).Return(f.workers, nil)
+	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(pools, nil)
+	f.ibm.EXPECT().ListWorkers(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(f.workers, nil)
 }
 
 // ourPool is the IBM pool of the fixture with state ("" steady, "deleting").
@@ -171,6 +172,10 @@ func TestMachinePoolScopeDeleteSkips(t *testing.T) {
 			f := newDeleteFixture(t, nil)
 			f.clusterCache = failIfCalledClusterCache{t: t}
 			tc.modify(f)
+			// A run of 404 answers on record does not make a skip path look at the workload cluster (noteWorkloadAnswer
+			// comes after the skip).
+			metav1.SetMetaDataAnnotation(&f.pool.ObjectMeta, PoolIBMClusterNotFoundSinceAnnotation,
+				bindingTime(poolTestNow.Add(-30*time.Second)))
 			// gomock fails on any IBM call.
 			outcome, remove := f.scope().ReconcileDelete(context.Background())
 			g.Expect(outcome).To(Equal(Done()))
@@ -405,15 +410,259 @@ func TestMachinePoolScopeDeleteRevertsItsDrainForAClaimant(t *testing.T) {
 	})
 }
 
+// erroringClusterCache is a ClusterCache whose GetClient fails with err, an error other than ErrClusterNotConnected.
+type erroringClusterCache struct {
+	clustercache.ClusterCache
+	err error
+}
+
+// GetClient implements clustercache.ClusterCache; it returns the configured error.
+func (c erroringClusterCache) GetClient(context.Context, client.ObjectKey) (client.Client, error) {
+	return nil, c.err
+}
+
+// probedClusterCache is a ClusterCache without a connection to the workload cluster whose health checking state is
+// health, as Cluster API reports it after the connection attempts of this controller process; the zero state is a cache
+// that has not tried yet (right after a restart).
+type probedClusterCache struct {
+	clustercache.ClusterCache
+	health clustercache.HealthCheckingState
+}
+
+// newProbedClusterCache returns a probedClusterCache with health.
+func newProbedClusterCache(health clustercache.HealthCheckingState) *probedClusterCache {
+	return &probedClusterCache{ClusterCache: clustercache.NewFakeEmptyClusterCache(), health: health}
+}
+
+// GetHealthCheckingState implements clustercache.ClusterCache; it returns the configured state.
+func (c *probedClusterCache) GetHealthCheckingState(context.Context, client.ObjectKey) clustercache.HealthCheckingState {
+	return c.health
+}
+
+// failedTries is the health checking state of a ClusterCache whose tries to connect have failed, the latest at at, and
+// that never connected in this controller process.
+func failedTries(at time.Time) clustercache.HealthCheckingState {
+	return clustercache.HealthCheckingState{LastProbeTime: at, ConsecutiveFailures: 3}
+}
+
+// checkedBefore sets the pool's Deleting condition as the 404 check of the reconcile before leaves it: True with
+// reason, so that a start of a series of 404 checks a test puts on record continues that series
+// (notFoundSeriesInterrupted).
+//
+// Parameters:
+//   - f is the fixture.
+//   - reason is the reason the earlier 404 check reported (WaitingForWorkloadCluster or IBMClusterNotVisible).
+func checkedBefore(f *deleteFixture, reason string) {
+	conditions.Set(f.pool, metav1.Condition{Type: infrav1.IBMCloudManagedMachinePoolDeletingCondition,
+		Status: metav1.ConditionTrue, Reason: reason, Message: "the 404 check of the reconcile before"})
+}
+
+// unpausedAt sets the pool's Paused condition as Cluster API's EnsurePausedCondition leaves it after an unpause at at:
+// False, with at as its lastTransitionTime. The scope never runs while the pool is paused, so this is all a pause
+// leaves for it to see.
+//
+// Parameters:
+//   - f is the fixture.
+//   - at is the time of the unpause.
+func unpausedAt(f *deleteFixture, at time.Time) {
+	unpaused := metav1.Condition{Type: clusterv1.PausedCondition, Status: metav1.ConditionFalse,
+		Reason: clusterv1.NotPausedReason, LastTransitionTime: metav1.NewTime(at)}
+	// conditions.Set keeps the lastTransitionTime of a condition whose status does not change, so an existing Paused
+	// condition is overwritten in place.
+	for i := range f.pool.Status.Conditions {
+		if f.pool.Status.Conditions[i].Type == clusterv1.PausedCondition {
+			f.pool.Status.Conditions[i] = unpaused
+			return
+		}
+	}
+	conditions.Set(f.pool, unpaused)
+}
+
+// TestPoolNotFoundAnnotations pins the keys of the pool deletion's record of a run of 404 answers: they persist on
+// IBMCloudManagedMachinePools across controller versions, and the book names them.
+func TestPoolNotFoundAnnotations(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect(PoolIBMClusterNotFoundSinceAnnotation).To(Equal(
+		"ibmcloudmanagedmachinepool.infrastructure.cluster.x-k8s.io/ibm-cluster-not-found-since"))
+	g.Expect(PoolIBMClusterNotFoundAnsweredAnnotation).To(Equal(
+		"ibmcloudmanagedmachinepool.infrastructure.cluster.x-k8s.io/ibm-cluster-not-found-workload-answered-at"))
+}
+
+// TestDecidePoolClusterNotFound pins every combination: only a connection shows the cluster alive, a deletion that saw
+// it answering in the run keeps its finalizer without one, and any other keeps it until the run is older than the grace
+// period and this controller's ClusterCache has tried and failed to connect since the run began.
+func TestDecidePoolClusterNotFound(t *testing.T) {
+	testCases := []struct {
+		in   PoolClusterNotFoundInput
+		want PoolClusterNotFoundVerdict
+	}{
+		{in: PoolClusterNotFoundInput{Connected: true, SeenAnswering: true, WithinGrace: true, ConnectFailed: true}, want: PoolClusterAlive},
+		{in: PoolClusterNotFoundInput{Connected: true, SeenAnswering: true, WithinGrace: true}, want: PoolClusterAlive},
+		{in: PoolClusterNotFoundInput{Connected: true, SeenAnswering: true, ConnectFailed: true}, want: PoolClusterAlive},
+		{in: PoolClusterNotFoundInput{Connected: true, SeenAnswering: true}, want: PoolClusterAlive},
+		{in: PoolClusterNotFoundInput{Connected: true, WithinGrace: true, ConnectFailed: true}, want: PoolClusterAlive},
+		{in: PoolClusterNotFoundInput{Connected: true, WithinGrace: true}, want: PoolClusterAlive},
+		{in: PoolClusterNotFoundInput{Connected: true, ConnectFailed: true}, want: PoolClusterAlive},
+		{in: PoolClusterNotFoundInput{Connected: true}, want: PoolClusterAlive},
+		{in: PoolClusterNotFoundInput{SeenAnswering: true, WithinGrace: true, ConnectFailed: true}, want: PoolClusterNotChecked},
+		{in: PoolClusterNotFoundInput{SeenAnswering: true, WithinGrace: true}, want: PoolClusterNotChecked},
+		{in: PoolClusterNotFoundInput{SeenAnswering: true, ConnectFailed: true}, want: PoolClusterNotChecked},
+		{in: PoolClusterNotFoundInput{SeenAnswering: true}, want: PoolClusterNotChecked},
+		{in: PoolClusterNotFoundInput{WithinGrace: true, ConnectFailed: true}, want: PoolClusterRecheck},
+		{in: PoolClusterNotFoundInput{WithinGrace: true}, want: PoolClusterRecheck},
+		// After the grace period, a controller that has not tried to connect since the run began (a restart, or a
+		// controller that was stopped for the whole grace period) still waits for a try of its own.
+		{in: PoolClusterNotFoundInput{}, want: PoolClusterRecheck},
+		{in: PoolClusterNotFoundInput{ConnectFailed: true}, want: PoolClusterGone},
+	}
+	for _, tc := range testCases {
+		NewWithT(t).Expect(DecidePoolClusterNotFound(tc.in)).To(Equal(tc.want), "%+v", tc.in)
+	}
+}
+
+// useClusterCache gives the fixture's scope cache instead of the connected one, also after the first scope was built.
+//
+// Parameters:
+//   - f is the fixture.
+//   - cache is the ClusterCache.
+func useClusterCache(f *deleteFixture, cache clustercache.ClusterCache) {
+	f.clusterCache = cache
+	if f.params != nil {
+		f.params.ClusterCache = cache
+	}
+}
+
+// expectGetClusterNotFound expects one GetCluster that IBM answers with 404 and code.
+//
+// Parameters:
+//   - f is the fixture.
+//   - code is IBM's error code.
+func expectGetClusterNotFound(f *deleteFixture, code string) {
+	f.ibm.EXPECT().GetCluster(gomock.Any(), poolTestClusterID, testResourceGroupID).
+		Return(nil, apiError(kubernetesservice.OpGetCluster, http.StatusNotFound, code))
+}
+
+// poolNotVisibleMessage is the Deleting message of a pool deletion kept in IBMClusterNotVisible; middle is the part
+// between the resource group and "removes IBM worker pool".
+//
+// Parameters:
+//   - f is the fixture.
+//   - code is IBM's error code.
+//   - middle is the verdict's own text.
+func poolNotVisibleMessage(f *deleteFixture, code, middle string) string {
+	return "IBM Cloud answered HTTP 404, code " + code + " for IBM cluster " + poolTestClusterID + " in resource group " +
+		testResourceGroupID + middle + " removes IBM worker pool workers once IBM finds the cluster again. Check that the " +
+		"cluster is in that resource group (spec.resourceGroup.id of IBMCloudManagedCluster " + f.infra.Name + ", which " +
+		"Cluster.spec.infrastructureRef names) and the account and IAM scope of the credentials; if the IBM cluster is " +
+		"gone, or to leave the IBM pool alone, remove the finalizer " + infrav1.IBMCloudManagedMachinePoolFinalizer + " by hand"
+}
+
+// poolNotCheckedMiddle is the verdict's own text of IBMClusterNotVisible for a workload cluster seen answering in the run
+// and not connected now.
+const poolNotCheckedMiddle = "; the workload cluster answered with its kubeconfig after IBM's first 404 of this deletion " +
+	"and is not connected now, which does not tell a cluster that is gone from a connection that is not back yet, so CAPIBM " +
+	"keeps the finalizer and"
+
+// TestMachinePoolScopeDeleteEnds covers the ends of a pool deletion that need no IBM pool call. A 404 to GetCluster
+// (G0004, or A0006, which IBM may also answer for a cluster outside the resource group the request names) never ends it
+// on its own, because IBM's codes do not tell a cluster that is gone from one IBM does not find in that resource group,
+// and every request names it, Confirmed by the IKS API team (2026-11-28). The workload cluster decides
+// (DecidePoolClusterNotFound): connected, the finalizer stays; not connected, the finalizer stays for a deletion that saw
+// the cluster answering in the run of 404 answers, and otherwise until DeleteLookupGracePeriod after the first 404 of
+// the series of 404 checks has passed and this controller's ClusterCache has failed to connect since.
 func TestMachinePoolScopeDeleteEnds(t *testing.T) {
-	t.Run("the IBM cluster is gone", func(t *testing.T) {
+	// disconnect gives the scope a ClusterCache without a connection to the workload cluster that has not tried to
+	// connect yet, as after a controller restart.
+	disconnect := func(f *deleteFixture) { useClusterCache(f, clustercache.NewFakeEmptyClusterCache()) }
+	now := bindingTime(poolTestNow)
+	for _, code := range []string{"G0004", "A0006"} {
+		t.Run("a 404 "+code+" while the workload cluster answers keeps the finalizer, records the run and calls IBM no more", func(t *testing.T) {
+			g := NewWithT(t)
+			f := newDeleteFixture(t, nil)
+			// The fixture's ClusterCache is connected: the API server accepted the Cluster's kubeconfig.
+			expectGetClusterNotFound(f, code)
+			outcome, remove := f.scope().ReconcileDelete(context.Background())
+			g.Expect(outcome).To(Equal(NotDone(IntervalTerminalRecheck, MachinePoolIBMClusterNotVisibleReason)))
+			g.Expect(remove).To(BeFalse(), "a cluster the workload cluster shows alive is never counted as gone")
+			g.Expect(f.deleting().Reason).To(Equal(MachinePoolIBMClusterNotVisibleReason))
+			g.Expect(f.deleting().Message).To(Equal(poolNotVisibleMessage(f, code, ", but the workload cluster still answers "+
+				"with its kubeconfig, so the cluster is not gone; CAPIBM keeps the finalizer and")))
+			g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundSinceAnnotation, now))
+			g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundAnsweredAnnotation, now))
+			g.Expect(f.cordoned()).To(BeEmpty(), "nothing is drained for a pool whose cluster IBM does not find")
+		})
+		t.Run("a 404 "+code+" while the workload cluster is not connected waits for it within the grace period", func(t *testing.T) {
+			g := NewWithT(t)
+			f := newDeleteFixture(t, nil) // deleted a minute ago
+			disconnect(f)
+			expectGetClusterNotFound(f, code)
+			outcome, remove := f.scope().ReconcileDelete(context.Background())
+			waiting := string(ReasonWaitingForWorkloadCluster)
+			g.Expect(outcome).To(Equal(NotDone(IntervalDelete, waiting)))
+			g.Expect(remove).To(BeFalse(), "a cache without a connection after a restart says nothing about the cluster")
+			g.Expect(f.deleting().Reason).To(Equal(waiting))
+			g.Expect(f.deleting().Message).To(Equal("IBM Cloud answered HTTP 404, code " + code + " for IBM cluster " +
+				poolTestClusterID + " in resource group " + testResourceGroupID + " since 2026-11-16T12:00:00Z, and the workload " +
+				"cluster is not connected, so CAPIBM cannot yet tell a cluster that is gone from one IBM does not find in that " +
+				"resource group; it checks again every minute until 2026-11-16T12:30:00Z; then, once a connection attempt to the " +
+				"workload cluster has failed since 2026-11-16T12:00:00Z, it counts IBM worker pool workers as gone with its cluster"))
+			g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundSinceAnnotation, now))
+			g.Expect(f.pool.Annotations).NotTo(HaveKey(PoolIBMClusterNotFoundAnsweredAnnotation))
+		})
+		t.Run("the IBM cluster is gone: 404 "+code+", the grace period over since the first 404 and a failed connection since", func(t *testing.T) {
+			g := NewWithT(t)
+			f := newDeleteFixture(t, nil)
+			f.pool.DeletionTimestamp = ptr.To(metav1.NewTime(poolTestNow.Add(-time.Hour)))
+			f.pool.Annotations = map[string]string{
+				PoolIBMClusterNotFoundSinceAnnotation: bindingTime(poolTestNow.Add(-DeleteLookupGracePeriod))}
+			checkedBefore(f, string(ReasonWaitingForWorkloadCluster))
+			useClusterCache(f, newProbedClusterCache(failedTries(poolTestNow.Add(-30*time.Second))))
+			expectGetClusterNotFound(f, code)
+			outcome, remove := f.scope().ReconcileDelete(context.Background())
+			g.Expect(outcome).To(Equal(Done()))
+			g.Expect(remove).To(BeTrue())
+		})
+	}
+	// A deletion held because the workload cluster answered loses its connection: after a controller restart the
+	// ClusterCache has none until it connects again, and a network failure of about a minute disconnects it. The pool
+	// was seen alive, so the finalizer stays, also after the grace period and after failed connection attempts, until the
+	// cache connects again or a human removes it.
+	t.Run("a pool seen alive keeps its finalizer after a restart or a disconnect, also after the grace period", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newDeleteFixture(t, nil)
 		f.ibm.EXPECT().GetCluster(gomock.Any(), poolTestClusterID, testResourceGroupID).
-			Return(nil, apiError(kubernetesservice.OpGetCluster, http.StatusNotFound, ""))
+			Return(nil, apiError(kubernetesservice.OpGetCluster, http.StatusNotFound, "A0006")).Times(3)
+		notVisible := MachinePoolIBMClusterNotVisibleReason
 		outcome, remove := f.scope().ReconcileDelete(context.Background())
-		g.Expect(outcome).To(Equal(Done()))
-		g.Expect(remove).To(BeTrue())
+		g.Expect(remove).To(BeFalse())
+		g.Expect(outcome).To(Equal(NotDone(IntervalTerminalRecheck, notVisible)))
+
+		disconnect(f)
+		notChecked := poolNotVisibleMessage(f, "A0006", poolNotCheckedMiddle)
+		outcome, remove = f.scope().ReconcileDelete(context.Background())
+		g.Expect(remove).To(BeFalse(), "a pool seen alive a reconcile ago never loses its finalizer because the cache is not connected")
+		g.Expect(outcome).To(Equal(NotDone(IntervalTerminalRecheck, notVisible)))
+		g.Expect(f.deleting().Reason).To(Equal(notVisible))
+		g.Expect(f.deleting().Message).To(Equal(notChecked))
+
+		f.clock.SetTime(poolTestNow.Add(2 * DeleteLookupGracePeriod))
+		useClusterCache(f, newProbedClusterCache(failedTries(poolTestNow.Add(2*DeleteLookupGracePeriod-time.Minute))))
+		outcome, remove = f.scope().ReconcileDelete(context.Background())
+		g.Expect(remove).To(BeFalse(), "neither time nor failed connection attempts count a cluster seen alive as gone")
+		g.Expect(outcome).To(Equal(NotDone(IntervalTerminalRecheck, notVisible)))
+		g.Expect(f.deleting().Message).To(Equal(notChecked))
+	})
+
+	t.Run("a ClusterCache error other than not connected is transient", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newDeleteFixture(t, nil)
+		f.clusterCache = erroringClusterCache{err: errors.New("cache stopped")}
+		f.ibm.EXPECT().GetCluster(gomock.Any(), poolTestClusterID, testResourceGroupID).
+			Return(nil, apiError(kubernetesservice.OpGetCluster, http.StatusNotFound, "A0006"))
+		outcome, remove := f.scope().ReconcileDelete(context.Background())
+		g.Expect(outcome.Kind).To(Equal(OutcomeTransient))
+		g.Expect(outcome.Err).To(MatchError(ContainSubstring("cache stopped")))
+		g.Expect(remove).To(BeFalse())
 	})
 	t.Run("an empty answer is transient", func(t *testing.T) {
 		g := NewWithT(t)
@@ -437,7 +686,7 @@ func TestMachinePoolScopeDeleteEnds(t *testing.T) {
 		f.pool.Status.Disruption = infrav1.WorkerDisruptionStatus{Operation: infrav1.WorkerDisruptionOperationDeletePool,
 			Phase: infrav1.WorkerDisruptionPhaseWaitingForRemoval, WorkerIDs: []string{"w0"}}
 		f.ibm.EXPECT().GetCluster(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(&kubernetesservice.Cluster{State: "normal"}, nil)
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(nil, nil)
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, nil)
 		outcome, remove := f.scope().ReconcileDelete(context.Background())
 		g.Expect(outcome).To(Equal(Done()))
 		g.Expect(remove).To(BeTrue())
@@ -448,7 +697,7 @@ func TestMachinePoolScopeDeleteEnds(t *testing.T) {
 		g := NewWithT(t)
 		f := newDeleteFixture(t, nil)
 		f.ibm.EXPECT().GetCluster(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(&kubernetesservice.Cluster{State: "normal"}, nil)
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return([]kubernetesservice.WorkerPool{ourPool(WorkerStateDeleted)}, nil)
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return([]kubernetesservice.WorkerPool{ourPool(WorkerStateDeleted)}, nil)
 		_, remove := f.scope().ReconcileDelete(context.Background())
 		g.Expect(remove).To(BeTrue())
 	})
@@ -458,7 +707,7 @@ func TestMachinePoolScopeDeleteEnds(t *testing.T) {
 		foreign := ourPool("")
 		foreign.Flavor = "cx2.2x4"
 		f.ibm.EXPECT().GetCluster(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(&kubernetesservice.Cluster{State: "normal"}, nil)
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return([]kubernetesservice.WorkerPool{foreign}, nil)
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return([]kubernetesservice.WorkerPool{foreign}, nil)
 		_, remove := f.scope().ReconcileDelete(context.Background())
 		g.Expect(remove).To(BeTrue())
 		g.Expect(f.events()).To(ConsistOf(ContainSubstring("Warning WorkerPoolNotRemoved IBM worker pool workers stays: it has flavor cx2.2x4")))
@@ -471,7 +720,7 @@ func TestMachinePoolScopeDeleteEnds(t *testing.T) {
 		foreign := ourPool("")
 		foreign.Flavor = "cx2.2x4"
 		f.ibm.EXPECT().GetCluster(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(&kubernetesservice.Cluster{State: "normal"}, nil)
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return([]kubernetesservice.WorkerPool{foreign}, nil)
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return([]kubernetesservice.WorkerPool{foreign}, nil)
 		outcome, remove := f.scope().ReconcileDelete(context.Background())
 		g.Expect(outcome).To(Equal(Done()))
 		g.Expect(remove).To(BeTrue())
@@ -484,12 +733,480 @@ func TestMachinePoolScopeDeleteEnds(t *testing.T) {
 		g := NewWithT(t)
 		f := newDeleteFixture(t, nil)
 		f.ibm.EXPECT().GetCluster(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(&kubernetesservice.Cluster{State: "normal"}, nil)
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(nil, apiError(kubernetesservice.OpListWorkerPools, http.StatusForbidden, ""))
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, apiError(kubernetesservice.OpListWorkerPools, http.StatusForbidden, ""))
 		outcome, remove := f.scope().ReconcileDelete(context.Background())
 		g.Expect(remove).To(BeFalse())
 		g.Expect(outcome.Kind).To(Equal(OutcomeTerminal))
 		g.Expect(f.deleting().Reason).To(Equal(MachinePoolIBMAPIErrorReason))
 		g.Expect(f.deleting().Status).To(Equal(metav1.ConditionTrue))
+	})
+}
+
+// TestMachinePoolScopeDeleteKeepsTheNotFoundRun covers the record of a run of 404 answers on the pool
+// (PoolIBMClusterNotFoundSinceAnnotation, PoolIBMClusterNotFoundAnsweredAnnotation): no other report of the deletion
+// replaces it, the grace period runs from the first 404 of the series of 404 checks and not from the deletionTimestamp,
+// a controller whose ClusterCache has not tried to connect since the series began waits for a try of its own, and a
+// value this deletion did not write cannot shorten the wait (TestMachinePoolScopeDeleteNotFoundSeries covers the
+// reconciles between two 404 checks). In every kept case no RemoveWorkerPool is sent (gomock fails on one) and nothing
+// is cordoned.
+func TestMachinePoolScopeDeleteKeepsTheNotFoundRun(t *testing.T) {
+	waiting := string(ReasonWaitingForWorkloadCluster)
+	notVisible := MachinePoolIBMClusterNotVisibleReason
+	// seenThenReplaced runs the first two reconciles of the interleaving cases: a 404 while the workload cluster answers,
+	// then, 30 minutes later, a reconcile whose report replaces IBMClusterNotVisible.
+	seenThenReplaced := func(t *testing.T, replace func(f *deleteFixture), replacedBy string) *deleteFixture {
+		t.Helper()
+		g := NewWithT(t)
+		f := newDeleteFixture(t, nil)
+		expectGetClusterNotFound(f, "A0006")
+		outcome, remove := f.scope().ReconcileDelete(context.Background())
+		g.Expect(remove).To(BeFalse())
+		g.Expect(outcome).To(Equal(NotDone(IntervalTerminalRecheck, notVisible)))
+
+		f.clock.SetTime(poolTestNow.Add(30 * time.Minute))
+		replace(f)
+		_, remove = f.scope().ReconcileDelete(context.Background())
+		g.Expect(remove).To(BeFalse())
+		g.Expect(f.deleting().Reason).To(Equal(replacedBy), "the report in between replaces the Deleting reason")
+		g.Expect(f.pool.Annotations).To(HaveKey(PoolIBMClusterNotFoundAnsweredAnnotation), "but not the record of the run")
+		return f
+	}
+	// stillKept runs the third reconcile of the interleaving cases: 35 minutes after the first 404, past the grace period,
+	// the cache is not connected and its latest try since the run began failed. The workload cluster answered in the
+	// run, so the finalizer stays.
+	stillKept := func(t *testing.T, f *deleteFixture) {
+		t.Helper()
+		g := NewWithT(t)
+		f.clock.SetTime(poolTestNow.Add(35 * time.Minute))
+		useClusterCache(f, newProbedClusterCache(failedTries(poolTestNow.Add(34*time.Minute))))
+		expectGetClusterNotFound(f, "A0006")
+		outcome, remove := f.scope().ReconcileDelete(context.Background())
+		g.Expect(remove).To(BeFalse(), "a cluster seen answering in the run is never counted as gone")
+		g.Expect(outcome).To(Equal(NotDone(IntervalTerminalRecheck, notVisible)))
+		g.Expect(f.deleting().Message).To(Equal(poolNotVisibleMessage(f, "A0006", poolNotCheckedMiddle)))
+		g.Expect(f.cordoned()).To(BeEmpty())
+	}
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{name: "401", status: http.StatusUnauthorized},
+		{name: "403", status: http.StatusForbidden},
+		{name: "400", status: http.StatusBadRequest},
+	} {
+		t.Run("a GetCluster "+tc.name+" between two 404s does not erase that the workload cluster answered", func(t *testing.T) {
+			f := seenThenReplaced(t, func(f *deleteFixture) {
+				f.ibm.EXPECT().GetCluster(gomock.Any(), poolTestClusterID, testResourceGroupID).
+					Return(nil, apiError(kubernetesservice.OpGetCluster, tc.status, ""))
+			}, MachinePoolIBMAPIErrorReason)
+			stillKept(t, f)
+		})
+	}
+	t.Run("a credentials problem between two 404s does not erase that the workload cluster answered", func(t *testing.T) {
+		f := seenThenReplaced(t, func(f *deleteFixture) {
+			f.resolver.err = errors.New("the API key Secret is gone")
+		}, MachinePoolIBMAPIErrorReason)
+		f.resolver.err = nil
+		stillKept(t, f)
+	})
+	t.Run("a missing IBMCloudManagedCluster between two 404s does not erase that the workload cluster answered", func(t *testing.T) {
+		var infra *infrav1.IBMCloudManagedCluster
+		f := seenThenReplaced(t, func(f *deleteFixture) {
+			infra = &infrav1.IBMCloudManagedCluster{}
+			NewWithT(t).Expect(f.mgmt.Get(context.Background(), client.ObjectKeyFromObject(f.infra), infra)).To(Succeed())
+			NewWithT(t).Expect(f.mgmt.Delete(context.Background(), infra.DeepCopy())).To(Succeed())
+		}, infrav1.IBMCloudManagedMachinePoolDeletingWaitingForInfrastructureReason)
+		infra.ResourceVersion = ""
+		NewWithT(t).Expect(f.mgmt.Create(context.Background(), infra)).To(Succeed())
+		stillKept(t, f)
+	})
+
+	t.Run("a first 404 long after the deletion began right after a restart waits the whole grace period from that 404", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newDeleteFixture(t, nil)
+		// A drain that a PodDisruptionBudget blocked for an hour, then a manager restart with credentials that cannot
+		// see the cluster: the first 404 meets a ClusterCache that has not tried to connect yet.
+		f.pool.DeletionTimestamp = ptr.To(metav1.NewTime(poolTestNow.Add(-time.Hour)))
+		useClusterCache(f, clustercache.NewFakeEmptyClusterCache())
+		expectGetClusterNotFound(f, "A0006")
+		outcome, remove := f.scope().ReconcileDelete(context.Background())
+		g.Expect(remove).To(BeFalse(), "an hour-old deletion does not count a cluster as gone on its first 404")
+		g.Expect(outcome).To(Equal(NotDone(IntervalDelete, waiting)))
+		g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundSinceAnnotation, bindingTime(poolTestNow)))
+		g.Expect(f.deleting().Message).To(ContainSubstring("it checks again every minute until 2026-11-16T12:30:00Z"))
+
+		// The cache tries and fails, but the run is younger than the grace period.
+		f.clock.SetTime(poolTestNow.Add(DeleteLookupGracePeriod - time.Second))
+		useClusterCache(f, newProbedClusterCache(failedTries(poolTestNow.Add(DeleteLookupGracePeriod-2*time.Second))))
+		expectGetClusterNotFound(f, "A0006")
+		outcome, remove = f.scope().ReconcileDelete(context.Background())
+		g.Expect(remove).To(BeFalse())
+		g.Expect(outcome).To(Equal(NotDone(IntervalDelete, waiting)))
+
+		// The grace period from the first 404 is over and the latest try failed: the cluster counts as gone.
+		f.clock.SetTime(poolTestNow.Add(DeleteLookupGracePeriod))
+		expectGetClusterNotFound(f, "A0006")
+		outcome, remove = f.scope().ReconcileDelete(context.Background())
+		g.Expect(outcome).To(Equal(Done()))
+		g.Expect(remove).To(BeTrue())
+	})
+
+	t.Run("after the grace period a controller that has not tried to connect since the first 404 waits for its own try", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newDeleteFixture(t, nil)
+		// The first 404 was 40 minutes ago, and the controller was stopped for most of that time.
+		f.pool.DeletionTimestamp = ptr.To(metav1.NewTime(poolTestNow.Add(-45 * time.Minute)))
+		since := poolTestNow.Add(-40 * time.Minute)
+		f.pool.Annotations = map[string]string{PoolIBMClusterNotFoundSinceAnnotation: bindingTime(since)}
+		checkedBefore(f, waiting)
+		notTried := "IBM Cloud answered HTTP 404, code A0006 for IBM cluster " + poolTestClusterID + " in resource group " +
+			testResourceGroupID + " since 2026-11-16T11:20:00Z, and the workload cluster is not connected, but this controller " +
+			"has not tried to connect to it since then (as after a restart), so CAPIBM cannot yet tell a cluster that is gone " +
+			"from one IBM does not find in that resource group; it checks again every minute and counts IBM worker pool workers " +
+			"as gone with its cluster once a connection attempt has failed"
+		for _, health := range []clustercache.HealthCheckingState{
+			{},                                      // right after a restart: no try yet
+			failedTries(since.Add(-time.Second)),    // a failed try older than the run
+			{LastProbeTime: since.Add(time.Minute)}, // a try since the run without a failure on record
+		} {
+			useClusterCache(f, newProbedClusterCache(health))
+			expectGetClusterNotFound(f, "A0006")
+			outcome, remove := f.scope().ReconcileDelete(context.Background())
+			g.Expect(remove).To(BeFalse(), "health %+v", health)
+			g.Expect(outcome).To(Equal(NotDone(IntervalDelete, waiting)))
+			g.Expect(f.deleting().Message).To(Equal(notTried))
+		}
+
+		useClusterCache(f, newProbedClusterCache(failedTries(poolTestNow.Add(-20*time.Second))))
+		expectGetClusterNotFound(f, "A0006")
+		outcome, remove := f.scope().ReconcileDelete(context.Background())
+		g.Expect(outcome).To(Equal(Done()))
+		g.Expect(remove).To(BeTrue())
+	})
+
+	t.Run("a cache that connected between two checks counts as the workload cluster answering", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newDeleteFixture(t, nil)
+		f.pool.DeletionTimestamp = ptr.To(metav1.NewTime(poolTestNow.Add(-time.Hour)))
+		f.pool.Annotations = map[string]string{
+			PoolIBMClusterNotFoundSinceAnnotation: bindingTime(poolTestNow.Add(-DeleteLookupGracePeriod - time.Minute))}
+		// The 404 check of the reconcile before found the workload cluster not connected.
+		checkedBefore(f, waiting)
+		// Connected 5 minutes ago, after the run began, and disconnected again after failed probes.
+		useClusterCache(f, newProbedClusterCache(clustercache.HealthCheckingState{LastProbeTime: poolTestNow.Add(-time.Minute),
+			LastProbeSuccessTime: poolTestNow.Add(-5 * time.Minute), ConsecutiveFailures: 5}))
+		expectGetClusterNotFound(f, "A0006")
+		outcome, remove := f.scope().ReconcileDelete(context.Background())
+		g.Expect(remove).To(BeFalse())
+		g.Expect(outcome).To(Equal(NotDone(IntervalTerminalRecheck, notVisible)))
+		g.Expect(f.deleting().Message).To(Equal(poolNotVisibleMessage(f, "A0006", poolNotCheckedMiddle)))
+		g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundAnsweredAnnotation, bindingTime(poolTestNow)))
+	})
+
+	for _, tc := range []struct {
+		name, value string
+	}{
+		{name: "a value that does not parse", value: "yesterday"},
+		{name: "a time in the future", value: bindingTime(poolTestNow.Add(time.Hour))},
+		{name: "a time before the deletion began", value: bindingTime(poolTestNow.Add(-2 * time.Hour))},
+	} {
+		t.Run(tc.name+" is replaced by the time of the check, so it cannot shorten the wait", func(t *testing.T) {
+			g := NewWithT(t)
+			f := newDeleteFixture(t, nil) // deleted a minute ago
+			f.pool.Annotations = map[string]string{PoolIBMClusterNotFoundSinceAnnotation: tc.value}
+			useClusterCache(f, newProbedClusterCache(failedTries(poolTestNow.Add(-time.Second))))
+			expectGetClusterNotFound(f, "A0006")
+			outcome, remove := f.scope().ReconcileDelete(context.Background())
+			g.Expect(remove).To(BeFalse())
+			g.Expect(outcome).To(Equal(NotDone(IntervalDelete, waiting)))
+			g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundSinceAnnotation, bindingTime(poolTestNow)))
+		})
+	}
+
+	t.Run("IBM finding the cluster again ends the run", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newDeleteFixture(t, nil)
+		f.pool.Annotations = map[string]string{
+			PoolIBMClusterNotFoundSinceAnnotation:    bindingTime(poolTestNow.Add(-10 * time.Second)),
+			PoolIBMClusterNotFoundAnsweredAnnotation: bindingTime(poolTestNow.Add(-10 * time.Second)),
+			"example.com/other":                      "kept",
+		}
+		f.ibm.EXPECT().GetCluster(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(&kubernetesservice.Cluster{State: "normal"}, nil)
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).
+			Return(nil, apiError(kubernetesservice.OpListWorkerPools, http.StatusForbidden, ""))
+		_, remove := f.scope().ReconcileDelete(context.Background())
+		g.Expect(remove).To(BeFalse())
+		g.Expect(f.pool.Annotations).To(Equal(map[string]string{"example.com/other": "kept"}))
+	})
+}
+
+// seriesInterruption is one reconcile of a pool deletion that ends before the 404 check, while a run of 404 answers is
+// on record (TestMachinePoolScopeDeleteNotFoundSeries).
+type seriesInterruption struct {
+	// name says what ends the reconcile.
+	name string
+	// arrange prepares one such reconcile; the func it returns undoes what it changed.
+	arrange func(t *testing.T, f *deleteFixture) (undo func())
+	// reported is the Deleting reason the reconcile reports, or "" for a transient failure, which reports nothing.
+	reported string
+}
+
+// seriesInterruptions are every way a reconcile of a pool deletion ends before the 404 check while IBM answers 404.
+func seriesInterruptions() []seriesInterruption {
+	getClusterAnswers := func(status int) func(*testing.T, *deleteFixture) func() {
+		return func(_ *testing.T, f *deleteFixture) func() {
+			f.ibm.EXPECT().GetCluster(gomock.Any(), poolTestClusterID, testResourceGroupID).
+				Return(nil, apiError(kubernetesservice.OpGetCluster, status, ""))
+			return func() {}
+		}
+	}
+	return []seriesInterruption{
+		{name: "a GetCluster 401", arrange: getClusterAnswers(http.StatusUnauthorized), reported: MachinePoolIBMAPIErrorReason},
+		{name: "a GetCluster 403", arrange: getClusterAnswers(http.StatusForbidden), reported: MachinePoolIBMAPIErrorReason},
+		{name: "a GetCluster 400", arrange: getClusterAnswers(http.StatusBadRequest), reported: MachinePoolIBMAPIErrorReason},
+		{name: "a credentials problem", arrange: func(_ *testing.T, f *deleteFixture) func() {
+			f.resolver.err = errors.New("the API key Secret is gone")
+			return func() { f.resolver.err = nil }
+		}, reported: MachinePoolIBMAPIErrorReason},
+		{name: "a missing IBMCloudManagedCluster", arrange: func(t *testing.T, f *deleteFixture) func() {
+			t.Helper()
+			g := NewWithT(t)
+			infra := &infrav1.IBMCloudManagedCluster{}
+			g.Expect(f.mgmt.Get(context.Background(), client.ObjectKeyFromObject(f.infra), infra)).To(Succeed())
+			g.Expect(f.mgmt.Delete(context.Background(), infra.DeepCopy())).To(Succeed())
+			return func() {
+				infra.ResourceVersion = ""
+				g.Expect(f.mgmt.Create(context.Background(), infra)).To(Succeed())
+			}
+		}, reported: infrav1.IBMCloudManagedMachinePoolDeletingWaitingForInfrastructureReason},
+		{name: "a transient GetCluster 500", arrange: getClusterAnswers(http.StatusInternalServerError)},
+	}
+}
+
+// TestMachinePoolScopeDeleteNotFoundSeries covers the reconciles of a pool deletion between two 404 checks of a run of
+// 404 answers. Every reconcile records an answer of the workload cluster since the series began (noteWorkloadAnswer),
+// whatever it then reports, because Cluster API keeps the ClusterCache's observations only in memory and a controller
+// restart after the report would lose them. A 404 check that follows a report of another reason starts the grace period
+// again (notFoundSeriesInterrupted), so that DeleteLookupGracePeriod is never made of time in which the deletion
+// reported something else; a transient failure reports nothing and does not, because the ClusterCache keeps trying
+// meanwhile. Every case ends with a controller restart and one failed connection attempt, the evidence that otherwise
+// counts a cluster as gone. In every kept case no RemoveWorkerPool is sent (gomock fails on one) and nothing is
+// cordoned.
+func TestMachinePoolScopeDeleteNotFoundSeries(t *testing.T) {
+	waiting := string(ReasonWaitingForWorkloadCluster)
+	at := func(minutes time.Duration) time.Time { return poolTestNow.Add(minutes * time.Minute) }
+	connected := func(f *deleteFixture) clustercache.ClusterCache {
+		return clustercache.NewFakeClusterCache(f.workload, client.ObjectKey{Namespace: poolTestNamespace, Name: poolTestCluster})
+	}
+	// firstCheck runs the first 404 check of the run at 12:00, with a ClusterCache that has not connected yet.
+	firstCheck := func(t *testing.T, f *deleteFixture) {
+		t.Helper()
+		g := NewWithT(t)
+		useClusterCache(f, clustercache.NewFakeEmptyClusterCache())
+		expectGetClusterNotFound(f, "A0006")
+		outcome, remove := f.scope().ReconcileDelete(context.Background())
+		g.Expect(remove).To(BeFalse())
+		g.Expect(outcome).To(Equal(NotDone(IntervalDelete, waiting)))
+		g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundSinceAnnotation, bindingTime(at(0))))
+	}
+	// interrupted runs the reconcile of tc at the minute with cache and checks what it reported.
+	interrupted := func(t *testing.T, f *deleteFixture, tc seriesInterruption, minute time.Duration, cache clustercache.ClusterCache) {
+		t.Helper()
+		g := NewWithT(t)
+		f.clock.SetTime(at(minute))
+		useClusterCache(f, cache)
+		undo := tc.arrange(t, f)
+		outcome, remove := f.scope().ReconcileDelete(context.Background())
+		undo()
+		g.Expect(remove).To(BeFalse())
+		g.Expect(outcome.Kind).NotTo(Equal(OutcomeDone))
+		want := tc.reported
+		if want == "" {
+			want = waiting // a transient failure leaves the reason of the 404 check before
+		}
+		g.Expect(f.deleting().Reason).To(Equal(want))
+		g.Expect(f.cordoned()).To(BeEmpty())
+	}
+	// restartedCheck runs a 404 check at the minute right after a controller restart, whose ClusterCache has tried to
+	// connect once since and failed.
+	restartedCheck := func(f *deleteFixture, minute time.Duration) (Outcome, bool) {
+		f.clock.SetTime(at(minute))
+		useClusterCache(f, newProbedClusterCache(clustercache.HealthCheckingState{
+			LastProbeTime: at(minute).Add(-5 * time.Second), ConsecutiveFailures: 1}))
+		expectGetClusterNotFound(f, "A0006")
+		return f.scope().ReconcileDelete(context.Background())
+	}
+
+	for _, tc := range seriesInterruptions() {
+		t.Run("an answer of the workload cluster during "+tc.name+" is kept after a restart", func(t *testing.T) {
+			g := NewWithT(t)
+			f := newDeleteFixture(t, nil)
+			firstCheck(t, f)
+			// The ClusterCache connects while the deletion reports something else: the answer is recorded at once.
+			interrupted(t, f, tc, 1, connected(f))
+			g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundAnsweredAnnotation, bindingTime(at(1))))
+			interrupted(t, f, tc, 31, connected(f))
+			g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundAnsweredAnnotation, bindingTime(at(1))),
+				"the first answer is kept, so later reconciles do not rewrite the pool")
+
+			// A manager restart (for example to fix the API key) an hour after the first 404, and one failed try.
+			outcome, remove := restartedCheck(f, 60)
+			g.Expect(remove).To(BeFalse(), "a workload cluster that answered in the run is never counted as gone")
+			g.Expect(outcome).To(Equal(NotDone(IntervalTerminalRecheck, MachinePoolIBMClusterNotVisibleReason)))
+			g.Expect(f.deleting().Message).To(Equal(poolNotVisibleMessage(f, "A0006", poolNotCheckedMiddle)))
+			g.Expect(f.cordoned()).To(BeEmpty())
+		})
+
+		effect := "starts the grace period again"
+		if tc.reported == "" {
+			effect = "keeps the series"
+		}
+		t.Run("without an answer, "+tc.name+" between two 404 checks "+effect, func(t *testing.T) {
+			g := NewWithT(t)
+			f := newDeleteFixture(t, nil)
+			firstCheck(t, f)
+			interrupted(t, f, tc, 1, clustercache.NewFakeEmptyClusterCache())
+			interrupted(t, f, tc, 31, clustercache.NewFakeEmptyClusterCache())
+			g.Expect(f.pool.Annotations).NotTo(HaveKey(PoolIBMClusterNotFoundAnsweredAnnotation))
+
+			outcome, remove := restartedCheck(f, 45)
+			if tc.reported == "" {
+				// The ClusterCache kept trying through the transient failure and saw no answer: the series went on, and
+				// the cluster counts as gone.
+				g.Expect(outcome).To(Equal(Done()))
+				g.Expect(remove).To(BeTrue())
+				return
+			}
+			g.Expect(remove).To(BeFalse(), "the 30 minutes after the first 404 were not 30 minutes of 404 checks")
+			g.Expect(outcome).To(Equal(NotDone(IntervalDelete, waiting)))
+			g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundSinceAnnotation, bindingTime(at(45))))
+			g.Expect(f.deleting().Message).To(ContainSubstring(" since 2026-11-16T12:45:00Z, and the workload cluster is not connected"))
+			g.Expect(f.deleting().Message).To(ContainSubstring("it checks again every minute until 2026-11-16T13:15:00Z"))
+			g.Expect(f.cordoned()).To(BeEmpty())
+
+			// 30 minutes of 404 checks later, after another failed try, the cluster counts as gone.
+			outcome, remove = restartedCheck(f, 75)
+			g.Expect(outcome).To(Equal(Done()))
+			g.Expect(remove).To(BeTrue())
+		})
+	}
+
+	// A pause: a paused pool returns from Reconcile before its scope exists, so no scope code runs from the pause to the
+	// unpause, and the Deleting condition keeps the reason of the 404 check before it. The unpause is what the scope sees:
+	// the Paused condition changed after the start of the series (unpausedAt).
+	t.Run("without an answer, a pause between two 404 checks starts the grace period again", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newDeleteFixture(t, nil)
+		firstCheck(t, f)
+		unpausedAt(f, at(35)) // paused from +1, unpaused at +35, and the controller restarted during the pause
+
+		outcome, remove := restartedCheck(f, 35)
+		g.Expect(remove).To(BeFalse(), "35 minutes of which 34 were a pause are not 30 minutes of 404 checks")
+		g.Expect(outcome).To(Equal(NotDone(IntervalDelete, waiting)))
+		g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundSinceAnnotation, bindingTime(at(35))))
+		g.Expect(f.deleting().Message).To(ContainSubstring("it checks again every minute until 2026-11-16T13:05:00Z"))
+
+		// The next check keeps the new series, and 30 minutes of 404 checks after the unpause the cluster counts as gone.
+		outcome, remove = restartedCheck(f, 50)
+		g.Expect(remove).To(BeFalse())
+		g.Expect(outcome).To(Equal(NotDone(IntervalDelete, waiting)))
+		g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundSinceAnnotation, bindingTime(at(35))))
+		outcome, remove = restartedCheck(f, 65)
+		g.Expect(outcome).To(Equal(Done()))
+		g.Expect(remove).To(BeTrue())
+	})
+
+	t.Run("an answer of the workload cluster during a pause is kept", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newDeleteFixture(t, nil)
+		firstCheck(t, f)
+		unpausedAt(f, at(35))
+
+		// This process's ClusterCache answered at +20, during the pause, and has failed since: the first reconcile after
+		// the unpause records the answer against the start before the pause (noteWorkloadAnswer), then starts a new series.
+		f.clock.SetTime(at(35))
+		useClusterCache(f, newProbedClusterCache(clustercache.HealthCheckingState{LastProbeTime: at(35).Add(-5 * time.Second),
+			LastProbeSuccessTime: at(20), ConsecutiveFailures: 1}))
+		expectGetClusterNotFound(f, "A0006")
+		outcome, remove := f.scope().ReconcileDelete(context.Background())
+		g.Expect(remove).To(BeFalse())
+		g.Expect(outcome).To(Equal(NotDone(IntervalTerminalRecheck, MachinePoolIBMClusterNotVisibleReason)))
+		g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundAnsweredAnnotation, bindingTime(at(35))))
+		g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundSinceAnnotation, bindingTime(at(35))))
+		g.Expect(f.cordoned()).To(BeEmpty())
+	})
+
+	t.Run("a series is kept by the reasons of the 404 check and broken by every other report", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			deleting  *metav1.Condition
+			interrupt bool
+		}{
+			{name: "no Deleting condition (a status that did not reach the API server)", interrupt: true},
+			{name: "Deleting False", deleting: &metav1.Condition{Status: metav1.ConditionFalse, Reason: waiting}, interrupt: true},
+			{name: "WaitingForWorkloadCluster", deleting: &metav1.Condition{Status: metav1.ConditionTrue, Reason: waiting}},
+			{name: "IBMClusterNotVisible", deleting: &metav1.Condition{Status: metav1.ConditionTrue,
+				Reason: MachinePoolIBMClusterNotVisibleReason}},
+			{name: "IBMAPIError", deleting: &metav1.Condition{Status: metav1.ConditionTrue, Reason: MachinePoolIBMAPIErrorReason},
+				interrupt: true},
+			{name: "WaitingForInfrastructure", deleting: &metav1.Condition{Status: metav1.ConditionTrue,
+				Reason: infrav1.IBMCloudManagedMachinePoolDeletingWaitingForInfrastructureReason}, interrupt: true},
+		} {
+			f := newDeleteFixture(t, nil)
+			if tc.deleting != nil {
+				tc.deleting.Type = infrav1.IBMCloudManagedMachinePoolDeletingCondition
+				tc.deleting.Message = "the reconcile before"
+				conditions.Set(f.pool, *tc.deleting)
+			}
+			NewWithT(t).Expect(f.scope().notFoundSeriesInterrupted()).To(Equal(tc.interrupt), tc.name)
+		}
+	})
+
+	t.Run("noteWorkloadAnswer records only an answer since a series on record", func(t *testing.T) {
+		// After the fixture's deletionTimestamp (a minute ago), so that this deletion can have written it.
+		start := poolTestNow.Add(-30 * time.Second)
+		since := bindingTime(start)
+		for _, tc := range []struct {
+			name   string
+			since  string
+			cache  func(f *deleteFixture) clustercache.ClusterCache
+			answer bool
+		}{
+			{name: "connected", since: since, cache: connected, answer: true},
+			{name: "a successful probe since the start", since: since, answer: true, cache: func(*deleteFixture) clustercache.ClusterCache {
+				return newProbedClusterCache(clustercache.HealthCheckingState{LastProbeTime: poolTestNow,
+					LastProbeSuccessTime: start, ConsecutiveFailures: 1})
+			}},
+			{name: "a successful probe before the start", since: since, cache: func(*deleteFixture) clustercache.ClusterCache {
+				return newProbedClusterCache(clustercache.HealthCheckingState{LastProbeTime: poolTestNow,
+					LastProbeSuccessTime: start.Add(-time.Second), ConsecutiveFailures: 1})
+			}},
+			{name: "no try yet", since: since, cache: func(*deleteFixture) clustercache.ClusterCache {
+				return clustercache.NewFakeEmptyClusterCache()
+			}},
+			{name: "a ClusterCache error other than not connected", since: since, cache: func(*deleteFixture) clustercache.ClusterCache {
+				return erroringClusterCache{err: errors.New("cache stopped")}
+			}},
+			{name: "no series on record", cache: func(*deleteFixture) clustercache.ClusterCache {
+				return failIfCalledClusterCache{t: t}
+			}},
+			{name: "a start this deletion cannot have written", since: bindingTime(poolTestNow.Add(time.Hour)),
+				cache: func(*deleteFixture) clustercache.ClusterCache { return failIfCalledClusterCache{t: t} }},
+		} {
+			g := NewWithT(t)
+			f := newDeleteFixture(t, nil)
+			if tc.since != "" {
+				f.pool.Annotations = map[string]string{PoolIBMClusterNotFoundSinceAnnotation: tc.since}
+			}
+			useClusterCache(f, tc.cache(f))
+			f.scope().noteWorkloadAnswer(context.Background())
+			if tc.answer {
+				g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundAnsweredAnnotation, bindingTime(poolTestNow)), tc.name)
+			} else {
+				g.Expect(f.pool.Annotations).NotTo(HaveKey(PoolIBMClusterNotFoundAnsweredAnnotation), tc.name)
+			}
+			g.Expect(f.pool.Annotations[PoolIBMClusterNotFoundSinceAnnotation]).To(Equal(tc.since), "%s: the start is the 404 check's", tc.name)
+		}
 	})
 }
 
@@ -535,7 +1252,7 @@ func testScopeDeleteDrainsThenRemoves(t *testing.T) {
 	// 3. Volumes detached and the pre-call gate passes: status is persisted, then RemoveWorkerPool is sent once.
 	f.clock.Step(20 * time.Second)
 	f.expectIBM(ourPool(""))
-	f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID).DoAndReturn(func(context.Context, string, string) error {
+	f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID).DoAndReturn(func(context.Context, string, string, string) error {
 		g.Expect(f.persisted).To(HaveLen(1), "status is persisted before the call")
 		g.Expect(f.persisted[0].Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM))
 		g.Expect(f.persisted[0].IBMRequestTime.Time).To(Equal(poolTestNow.Add(40 * time.Second)))
@@ -556,7 +1273,7 @@ func testScopeDeleteDrainsThenRemoves(t *testing.T) {
 
 	// 5. The pool is gone: the token is released and the finalizer may go.
 	f.ibm.EXPECT().GetCluster(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(&kubernetesservice.Cluster{State: "normal"}, nil)
-	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(nil, nil)
+	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, nil)
 	outcome, remove = reconcile()
 	g.Expect(outcome).To(Equal(Done()))
 	g.Expect(remove).To(BeTrue())
@@ -598,8 +1315,8 @@ func TestMachinePoolScopeDeleteGates(t *testing.T) {
 			f.clusterState = "normal"
 			tc.modify(f)
 			f.ibm.EXPECT().GetCluster(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(&kubernetesservice.Cluster{State: f.clusterState}, nil)
-			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return([]kubernetesservice.WorkerPool{ourPool("")}, nil)
-			f.ibm.EXPECT().ListWorkers(gomock.Any(), poolTestClusterID).Return(f.workers, nil)
+			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return([]kubernetesservice.WorkerPool{ourPool("")}, nil)
+			f.ibm.EXPECT().ListWorkers(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(f.workers, nil)
 			outcome, remove := f.scope().ReconcileDelete(context.Background())
 			g.Expect(remove).To(BeFalse())
 			g.Expect(outcome).To(Equal(NotDone(IntervalGuarded, string(tc.wantReason))))
@@ -670,8 +1387,8 @@ func TestMachinePoolScopeDeleteDrainOwnerMarkers(t *testing.T) {
 //   - pools are the pools ListWorkerPools answers.
 func (f *deleteFixture) expectIBMIn(state string, pools ...kubernetesservice.WorkerPool) {
 	f.ibm.EXPECT().GetCluster(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(&kubernetesservice.Cluster{ID: poolTestClusterID, State: state}, nil)
-	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(pools, nil)
-	f.ibm.EXPECT().ListWorkers(gomock.Any(), poolTestClusterID).Return(f.workers, nil)
+	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(pools, nil)
+	f.ibm.EXPECT().ListWorkers(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(f.workers, nil)
 }
 
 // TestMachinePoolScopeDeletePreCallClusterState checks that the pool deletion's pre-call gate reads the IBM cluster
@@ -695,7 +1412,7 @@ func TestMachinePoolScopeDeletePreCallClusterState(t *testing.T) {
 			VolumeDetachStartTime: detachWaitBegan(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)}
 		drainedAll(t, f)
 		f.expectIBMIn("unavailable", ourPool(""))
-		f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID).Return(nil)
+		f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID).Return(nil)
 		outcome, remove := f.scope().ReconcileDelete(context.Background())
 		g.Expect(remove).To(BeFalse())
 		g.Expect(outcome).To(Equal(NotDone(IntervalPoolTransition, string(ReasonRemovingWorkerPool))))
@@ -761,7 +1478,7 @@ func testDeletePreCallClusterState(t *testing.T, state string) {
 	// 4. The cluster is normal again: the removal resumes with its one call.
 	f.clock.Step(2 * time.Minute)
 	f.expectIBMIn("normal", ourPool(""))
-	f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID).Return(nil)
+	f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID).Return(nil)
 	outcome, _ = reconcile()
 	g.Expect(outcome).To(Equal(NotDone(IntervalPoolTransition, string(ReasonRemovingWorkerPool))))
 	g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForRemoval))
@@ -819,7 +1536,7 @@ func TestMachinePoolScopeDeleteStuckWorker(t *testing.T) {
 			f.transitionalSince = tc.since
 			f.expectIBM(ourPool(""))
 			if tc.wantCall {
-				f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID).Return(nil)
+				f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID).Return(nil)
 			}
 			_, remove := f.scope().ReconcileDelete(context.Background())
 			g.Expect(remove).To(BeFalse())
@@ -884,7 +1601,7 @@ func TestMachinePoolScopeDeleteInFlight(t *testing.T) {
 
 		// 1. IBM refuses: hold in WaitingForIBM with the Nodes cordoned.
 		f.expectIBM(ourPool(""))
-		f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID).Return(e1437)
+		f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID).Return(e1437)
 		holds("the refusal")
 		g.Expect(f.deleting().Message).To(Equal(refusal))
 		g.Expect(f.persisted).To(HaveLen(1))
@@ -903,7 +1620,7 @@ func TestMachinePoolScopeDeleteInFlight(t *testing.T) {
 		// 3. After the settle delay the call is retried while CAPIBM's own gate passes ...
 		f.clock.Step(2 * time.Minute)
 		f.expectIBM(ourPool(""))
-		f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID).Return(e1437)
+		f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID).Return(e1437)
 		holds("the retry")
 		g.Expect(f.pool.Status.Disruption.IBMRequestTime.Time).To(Equal(poolTestNow.Add(4 * time.Minute)))
 
@@ -922,7 +1639,7 @@ func TestMachinePoolScopeDeleteInFlight(t *testing.T) {
 		autoscaled := ourPool("")
 		autoscaled.AutoscaleEnabled = true
 		f.expectIBM(autoscaled)
-		f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID).Return(&kubernetesservice.APIError{
+		f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID).Return(&kubernetesservice.APIError{
 			Operation: kubernetesservice.OpRemoveWorkerPool, StatusCode: http.StatusForbidden, Description: "Forbidden. The request will not be permitted."})
 		outcome, _ := f.scope().ReconcileDelete(context.Background())
 		g.Expect(outcome).To(Equal(NotDone(IntervalGuarded, string(ReasonExternallyAutoscaled))))
@@ -938,7 +1655,7 @@ func TestMachinePoolScopeDeleteInFlight(t *testing.T) {
 		inPhase(f, infrav1.WorkerDisruptionOperationDeletePool, infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach, "w0", "w1", "w2", "w3")
 		drainedAll(t, f)
 		f.expectIBM(ourPool(""))
-		f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID).Return(&kubernetesservice.APIError{
+		f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID).Return(&kubernetesservice.APIError{
 			Operation: kubernetesservice.OpRemoveWorkerPool, StatusCode: http.StatusForbidden, Description: "Forbidden. The request will not be permitted."})
 		outcome, _ := f.scope().ReconcileDelete(context.Background())
 		g.Expect(outcome.Kind).To(Equal(OutcomeTerminal), "a missing role is PermissionDenied, not a transient failure")
@@ -955,7 +1672,7 @@ func TestMachinePoolScopeDeleteInFlight(t *testing.T) {
 			Status: metav1.ConditionTrue, Reason: string(ReasonWaitingForClusterMinimum), Message: "IBM refused the removal"})
 		drainedAll(t, f)
 		f.expectIBM(ourPool(""))
-		f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID).
+		f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID).
 			Return(apiError(kubernetesservice.OpRemoveWorkerPool, http.StatusInternalServerError, ""))
 		outcome, _ := f.scope().ReconcileDelete(context.Background())
 		g.Expect(outcome.Kind).To(Equal(OutcomeTransient))
@@ -1040,7 +1757,7 @@ func TestMachinePoolScopeDeleteInFlight(t *testing.T) {
 		f.clock.Step(20 * time.Second)
 		f.calls.all()
 		f.expectIBM(ourPool(""))
-		f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID).Return(nil)
+		f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID).Return(nil)
 		outcome, _ := f.scope().ReconcileDelete(context.Background())
 		g.Expect(outcome).To(Equal(NotDone(IntervalPoolTransition, string(ReasonRemovingWorkerPool))))
 		g.Expect(f.calls.count("list pods")).To(BeZero(), "timed-out Nodes need no listing")
@@ -1124,7 +1841,7 @@ func TestMachinePoolScopeDeleteWithoutTheWorkloadCluster(t *testing.T) {
 				f.clock.Step(tc.detachWait - 20*time.Second)
 			}
 			f.expectIBM(ourPool(""))
-			f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID).Return(nil)
+			f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID).Return(nil)
 			outcome, _ = f.scope().ReconcileDelete(context.Background())
 			g.Expect(outcome).To(Equal(NotDone(IntervalPoolTransition, string(ReasonRemovingWorkerPool))))
 			g.Expect(f.calls.all()).To(BeEmpty(), "no workload-cluster call")
@@ -1192,7 +1909,7 @@ func testDeleteBothExclusionsWithoutTheWorkloadCluster(t *testing.T) {
 
 	f.clock.Step(20 * time.Second)
 	f.expectIBM(ourPool(""))
-	f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID).Return(nil)
+	f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID).Return(nil)
 	g.Expect(reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonRemovingWorkerPool))))
 	g.Expect(f.events()).To(BeEmpty(), "no drain ran, so no drain event")
 	g.Expect(f.calls.all()).To(BeEmpty(), "no workload-cluster call")
@@ -1246,7 +1963,7 @@ func TestMachinePoolScopeDeleteExcludedDrainDetachLimit(t *testing.T) {
 
 	f.clock.Step(20 * time.Second)
 	f.expectIBM(ourPool(""))
-	f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID).Return(nil)
+	f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID).Return(nil)
 	g.Expect(reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonRemovingWorkerPool))), "60 s into the detach wait: the limit ran out")
 	g.Expect(f.cordoned()).To(BeEmpty())
 }
@@ -1282,7 +1999,7 @@ func TestMachinePoolScopeDeleteEmptyPool(t *testing.T) {
 	f := newDeleteFixture(t, nil)
 	f.workers = f.workers[4:]
 	f.expectIBM(ourPool(""))
-	f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID).Return(nil)
+	f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID).Return(nil)
 	outcome, remove := f.scope().ReconcileDelete(context.Background())
 	g.Expect(remove).To(BeFalse())
 	g.Expect(outcome).To(Equal(NotDone(IntervalPoolTransition, string(ReasonRemovingWorkerPool))))
@@ -1310,8 +2027,8 @@ func TestMachinePoolScopeDeleteEmptyPoolGates(t *testing.T) {
 	g.Expect(outcome).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForClusterMinimum))), "IBM's minimum is still checked")
 
 	f.ibm.EXPECT().GetCluster(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(&kubernetesservice.Cluster{State: "scaled_down"}, nil)
-	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return([]kubernetesservice.WorkerPool{ourPool("")}, nil)
-	f.ibm.EXPECT().ListWorkers(gomock.Any(), poolTestClusterID).Return(nil, nil)
+	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return([]kubernetesservice.WorkerPool{ourPool("")}, nil)
+	f.ibm.EXPECT().ListWorkers(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, nil)
 	outcome, _ = f.scope().ReconcileDelete(context.Background())
 	g.Expect(outcome).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForClusterState))))
 }
@@ -1321,8 +2038,8 @@ func TestMachinePoolScopeDeleteReleasesAnIdleToken(t *testing.T) {
 	f := newDeleteFixture(t, nil)
 	f.others = []client.Object{heldLease(DisruptionTokenHolder(f.pool))}
 	f.ibm.EXPECT().GetCluster(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(&kubernetesservice.Cluster{State: "unsupported"}, nil)
-	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return([]kubernetesservice.WorkerPool{ourPool("")}, nil)
-	f.ibm.EXPECT().ListWorkers(gomock.Any(), poolTestClusterID).Return(f.workers, nil)
+	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return([]kubernetesservice.WorkerPool{ourPool("")}, nil)
+	f.ibm.EXPECT().ListWorkers(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(f.workers, nil)
 	outcome, _ := f.scope().ReconcileDelete(context.Background())
 	g.Expect(outcome).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForClusterState))))
 	g.Expect(f.lease()).To(BeNil(), "a removal that has not cordoned anything does not keep the Cluster's token")
@@ -1333,7 +2050,7 @@ func TestMachinePoolScopeDeleteEmptyPoolAtTheMinimum(t *testing.T) {
 	f := newDeleteFixture(t, nil)
 	f.workers = f.workers[4:]
 	f.expectIBM(ourPool(""))
-	f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID).
+	f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID).
 		Return(apiError(kubernetesservice.OpRemoveWorkerPool, http.StatusBadRequest, ClusterMinimumErrorCode))
 	outcome, remove := f.scope().ReconcileDelete(context.Background())
 	g.Expect(remove).To(BeFalse())
@@ -1350,7 +2067,7 @@ func TestMachinePoolScopeDeleteEmptyPoolAtTheMinimum(t *testing.T) {
 	g.Expect(f.deleting().Message).To(ContainSubstring("(E1437)"))
 	f.clock.Step(4 * time.Minute)
 	f.expectIBM(ourPool(""))
-	f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID).
+	f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID).
 		Return(apiError(kubernetesservice.OpRemoveWorkerPool, http.StatusBadRequest, ClusterMinimumErrorCode))
 	outcome, _ = f.scope().ReconcileDelete(context.Background())
 	g.Expect(outcome).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForClusterMinimum))))

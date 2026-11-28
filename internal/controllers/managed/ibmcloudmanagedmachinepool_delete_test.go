@@ -18,6 +18,7 @@ package managed
 
 import (
 	"context"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -123,13 +124,13 @@ func (f *machinePoolFixture) deletingMachinePool(t *testing.T) *orderedCalls {
 func (f *machinePoolFixture) expectDeleteObservation(poolState string) {
 	f.ibm.EXPECT().GetCluster(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(&kubernetesservice.Cluster{State: "normal"}, nil)
 	if poolState == "gone" {
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID).Return(nil, nil)
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(nil, nil)
 		return
 	}
-	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID).Return([]kubernetesservice.WorkerPool{{
+	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID, testResourceGroupID).Return([]kubernetesservice.WorkerPool{{
 		ID: mpTestPoolID, Name: "workers", Flavor: mpTestFlavor, SizePerZone: 2, ActualState: poolState,
 	}}, nil)
-	f.ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID).Return(mpTestWorkers(), nil)
+	f.ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(mpTestWorkers(), nil)
 }
 
 // mpTestWorkers are four ready workers w0..w3 of the test pool and two of another pool.
@@ -255,7 +256,7 @@ func testDeleteDrainsThenRemoves(t *testing.T) {
 	// 3. RemoveWorkerPool only after the drain, with phase WaitingForIBM already persisted.
 	f.clock.Step(20 * time.Second)
 	f.expectDeleteObservation("")
-	f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), mpTestClusterID, mpTestPoolID).DoAndReturn(func(context.Context, string, string) error {
+	f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), mpTestClusterID, testResourceGroupID, mpTestPoolID).DoAndReturn(func(context.Context, string, string, string) error {
 		persisted := f.stored().Status.Disruption
 		g.Expect(persisted.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM))
 		g.Expect(persisted.IBMRequestTime.IsZero()).To(BeFalse())
@@ -296,6 +297,286 @@ func testDeleteWaitsForTheWorkloadCluster(t *testing.T) {
 	g.Expect(deleting.Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyWaitingForWorkloadClusterReason), "no RemoveWorkerPool")
 }
 
+// triedClusterCache is a ClusterCache without a connection to the workload cluster whose health checking state is
+// health, as Cluster API reports it after the connection attempts of this controller process.
+type triedClusterCache struct {
+	clustercache.ClusterCache
+	health clustercache.HealthCheckingState
+}
+
+// GetHealthCheckingState implements clustercache.ClusterCache; it returns the configured state.
+func (c triedClusterCache) GetHealthCheckingState(context.Context, client.ObjectKey) clustercache.HealthCheckingState {
+	return c.health
+}
+
+// TestIBMCloudManagedMachinePoolReconcileDeleteIBMClusterNotFound runs a pool deletion whose GetCluster IBM answers with
+// 404 A0006 through the reconciler (the scope's decision table is TestDecidePoolClusterNotFound). IBM's code does not
+// tell a cluster that is gone from one IBM does not find in the resource group of the request, so the workload cluster
+// decides: while it is connected, and after a controller restart for a deletion that saw it answering, the finalizer
+// stays with Deleting IBMClusterNotVisible, no other IBM call is made (gomock fails on one) and nothing is cordoned; a
+// deletion that never saw it answering waits for the connection until DeleteLookupGracePeriod after the first 404 of
+// the series of 404 checks and a failed connection attempt of this controller since then, and only then removes the
+// finalizer. The record of the run of 404 answers is persisted on the object, so that a restart keeps it, also when a
+// reconcile in between reported something else.
+func TestIBMCloudManagedMachinePoolReconcileDeleteIBMClusterNotFound(t *testing.T) {
+	notFound := ibmError(kubernetesservice.OpGetCluster, http.StatusNotFound, "A0006")
+	checks := func(f *machinePoolFixture) string {
+		return " removes IBM worker pool " + f.pool.Spec.PoolName + " once IBM finds the cluster again. Check that the cluster " +
+			"is in that resource group (spec.resourceGroup.id of IBMCloudManagedCluster " + f.infra.Name + ", which " +
+			"Cluster.spec.infrastructureRef names) and the account and IAM scope of the credentials; if the IBM cluster is gone, " +
+			"or to leave the IBM pool alone, remove the finalizer " + infrav1.IBMCloudManagedMachinePoolFinalizer + " by hand"
+	}
+	expectKept := func(g Gomega, f *machinePoolFixture, result ctrl.Result, reason, message string, requeue time.Duration) {
+		g.Expect(result.RequeueAfter).To(BeNumerically("~", requeue, requeue/4))
+		stored := f.stored()
+		g.Expect(stored.Finalizers).To(ConsistOf(infrav1.IBMCloudManagedMachinePoolFinalizer))
+		deleting := conditions.Get(stored, infrav1.IBMCloudManagedMachinePoolDeletingCondition)
+		g.Expect(deleting.Status).To(Equal(metav1.ConditionTrue))
+		g.Expect(deleting.Reason).To(Equal(reason))
+		g.Expect(deleting.Message).To(Equal(message))
+	}
+	since := "2026-11-16T12:00:00Z"
+
+	t.Run("a connected workload cluster keeps the finalizer, also after a controller restart", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newMachinePoolFixture(t)
+		calls := f.deletingMachinePool(t)
+		r := f.reconciler()
+		f.ibm.EXPECT().GetCluster(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(nil, notFound).Times(2)
+
+		result, err := f.reconcile(r)
+		g.Expect(err).NotTo(HaveOccurred())
+		notVisible := managedscope.MachinePoolIBMClusterNotVisibleReason
+		expectKept(g, f, result, notVisible, "IBM Cloud answered HTTP 404, code A0006 for IBM cluster "+mpTestClusterID+
+			" in resource group "+testResourceGroupID+", but the workload cluster still answers with its kubeconfig, so the "+
+			"cluster is not gone; CAPIBM keeps the finalizer and"+checks(f), 15*time.Minute)
+		g.Expect(f.stored().Annotations).To(HaveKeyWithValue(managedscope.PoolIBMClusterNotFoundSinceAnnotation, since))
+		g.Expect(f.stored().Annotations).To(HaveKeyWithValue(managedscope.PoolIBMClusterNotFoundAnsweredAnnotation, since))
+		g.Expect(calls.all()).To(BeEmpty(), "nothing is cordoned for a pool whose cluster IBM does not find")
+
+		// A restart long after the grace period: the ClusterCache has no connection until it connects again, and its
+		// tries since the 404 failed so far.
+		f.clock.SetTime(mpTestNow.Add(2 * managedscope.DeleteLookupGracePeriod))
+		r.ClusterCache = triedClusterCache{ClusterCache: clustercache.NewFakeEmptyClusterCache(),
+			health: clustercache.HealthCheckingState{LastProbeTime: f.clock.Now(), ConsecutiveFailures: 2}}
+		result, err = f.reconcile(r)
+		g.Expect(err).NotTo(HaveOccurred())
+		expectKept(g, f, result, notVisible, "IBM Cloud answered HTTP 404, code A0006 for IBM cluster "+mpTestClusterID+
+			" in resource group "+testResourceGroupID+"; the workload cluster answered with its kubeconfig after IBM's first 404 "+
+			"of this deletion and is not connected now, which does not tell a cluster that is gone from a connection that is "+
+			"not back yet, so CAPIBM keeps the finalizer and"+checks(f), 15*time.Minute)
+		g.Expect(calls.all()).To(BeEmpty())
+	})
+
+	t.Run("a workload cluster never seen answering is waited for, then the finalizer goes", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newMachinePoolFixture(t)
+		f.deletingMachinePool(t) // deleted a minute ago
+		f.clusterCache = clustercache.NewFakeEmptyClusterCache()
+		r := f.reconciler()
+		f.ibm.EXPECT().GetCluster(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(nil, notFound).Times(3)
+
+		result, err := f.reconcile(r)
+		g.Expect(err).NotTo(HaveOccurred())
+		waiting := infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyWaitingForWorkloadClusterReason
+		expectKept(g, f, result, waiting, "IBM Cloud answered HTTP 404, code A0006 for IBM cluster "+mpTestClusterID+
+			" in resource group "+testResourceGroupID+" since "+since+", and the workload cluster is not connected, so CAPIBM "+
+			"cannot yet tell a cluster that is gone from one IBM does not find in that resource group; it checks again every "+
+			"minute until 2026-11-16T12:30:00Z; then, once a connection attempt to the workload cluster has failed since "+since+
+			", it counts IBM worker pool "+f.pool.Spec.PoolName+" as gone with its cluster", time.Minute)
+		g.Expect(f.stored().Annotations).To(HaveKeyWithValue(managedscope.PoolIBMClusterNotFoundSinceAnnotation, since))
+
+		// The grace period is over, but this controller (restarted) has not tried to connect since the 404.
+		f.clock.SetTime(mpTestNow.Add(managedscope.DeleteLookupGracePeriod))
+		result, err = f.reconcile(r)
+		g.Expect(err).NotTo(HaveOccurred())
+		expectKept(g, f, result, waiting, "IBM Cloud answered HTTP 404, code A0006 for IBM cluster "+mpTestClusterID+
+			" in resource group "+testResourceGroupID+" since "+since+", and the workload cluster is not connected, but this "+
+			"controller has not tried to connect to it since then (as after a restart), so CAPIBM cannot yet tell a cluster "+
+			"that is gone from one IBM does not find in that resource group; it checks again every minute and counts IBM "+
+			"worker pool "+f.pool.Spec.PoolName+" as gone with its cluster once a connection attempt has failed", time.Minute)
+
+		// A try fails: the cluster counts as gone, and the finalizer goes.
+		r.ClusterCache = triedClusterCache{ClusterCache: clustercache.NewFakeEmptyClusterCache(),
+			health: clustercache.HealthCheckingState{LastProbeTime: f.clock.Now(), ConsecutiveFailures: 1}}
+		_, err = f.reconcile(r)
+		g.Expect(err).NotTo(HaveOccurred())
+		err = f.mgmt.Get(context.Background(), client.ObjectKeyFromObject(f.pool), &infrav1.IBMCloudManagedMachinePool{})
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the finalizer went, and the object with it")
+	})
+
+	// restarted gives the reconciler a ClusterCache as after a controller restart at the fixture clock's time, whose one
+	// try to connect since then failed.
+	restarted := func(f *machinePoolFixture, r *IBMCloudManagedMachinePoolReconciler) {
+		r.ClusterCache = triedClusterCache{ClusterCache: clustercache.NewFakeEmptyClusterCache(),
+			health: clustercache.HealthCheckingState{LastProbeTime: f.clock.Now().Add(-5 * time.Second), ConsecutiveFailures: 1}}
+	}
+	forbidden := ibmError(kubernetesservice.OpGetCluster, http.StatusForbidden, "")
+
+	t.Run("an answer of the workload cluster during a GetCluster 403 is persisted and kept after a restart", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newMachinePoolFixture(t)
+		calls := f.deletingMachinePool(t)
+		live := f.clusterCache
+		f.clusterCache = clustercache.NewFakeEmptyClusterCache()
+		r := f.reconciler()
+		gomock.InOrder(
+			f.ibm.EXPECT().GetCluster(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(nil, notFound),
+			f.ibm.EXPECT().GetCluster(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(nil, forbidden),
+			f.ibm.EXPECT().GetCluster(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(nil, notFound),
+		)
+		_, err := f.reconcile(r)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(f.stored().Annotations).To(HaveKeyWithValue(managedscope.PoolIBMClusterNotFoundSinceAnnotation, since))
+
+		// IBM refuses the lookup while the ClusterCache is connected: the answer reaches the object with this reconcile.
+		f.clock.SetTime(mpTestNow.Add(time.Minute))
+		r.ClusterCache = live
+		_, err = f.reconcile(r)
+		g.Expect(err).NotTo(HaveOccurred())
+		stored := f.stored()
+		g.Expect(conditions.Get(stored, infrav1.IBMCloudManagedMachinePoolDeletingCondition).Reason).To(Equal(managedscope.MachinePoolIBMAPIErrorReason))
+		g.Expect(stored.Annotations).To(HaveKeyWithValue(managedscope.PoolIBMClusterNotFoundAnsweredAnnotation, "2026-11-16T12:01:00Z"))
+
+		// A manager restart an hour after the first 404, and one failed try: the pool is still not counted as gone.
+		f.clock.SetTime(mpTestNow.Add(time.Hour))
+		restarted(f, r)
+		result, err := f.reconcile(r)
+		g.Expect(err).NotTo(HaveOccurred())
+		expectKept(g, f, result, managedscope.MachinePoolIBMClusterNotVisibleReason, "IBM Cloud answered HTTP 404, code A0006 for "+
+			"IBM cluster "+mpTestClusterID+" in resource group "+testResourceGroupID+"; the workload cluster answered with its "+
+			"kubeconfig after IBM's first 404 of this deletion and is not connected now, which does not tell a cluster that is "+
+			"gone from a connection that is not back yet, so CAPIBM keeps the finalizer and"+checks(f), 15*time.Minute)
+		g.Expect(calls.all()).To(BeEmpty())
+	})
+
+	t.Run("a GetCluster 403 between two 404 checks starts the grace period again", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newMachinePoolFixture(t)
+		f.deletingMachinePool(t)
+		f.clusterCache = clustercache.NewFakeEmptyClusterCache()
+		r := f.reconciler()
+		gomock.InOrder(
+			f.ibm.EXPECT().GetCluster(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(nil, notFound),
+			f.ibm.EXPECT().GetCluster(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(nil, forbidden).Times(2),
+			f.ibm.EXPECT().GetCluster(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(nil, notFound).Times(2),
+		)
+		_, err := f.reconcile(r)
+		g.Expect(err).NotTo(HaveOccurred())
+		for _, minute := range []time.Duration{1, 31} {
+			f.clock.SetTime(mpTestNow.Add(minute * time.Minute))
+			_, err = f.reconcile(r)
+			g.Expect(err).NotTo(HaveOccurred())
+		}
+
+		// 45 minutes after the first 404, right after a restart with one failed try: the 30 minutes after that 404 were
+		// mostly a 403, so a new series of 404 checks begins.
+		f.clock.SetTime(mpTestNow.Add(45 * time.Minute))
+		restarted(f, r)
+		result, err := f.reconcile(r)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(result.RequeueAfter).To(BeNumerically("~", time.Minute, 15*time.Second))
+		stored := f.stored()
+		g.Expect(stored.Finalizers).To(ConsistOf(infrav1.IBMCloudManagedMachinePoolFinalizer))
+		g.Expect(stored.Annotations).To(HaveKeyWithValue(managedscope.PoolIBMClusterNotFoundSinceAnnotation, "2026-11-16T12:45:00Z"))
+		deleting := conditions.Get(stored, infrav1.IBMCloudManagedMachinePoolDeletingCondition)
+		g.Expect(deleting.Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyWaitingForWorkloadClusterReason))
+		g.Expect(deleting.Message).To(ContainSubstring("it checks again every minute until 2026-11-16T13:15:00Z"))
+
+		// 30 minutes of 404 checks later, another failed try: the finalizer goes.
+		f.clock.SetTime(mpTestNow.Add(75 * time.Minute))
+		restarted(f, r)
+		_, err = f.reconcile(r)
+		g.Expect(err).NotTo(HaveOccurred())
+		err = f.mgmt.Get(context.Background(), client.ObjectKeyFromObject(f.pool), &infrav1.IBMCloudManagedMachinePool{})
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the finalizer went, and the object with it")
+	})
+
+	// A pause of the Cluster between two 404 checks, with a controller restart during it: a paused pool returns from
+	// Reconcile before the deletion runs, so its Deleting condition still says WaitingForWorkloadCluster after the
+	// unpause, and only the Paused condition shows the pause. Without the pause rule, the first 404 check after the
+	// unpause at +35 removed the finalizer, since the series looked 35 minutes old.
+	t.Run("a pause of the Cluster between two 404 checks starts the grace period again", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newMachinePoolFixture(t)
+		f.deletingMachinePool(t)
+		f.clusterCache = clustercache.NewFakeEmptyClusterCache()
+		r := f.reconciler()
+		// Three 404 checks in all: none while paused (gomock fails on any other IBM call).
+		f.ibm.EXPECT().GetCluster(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(nil, notFound).Times(3)
+		_, err := f.reconcile(r)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(f.stored().Annotations).To(HaveKeyWithValue(managedscope.PoolIBMClusterNotFoundSinceAnnotation, since))
+
+		setPaused := func(paused bool) {
+			cluster := &clusterv1.Cluster{}
+			g.Expect(f.mgmt.Get(context.Background(), client.ObjectKeyFromObject(f.cluster), cluster)).To(Succeed())
+			cluster.Spec.Paused = ptr.To(paused)
+			g.Expect(f.mgmt.Update(context.Background(), cluster)).To(Succeed())
+		}
+		setPaused(true)
+		for _, minute := range []time.Duration{1, 16, 31} {
+			f.clock.SetTime(mpTestNow.Add(minute * time.Minute))
+			_, err = f.reconcile(r)
+			g.Expect(err).NotTo(HaveOccurred())
+		}
+		g.Expect(conditions.IsTrue(f.stored(), clusterv1.PausedCondition)).To(BeTrue())
+		g.Expect(f.stored().Annotations).To(HaveKeyWithValue(managedscope.PoolIBMClusterNotFoundSinceAnnotation, since),
+			"a pause writes nothing but Cluster API's own condition")
+
+		// The unpause at +35 flips Paused to False and requeues; then the first 404 check after it, right after the
+		// restart, with one failed try: a new series begins.
+		setPaused(false)
+		f.clock.SetTime(mpTestNow.Add(35 * time.Minute))
+		_, err = f.reconcile(r)
+		g.Expect(err).NotTo(HaveOccurred())
+		f.alignPausedTransition(t, f.clock.Now())
+		restarted(f, r)
+		result, err := f.reconcile(r)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(result.RequeueAfter).To(BeNumerically("~", time.Minute, 15*time.Second))
+		stored := f.stored()
+		g.Expect(stored.Finalizers).To(ConsistOf(infrav1.IBMCloudManagedMachinePoolFinalizer))
+		g.Expect(stored.Annotations).To(HaveKeyWithValue(managedscope.PoolIBMClusterNotFoundSinceAnnotation, "2026-11-16T12:35:00Z"))
+		deleting := conditions.Get(stored, infrav1.IBMCloudManagedMachinePoolDeletingCondition)
+		g.Expect(deleting.Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyWaitingForWorkloadClusterReason))
+		g.Expect(deleting.Message).To(ContainSubstring("it checks again every minute until 2026-11-16T13:05:00Z"))
+
+		// 30 minutes of 404 checks after the unpause, another failed try: the finalizer goes.
+		f.clock.SetTime(mpTestNow.Add(65 * time.Minute))
+		restarted(f, r)
+		_, err = f.reconcile(r)
+		g.Expect(err).NotTo(HaveOccurred())
+		err = f.mgmt.Get(context.Background(), client.ObjectKeyFromObject(f.pool), &infrav1.IBMCloudManagedMachinePool{})
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the finalizer went, and the object with it")
+	})
+}
+
+// alignPausedTransition sets the lastTransitionTime of the persisted pool's Paused condition to at. Cluster API's
+// EnsurePausedCondition stamps a flip with the wall clock (conditions.Set uses metav1.Now), while the reconciler of
+// these tests runs on a fake clock; in production both are the controller's wall clock, which this restores for the
+// flip that just happened.
+//
+// Parameters:
+//   - t is the running test.
+//   - at is the fake clock's time of the flip.
+func (f *machinePoolFixture) alignPausedTransition(t *testing.T, at time.Time) {
+	t.Helper()
+	g := NewWithT(t)
+	pool := f.stored()
+	aligned := false
+	// conditions.Set keeps the lastTransitionTime of a condition whose status does not change, so the slice element is
+	// written directly.
+	for i := range pool.Status.Conditions {
+		if pool.Status.Conditions[i].Type == clusterv1.PausedCondition {
+			pool.Status.Conditions[i].LastTransitionTime = metav1.NewTime(at)
+			aligned = true
+		}
+	}
+	g.Expect(aligned).To(BeTrue(), "EnsurePausedCondition set the Paused condition")
+	g.Expect(f.mgmt.Status().Update(context.Background(), pool)).To(Succeed())
+}
+
 // expectDeleteObservationIn expects the IBM reads of one delete reconcile of the steady pool, whose IBM cluster is in
 // state.
 //
@@ -303,10 +584,10 @@ func testDeleteWaitsForTheWorkloadCluster(t *testing.T) {
 //   - state is the IBM cluster state GetCluster answers.
 func (f *machinePoolFixture) expectDeleteObservationIn(state string) {
 	f.ibm.EXPECT().GetCluster(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(&kubernetesservice.Cluster{State: state}, nil)
-	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID).Return([]kubernetesservice.WorkerPool{{
+	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID, testResourceGroupID).Return([]kubernetesservice.WorkerPool{{
 		ID: mpTestPoolID, Name: "workers", Flavor: mpTestFlavor, SizePerZone: 2,
 	}}, nil)
-	f.ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID).Return(mpTestWorkers(), nil)
+	f.ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(mpTestWorkers(), nil)
 }
 
 // TestIBMCloudManagedMachinePoolReconcileDeletePreCallClusterState checks the pre-call cluster-state gate of a pool
@@ -351,7 +632,7 @@ func TestIBMCloudManagedMachinePoolReconcileDeletePreCallClusterState(t *testing
 	// 4. The cluster is normal again: RemoveWorkerPool is sent, once.
 	f.clock.Step(2 * time.Minute)
 	f.expectDeleteObservationIn("normal")
-	f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), mpTestClusterID, mpTestPoolID).Return(nil)
+	f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), mpTestClusterID, testResourceGroupID, mpTestPoolID).Return(nil)
 	_, err = f.reconcile(r)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(f.stored().Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForRemoval))
@@ -363,10 +644,10 @@ func TestIBMCloudManagedMachinePoolReconcileDeletePreCallClusterState(t *testing
 // lists extra.
 func (f *machinePoolFixture) expectDeleteObservationWith(extra ...kubernetesservice.Worker) {
 	f.ibm.EXPECT().GetCluster(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(&kubernetesservice.Cluster{State: "normal"}, nil)
-	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID).Return([]kubernetesservice.WorkerPool{{
+	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID, testResourceGroupID).Return([]kubernetesservice.WorkerPool{{
 		ID: mpTestPoolID, Name: "workers", Flavor: mpTestFlavor, SizePerZone: 2,
 	}}, nil)
-	f.ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID).Return(append(mpTestWorkers(), extra...), nil)
+	f.ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(append(mpTestWorkers(), extra...), nil)
 }
 
 // deletingReason returns the reason and message of the stored pool's Deleting condition.
@@ -642,11 +923,11 @@ func TestIBMCloudManagedMachinePoolConnectEventEnvtest(t *testing.T) {
 
 	ibm := ksmock.NewMockKubernetesService(gomock.NewController(t))
 	ibm.EXPECT().GetCluster(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(&kubernetesservice.Cluster{State: "normal"}, nil).AnyTimes()
-	ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID).Return([]kubernetesservice.WorkerPool{{
+	ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID, testResourceGroupID).Return([]kubernetesservice.WorkerPool{{
 		ID: mpTestPoolID, Name: "workers", Flavor: mpTestFlavor, SizePerZone: 2,
 	}}, nil).AnyTimes()
-	ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID).Return(mpTestWorkers(), nil).AnyTimes()
-	ibm.EXPECT().RemoveWorkerPool(gomock.Any(), mpTestClusterID, mpTestPoolID).Return(nil).AnyTimes()
+	ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(mpTestWorkers(), nil).AnyTimes()
+	ibm.EXPECT().RemoveWorkerPool(gomock.Any(), mpTestClusterID, testResourceGroupID, mpTestPoolID).Return(nil).AnyTimes()
 	clock := clocktesting.NewFakeClock(time.Now())
 	r := &IBMCloudManagedMachinePoolReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(),
 		Recorder: mgr.GetEventRecorderFor("ibmcloudmanagedmachinepool-controller"), Resolver: &recordingResolver{},
