@@ -1258,6 +1258,36 @@ type flowIBM struct {
 	caRounds int
 	// caCutoff is the end of IBM's last create step: rotateCACert answers Effc1 while a worker created before it is left.
 	caCutoff time.Time
+	// caRefusals are the answers IBM gives, in order, to the next CA requests of an operation instead of acting on them
+	// (refuseNextCA); nil until a flow queues one.
+	caRefusals map[kubernetesservice.Operation][]error
+}
+
+// refuseNextCA makes IBM answer the next request of op with answer instead of acting on it, after the requests queued
+// before; for the flows that check how CAPIBM reports a refusal of IBM's (IBM took nothing, as after the live 404 A0006
+// of 2026-11-27, whose caCertRotationStatus stayed empty).
+//
+// Parameters:
+//   - op is kubernetesservice.OpCreateCA or OpRotateCACertificate.
+//   - answer is IBM's answer, an error.
+func (ibm *flowIBM) refuseNextCA(op kubernetesservice.Operation, answer error) {
+	ibm.mu.Lock()
+	defer ibm.mu.Unlock()
+	if ibm.caRefusals == nil {
+		ibm.caRefusals = map[kubernetesservice.Operation][]error{}
+	}
+	ibm.caRefusals[op] = append(ibm.caRefusals[op], answer)
+}
+
+// nextCARefusal returns the answer refuseNextCA queued first for op and drops it, or nil when none is queued; the
+// caller holds mu. op is the CA operation.
+func (ibm *flowIBM) nextCARefusal(op kubernetesservice.Operation) error {
+	queued := ibm.caRefusals[op]
+	if len(queued) == 0 {
+		return nil
+	}
+	ibm.caRefusals[op] = queued[1:]
+	return queued[0]
 }
 
 // newFlowIBM returns the simulator and makes it answer every method of mock, any number of times.
@@ -1581,7 +1611,8 @@ const flowCASteps = 3
 // createCA starts IBM's create step of a CA rotation, as observed on IBM Cloud 2026-11-26: create_in_progress with the
 // request as the trigger date and the control plane refreshed for the whole step. A request without the cluster's
 // resource group is answered as IBM answered it on 2026-11-27 (caResourceGroupRefusal). A createCA while a rotation
-// runs is a test failure: CAPIBM never sends one then.
+// runs is a test failure: CAPIBM never sends one then. A refusal a flow queued (refuseNextCA) is the answer otherwise,
+// and IBM takes nothing then.
 func (ibm *flowIBM) createCA(_ context.Context, clusterID, resourceGroupID string) error {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
@@ -1596,13 +1627,17 @@ func (ibm *flowIBM) createCA(_ context.Context, clusterID, resourceGroupID strin
 		ibm.t.Errorf("CreateCA while IBM's CA rotation is in %s", status)
 		return &kubernetesservice.APIError{Operation: kubernetesservice.OpCreateCA, StatusCode: http.StatusConflict}
 	}
+	if refusal := ibm.nextCARefusal(kubernetesservice.OpCreateCA); refusal != nil {
+		return refusal
+	}
 	ibm.setCAStep(managedscope.CARotationStatusCreateInProgress, ibm.clock.Now(), time.Time{})
 	return nil
 }
 
 // rotateCACertificate starts IBM's rotate step, as observed on IBM Cloud 2026-11-26: 400 Effc1 while a worker IBM
 // created before the end of the create step is left, rotating otherwise. A request without the cluster's resource group
-// is answered like createCA's (caResourceGroupRefusal).
+// is answered like createCA's (caResourceGroupRefusal). A refusal a flow queued (refuseNextCA) comes before the Effc1
+// check, and IBM takes nothing then.
 func (ibm *flowIBM) rotateCACertificate(_ context.Context, clusterID, resourceGroupID string) error {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
@@ -1616,6 +1651,9 @@ func (ibm *flowIBM) rotateCACertificate(_ context.Context, clusterID, resourceGr
 	if status := ibm.cluster.CARotationStatus; status != managedscope.CARotationStatusReadyForRotation {
 		ibm.t.Errorf("RotateCACertificate while IBM's CA rotation is in %q", status)
 		return &kubernetesservice.APIError{Operation: kubernetesservice.OpRotateCACertificate, StatusCode: http.StatusBadRequest}
+	}
+	if refusal := ibm.nextCARefusal(kubernetesservice.OpRotateCACertificate); refusal != nil {
+		return refusal
 	}
 	for _, w := range ibm.workers {
 		if w.ActualState != managedscope.WorkerStateDeleted && ibm.workerCreated[w.ID].Before(ibm.caCutoff) {
