@@ -48,12 +48,13 @@ CAPIBM then:
    waits as `UpgradePending`, or as `BlockedByCARotation` during a CA rotation, until CAPIBM has driven the rotation to
    its end; and IBM's control plane health never blocks it, because a health other than `normal` does not mean that the
    control plane is unusable), IBM's upgrade path for the cluster lists the minor (`VersionSkipNotAllowed` when it lists
-   another minor to take first, `VersionNotAvailable` otherwise; no update is ever sent for a version the path does not
-   list, and while CAPIBM cannot read the path the update waits with `IBMAPIError` or `PermissionDenied`, naming IBM's
-   answer), and no worker is too far behind (`BlockedByWorkerSkew`: workers may lag the target by at most 2 minors on
-   IKS and 1 on ROKS; across a major, as from OpenShift 4.22 to 5.0, they must run the control plane's current minor;
-   CAPIBM never forces; the message names each pool that holds such workers and what brings them onto the control
-   plane's minor, [below](#worker-skew-and-the-manual-policy));
+   another minor to take first, one below it in IBM's count, so that 4.23 is no step from 4.22 to 5.0;
+   `VersionNotAvailable` otherwise; no update is ever sent for a version the path does not list, and while CAPIBM cannot
+   read the path the update waits with `IBMAPIError` or `PermissionDenied`, naming IBM's answer), and no worker is too
+   far behind (`BlockedByWorkerSkew`: workers may lag the target by at most 2 minors on IKS and 1 on ROKS, and IBM
+   counts OpenShift 5.0 as one minor above 4.22, as it counts 4.23, so 4.22 workers may stay under a 5.0 control plane
+   but block the update from 5.0 to 5.1; CAPIBM never forces; the message names each pool that holds such workers and
+   what brings them onto the control plane's minor, [below](#worker-skew-and-the-manual-policy));
 2. records the request in `status.versionUpdateRequest` and sets `VersionUpToDate=False` (`UpgradePending`) and
    `RollingOut=True` (`VersionUpdateInProgress`) **before** it calls IBM, so a request whose answer is lost is sent
    again only after a 5-minute grace, never on every poll; once IBM takes the request (it answers, or shows the update
@@ -106,27 +107,34 @@ it, so while the list is empty no raise is admitted.
   not read the path, with the URL it asked when it has one, for example:
 
   ```text
-  the control plane runs 1.36.5_1537, minor 1.36 as spec.version asks; IBM applies control plane patches itself; CAPIBM cannot read IBM's upgrade path for IBM cluster <id> at https://private.eu-de.containers.cloud.ibm.com/unsafe/graphql: IBM answered HTTP 404, so status.controlPlaneVersion.available and status.controlPlaneVersion.availablePatch keep their last values
+  the control plane runs 1.36.5_1537, minor 1.36 as spec.version asks; IBM applies control plane patches itself; CAPIBM cannot read IBM's upgrade path for IBM cluster <id> at https://containers.cloud.ibm.com/unsafe/graphql: IBM gave no usable answer (a timeout, a connection error, or an answer CAPIBM cannot read), so status.controlPlaneVersion.available and status.controlPlaneVersion.availablePatch keep their last values
   ```
 
   An empty list therefore means "IBM lists nothing newer" only when the message has no such note. When the webhook
   rejects a raise because the list is empty, look at this message first: a note there is what blocks the upgrade.
-* A control plane patch IBM's upgrade path lists above the version the control plane runs goes to
-  `status.controlPlaneVersion.availablePatch` (for example `1.36.6_1550`) and into the same message ("IBM lists control
-  plane patch \<version\> for this cluster, which IBM applies itself"). It is information only too: IBM applies control
-  plane patches itself, and `RollingOut=True` (`VersionUpdateInProgress`, "IBM is applying control plane patch
-  \<version\>") shows one in progress.
+* IBM's upgrade path lists the newer patches of the control plane's own minor too (confirmed by IBM's IKS API team).
+  The newest one above the version the control plane runs goes to `status.controlPlaneVersion.availablePatch` (for
+  example `1.36.6_1550`) and into the same message ("IBM lists control plane patch \<version\> for this cluster, which
+  IBM applies itself"). It is information only too: IBM applies control plane patches itself, and `RollingOut=True`
+  (`VersionUpdateInProgress`, "IBM is applying control plane patch \<version\>") shows one in progress.
 * IBM's upgrade path is served by IBM's GraphQL API (the request behind `ibmcloud ks experimental cluster master
   update-versions`), today under the path `/unsafe/graphql`, which only means that IBM's API review of it is not done
-  yet; it is the endpoint IBM supports, and CAPIBM moves to the reviewed path once IBM publishes it. Through a private
-  service endpoint, CAPIBM asks the GraphQL API on that endpoint's host. That IBM serves the GraphQL API on its private
-  hosts is not yet verified; if it does not, the note above names the private URL and IBM's answer, and upgrades wait
-  until it does (or until CAPIBM is configured with a public service endpoint).
+  yet; it is the endpoint IBM supports, and CAPIBM moves to the reviewed path once IBM publishes it. CAPIBM asks it on
+  the host of the Kubernetes Service URL it is configured with: `https://containers.cloud.ibm.com` by default, and a
+  private service endpoint only when you configure one
+  ([Private service endpoints](./prerequisites.md#private-service-endpoints)). IBM serves the GraphQL API on its private
+  service endpoint as well (confirmed by IBM's IKS API team), but CAPIBM never assumes that the management cluster runs
+  in IBM Cloud, so it never picks the private host on its own. The GraphQL API is on the same host as the configured
+  Kubernetes Service URL, so egress that allows that host reaches it; a proxy or an egress allowlist that filters by
+  path must pass `/unsafe/graphql` on it too, next to `/global` ([Network](./prerequisites.md#network)). The note above
+  names the URL CAPIBM asked when the read fails
+  ([Troubleshooting](./troubleshooting.md#the-control-plane-upgrade-does-not-happen) says what each answer points to).
+* An OpenShift (ROKS) cluster is answered by the same request as an IKS cluster: in IBM's API an OpenShift cluster is
+  a Kubernetes cluster too (confirmed by IBM's IKS API team).
 * Which version numbers IBM's upgrade path carries for a ROKS control plane (OpenShift's own, such as 4.23, as every
-  other IBM answer about a ROKS control plane) is not yet verified either. If IBM numbers them as Kubernetes versions,
-  CAPIBM does not read that as "nothing newer": the note says "it lists \<version\>, and CAPIBM reads the path of a Red
-  Hat OpenShift control plane only as OpenShift versions (not 1.x)", and a raise waits with `IBMAPIError` saying the
-  same.
+  other IBM answer about a ROKS control plane) is not yet verified. If IBM numbers them as Kubernetes versions, CAPIBM
+  does not read that as "nothing newer": the note says "it lists \<version\>, and CAPIBM reads the path of a Red Hat
+  OpenShift control plane only as OpenShift versions (not 1.x)", and a raise waits with `IBMAPIError` saying the same.
 
 ### When IBM does not take the update
 
@@ -346,10 +354,33 @@ ROKS, and CAPIBM never forces it. Under `Manual` the workers stay where they are
 * a `Manual` **IKS** pool needs one before every **third** (with the workers on 1.35 the control plane goes to 1.36 and
   1.37, but not to 1.38).
 
+IBM counts minors across OpenShift's new major as within one: OpenShift 5.0 takes the place of 4.23, one minor above
+4.22 (confirmed by IBM's IKS API team). The ROKS rule therefore reads the same across the major:
+
+| Workers | Control plane update | Minors behind the target | Allowed |
+|---|---|---|---|
+| 4.22 | 4.22 to 4.23, or 4.22 to 5.0 | 1 | yes |
+| 4.21 | 4.22 to 5.0 | 2 | no |
+| 4.22 | 5.0 to 5.1 | 2 | no |
+| 4.23 | 5.0 to 5.1 | 1 (CAPIBM's reading, not yet verified) | yes |
+| 5.0 | 5.0 to 5.1 | 1 | yes |
+
+So 4.22 workers may stay under a 5.0 control plane, and a `Manual` ROKS pool on 4.22 needs its rollout before the
+update after 5.0, as before any second minor upgrade. IBM has said how 5.0 stands to 4.22, not how it stands to 4.23
+or a later OpenShift 4 minor: for those CAPIBM counts 4.23 at 5.0's place (4.23 workers are one minor below 5.1). If
+IBM counts them otherwise, IBM refuses the update, `VersionUpToDate` names IBM's code, and CAPIBM never forces
+it. When the message names workers of the older major, it adds "(IBM counts OpenShift 5.0 as one minor above 4.22, as
+it counts 4.23)". For a major whose place in its order IBM has not given yet (none as of November 2026), CAPIBM cannot
+count minors across it; it then requests the update only once every worker runs at least the control plane's current
+minor, and the message says so ("CAPIBM cannot count how many minors IBM puts between a worker of another major and
+\<minor\> ...").
+
 The pool says so ahead of time: its `MinorUpdateAvailable` message ends with "the next control plane minor upgrade waits
-until they are replaced (BlockedByWorkerSkew)" once its oldest workers would block the next one, the nearest minor IBM's
-upgrade path lists for the cluster (the control plane's `status.controlPlaneVersion.available`; while that lists none,
-no control plane minor upgrade can be requested and the pool names none). When you raise
+until they are replaced (BlockedByWorkerSkew)" once any of its workers a minor behind would block the next one: the
+nearest minor IBM's upgrade path lists for the cluster (the control plane's `status.controlPlaneVersion.available`) that
+IBM counts as a minor step. For a 4.23 control plane whose path lists 5.0 and 5.1 that is 5.1, since 5.0 stands at
+4.23's place in CAPIBM's reading. While the list names none, no control plane minor upgrade can be requested and the
+pool names none. When you raise
 `spec.version` too far anyway, `VersionUpToDate=False` with reason `BlockedByWorkerSkew` names the workers and,
 pool by pool, what brings them onto the control plane's minor, for example "IBM refuses a control plane update to 4.23
 while a worker runs more than 1 minor(s) below it: workers a, b; CAPIBM never forces it, so the update waits until they
