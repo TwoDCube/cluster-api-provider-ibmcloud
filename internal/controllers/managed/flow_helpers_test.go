@@ -60,6 +60,7 @@ import (
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
 	ksmock "sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice/mock"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/util/drain"
+	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/util/ibmversion"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/util/workloadprobe"
 
 	. "github.com/onsi/gomega"
@@ -1313,6 +1314,7 @@ func newFlowIBM(t *testing.T, mock *ksmock.MockKubernetesService, clk clock.Pass
 	mock.EXPECT().DeleteCluster(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.deleteCluster).AnyTimes()
 	mock.EXPECT().UpdateMaster(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.updateMaster).AnyTimes()
 	mock.EXPECT().ListVersions(gomock.Any()).DoAndReturn(ibm.listVersions).AnyTimes()
+	mock.EXPECT().ListMasterUpgrades(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.listMasterUpgrades).AnyTimes()
 	mock.EXPECT().GetAdminKubeconfig(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ibm.getAdminKubeconfig).AnyTimes()
 	mock.EXPECT().GetCACertificate(gomock.Any(), gomock.Any()).DoAndReturn(ibm.getCACertificate).AnyTimes()
 	mock.EXPECT().ListWorkerPools(gomock.Any(), gomock.Any()).DoAndReturn(ibm.listWorkerPools).AnyTimes()
@@ -1493,6 +1495,35 @@ func (ibm *flowIBM) listVersions(context.Context) (*kubernetesservice.Versions, 
 	ibm.record("ListVersions")
 	return &kubernetesservice.Versions{Kubernetes: []kubernetesservice.ReleaseVersion{
 		{Major: 1, Minor: 36, Patch: 5, Default: true}, {Major: 1, Minor: 37, Patch: 1}}}, nil
+}
+
+// listMasterUpgrades is IBM's upgrade path of the cluster: the master fix pack of every minor of flowMasterFixPacks above
+// the master's minor (the simulated IBM lists the next minor and beyond; the real one decides per cluster). A request for
+// another cluster, or without the cluster's resource group, fails the test: CAPIBM always sends both.
+func (ibm *flowIBM) listMasterUpgrades(_ context.Context, clusterID, resourceGroupID string) (*kubernetesservice.MasterUpgrades, error) {
+	ibm.mu.Lock()
+	defer ibm.mu.Unlock()
+	ibm.record("ListMasterUpgrades " + clusterID)
+	if ibm.cluster == nil || clusterID != ibm.cluster.ID || resourceGroupID == "" {
+		ibm.t.Errorf("ListMasterUpgrades %s with resource group %q of an unknown cluster", clusterID, resourceGroupID)
+		return nil, notFound(kubernetesservice.OpListMasterUpgrades)
+	}
+	current, err := ibmversion.Parse(ibm.cluster.MasterKubeVersion)
+	if err != nil {
+		return nil, err
+	}
+	upgrades := &kubernetesservice.MasterUpgrades{Versions: []kubernetesservice.MasterUpgradeVersion{}}
+	for _, version := range flowMasterFixPacks {
+		listed, err := ibmversion.Parse(version)
+		if err != nil {
+			return nil, err
+		}
+		if listed.MinorVersion().Compare(current.MinorVersion()) > 0 {
+			upgrades.Versions = append(upgrades.Versions, kubernetesservice.MasterUpgradeVersion{Major: listed.Major,
+				Minor: listed.Minor, Patch: listed.Patch, Build: listed.Build})
+		}
+	}
+	return upgrades, nil
 }
 
 // getAdminKubeconfig serves the admin kubeconfig parts of the cluster (GetAdminKubeconfig, the IKS shape with the CA).
