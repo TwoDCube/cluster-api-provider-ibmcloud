@@ -130,16 +130,19 @@ type KubernetesService interface {
 
 	// ListWorkerPools returns every pool of the cluster. The SDK method calls GET /v2/getWorkerPools
 	// (GetCombinedWorkerPoolResponse; the same zone schema as the VPC answer), which is stable (confirmed by the IKS API
-	// team) and served the pool controller of the e2e lanes (observed on IBM Cloud). SDK GetWorkerPools1WithContext.
-	ListWorkerPools(ctx context.Context, clusterID string) ([]WorkerPool, error)
+	// team) and served the pool controller of the e2e lanes (observed on IBM Cloud). resourceGroupID is required and sent as
+	// X-Auth-Resource-Group. SDK GetWorkerPools1WithContext.
+	ListWorkerPools(ctx context.Context, clusterID, resourceGroupID string) ([]WorkerPool, error)
 	// CreateWorkerPool creates a pool with its zones and subnets, and its operating system when the request names one,
 	// in one call and returns the new pool's ID. Never retried by the client. A compat function
 	// (POST /v2/vpc/createWorkerPool), observed on IBM Cloud to provision the workers in every zone of the pool.
+	// req.ResourceGroupID is required and sent as X-Auth-Resource-Group.
 	CreateWorkerPool(ctx context.Context, req CreateWorkerPoolRequest) (string, error)
 	// ResizeWorkerPool sets the workers per zone of a pool; IBM picks the workers it removes when shrinking.
 	// allowSingleOpenShiftWorker is never sent. IBM refuses a size below the cluster minimum with E1437 (observed on IBM
-	// Cloud). SDK V2ResizeWorkerPoolWithContext (POST /v2/resizeWorkerPool).
-	ResizeWorkerPool(ctx context.Context, clusterID, poolID string, sizePerZone int64) error
+	// Cloud). resourceGroupID is required and sent as X-Auth-Resource-Group. SDK V2ResizeWorkerPoolWithContext (POST
+	// /v2/resizeWorkerPool).
+	ResizeWorkerPool(ctx context.Context, clusterID, resourceGroupID, poolID string, sizePerZone int64) error
 	// RemoveWorkerPool removes a pool and its workers. IBM refuses to remove the only pool with E1437 (observed on IBM
 	// Cloud). SDK RemoveWorkerPool1WithContext (POST /v2/removeWorkerPool).
 	RemoveWorkerPool(ctx context.Context, clusterID, poolID string) error
@@ -157,15 +160,15 @@ type KubernetesService interface {
 	// worker's ID would make Cluster API delete its Node. Each worker carries the operating system it runs and the one IBM
 	// provisions it with (lifecycle.actualOperatingSystem, desiredOperatingSystem). The SDK's VpcGetWorkers request
 	// (GET /v2/vpc/getWorkers), decoded from the raw answer because the SDK's model lacks the two operating systems
-	// (compat, service.go).
-	ListWorkers(ctx context.Context, clusterID string) ([]Worker, error)
+	// (compat, service.go). resourceGroupID is required and sent as X-Auth-Resource-Group.
+	ListWorkers(ctx context.Context, clusterID, resourceGroupID string) ([]Worker, error)
 	// ReplaceWorker replaces one worker; the caller chooses update. update=true installs IBM's newest worker fix pack of
 	// the master's minor and the pool's operating system when it changed (IBM's CLI reference for worker replace
 	// --update); update=false keeps the worker's minor (observed on IBM Cloud 2026-11-27: a 1.36 worker under a 1.37
 	// master came back on 1.36; which fix pack of that minor it installs is not yet verified against IBM Cloud).
 	// POST /v2/vpc/replaceWorker {cluster, update, workerID}; IBM answers 204 (observed on IBM Cloud). SDK
-	// VpcReplaceWorkerWithContext.
-	ReplaceWorker(ctx context.Context, clusterID, workerID string, update bool) error
+	// VpcReplaceWorkerWithContext. resourceGroupID is required and sent as X-Auth-Resource-Group.
+	ReplaceWorker(ctx context.Context, clusterID, resourceGroupID, workerID string, update bool) error
 	// RemoveWorker removes one chosen worker: IBM deletes it and creates no replacement, which is how a scale-down
 	// names the workers it removes instead of letting resizeWorkerPool pick them. Such a removal leaves the pool's size
 	// per zone as it is and turns auto-rebalance off in the worker's zone until the pool's next resize or rebalance
@@ -176,6 +179,7 @@ type KubernetesService interface {
 	// removed a cluster's last worker and left the cluster in state warning ("No Workers"), so the caller must keep the
 	// minimum itself. POST /v2/removeWorker {cluster, workerID}; observed on IBM Cloud (2026-11-26): 204 with an empty
 	// body, again 204 when repeated while IBM removes the worker, 404 E0117 for a worker IBM already deleted and 404
-	// E0011 for a worker ID it does not know (both ClassNotFound). SDK V2RemoveWorkerWithContext.
-	RemoveWorker(ctx context.Context, clusterID, workerID string) error
+	// E0011 for a worker ID it does not know (both ClassNotFound). resourceGroupID is required and sent as
+	// X-Auth-Resource-Group. SDK V2RemoveWorkerWithContext.
+	RemoveWorker(ctx context.Context, clusterID, resourceGroupID, workerID string) error
 }

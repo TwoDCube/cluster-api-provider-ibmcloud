@@ -451,13 +451,19 @@ func (s *Service) ListVersions(ctx context.Context) (*Versions, error) {
 // under /v2 is stable (confirmed by the IKS API team, 2026-11-23), and the pool controller of the IKS and ROKS e2e lanes
 // listed the pools of VPC clusters through it (observed on IBM Cloud 2026-11-17 and 2026-11-18). An earlier compat
 // decoder for GET /v2/vpc/getWorkerPools was kept as an inactive fallback until then and has been removed.
-func (s *Service) ListWorkerPools(ctx context.Context, clusterID string) ([]WorkerPool, error) {
+// resourceGroupID goes to the SDK as XAuthResourceGroup; an empty one is refused without a request
+// (requireResourceGroup).
+func (s *Service) ListWorkerPools(ctx context.Context, clusterID, resourceGroupID string) ([]WorkerPool, error) {
 	if clusterID == "" {
 		return nil, invalidRequest(OpListWorkerPools, "the cluster ID is empty; pass status.clusterID of the IBMCloudManagedControlPlane")
 	}
+	if err := requireResourceGroup(OpListWorkerPools, resourceGroupID); err != nil {
+		return nil, err
+	}
 	ctx, tracker := trackCall(ctx)
 	result, response, err := s.sdk.GetWorkerPools1WithContext(ctx, &kubernetesserviceapiv1.GetWorkerPools1Options{
-		Cluster: core.StringPtr(clusterID),
+		XAuthResourceGroup: core.StringPtr(resourceGroupID),
+		Cluster:            core.StringPtr(clusterID),
 	})
 	if err != nil {
 		return nil, callError(OpListWorkerPools, tracker, response, err)
@@ -466,8 +472,9 @@ func (s *Service) ListWorkerPools(ctx context.Context, clusterID string) ([]Work
 }
 
 // ResizeWorkerPool implements KubernetesService. sizePerZone may be 0 (IBM decides whether the cluster minimum
-// allows it, and answers E1437 when it does not); it must not be negative.
-func (s *Service) ResizeWorkerPool(ctx context.Context, clusterID, poolID string, sizePerZone int64) error {
+// allows it, and answers E1437 when it does not); it must not be negative. resourceGroupID goes to the SDK as
+// XAuthResourceGroup; an empty one is refused without a request (requireResourceGroup).
+func (s *Service) ResizeWorkerPool(ctx context.Context, clusterID, resourceGroupID, poolID string, sizePerZone int64) error {
 	switch {
 	case clusterID == "":
 		return invalidRequest(OpResizeWorkerPool, "the cluster ID is empty; pass status.clusterID of the IBMCloudManagedControlPlane")
@@ -476,11 +483,15 @@ func (s *Service) ResizeWorkerPool(ctx context.Context, clusterID, poolID string
 	case sizePerZone < 0:
 		return invalidRequest(OpResizeWorkerPool, fmt.Sprintf("the size per zone is %d; pass 0 or more workers per zone", sizePerZone))
 	}
+	if err := requireResourceGroup(OpResizeWorkerPool, resourceGroupID); err != nil {
+		return err
+	}
 	ctx, tracker := trackCall(ctx)
 	response, err := s.sdk.V2ResizeWorkerPoolWithContext(ctx, &kubernetesserviceapiv1.V2ResizeWorkerPoolOptions{
-		Cluster:    core.StringPtr(clusterID),
-		Workerpool: core.StringPtr(poolID),
-		Size:       core.Int64Ptr(sizePerZone),
+		XAuthResourceGroup: core.StringPtr(resourceGroupID),
+		Cluster:            core.StringPtr(clusterID),
+		Workerpool:         core.StringPtr(poolID),
+		Size:               core.Int64Ptr(sizePerZone),
 		// AllowSingleOpenShiftWorker stays nil: CAPIBM never asks IBM to go below the ROKS minimum.
 	})
 	if err != nil {
@@ -514,16 +525,20 @@ func (s *Service) RemoveWorkerPool(ctx context.Context, clusterID, poolID string
 // desiredOperatingSystem, although IBM's spec has both (swagger GetWorkerResponseLifecycle) and IBM's getWorkers answer
 // carries them (observed on IBM Cloud in every captured answer, IKS and ROKS, for example
 // testdata/iks-getWorkers-deployed.json), and VpcGetWorkersWithContext discards the raw answer. So ListWorkers sends
-// the SDK's own request (GET /v2/vpc/getWorkers with the SDK's headers and the cluster and showDeleted queries, and no
-// X-Auth-Resource-Group: observed on IBM Cloud on every e2e lane, 2026-11-17 to 2026-11-27, clusters of a resource group
-// other than the account's default, IBM finds the cluster by its ID without the header) through
-// the SDK client's BaseService.Request into raw JSON, decodes it with the SDK's own UnmarshalGetWorkerResponse, and
-// reads the two lifecycle fields from the same answer the way the SDK reads its other fields. Delete when
-// GetWorkerResponseLifecycle carries both fields: VpcGetWorkersWithContext then gives everything again; callers do not
-// change.
-func (s *Service) ListWorkers(ctx context.Context, clusterID string) ([]Worker, error) {
+// the SDK's own request (GET /v2/vpc/getWorkers with the SDK's headers, X-Auth-Resource-Group as the SDK sends
+// XAuthResourceGroup, and the cluster and showDeleted queries) through the SDK client's BaseService.Request into raw
+// JSON, decodes it with the SDK's own UnmarshalGetWorkerResponse, and reads the two lifecycle fields from the same
+// answer the way the SDK reads its other fields. Delete when GetWorkerResponseLifecycle carries both fields:
+// VpcGetWorkersWithContext then gives everything again; callers do not change.
+//
+// An empty resourceGroupID is refused without a request (requireResourceGroup): IBM needs the header on every request
+// that names a cluster, Confirmed by the IKS API team (2026-11-28).
+func (s *Service) ListWorkers(ctx context.Context, clusterID, resourceGroupID string) ([]Worker, error) {
 	if clusterID == "" {
 		return nil, invalidRequest(OpListWorkers, "the cluster ID is empty; pass status.clusterID of the IBMCloudManagedControlPlane")
+	}
+	if err := requireResourceGroup(OpListWorkers, resourceGroupID); err != nil {
+		return nil, err
 	}
 	ctx, tracker := trackCall(ctx)
 	builder := core.NewRequestBuilder(core.GET).WithContext(ctx)
@@ -535,6 +550,7 @@ func (s *Service) ListWorkers(ctx context.Context, clusterID string) ([]Worker, 
 		builder.AddHeader(name, value)
 	}
 	builder.AddHeader("Accept", "application/json")
+	builder.AddHeader("X-Auth-Resource-Group", resourceGroupID)
 	builder.AddQuery("cluster", clusterID)
 	// Deleted workers are listed so that a worker leaves providerIDList on IBM's "deleted" record (BuildProviderIDList).
 	builder.AddQuery("showDeleted", "true")
@@ -588,19 +604,24 @@ func workerOperatingSystems(record json.RawMessage) (actual, desired string, err
 	return core.StringNilMapper(actualOS), core.StringNilMapper(desiredOS), nil
 }
 
-// ReplaceWorker implements KubernetesService.
-func (s *Service) ReplaceWorker(ctx context.Context, clusterID, workerID string, update bool) error {
+// ReplaceWorker implements KubernetesService. resourceGroupID goes to the SDK as XAuthResourceGroup; an empty one is
+// refused without a request (requireResourceGroup).
+func (s *Service) ReplaceWorker(ctx context.Context, clusterID, resourceGroupID, workerID string, update bool) error {
 	switch {
 	case clusterID == "":
 		return invalidRequest(OpReplaceWorker, "the cluster ID is empty; pass status.clusterID of the IBMCloudManagedControlPlane")
 	case workerID == "":
 		return invalidRequest(OpReplaceWorker, "the worker ID is empty; pass the ID of a worker that ListWorkers returned")
 	}
+	if err := requireResourceGroup(OpReplaceWorker, resourceGroupID); err != nil {
+		return err
+	}
 	ctx, tracker := trackCall(ctx)
 	response, err := s.sdk.VpcReplaceWorkerWithContext(ctx, &kubernetesserviceapiv1.VpcReplaceWorkerOptions{
-		Cluster:  core.StringPtr(clusterID),
-		WorkerID: core.StringPtr(workerID),
-		Update:   core.BoolPtr(update),
+		XAuthResourceGroup: core.StringPtr(resourceGroupID),
+		Cluster:            core.StringPtr(clusterID),
+		WorkerID:           core.StringPtr(workerID),
+		Update:             core.BoolPtr(update),
 	})
 	if err != nil {
 		return callError(OpReplaceWorker, tracker, response, err)
@@ -609,18 +630,23 @@ func (s *Service) ReplaceWorker(ctx context.Context, clusterID, workerID string,
 }
 
 // RemoveWorker implements KubernetesService. Like every POST of this package it is sent once and never retried by
-// the client: the caller lists the workers again before it decides on another attempt.
-func (s *Service) RemoveWorker(ctx context.Context, clusterID, workerID string) error {
+// the client: the caller lists the workers again before it decides on another attempt. resourceGroupID goes to the SDK
+// as XAuthResourceGroup; an empty one is refused without a request (requireResourceGroup).
+func (s *Service) RemoveWorker(ctx context.Context, clusterID, resourceGroupID, workerID string) error {
 	switch {
 	case clusterID == "":
 		return invalidRequest(OpRemoveWorker, "the cluster ID is empty; pass status.clusterID of the IBMCloudManagedControlPlane")
 	case workerID == "":
 		return invalidRequest(OpRemoveWorker, "the worker ID is empty; pass the ID of a worker that ListWorkers returned")
 	}
+	if err := requireResourceGroup(OpRemoveWorker, resourceGroupID); err != nil {
+		return err
+	}
 	ctx, tracker := trackCall(ctx)
 	response, err := s.sdk.V2RemoveWorkerWithContext(ctx, &kubernetesserviceapiv1.V2RemoveWorkerOptions{
-		Cluster:  core.StringPtr(clusterID),
-		WorkerID: core.StringPtr(workerID),
+		XAuthResourceGroup: core.StringPtr(resourceGroupID),
+		Cluster:            core.StringPtr(clusterID),
+		WorkerID:           core.StringPtr(workerID),
 	})
 	if err != nil {
 		return callError(OpRemoveWorker, tracker, response, err)
