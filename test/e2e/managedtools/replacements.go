@@ -26,8 +26,10 @@ import (
 // This file holds the pure part of the CA rotation lane's check of how each worker was replaced: CAPIBM replaced the
 // Automatic pool's workers on its own with IBM's update, and the owner's spec.rollout.after replaced the Manual pool's
 // worker with it (CAPIBM sends every replace with update=true, and replaces no worker of a Manual pool on its own).
-// CAPIBM records one WorkerReplaceRequested event per ReplaceWorker call ("asked IBM to replace worker <id> of pool
-// <pool> with update=<flag> (<reason>)"), and the kind management cluster keeps events for kube-apiserver's default
+// CAPIBM records one WorkerReplaceRequested event per ReplaceWorker call of the in-place path ("asked IBM to replace
+// worker <id> of pool <pool> with update=<flag> (<reason>)") and one WorkerRemoveRequested event per removal by name of
+// the surge path, the default ("asked IBM to remove worker <id> of pool <pool> by name for the rolling update
+// (<reason>)"; the surge workers come on IBM's update), and the kind management cluster keeps events for kube-apiserver's default
 // --event-ttl of one hour, while the replacements of a rotation take up to an hour or more. So the lane records the
 // messages on every poll of its waits (ReplaceRequests.Record) instead of reading them once at the end, when the first
 // ones may have expired, and checks the record afterwards (ReplaceRequests.Check).
@@ -47,7 +49,8 @@ func WorkerIDOfProviderID(providerID string) (string, error) {
 	return segments[4], nil
 }
 
-// ReplaceRequests are the WorkerReplaceRequested event messages a lane has seen, by the worker each names. A worker
+// ReplaceRequests are the WorkerReplaceRequested and WorkerRemoveRequested event messages a lane has seen, by the
+// worker each names. A worker
 // whose replace was asked for more than once (a call sent again after a lost answer) has each distinct message once;
 // the event recorder folds identical messages into one event with a count.
 type ReplaceRequests map[string][]string
@@ -56,7 +59,8 @@ type ReplaceRequests map[string][]string
 // that name none of them, for example of a worker the lane did not record before the step, are left out.
 //
 // Parameters:
-//   - messages are the messages of the namespace's WorkerReplaceRequested events of one reading.
+//   - messages are the messages of the namespace's WorkerReplaceRequested and WorkerRemoveRequested events of one
+//     reading.
 //   - workers are the IBM worker IDs the step expects to be replaced.
 func (r ReplaceRequests) Record(messages []string, workers []string) {
 	for _, message := range messages {
@@ -68,26 +72,30 @@ func (r ReplaceRequests) Record(messages []string, workers []string) {
 	}
 }
 
-// Check returns an error that names every worker without a recorded request and every recorded message that does not
-// contain want, or nil when each worker has at least one message and every message of theirs contains want.
+// Check returns an error that names every worker without a recorded request and every recorded message that contains
+// none of wants, or nil when each worker has at least one message and every message of theirs contains one of them.
 //
 // Parameters:
 //   - workers are the IBM worker IDs the step expects to be replaced; at least one.
-//   - want is the text every message must contain, for example "with update=true (RolloutRequested)".
-func (r ReplaceRequests) Check(workers []string, want string) error {
+//   - wants are the texts one of which every message must contain, for example "with update=true (RolloutRequested)"
+//     (in place) and "for the rolling update (RolloutRequested)" (surge); at least one.
+func (r ReplaceRequests) Check(workers []string, wants ...string) error {
 	if len(workers) == 0 {
 		return errors.New("no worker to check; pass the IBM worker IDs the step expects to be replaced")
+	}
+	if len(wants) == 0 {
+		return errors.New("no text to check; pass what every request must say")
 	}
 	var problems []string
 	for _, worker := range slices.Sorted(slices.Values(workers)) {
 		messages := r[worker]
 		if len(messages) == 0 {
-			problems = append(problems, fmt.Sprintf("no WorkerReplaceRequested event named worker %s", worker))
+			problems = append(problems, fmt.Sprintf("no WorkerReplaceRequested or WorkerRemoveRequested event named worker %s", worker))
 			continue
 		}
 		for _, message := range messages {
-			if !strings.Contains(message, want) {
-				problems = append(problems, fmt.Sprintf("worker %s: %q does not say %q", worker, message, want))
+			if !slices.ContainsFunc(wants, func(want string) bool { return strings.Contains(message, want) }) {
+				problems = append(problems, fmt.Sprintf("worker %s: %q says none of %q", worker, message, wants))
 			}
 		}
 	}

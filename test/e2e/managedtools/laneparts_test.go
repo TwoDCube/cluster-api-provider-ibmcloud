@@ -27,7 +27,7 @@ import (
 
 // iksLaneTimeout is the whole IKS lane's hard timeout, iksLaneTimeout in test/e2e/managed_test.go (which needs the e2e
 // build tag, so the tests here repeat it); change both together.
-const iksLaneTimeout = 4 * time.Hour
+const iksLaneTimeout = 5*time.Hour + 10*time.Minute
 
 // harnessNamePrefix is the longest E2E_NAME_PREFIX in use (the local live harness): with a 3-character run ID,
 // "<prefix>-<run-id>" uses all of UniqueNameLength.
@@ -45,10 +45,11 @@ func TestIKSLanePartsSplitTheLane(t *testing.T) {
 // in this order, which is the IKS lane that CI runs. A change here changes the CI lane.
 func TestIKSLaneStepsAreTodaysLane(t *testing.T) {
 	g := NewWithT(t)
-	g.Expect(IKSLaneSteps()).To(Equal([]LaneStep{StepCreate, StepHATopology, StepContract, StepScaleDown, StepAddPool,
-		StepUpgrade, StepManualHold, StepRolloutAfter, StepDeleteInitialPool, StepMove, StepDelete}))
+	g.Expect(IKSLaneSteps()).To(Equal([]LaneStep{StepCreate, StepHATopology, StepContract, StepRolloutSurge,
+		StepRolloutInPlace, StepRolloutInPlaceTwo, StepScaleDown, StepAddPool, StepUpgrade, StepManualHold, StepRolloutAfter,
+		StepDeleteInitialPool, StepMove, StepDelete}))
 	g.Expect(StepsEstimate(IKSLaneSteps())).To(BeNumerically("<=", iksLaneTimeout-minimumPartSlack),
-		"the whole lane's estimate must leave the slack in its 4 h")
+		"the whole lane's estimate must leave the slack in its 5 h 10 m")
 }
 
 // TestIKSLanePartsShortenTheWallTime guards the point of the split mode: run side by side, the parts take no longer
@@ -147,6 +148,7 @@ func TestParseLanePart(t *testing.T) {
 		{name: "core", value: "core", want: PartCore},
 		{name: "upgrade", value: "upgrade", want: PartUpgrade},
 		{name: "pools", value: "pools", want: PartPools},
+		{name: "rollout", value: "rollout", want: PartRollout},
 		// The move runs at the end of the pools part, after the rollout.after recycle, which is what it must prove a
 		// re-adoption on (laneStepRules); there is no move part.
 		{name: "move is not a part", value: "move", wantErr: true},
@@ -163,7 +165,7 @@ func TestParseLanePart(t *testing.T) {
 			switch {
 			case tc.wantErr:
 				g.Expect(err).To(MatchError(And(ContainSubstring(LanePartVariable), ContainSubstring(
-					"use one of core, pools, upgrade (each"), ContainSubstring("leave it unset to run the whole lanes"))))
+					"use one of core, rollout, pools, upgrade (each"), ContainSubstring("leave it unset to run the whole lanes"))))
 			case tc.wantNil:
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(got).To(BeNil())
@@ -405,8 +407,7 @@ func TestValidateLaneSteps(t *testing.T) {
 			steps:          []LaneStep{StepCreate, StepScaleDown, StepDelete},
 			workersPerZone: 1, wantErr: "step scale-down needs the initial pool at 2 workers per zone, but it has 1"},
 		{name: "the rollout.after recycle after the initial pool's deletion",
-			steps: []LaneStep{StepCreate, StepScaleDown, StepAddPool, StepDeleteInitialPool, StepRolloutAfter,
-				StepDelete},
+			steps:          []LaneStep{StepCreate, StepScaleDown, StepAddPool, StepDeleteInitialPool, StepRolloutAfter, StepDelete},
 			workersPerZone: 2, wantErr: "step rollout-after needs the initial pool"},
 		{name: "a part's own step in the whole lane",
 			steps:          []LaneStep{StepCreate, StepSpreadProbe, StepDelete},
@@ -431,15 +432,27 @@ func TestValidateLaneSteps(t *testing.T) {
 		// The move must prove the re-adoption of a pool created after the cluster whose spec.rollout.after is fulfilled,
 		// as it does in the whole lane, so it needs the rollout.after recycle before it.
 		{name: "the pool changes with the move at their end",
-			steps: []LaneStep{StepCreate, StepScaleDown, StepAddPool, StepRolloutAfter, StepDeleteInitialPool, StepMove,
-				StepDelete},
+			steps:          []LaneStep{StepCreate, StepScaleDown, StepAddPool, StepRolloutAfter, StepDeleteInitialPool, StepMove, StepDelete},
 			workersPerZone: 2},
+		// The rollout steps recycle the initial pool while it has 2 workers per zone and is the only pool: each zone keeps
+		// a second worker for IBM's ALB replica while one is drained, and the 6 workers make two surge cycles.
+		{name: "the rollout part",
+			steps:          []LaneStep{StepCreate, StepRolloutSurge, StepRolloutInPlace, StepRolloutInPlaceTwo, StepDelete},
+			workersPerZone: 2},
+		{name: "the surge recycle on 1 worker per zone",
+			steps: []LaneStep{StepCreate, StepRolloutSurge, StepDelete}, workersPerZone: 1,
+			wantErr: "step rollout-surge needs the initial pool at 2 workers per zone, but it has 1 there"},
+		{name: "the in-place recycle after the scale-down",
+			steps: []LaneStep{StepCreate, StepScaleDown, StepRolloutInPlace, StepDelete}, workersPerZone: 2,
+			wantErr: "step rollout-in-place needs the initial pool at 2 workers per zone, but it has 1 there"},
+		{name: "the in-place batch step after the initial pool's deletion",
+			steps:          []LaneStep{StepCreate, StepScaleDown, StepAddPool, StepDeleteInitialPool, StepRolloutInPlaceTwo, StepDelete},
+			workersPerZone: 2, wantErr: "step rollout-in-place-two needs the initial pool"},
 		{name: "the move on a fresh cluster",
 			steps:          []LaneStep{StepCreate, StepMove, StepDelete},
 			workersPerZone: 1, wantErr: "step move needs the extra pool (add-pool) from an earlier step"},
 		{name: "the move before the rollout.after recycle",
-			steps: []LaneStep{StepCreate, StepScaleDown, StepAddPool, StepMove, StepRolloutAfter, StepDeleteInitialPool,
-				StepDelete},
+			steps:          []LaneStep{StepCreate, StepScaleDown, StepAddPool, StepMove, StepRolloutAfter, StepDeleteInitialPool, StepDelete},
 			workersPerZone: 2, wantErr: "step move needs the extra pool's fulfilled spec.rollout.after (rollout-after)"},
 		// The Manual pool's hold checks the workers that the upgrade step recorded before it raised spec.version
 		// (managedLane.manualPoolBefore), so it needs the upgrade before it.
@@ -570,19 +583,19 @@ func TestValidateLanePartsRefuses(t *testing.T) {
 		{
 			name: "a part's timeout beyond the janitor's minimum age",
 			parts: edit(func(parts []LanePart) []LanePart {
-				byName(parts, PartUpgrade).Timeout = 5 * time.Hour
+				byName(parts, PartUpgrade).Timeout = 5*time.Hour + 30*time.Minute
 				return parts
 			}),
-			wantErr: "the IKS lane part upgrade: the hard timeout 5h0m0s exceeds the janitor's minimum age 4h0m0s",
+			wantErr: "the IKS lane part upgrade: the hard timeout 5h30m0s exceeds the janitor's minimum age 5h10m0s",
 		},
 		{
 			name: "a part's timeout that leaves no slack",
 			parts: edit(func(parts []LanePart) []LanePart {
-				byName(parts, PartPools).Timeout = 2*time.Hour + 15*time.Minute
+				byName(parts, PartPools).Timeout = 2*time.Hour + 10*time.Minute
 				return parts
 			}),
-			wantErr: "the IKS lane part pools: the hard timeout 2h15m0s leaves less than 30m0s beyond the steps' estimate " +
-				"of 1h57m0s",
+			wantErr: "the IKS lane part pools: the hard timeout 2h10m0s leaves less than 30m0s beyond the steps' estimate " +
+				"of 1h42m0s",
 		},
 		{
 			name:        "the whole lane's timeout that leaves no slack",
@@ -597,9 +610,8 @@ func TestValidateLanePartsRefuses(t *testing.T) {
 			wantErr: "the IKS lane: step upgrade needs",
 		},
 		{
-			name: "a part's step that the whole lane does not have",
-			lane: []LaneStep{StepCreate, StepHATopology, StepContract, StepScaleDown, StepAddPool, StepUpgrade,
-				StepManualHold, StepRolloutAfter, StepDeleteInitialPool, StepDelete},
+			name:    "a part's step that the whole lane does not have",
+			lane:    slices.DeleteFunc(IKSLaneSteps(), func(step LaneStep) bool { return step == StepMove }),
 			parts:   IKSLaneParts(),
 			wantErr: "the IKS lane part pools: step move is not a step of the whole lane",
 		},
@@ -626,14 +638,24 @@ func TestLanePartWorkerMachineCount(t *testing.T) {
 	for _, part := range IKSLaneParts() {
 		counts[part.Name] = LanePartWorkerMachineCount(part)
 	}
-	// The core and pools parts start from IBM's HA topology (the HA check and the scale-down need it), the upgrade part
-	// from 1 worker per zone, which the upgrade needs.
-	g.Expect(counts).To(Equal(map[LanePartName]int64{PartCore: 6, PartPools: 6, PartUpgrade: 3}))
+	// The core, rollout and pools parts start from IBM's HA topology (the HA check, the rolling update recycles and the
+	// scale-down need it), the upgrade part from 1 worker per zone, which the upgrade needs.
+	g.Expect(counts).To(Equal(map[LanePartName]int64{PartCore: 6, PartRollout: 6, PartPools: 6, PartUpgrade: 3}))
 }
 
 func TestLanePartHasStepAndNames(t *testing.T) {
 	g := NewWithT(t)
-	g.Expect(IKSLanePartNames()).To(Equal([]string{"core", "pools", "upgrade"}))
+	g.Expect(IKSLanePartNames()).To(Equal([]string{"core", "rollout", "pools", "upgrade"}))
+	// The rolling update strategies have a part of their own, on a cluster whose only pool they recycle, and no other part
+	// runs one of their steps.
+	rollout := partNamed(t, PartRollout)
+	g.Expect(rollout.Steps).To(Equal([]LaneStep{StepCreate, StepRolloutSurge, StepRolloutInPlace, StepRolloutInPlaceTwo, StepDelete}))
+	g.Expect(rollout.WorkersPerZone).To(Equal(int32(2)))
+	for _, name := range []LanePartName{PartCore, PartPools, PartUpgrade} {
+		for _, step := range []LaneStep{StepRolloutSurge, StepRolloutInPlace, StepRolloutInPlaceTwo} {
+			g.Expect(partNamed(t, name).HasStep(step)).To(BeFalse(), "part %s runs %s", name, step)
+		}
+	}
 	// The move runs where the whole lane runs it: after the rollout.after recycle and the initial pool's deletion, on
 	// the pool created after the cluster.
 	pools := partNamed(t, PartPools)

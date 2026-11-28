@@ -70,7 +70,7 @@ variables:
   CUSTOM_KIND_NODE_IMAGE: "${CUSTOM_KIND_NODE_IMAGE:-}"
   # Name contract: <E2E_NAME_PREFIX>-<E2E_RUN_ID>-<iks|roks>; "<prefix>-<run-id>" must fit into 24 characters and the
   # whole name, which is the IBM cluster name, into IBM's limit of 32. An empty E2E_RUN_ID gets a random 6-character
-  # ID. The janitor deletes, by ID, clusters named "<E2E_NAME_PREFIX>-..." that are older than 4 hours, and asks IBM to
+  # ID. The janitor deletes, by ID, clusters named "<E2E_NAME_PREFIX>-..." that are older than 5 h 10 m, and asks IBM to
   # delete their persistent storage too (deleteResources=true) and, for a ROKS cluster, its registry bucket
   # (deleteOpenShiftRegistryCOSBucket=true), like the lanes' own deletions.
   E2E_NAME_PREFIX: "${E2E_NAME_PREFIX:-capibm-e2e}"
@@ -78,7 +78,7 @@ variables:
   # Sharing the e2e account with other runs. The defaults suit an account that holds one managed run at a time (CI: the
   # Boskos lease of hack/scripts/ci/ci-e2e.sh): the janitor runs before every lane, and the final leftover check fails
   # on any cluster, load balancer, VPE gateway, security group or volume created in the resource group since the lane
-  # started, whoever created it. Next to other runs the janitor would delete their clusters once they are 4 hours old,
+  # started, whoever created it. Next to other runs the janitor would delete their clusters once they are 5 h 10 m old,
   # and the check would report their resources as the lane's, so a run that shares the account sets both switches:
   #   E2E_MANAGED_JANITOR: "true" (default) or "false" (skip the janitor; crashed runs are then cleaned up by whoever
   #     shares the account);
@@ -99,16 +99,16 @@ variables:
   E2E_MANAGED_JANITOR: "${E2E_MANAGED_JANITOR:-true}"
   E2E_MANAGED_LEFTOVER_SCOPE: "${E2E_MANAGED_LEFTOVER_SCOPE:-account}"
   # The opt-in split mode of the IKS lane, for a fast local feedback loop (test/e2e/managed_parts_test.go). Empty (the
-  # default, and always in CI) runs the lanes as they are. "core", "pools" (which ends with the clusterctl move) or
-  # "upgrade" (with E2E_FLAVOR=managed-iks only) runs that part of the IKS lane alone: it creates its own IKS
-  # cluster, named <E2E_NAME_PREFIX>-<E2E_RUN_ID>-iks-<cor|pol|upg>, runs its specs and deletes the cluster, so that
-  # several suite processes, each with its own management cluster, can run the parts side by side. A part needs
-  # E2E_MANAGED_JANITOR=false, E2E_MANAGED_LEFTOVER_SCOPE=cluster and its specs selected with the ginkgo label filter
-  # lane-part-<part>; give each part its own E2E_RUN_ID, because IBM builds the Ingress subdomain from the first 24
-  # characters of the name. Its cluster goes into the existing VPC and subnets below, which the parts may share. Any
-  # other value, a part next to the whole IKS lane, the ROKS or CA rotation lane with a part set, a part's specs
-  # selected without the variable, and a part set with another E2E_FLAVOR or with a label filter that leaves its specs
-  # out fail before anything is created; a run that set a part but ran none of its specs fails at its end.
+  # default, and always in CI) runs the lanes as they are. "core", "rollout" (the rolling update strategies), "pools"
+  # (which ends with the clusterctl move) or "upgrade" (with E2E_FLAVOR=managed-iks only) runs that part of the IKS lane
+  # alone: it creates its own IKS cluster, named <E2E_NAME_PREFIX>-<E2E_RUN_ID>-iks-<cor|rol|pol|upg>, runs its specs and
+  # deletes the cluster, so that several suite processes, each with its own management cluster, can run the parts side
+  # by side. A part needs E2E_MANAGED_JANITOR=false, E2E_MANAGED_LEFTOVER_SCOPE=cluster and its specs selected with the
+  # ginkgo label filter lane-part-<part>; give each part its own E2E_RUN_ID, because IBM builds the Ingress subdomain
+  # from the first 24 characters of the name. Its cluster goes into the existing VPC and subnets below, which the parts
+  # may share. Any other value, a part next to the whole IKS lane, the ROKS or CA rotation lane with a part set, a part's
+  # specs selected without the variable, and a part set with another E2E_FLAVOR or with a label filter that leaves its
+  # specs out fail before anything is created; a run that set a part but ran none of its specs fails at its end.
   E2E_MANAGED_LANE_PART: "${E2E_MANAGED_LANE_PART:-}"
   # The file through which the Boskos heartbeat of hack/scripts/ci/ci-e2e.sh reports that Boskos refused to renew the
   # run's lease. Every step checks it first and while it runs, and once it exists the lanes stop their steps and only
@@ -183,12 +183,12 @@ variables:
   IBMCLOUD_CONTAINERS_URL: "${IBMCLOUD_CONTAINERS_URL:-}"
   IBMCLOUD_VPC_URL: "${IBMCLOUD_VPC_URL:-}"
 
-# Each step's timeout is lowered to the time left until the lane's hard timeout (4 h for each lane), where its wait
-# begins. That holds for the create step's wait-control-plane and wait-worker-nodes too, although the ROKS lane's
-# 120 + 120 + 90 m exceed 4 h: the lanes run those waits themselves instead of leaving them to the CAPI framework, which
-# would take their intervals when the step starts (managed_test.go create). The cleanups (wait-delete-cluster in the
-# CAPI deletion, wait-registry-cluster-gone in the ROKS lane's registry bucket check, wait-inventory-clean) are not
-# lowered: they run after the hard timeout, within their own node timeouts.
+# Each step's timeout is lowered to the time left until the lane's hard timeout (5 h 10 m for the IKS lane, 4 h for the
+# others), where its wait begins. That holds for the create step's wait-control-plane and wait-worker-nodes too,
+# although the ROKS lane's 120 + 120 + 90 m exceed 4 h: the lanes run those waits themselves instead of leaving them
+# to the CAPI framework, which would take their intervals when the step starts (managed_test.go create). The cleanups
+# (wait-delete-cluster in the CAPI deletion, wait-registry-cluster-gone in the ROKS lane's registry bucket check,
+# wait-inventory-clean) are not lowered: they run after the hard timeout, within their own node timeouts.
 intervals:
   default/wait-controllers: ["3m", "10s"]
   default/wait-delete-cluster: ["60m", "30s"]
@@ -217,16 +217,20 @@ intervals:
   # worker's Node is Ready (about 5.7 minutes, measured on IKS 1.36), IBM reporting the new worker normal (up to a
   # minute later), and up to 2 minutes until the other pool, waiting for the disruption token, looks again. That is an
   # estimate: no replacement that CAPIBM drained has been timed end to end yet. Each replacement gets twice the upper
-  # estimate, 20 minutes. The longest rollouts replace 3 workers one at a time per Cluster: the worker follow of the
-  # upgrade (the initial pool, under the Automatic policy) and the rollout.after recycle (the added pool, which the
-  # Manual policy kept on the old minor): 3 x 20 = 60 minutes (TestIKSWorkerRolloutWaitCoversEveryReplacement).
-  managed-iks/wait-worker-rollout: ["60m", "30s"]
+  # estimate, 20 minutes. A surge cycle of the default strategy (maxSurge 1 per zone) takes about 4.5 minutes for IBM's
+  # growth, the drain, about 1 minute for IBM's removal and two 3-minute settle waits, 15 minutes with room, and gets
+  # 30. The worker follow of the upgrade (the initial pool, under the Automatic policy) and the rollout.after recycle with
+  # a blocked drain (the added pool) replace their 3 workers, 1 per zone, in one surge cycle; the rollout steps recycle
+  # the initial pool of 2 workers per zone, by surge in two cycles (60 minutes) and in place (maxSurge 0,
+  # maxUnavailable 1) one worker at a time, the longest rollout: 6 x 20 = 120 minutes
+  # (TestIKSWorkerRolloutWaitCoversEveryReplacement).
+  managed-iks/wait-worker-rollout: ["120m", "30s"]
   managed-iks/wait-drain-blocked: ["30m", "15s"]
   # The opt-in CA rotation lane (managed_carotation_test.go, E2E_FLAVOR=managed-iks-single-zone): one zone, so the
   # create is about as fast as the IKS lane's. wait-ca-rotation covers each of the rotation's waits: IBM's create step
-  # (33 minutes on IKS 1.36 when measured, up to 50 on ROKS), the replacement of the lane's 3 workers (20 minutes each,
-  # as for wait-worker-rollout) and IBM's rotate step (34 minutes on IKS, up to 45), plus the steady polls between them
-  # (TestCARotationWaitCoversTheRotation).
+  # (33 minutes on IKS 1.36 when measured, up to 50 on ROKS), the replacement of the Automatic pool's 2 workers in two
+  # surge cycles and of the Manual pool's 1 in one (30 minutes each, as for wait-worker-rollout), and IBM's rotate step
+  # (34 minutes on IKS, up to 45), each with the steady polls after it (TestCARotationWaitCoversTheRotation).
   managed-iks-ca/wait-cluster: ["60m", "30s"]
   managed-iks-ca/wait-control-plane: ["60m", "30s"]
   managed-iks-ca/wait-worker-nodes: ["60m", "30s"]

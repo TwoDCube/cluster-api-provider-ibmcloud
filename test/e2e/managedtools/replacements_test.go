@@ -78,7 +78,7 @@ func TestReplaceRequests(t *testing.T) {
 			"w10": {replaceMessage("w10", "true", "CARotationRequested")},
 		}), "w1 does not also match w10's message")
 		g.Expect(requests.Check(workers, anyReason)).To(Succeed())
-		g.Expect(requests.Check(workers, rollout)).To(MatchError(ContainSubstring(`does not say "`+rollout+`"`)),
+		g.Expect(requests.Check(workers, rollout)).To(MatchError(ContainSubstring(`says none of ["`+rollout+`"]`)),
 			"none of them was the owner's rollout")
 	})
 
@@ -96,13 +96,25 @@ func TestReplaceRequests(t *testing.T) {
 			replaceMessage("w10", "true", "RolloutRequested")}, workers)
 		err := requests.Check(workers, rollout)
 		g.Expect(err).To(MatchError(ContainSubstring(`worker w1: "` + replaceMessage("w1", "false", "RolloutRequested") +
-			`" does not say "` + rollout + `"`)))
-		g.Expect(err).To(MatchError(ContainSubstring("no WorkerReplaceRequested event named worker w2")))
+			`" says none of ["` + rollout + `"]`)))
+		g.Expect(err).To(MatchError(ContainSubstring("no WorkerReplaceRequested or WorkerRemoveRequested event named worker w2")))
 		g.Expect(err.Error()).NotTo(ContainSubstring("worker w10"), "w10's request is fine")
 	})
 
 	t.Run("no worker is refused", func(t *testing.T) {
 		g := NewWithT(t)
 		g.Expect(ReplaceRequests{}.Check(nil, rollout)).To(MatchError(ContainSubstring("no worker to check")))
+		g.Expect(ReplaceRequests{}.Check(workers)).To(MatchError(ContainSubstring("no text to check")))
+	})
+
+	t.Run("a removal by name of the surge path counts with its reason", func(t *testing.T) {
+		g := NewWithT(t)
+		requests := ReplaceRequests{}
+		surge := func(worker string) string {
+			return "asked IBM to remove worker " + worker + " of pool p1 by name for the rolling update (RolloutRequested)"
+		}
+		requests.Record([]string{surge("w1"), replaceMessage("w2", "true", "RolloutRequested"), surge("w10")}, workers)
+		g.Expect(requests.Check(workers, rollout, "for the rolling update (RolloutRequested)")).To(Succeed())
+		g.Expect(requests.Check(workers, rollout)).To(MatchError(ContainSubstring("worker w1")), "a surge removal needs its own text")
 	})
 }

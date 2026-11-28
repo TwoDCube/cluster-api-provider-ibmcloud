@@ -32,12 +32,12 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-// The opt-in split mode of the IKS lane, for a fast local feedback loop. The IKS lane (managed_test.go) runs its eleven
-// specs on one cluster, one after the other, for about 3 h. E2E_MANAGED_LANE_PART=<part> instead runs one of its
-// independent parts (managedtools.IKSLaneParts: core, pools, upgrade), each an Ordered container of its own that
+// The opt-in split mode of the IKS lane, for a fast local feedback loop. The IKS lane (managed_test.go) runs its fourteen
+// specs on one cluster, one after the other, for about 4 h. E2E_MANAGED_LANE_PART=<part> instead runs one of its
+// independent parts (managedtools.IKSLaneParts: core, rollout, pools, upgrade), each an Ordered container of its own that
 // creates its own cluster, runs only its specs and deletes the cluster, so that several suite processes, each with its
 // own kind management cluster, can run the parts side by side: the wall time is then that of the longest part (the
-// pool changes with the move, about 2 h).
+// rolling update strategies on their own HA pool, about 2 h 15 m).
 //
 // The parts are their own Describe, "Managed IKS lane parts", labelled "managed" and "lane-part", each part
 // "lane-part-<part>"; they carry neither "iks" nor "roks". So neither the focus of the managed CI jobs ("Managed
@@ -198,6 +198,23 @@ var iksLaneSpecs = map[managedtools.LaneStep]iksLaneSpec{
 		text: fixedText("holds a worker replacement while a PodDisruptionBudget blocks the drain, then recycles every " +
 			"worker of the Manual pool after rollout.after onto the master's minor, each drained through the Eviction API"),
 		run: (*managedLane).rolloutAfterWithBlockedDrain,
+	},
+	managedtools.StepRolloutSurge: {
+		text: fixedText("recycles every worker of the initial pool after rollout.after with the default strategy in two " +
+			"surge cycles, IBM's pool 2 -> 3 -> 2 workers per zone in each, never fewer Ready and schedulable Nodes than " +
+			"desired, each removed by name after a drain through the Eviction API"),
+		run: (*managedLane).rolloutSurge,
+	},
+	managedtools.StepRolloutInPlace: {
+		text: fixedText("recycles every worker of the initial pool again after rollout.after with the in-place strategy " +
+			"(maxSurge 0, maxUnavailable 1): replaceWorker with update=true one worker at a time, never above the pool's " +
+			"size, each drained through the Eviction API"),
+		run: (*managedLane).rolloutInPlace,
+	},
+	managedtools.StepRolloutInPlaceTwo: {
+		text: fixedText("recycles every worker of the initial pool in place two at a time (maxSurge 0, maxUnavailable 2), " +
+			"in different zones, never fewer than 4 Ready Nodes"),
+		run: (*managedLane).rolloutInPlaceTwo,
 	},
 	managedtools.StepDeleteInitialPool: {
 		text: fixedText("deletes the initial worker pool after draining each of its workers through the Eviction API"),

@@ -33,6 +33,7 @@ import (
 	"golang.org/x/time/rate"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/test/framework"
@@ -85,22 +86,20 @@ const (
 	// run for up to its hard timeout plus 145 m (IKS) or 190 m (ROKS). Ginkgo's --timeout (ci-e2e.sh) does not cut that
 	// short where it matters: Ginkgo v2 gives a cleanup node that starts after the suite timeout its full NodeTimeout,
 	// so the IBM backstop, the registry bucket check and the inventory diff still run.
-	// The IKS lane's steps take about 166 to 178 m: set-up 1, create 23 (measured 20 to 23), the HA topology and
-	// contract checks 1 each, scale-down 6 (the drain, the removal by name in about 1 m, and the final resize no
-	// earlier than DisruptionSettleDelay after it), pool add 5, master upgrade 19 (measured 18.5 from 1.35 to 1.36) and
-	// 2 more until the pools see it, the Manual pool's hold of manualHold (7), the blocked-drain check and hold 6, pool
-	// deletion 3, move 10 (not measured yet), its hold of moveHold (7) and about 5 for the move target's kind cluster
-	// and providers, and cluster deletion 18 (measured on ROKS), plus 6 worker replacements (3 when the Automatic
-	// initial pool follows the upgrade, 3 when rollout.after brings the Manual pool onto the master's minor) of 8 to 10
-	// m each (the estimate in test/e2e/config/ibmcloud-e2e-managed.yaml), plus about 1 m in each of the 4 drain steps
-	// for pinning a probe pod to every worker of the lane's pools and deleting the pods left afterwards (start-up, and
-	// up to 20 s of SIGTERM handling; not measured yet). At the upper end, which the step table
-	// managedtools.laneStepRules uses as its estimates (178 m; TestIKSLaneStepsAreTodaysLane checks it against this
-	// timeout), 4 h still leaves about 62 minutes for a slower IBM. It must not exceed managedtools.JanitorMinimumAge,
-	// which assumes that no lane's steps last longer. The parts of the IKS lane (E2E_MANAGED_LANE_PART) have hard
-	// timeouts of their own, from the same step estimates (managedtools.IKSLaneParts); TestIKSLanePartsSplitTheLane
-	// repeats iksLaneTimeout, so change both together, and change a step's estimate there with its numbers here.
-	iksLaneTimeout  = 4 * time.Hour
+	// The IKS lane's steps take about 274 m at the upper end of the step table, managedtools.laneStepRules, which gives
+	// each estimate with its source: set-up and create 24 (create measured at 20 to 23), the HA topology and contract
+	// checks 1 each, the rolling update steps on the initial pool of 2 workers per zone 126 (two surge cycles of 15 with
+	// the default strategy, six in-place replacements of 10 one at a time, three in-place batches of 2 of 11 each with
+	// maxUnavailable 2, and 1 per drain step for the pinned probe pods), scale-down 7, pool add 5,
+	// the control plane upgrade with the Automatic pool's surge cycle 37, the Manual pool's hold of manualHold 7, the
+	// rollout.after recycle with a blocked drain 22, pool deletion 4, move 22 with its hold of moveHold and the move
+	// target's kind cluster and providers, and cluster deletion 18 (measured on ROKS). 5 h 10 m leaves about 36 minutes
+	// for a slower IBM (TestIKSLaneStepsAreTodaysLane checks the estimate against this timeout); the rolling update steps
+	// raised it from 4 h, the in-place batch step from 4 h 45 m. It must not exceed managedtools.JanitorMinimumAge, which assumes that no lane's steps last
+	// longer. The parts of the IKS lane (E2E_MANAGED_LANE_PART) have hard timeouts of their own, from the same step
+	// estimates (managedtools.IKSLaneParts); TestIKSLanePartsSplitTheLane repeats iksLaneTimeout, so change both
+	// together, and change a step's estimate there with its numbers here.
+	iksLaneTimeout  = 5*time.Hour + 10*time.Minute
 	roksLaneTimeout = 4 * time.Hour
 
 	// initialPoolName is the IBM pool name of the flavors' initial pool (poolName: default); the flavors also name its
@@ -119,9 +118,9 @@ const (
 	// is covered by the unit and controller tests and documented as not yet verified against IBM Cloud.
 	extraPoolOperatingSystem = "UBUNTU_24_64"
 	// scaledDownReplicas is the initial pool's size after the scale-down: 1 worker in each of the 3 zones.
-	// TestIKSWorkerRolloutWaitCoversEveryReplacement (managedtools/config_test.go) counts on the longest rollout of the
-	// lane replacing scaledDownReplicas (the Automatic pool's follow of the upgrade) or extraPoolReplicas (the Manual
-	// pool's rollout.after) workers; change it with them.
+	// TestIKSWorkerRolloutWaitCoversEveryReplacement (managedtools/config_test.go) counts on the rollouts of the lane
+	// replacing scaledDownReplicas (the Automatic pool's follow of the upgrade), extraPoolReplicas (the Manual pool's
+	// rollout.after) or iksWorkerMachineCount (the rollout steps on the initial pool) workers; change it with them.
 	scaledDownReplicas int32 = 3
 	// probeReplicas is the size of the spread probe Deployment, as many pods as the 6 workers it starts on. Its
 	// topologySpreadConstraint is only a preference (whenUnsatisfiable: ScheduleAnyway), and the scheduler does place
@@ -1208,9 +1207,11 @@ func (l *managedLane) deleteInitialPool(specCtx SpecContext) {
 // upgrade sets the initial pool's spec.workerUpdates.policy to Automatic, leaves the added pool on Manual, raises
 // spec.version to IKS_VERSION_UPGRADE_TO once IBM's upgrade path lists it for the cluster (expectUpgradeListed) and
 // waits for the master, then for the workers of the Automatic pool, which follow the master's minor on their own, while
-// the spread probe runs. CAPIBM replaces one worker at a time per Cluster (its disruption token), so the follow
-// replaces the initial pool's 3 workers in turn, and while one is replaced, the added
-// pool's worker in its zone keeps the zone's ALB replica running. Each of the 6 workers holds a pinned probe pod, so
+// the spread probe runs. The pool keeps the default strategy, so the follow is one surge cycle: IBM grows every zone of
+// the initial pool by one worker, CAPIBM waits until the new workers are Ready, then drains the 3 old workers at once and
+// removes them by name, and resizes the pool back. The pool size samples prove the capacity guarantee (IBM's size per
+// zone 1, then 2, then 1, and never fewer Ready and schedulable Nodes than the pool's 3), and the added pool's worker
+// in each zone keeps the zone's ALB replica running meanwhile. Each of the 6 workers holds a pinned probe pod, so
 // every replacement must show its drain as an eviction through the Eviction API, and the 3 workers of the Manual pool
 // must keep theirs: the Manual policy holds the master's minor (expectManualPoolHeld checks that it keeps holding it).
 // Once the follow is proven, the step sets the initial pool back to Manual (setPoolPolicy): every later step counts on
@@ -1236,6 +1237,9 @@ func (l *managedLane) upgrade(specCtx SpecContext) {
 	probe := startDisruptionProbe(ctx, workload)
 	cp, err := getControlPlane(ctx, c, l.cluster())
 	Expect(err).NotTo(HaveOccurred())
+	// The Automatic pool follows with the default strategy: one surge cycle for its 3 workers, 1 per zone.
+	follow := l.rolloutExpectation(ctx, c, initialPoolName, scaledDownReplicas)
+	sizes := startPoolSizeSampler(ctx, l.ibm.service, workload, cp.Status.ClusterID, initialPoolName)
 	Byf("Upgrading the master from %s to %s", cp.Spec.Version, target)
 	patch := client.MergeFrom(cp.DeepCopy())
 	cp.Spec.Version = target
@@ -1256,6 +1260,7 @@ func (l *managedLane) upgrade(specCtx SpecContext) {
 		expectWorkersOnMinor(ctx, g, c, workload, l.poolKey(initialPoolName), int(scaledDownReplicas), target)
 		expectManualPoolHolds(ctx, g, c, l.poolKey(extraPoolName), l.manualPoolBefore)
 	}, l.intervals("wait-worker-rollout")).Should(Succeed())
+	sizes.stopAndExpect("worker follow of the Automatic pool", follow)
 	// The follow replaces every worker of the Automatic pool and none of the Manual pool, so exactly the initial pool's
 	// pinned workers go.
 	probe.stopAndExpectDrained(ctx, workload, "master upgrade and worker follow of the Automatic pool", pins, int(scaledDownReplicas))
@@ -1393,7 +1398,9 @@ func expectWorkersOnMinor(ctx context.Context, g Gomega, c, workload client.Clie
 // the master since the upgrade (in the whole lane; the pools part of the split mode runs no upgrade, so there its
 // workers already run the master's minor), while a PodDisruptionBudget allows no disruption on any worker: CAPIBM must
 // report DrainBlocked and replace nothing; once the budget is relaxed, every worker of the added pool whose Node is older
-// than rollout.after is replaced, one at a time, drained, onto the master's minor (update=true): the Manual policy's way
+// than rollout.after is replaced, drained, onto the control plane's minor through the default strategy's surge cycle (IBM grows
+// every zone by one worker, the step checks the grown providerIDList and status.disruption.operation Surge during the
+// blocked drain, then the old workers go by name and the pool is resized back): the Manual policy's way
 // to take a minor. The step reads the master's minor from the control plane (masterMinorNow) and checks it against the
 // lane's: IKS_VERSION_UPGRADE_TO once the upgrade step has run, IKS_VERSION otherwise. The initial
 // pool's worker in each zone keeps the zone's ALB replica running meanwhile. Each of the added pool's 3 workers holds a
@@ -1428,6 +1435,12 @@ func (l *managedLane) rolloutAfterWithBlockedDrain(specCtx SpecContext) {
 	pool, err := getPool(ctx, c, l.poolKey(extraPoolName))
 	Expect(err).NotTo(HaveOccurred())
 	before := slices.Clone(pool.Spec.ProviderIDList)
+	// The pool keeps the default strategy (maxSurge 1 per zone, maxUnavailable 0), which status.rollout publishes before
+	// anything is due, so that the owner can read the extra quota a rollout needs.
+	Expect(pool.Status.Rollout.MaxSurgePerZone).To(HaveValue(Equal(int32(1))), "status.rollout.maxSurgePerZone")
+	Expect(pool.Status.Rollout.MaxUnavailable).To(HaveValue(Equal(int32(0))), "status.rollout.maxUnavailable")
+	recycle := l.rolloutExpectation(ctx, c, extraPoolName, extraPoolReplicas)
+	sizes := startPoolSizeSampler(ctx, l.ibm.service, workload, l.clusterID(ctx, c), extraPoolName)
 	probe := startDisruptionProbe(ctx, workload)
 	after := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
 	Byf("Setting rollout.after of pool %s to %s", extraPoolName, after.Format(time.RFC3339))
@@ -1441,7 +1454,10 @@ func (l *managedLane) rolloutAfterWithBlockedDrain(specCtx SpecContext) {
 		draining := conditions.Get(current, infrav1.IBMCloudManagedMachinePoolDrainingCondition)
 		g.Expect(draining).NotTo(BeNil(), "condition %s", infrav1.IBMCloudManagedMachinePoolDrainingCondition)
 		g.Expect(draining.Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolDrainingDrainBlockedReason), "Draining: %s", draining.Message)
-		g.Expect(current.Spec.ProviderIDList).To(ConsistOf(before), "a worker was replaced while its drain was blocked")
+		// A surge cycle: IBM grew every zone by one worker before the drain, and no old worker went while it is blocked.
+		g.Expect(current.Status.Disruption.Operation).To(Equal(infrav1.WorkerDisruptionOperationSurge), "status.disruption.operation")
+		g.Expect(current.Spec.ProviderIDList).To(ContainElements(before), "a worker was removed while its drain was blocked")
+		g.Expect(current.Spec.ProviderIDList).To(HaveLen(len(before)+iksZones), "one surge worker per zone during the cycle")
 	}
 	eventually(ctx, drainBlocked, l.intervals("wait-drain-blocked")).Should(Succeed())
 	Consistently(ctx, drainBlocked, blockedDrainHold, 20*time.Second).Should(Succeed())
@@ -1467,10 +1483,381 @@ func (l *managedLane) rolloutAfterWithBlockedDrain(specCtx SpecContext) {
 				"kubelet of Node %s: rollout.after brings the Manual pool onto the master's minor", replaced[i].Name)
 		}
 	}, l.intervals("wait-worker-rollout")).Should(Succeed())
+	sizes.stopAndExpect("rollout.after recycle", recycle)
 	probe.stopAndExpectDrained(ctx, workload, "rollout.after recycle with a blocking PodDisruptionBudget", pins,
 		int(extraPoolReplicas))
 	deleteBlocker(ctx, workload, l.intervals("wait-probe")...)
 	deletePinnedPods(ctx, workload, l.intervals("wait-probe")...)
+}
+
+// rolloutPool is the pool the rollout steps recycle: the initial pool while it still has its 6 workers, 2 per zone, and
+// is the cluster's only pool (managedtools.StepRolloutSurge and the steps after it). Each zone keeps a second worker for
+// IBM's Ingress ALB replica while one is drained, and the 6 workers make a rollout of two surge cycles.
+var rolloutPool = rollingPool{name: initialPoolName, replicas: int32(iksWorkerMachineCount)}
+
+// prepareRollout gets the rollout pool ready for a recycle: its 6 Nodes and every zone drainable, the spread probe
+// healthy (deployProbe applies it again unchanged where an earlier step started it), and a probe pod pinned to each of
+// its workers, which the recycle must evict through the Eviction API. It returns the pins and the pool's workers.
+//
+// Parameters:
+//   - ctx bounds the requests and the waits.
+//   - c is a management cluster client with managedScheme.
+//   - workloadProxy and workload are the workload cluster's proxy and client.
+func (l *managedLane) prepareRollout(ctx context.Context, c client.Client, workloadProxy framework.ClusterProxy,
+	workload client.Client) ([]managedtools.PinnedPod, *infrav1.IBMCloudManagedMachinePool, []string) {
+	waitForPoolNodes(ctx, workload, rolloutPool.name, int(rolloutPool.replicas), l.intervals("wait-contract")...)
+	waitForDrainableZones(ctx, workload, l.intervals("wait-contract")...)
+	l.deployProbe(ctx, workloadProxy, workload)
+	pins := l.pinProbePods(ctx, workloadProxy, workload, rolloutPool)
+	pool, err := getPool(ctx, c, l.poolKey(rolloutPool.name))
+	Expect(err).NotTo(HaveOccurred())
+	workers := make([]string, 0, len(pool.Spec.ProviderIDList))
+	for _, providerID := range pool.Spec.ProviderIDList {
+		id, err := managedtools.WorkerIDOfProviderID(providerID)
+		Expect(err).NotTo(HaveOccurred())
+		workers = append(workers, id)
+	}
+	Expect(workers).To(HaveLen(int(rolloutPool.replicas)), "spec.providerIDList of pool %s", rolloutPool.name)
+	return pins, pool, workers
+}
+
+// expectRecycled checks, in an Eventually, that a recycle of the rollout pool after rollout.after is over: WorkersUpToDate
+// True, nothing in flight, the pool at its size with none of the workers it had before, and every Node newer than
+// rollout.after and on the control plane's minor (update=true and a surge worker both land there, G2 and G4).
+//
+// Parameters:
+//   - ctx bounds the requests.
+//   - g is the Gomega of the enclosing Eventually.
+//   - c is a management cluster client with managedScheme.
+//   - workload is the workload cluster's client.
+//   - before is the pool's spec.providerIDList before the recycle.
+//   - after is the pool's spec.rollout.after.
+//   - minor is the control plane's minor (masterMinorNow).
+func (l *managedLane) expectRecycled(ctx context.Context, g Gomega, c, workload client.Client, before []string, after metav1.Time,
+	minor string) {
+	current, err := getPool(ctx, c, l.poolKey(rolloutPool.name))
+	g.Expect(err).NotTo(HaveOccurred())
+	expectConditionTrue(g, current, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCondition)
+	g.Expect(current.Status.Disruption.Operation).To(BeEmpty(), "status.disruption.operation")
+	g.Expect(current.Spec.ProviderIDList).To(HaveLen(len(before)))
+	for _, id := range before {
+		g.Expect(current.Spec.ProviderIDList).NotTo(ContainElement(id), "worker %s was not replaced", id)
+	}
+	replaced, err := poolNodes(ctx, workload, rolloutPool.name)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(replaced).To(HaveLen(len(before)), "Nodes of pool %s", rolloutPool.name)
+	for i := range replaced {
+		g.Expect(replaced[i].CreationTimestamp.Before(&after)).To(BeFalse(), "Node %s predates rollout.after", replaced[i].Name)
+		nodeMinor, err := managedtools.KubeletMinor(replaced[i].Status.NodeInfo.KubeletVersion)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(nodeMinor).To(Equal(minor), "kubelet of Node %s: the new workers run the control plane's minor", replaced[i].Name)
+	}
+}
+
+// expectRolloutCounts checks, in an Eventually, status.rollout's counts of the rollout pool once a rollout of it has
+// ended: no due worker and no surge worker, and the due workers the rollout's surge cycles removed and the cycles that
+// removed them, which CAPIBM keeps from the end of a rollout until the next one begins (status.rollout.removedWorkers
+// and completedCycles). They are read against IBM's real timing here, which the controller tests only fake.
+//
+// Parameters:
+//   - ctx bounds the request.
+//   - g is the Gomega of the enclosing Eventually.
+//   - c is a management cluster client with managedScheme.
+//   - removed is the due workers the rollout's surge cycles removed; cycles the cycles that removed them.
+func (l *managedLane) expectRolloutCounts(ctx context.Context, g Gomega, c client.Client, removed, cycles int32) {
+	current, err := getPool(ctx, c, l.poolKey(rolloutPool.name))
+	g.Expect(err).NotTo(HaveOccurred())
+	counts := current.Status.Rollout
+	g.Expect(counts.DueWorkers).To(HaveValue(BeZero()), "status.rollout.dueWorkers of pool %s", rolloutPool.name)
+	g.Expect(counts.SurgeWorkers).To(HaveValue(BeZero()), "status.rollout.surgeWorkers of pool %s", rolloutPool.name)
+	g.Expect(counts.RemovedWorkers).To(HaveValue(Equal(removed)), "status.rollout.removedWorkers of pool %s", rolloutPool.name)
+	g.Expect(counts.CompletedCycles).To(HaveValue(Equal(cycles)), "status.rollout.completedCycles of pool %s", rolloutPool.name)
+}
+
+// setRollout sets the rollout pool's spec.rollout: the strategy (the zero value is the default, maxSurge 1 per zone and
+// maxUnavailable 0) and rollout.after, with a merge patch of the pool.
+//
+// Parameters:
+//   - ctx bounds the request.
+//   - c is a management cluster client with managedScheme.
+//   - strategy is spec.rollout.strategy.
+//   - after is spec.rollout.after; the zero time leaves it as it is.
+func (l *managedLane) setRollout(ctx context.Context, c client.Client, strategy infrav1.PoolRolloutStrategy, after metav1.Time) {
+	pool, err := getPool(ctx, c, l.poolKey(rolloutPool.name))
+	Expect(err).NotTo(HaveOccurred())
+	patch := client.MergeFrom(pool.DeepCopy())
+	pool.Spec.Rollout.Strategy = strategy
+	if !after.IsZero() {
+		pool.Spec.Rollout.After = after
+	}
+	Expect(c.Patch(ctx, pool, patch)).To(Succeed())
+}
+
+// rolloutSurge recycles the rollout pool (the initial pool, 2 workers per zone) after spec.rollout.after with the default
+// strategy, maxSurge 1 per zone and maxUnavailable 0, which status.rollout publishes on the idle pool before anything is
+// due. Every worker is due, 2 per zone, so the rollout takes two surge cycles: in each, IBM grows every zone from 2 to 3
+// workers, CAPIBM waits until the new workers are Ready, drains one old worker per zone through the Eviction API and
+// removes it by name, and resizes the pool back to 2. The step proves what the surge path promises over a whole
+// rollout: the pool size samples (IBM's size per zone only 2 or 3, ending at 2, no zone below 2 live workers, and never
+// fewer Ready and schedulable Nodes than the 6 desired: managedtools.CheckPoolSizeSamples), exactly two cycles, each
+// numbered in its SurgeCompleted event and the last leaving no due worker (managedtools.SurgeCycles), status.rollout's
+// counts of the rollout once it has ended (no due worker, 6 removed in 2 cycles: expectRolloutCounts), a
+// WorkerRemoveRequested event by name for every old worker (RolloutRequested) and no in-place replace, every old worker
+// replaced by a Node newer than rollout.after on the control plane's minor, and the pinned probe pod of every old worker
+// evicted through the Eviction API.
+func (l *managedLane) rolloutSurge(specCtx SpecContext) {
+	ctx := l.stepContext(specCtx)
+	c := managedClient(l.mgmt)
+	workloadProxy, workload := l.workload(ctx)
+	pins, pool, workers := l.prepareRollout(ctx, c, workloadProxy, workload)
+	Expect(pool.Status.Rollout.MaxSurgePerZone).To(HaveValue(Equal(int32(1))), "status.rollout.maxSurgePerZone of the idle pool")
+	Expect(pool.Status.Rollout.MaxUnavailable).To(HaveValue(Equal(int32(0))), "status.rollout.maxUnavailable of the idle pool")
+	minor := l.masterMinorNow(ctx, c)
+	before := slices.Clone(pool.Spec.ProviderIDList)
+	surge := l.rolloutExpectation(ctx, c, rolloutPool.name, rolloutPool.replicas)
+	sizes := startPoolSizeSampler(ctx, l.ibm.service, workload, l.clusterID(ctx, c), rolloutPool.name)
+	probe := startDisruptionProbe(ctx, workload)
+	after := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
+	Byf("Setting rollout.after of pool %s to %s with the default strategy", rolloutPool.name, after.Format(time.RFC3339))
+	l.setRollout(ctx, c, infrav1.PoolRolloutStrategy{}, after)
+
+	requests := managedtools.ReplaceRequests{}
+	cycles := managedtools.NewSurgeCycles(rolloutPool.name)
+	eventually(ctx, func(g Gomega) {
+		// Every poll records the events first: two cycles can take longer than the hour the management cluster keeps
+		// an event.
+		l.recordRolloutEvents(ctx, g, c, requests, workers, cycles)
+		l.expectRecycled(ctx, g, c, workload, before, after, minor)
+		l.expectRolloutCounts(ctx, g, c, rolloutPool.replicas, 2)
+	}, l.intervals("wait-worker-rollout")).Should(Succeed())
+	l.recordRolloutEvents(ctx, Default, c, requests, workers, cycles)
+	Expect(requests.Check(workers, "by name for the rolling update (RolloutRequested)")).To(Succeed(),
+		"CAPIBM removed every old worker of pool %s by name, never in place", rolloutPool.name)
+	Expect(cycles.Check(2)).To(Succeed(), "the surge cycles of pool %s", rolloutPool.name)
+	sizes.stopAndExpect("surge recycle of the initial pool", surge)
+	probe.stopAndExpectDrained(ctx, workload, "surge recycle of the initial pool", pins, int(rolloutPool.replicas))
+	deletePinnedPods(ctx, workload, l.intervals("wait-probe")...)
+}
+
+// rolloutInPlace recycles the rollout pool once more, now with the in-place strategy (maxSurge 0, maxUnavailable 1), the
+// alternative to the default surge that every SurgeRefused message names and the only one for a pool without quota for
+// a surge: spec.rollout.after set to now makes every worker of the pool due, and CAPIBM replaces them one at a time
+// with replaceWorker and update=true. The step proves what only the in-place path does: a WorkerReplaceRequested event
+// with update=true for each of the pool's 6 workers (RolloutRequested), IBM's pool never above its size and never more
+// than one worker short, so never fewer than 5 Ready and schedulable Nodes (the pool size samples,
+// managedtools.CheckPoolSizeSamples with surge 0 and maxUnavailable 1), every old worker replaced, drained through the
+// Eviction API (the pinned probe pods), and every replacement on the control plane's minor (G2: update=true always lands
+// there). The other worker of each zone keeps the zone's Ingress ALB replica meanwhile. The step sets the strategy back
+// to the default at its end, so that the steps after it run the lane's default.
+func (l *managedLane) rolloutInPlace(specCtx SpecContext) {
+	ctx := l.stepContext(specCtx)
+	c := managedClient(l.mgmt)
+	workloadProxy, workload := l.workload(ctx)
+	pins, pool, workers := l.prepareRollout(ctx, c, workloadProxy, workload)
+	minor := l.masterMinorNow(ctx, c)
+	before := slices.Clone(pool.Spec.ProviderIDList)
+	inPlace := l.rolloutExpectation(ctx, c, rolloutPool.name, rolloutPool.replicas)
+	inPlace.Surge, inPlace.MaxUnavailable = 0, 1
+	sizes := startPoolSizeSampler(ctx, l.ibm.service, workload, l.clusterID(ctx, c), rolloutPool.name)
+	probe := startDisruptionProbe(ctx, workload)
+	after := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
+	Byf("Setting the in-place strategy (maxSurge 0, maxUnavailable 1) and rollout.after %s on pool %s",
+		after.Format(time.RFC3339), rolloutPool.name)
+	zero, one := intstr.FromInt32(0), intstr.FromInt32(1)
+	l.setRollout(ctx, c, infrav1.PoolRolloutStrategy{RollingUpdate: infrav1.PoolRolloutStrategyRollingUpdate{
+		MaxSurge: &zero, MaxUnavailable: &one}}, after)
+
+	requests := managedtools.ReplaceRequests{}
+	eventually(ctx, func(g Gomega) {
+		// Every poll records the events first: six replacements one at a time take longer than the hour the management
+		// cluster keeps an event.
+		l.recordReplaceRequests(ctx, g, c, requests, workers)
+		current, err := getPool(ctx, c, l.poolKey(rolloutPool.name))
+		g.Expect(err).NotTo(HaveOccurred())
+		// That the pool never grew is the samples' to prove (an Eventually poll that fails only retries).
+		g.Expect(current.Status.Rollout.MaxSurgePerZone).To(HaveValue(BeZero()), "status.rollout.maxSurgePerZone")
+		l.expectRecycled(ctx, g, c, workload, before, after, minor)
+		// The in-place rollout began after the surge rollout had ended, so it restarted the counts, and it counts no surge
+		// cycle.
+		l.expectRolloutCounts(ctx, g, c, 0, 0)
+	}, l.intervals("wait-worker-rollout")).Should(Succeed())
+	l.recordReplaceRequests(ctx, Default, c, requests, workers)
+	Expect(requests.Check(workers, "with update=true (RolloutRequested)")).To(Succeed(),
+		"CAPIBM replaced every worker of pool %s in place with IBM's update, one WorkerReplaceRequested event each", rolloutPool.name)
+	sizes.stopAndExpect("in-place recycle of the initial pool", inPlace)
+	probe.stopAndExpectDrained(ctx, workload, "in-place recycle of the initial pool", pins, int(rolloutPool.replicas))
+	deletePinnedPods(ctx, workload, l.intervals("wait-probe")...)
+
+	Byf("Setting pool %s back to the default strategy", rolloutPool.name)
+	l.setRollout(ctx, c, infrav1.PoolRolloutStrategy{}, metav1.Time{})
+}
+
+// rolloutInPlaceTwo recycles the rollout pool once more in place, now with maxUnavailable 2 (maxSurge 0): spec.rollout.after
+// set to now makes every worker of the pool due, and CAPIBM replaces them in batches of two (PickReplacementBatch), one
+// worker of each of two zones at once, with one replaceWorker and update=true each; IBM takes two concurrent
+// replaceWorker calls on one pool (observed on IBM Cloud 2026-11-29, ConcurrentReplacesAllowed). The step proves what
+// only the batch does: every batch status.disruption names (Replace, its workers' zones from IBM's listing) takes
+// workers of different zones, and at least one takes two workers; a WorkerReplaceRequested event with update=true for
+// each of the pool's 6 workers (RolloutRequested); IBM's pool never above its size and never more than two workers
+// short, so never fewer than 4 Ready and schedulable Nodes (the pool size samples with surge 0 and maxUnavailable 2);
+// every old worker replaced on the control plane's minor and drained through the Eviction API (the pinned probe pods).
+// The pool is the cluster's only pool here, and each zone's Ingress ALB runs one replica on each of its 2 workers behind
+// a PodDisruptionBudget that keeps one available (drainWorkersPerZone), so a batch of both workers of one zone would stay
+// DrainBlocked: the lane sets no nodeDrainTimeoutSeconds. With 3 zones and maxUnavailable 2 no batch needs two workers of
+// one zone (the batches take zones 1 and 2, then 1 and 3, then 2 and 3). The step sets the strategy back to the default
+// at its end.
+func (l *managedLane) rolloutInPlaceTwo(specCtx SpecContext) {
+	ctx := l.stepContext(specCtx)
+	c := managedClient(l.mgmt)
+	workloadProxy, workload := l.workload(ctx)
+	pins, pool, workers := l.prepareRollout(ctx, c, workloadProxy, workload)
+	minor := l.masterMinorNow(ctx, c)
+	before := slices.Clone(pool.Spec.ProviderIDList)
+	clusterID := l.clusterID(ctx, c)
+	inPlace := l.rolloutExpectation(ctx, c, rolloutPool.name, rolloutPool.replicas)
+	inPlace.Surge, inPlace.MaxUnavailable = 0, 2
+	sizes := startPoolSizeSampler(ctx, l.ibm.service, workload, clusterID, rolloutPool.name)
+	probe := startDisruptionProbe(ctx, workload)
+	after := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
+	Byf("Setting the in-place strategy (maxSurge 0, maxUnavailable 2) and rollout.after %s on pool %s",
+		after.Format(time.RFC3339), rolloutPool.name)
+	zero, two := intstr.FromInt32(0), intstr.FromInt32(2)
+	l.setRollout(ctx, c, infrav1.PoolRolloutStrategy{RollingUpdate: infrav1.PoolRolloutStrategyRollingUpdate{
+		MaxSurge: &zero, MaxUnavailable: &two}}, after)
+
+	requests := managedtools.ReplaceRequests{}
+	// batches are the zones of every in-place batch seen, by its workers (sorted, comma-separated).
+	batches := map[string][]string{}
+	eventually(ctx, func(g Gomega) {
+		// Every poll records the events first: three batches take long enough for the first events to age out.
+		l.recordReplaceRequests(ctx, g, c, requests, workers)
+		current, err := getPool(ctx, c, l.poolKey(rolloutPool.name))
+		g.Expect(err).NotTo(HaveOccurred())
+		if disruption := current.Status.Disruption; disruption.Operation == infrav1.WorkerDisruptionOperationReplace &&
+			len(disruption.WorkerIDs) > 0 {
+			// A batch in flight: its workers' zones, from IBM's listing (deleted workers included), once per batch.
+			ids := slices.Sorted(slices.Values(disruption.WorkerIDs))
+			if key := strings.Join(ids, ","); batches[key] == nil {
+				batches[key] = l.workerZones(ctx, g, clusterID, ids)
+				if zones := batches[key]; len(slices.Compact(slices.Sorted(slices.Values(zones)))) < len(zones) {
+					// Fail at once: the drain of such a batch would stay DrainBlocked until the step's timeout.
+					StopTrying(fmt.Sprintf("the batch of workers %s of pool %s takes two workers of one zone (%v), whose drain "+
+						"IBM's Ingress ALB budget blocks; with 3 zones and maxUnavailable 2 no batch needs that", key, rolloutPool.name,
+						zones)).Now()
+				}
+			}
+		}
+		g.Expect(current.Status.Rollout.MaxSurgePerZone).To(HaveValue(BeZero()), "status.rollout.maxSurgePerZone")
+		g.Expect(current.Status.Rollout.MaxUnavailable).To(HaveValue(Equal(int32(2))), "status.rollout.maxUnavailable")
+		l.expectRecycled(ctx, g, c, workload, before, after, minor)
+		// The rollout began after the previous one had ended, so it restarted the counts, and it counts no surge cycle.
+		l.expectRolloutCounts(ctx, g, c, 0, 0)
+	}, l.intervals("wait-worker-rollout")).Should(Succeed())
+	l.recordReplaceRequests(ctx, Default, c, requests, workers)
+	Byf("In-place batches of pool %s by their workers' zones: %v", rolloutPool.name, batches)
+	twoWorkers := 0
+	for ids, zones := range batches {
+		if len(zones) == 2 {
+			twoWorkers++
+		}
+		Expect(slices.Compact(slices.Sorted(slices.Values(zones)))).To(HaveLen(len(zones)), "the batch of workers %s of pool "+
+			"%s takes workers of different zones (%v): with 3 zones and maxUnavailable 2 no batch needs two workers of one zone, "+
+			"whose drain IBM's Ingress ALB budget would block", ids, rolloutPool.name, zones)
+	}
+	Expect(twoWorkers).To(BeNumerically(">=", 1), "status.disruption of pool %s named a batch of two workers at least once",
+		rolloutPool.name)
+	Expect(requests.Check(workers, "with update=true (RolloutRequested)")).To(Succeed(),
+		"CAPIBM replaced every worker of pool %s in place with IBM's update, one WorkerReplaceRequested event each", rolloutPool.name)
+	sizes.stopAndExpect("in-place recycle of the initial pool, two at a time", inPlace)
+	probe.stopAndExpectDrained(ctx, workload, "in-place recycle of the initial pool, two at a time", pins, int(rolloutPool.replicas))
+	deletePinnedPods(ctx, workload, l.intervals("wait-probe")...)
+
+	Byf("Setting pool %s back to the default strategy", rolloutPool.name)
+	l.setRollout(ctx, c, infrav1.PoolRolloutStrategy{}, metav1.Time{})
+}
+
+// workerZones returns the zones of the workers ids as IBM lists them (showDeleted, so a worker IBM already deleted is
+// found too), in the order of ids. It fails g when IBM does not list one of them.
+//
+// Parameters:
+//   - ctx bounds the request.
+//   - g is the Gomega of the enclosing Eventually.
+//   - clusterID is the IBM cluster.
+//   - ids are the worker IDs.
+func (l *managedLane) workerZones(ctx context.Context, g Gomega, clusterID string, ids []string) []string {
+	listed, err := l.ibm.service.ListWorkers(ctx, clusterID)
+	g.Expect(err).NotTo(HaveOccurred())
+	zones := make([]string, 0, len(ids))
+	for _, id := range ids {
+		i := slices.IndexFunc(listed, func(w kubernetesservice.Worker) bool { return w.ID == id })
+		g.Expect(i).NotTo(BeNumerically("<", 0), "IBM lists worker %s", id)
+		zones = append(zones, listed[i].Zone)
+	}
+	return zones
+}
+
+// recordRolloutEvents records, from the namespace's events, the removals and replaces of workers (ReplaceRequests) and
+// the surge cycles of each pool given (SurgeCycles, each keeping only its own pool's events).
+//
+// Parameters:
+//   - ctx bounds the request.
+//   - g is the Gomega of the enclosing Eventually, or Default.
+//   - c is a management cluster client.
+//   - requests is the record of the removals and replaces the step checks at its end.
+//   - workers are the IBM worker IDs the step expects to be replaced.
+//   - cycles are the records of the surge cycles the step checks at its end, one per pool.
+func (l *managedLane) recordRolloutEvents(ctx context.Context, g Gomega, c client.Client, requests managedtools.ReplaceRequests,
+	workers []string, cycles ...*managedtools.SurgeCycles) {
+	events := &corev1.EventList{}
+	g.Expect(c.List(ctx, events, client.InNamespace(l.namespace.Name))).To(Succeed())
+	var messages []string
+	for _, event := range events.Items {
+		switch event.Reason {
+		case managed.EventWorkerReplaceRequested, managed.EventWorkerRemoveRequested:
+			messages = append(messages, event.Message)
+		case managed.EventSurgeRequested, managed.EventSurgeCompleted:
+			for _, pool := range cycles {
+				pool.Record(event.Reason, event.Message)
+			}
+		}
+	}
+	requests.Record(messages, workers)
+}
+
+// rolloutExpectation returns what a rollout of the lane's pool poolName must keep (managedtools.CheckPoolSizeSamples):
+// the pool's zones, its size per zone (replicas over the zones), and the strategy status.rollout resolves for it before
+// the rollout starts. Every worker of the lane's pools is due in their rollouts, so a cycle adds maxSurgePerZone
+// workers per zone, at most the zone's due workers (its size).
+//
+// Parameters:
+//   - ctx bounds the request.
+//   - c is a management cluster client with managedScheme.
+//   - poolName is the pool's IBM name (spec.poolName).
+//   - replicas is the pool's MachinePool replicas.
+func (l *managedLane) rolloutExpectation(ctx context.Context, c client.Client, poolName string, replicas int32) managedtools.PoolSizeExpectation {
+	pool, err := getPool(ctx, c, l.poolKey(poolName))
+	Expect(err).NotTo(HaveOccurred())
+	zones := make([]string, 0, len(pool.Spec.Zones))
+	for _, z := range pool.Spec.Zones {
+		zones = append(zones, z.Name)
+	}
+	Expect(zones).NotTo(BeEmpty(), "spec.zones of pool %s", poolName)
+	base := int64(replicas) / int64(len(zones))
+	return managedtools.PoolSizeExpectation{Zones: zones, Base: base,
+		Surge:          min(int64(ptr.Deref(pool.Status.Rollout.MaxSurgePerZone, 0)), base),
+		MaxUnavailable: int64(ptr.Deref(pool.Status.Rollout.MaxUnavailable, 0))}
+}
+
+// clusterID returns the IBM cluster ID the control plane reports.
+//
+// Parameters:
+//   - ctx bounds the request.
+//   - c is a management cluster client with managedScheme.
+func (l *managedLane) clusterID(ctx context.Context, c client.Client) string {
+	cp, err := getControlPlane(ctx, c, l.cluster())
+	Expect(err).NotTo(HaveOccurred())
+	Expect(cp.Status.ClusterID).NotTo(BeEmpty(), "status.clusterID of control plane %s", cp.Name)
+	return cp.Status.ClusterID
 }
 
 // masterMinorNow returns the master's minor that the control plane reports (status.distributionVersion) and checks it
