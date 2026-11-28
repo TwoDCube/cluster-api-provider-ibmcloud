@@ -104,23 +104,12 @@ func (m Minor) Compare(other Minor) int {
 	return cmp.Compare(m.Minor, other.Minor)
 }
 
-// Next returns the following minor of the same major ("1.36" → "1.37", "4.21" → "4.22"), the only step IBM allows for
-// a master update. It never moves to a new major: a new major is a new product line that IBM announces on its own
-// terms, and the controllers must not guess its first minor.
-//
-// TODO: Next assumes that the version after a minor is the next minor of IBM's /versions list, which holds for every
-// version IBM offers today. It stops holding with OpenShift 5.0: from OpenShift 4.22 a cluster can move to 4.23 or to
-// 5.0, so the upgrades form a graph per cluster. IBM's per-cluster upgrade-path endpoint lists the versions a given
-// cluster can move to; today it is the GraphQL endpoint https://containers.cloud.ibm.com/unsafe/graphql, which CAPIBM
-// does not call, because nothing under /unsafe is a stable API. The IKS API team confirmed (2026-11-23) that the
-// endpoint becomes a stable API, the same without /unsafe, once OpenShift 4.23 and 5.0 are generally available (both
-// are pre-release now), and that everything should use it to determine the next version. When that happens, for both
-// distributions (IKS and ROKS): the master version step, its skip rule (VersionSkipNotAllowed) and messages, the worker
-// skew guard and the admission webhook ask the stable endpoint for the versions this cluster can move to instead of
-// calling Next; status.availableDistributionVersions lists those versions instead of the newer minors of /versions;
-// and the rule that only OpenShift 4.x is accepted goes, because the endpoint, not CAPIBM, then says which major comes
-// next. The same endpoint is also the way to see a master patch that IBM offers but has not applied, which /versions
-// cannot show. Until then Next, one minor up within the major, stays the only update CAPIBM requests.
+// Next returns the following minor of the same major ("1.36" → "1.37", "4.21" → "4.22"). It never moves to a new
+// major: a new major is a new product line that IBM announces on its own terms, and the controllers must not guess its
+// first minor. It is arithmetic on version numbers, not IBM's rule for where a master may go: IBM's versions do not
+// form a line (after OpenShift 4.22 both 4.23 and 5.0 follow), and the versions a cluster's master can be updated to
+// are the ones IBM's upgrade path lists for that cluster (Confirmed by the IKS API team, 2026-11-23: "Everything should
+// use that endpoint for determining the next version").
 func (m Minor) Next() Minor {
 	return Minor{Major: m.Major, Minor: m.Minor + 1}
 }
