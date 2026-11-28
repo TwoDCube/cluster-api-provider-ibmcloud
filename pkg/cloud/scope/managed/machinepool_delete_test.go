@@ -1348,7 +1348,7 @@ func TestMachinePoolScopeDeleteDrainOwnerMarkers(t *testing.T) {
 		g.Expect(remove).To(BeFalse())
 		g.Expect(outcome).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForDisruptionToken))))
 		g.Expect(f.deleting().Message).To(Equal("Nodes are still drained by IBMCloudManagedMachinePool capi-managed/other; " +
-			"one worker removal runs at a time"))
+			"one pool of the Cluster removes workers at a time"))
 		g.Expect(f.cordoned()).To(Equal([]string{"10.0.1.1"}))
 	})
 	t.Run("the_marker_of_a_pool_that_is_gone_holds_nothing", func(t *testing.T) {

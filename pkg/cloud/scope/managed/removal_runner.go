@@ -26,6 +26,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/clock"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -273,7 +274,8 @@ func newRemovalRunner(in removalRunnerInput) (*removalRunner, error) {
 }
 
 // removalPoolOperation returns the pool operation that the cluster-state gate checks for a removal (PoolMutationAllowed):
-// Remove for a pool deletion, Shrink for a scale-down, Replace for a replace. Today every cluster state blocks or allows
+// Remove for a pool deletion, Shrink for a scale-down, Replace for a replace and for the removal of a surge cycle (its
+// growth and its resize back check Grow and Shrink in the surge flow). Today every cluster state blocks or allows
 // them alike; the operation keeps the gate able to tell them apart.
 //
 // Parameters:
@@ -299,6 +301,8 @@ func removalNoun(op infrav1.WorkerDisruptionOperation) string {
 		return "removal"
 	case infrav1.WorkerDisruptionOperationScaleDown:
 		return "scale-down"
+	case infrav1.WorkerDisruptionOperationSurge:
+		return "rolling update"
 	default:
 		return "replace"
 	}
@@ -536,20 +540,41 @@ func (r *removalRunner) uncordon(ctx context.Context, account string, workerIDs 
 		}
 		return 0, r.wait(hold, IntervalGuarded), true
 	}
-	helper := &drain.Helper{Client: r.workload, Clock: r.s.params.Clock, EvictionBudget: EvictionBudgetPerReconcile,
-		AnnotationPrefix: infrav1.NodeAnnotationPrefix}
 	// The victims' Nodes as this reconcile last wrote them: Uncordon patches with the Node's resourceVersion.
 	nodes := VictimNodes(r.victimNodes, account, r.s.ControlPlane.Status.ClusterID, workerIDs)
+	reverted, err := uncordonNodes(ctx, r.workload, r.s.params.Clock, r.s.Pool, nodes)
+	if err != nil {
+		return 0, Transient(err), true
+	}
+	return reverted, Outcome{}, false
+}
+
+// uncordonNodes reverts CAPIBM's cordon of nodes (drain.Helper.Uncordon, which reverts only CAPIBM's own changes, so a
+// Node a human cordoned before stays cordoned) and returns how many of them carried pool's drain-owner marker, for the
+// NodeUncordoned event. It stops at the first Node it cannot uncordon and returns that error. It is the uncordon of
+// every removal that gives workers up: the runner's (uncordon) and that of an in-place batch that leaves a worker out
+// (workerRollout.narrow).
+//
+// Parameters:
+//   - ctx is the reconcile context.
+//   - workload is the workload cluster's client; not nil.
+//   - clk is the controller's clock.
+//   - pool is the IBMCloudManagedMachinePool whose marker counts.
+//   - nodes are the Nodes as this reconcile last read or wrote them: Uncordon patches with their resourceVersion.
+func uncordonNodes(ctx context.Context, workload client.Client, clk clock.PassiveClock, pool *infrav1.IBMCloudManagedMachinePool,
+	nodes []corev1.Node) (int, error) {
+	helper := &drain.Helper{Client: workload, Clock: clk, EvictionBudget: EvictionBudgetPerReconcile,
+		AnnotationPrefix: infrav1.NodeAnnotationPrefix}
 	reverted := 0
 	for i := range nodes {
-		if hasDrainOwner(&nodes[i], r.s.Pool) {
+		if hasDrainOwner(&nodes[i], pool) {
 			reverted++
 		}
 		if err := helper.Uncordon(ctx, &nodes[i]); err != nil {
-			return 0, Transient(err), true
+			return reverted, err
 		}
 	}
-	return reverted, Outcome{}, false
+	return reverted, nil
 }
 
 // hasDrainOwner reports whether node carries pool's drain-owner marker, which CAPIBM writes with every cordon.
