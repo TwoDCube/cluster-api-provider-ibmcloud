@@ -1130,8 +1130,9 @@ func removalCallClass(call kubernetesservice.Operation, err error, autoscaleEnab
 	if errors.As(err, &apiErr) {
 		switch {
 		case apiErr.Code == ClusterMinimumErrorCode:
-			// IBM's minimum applies to every removal, a replace included, while Classify maps E1437 only for
-			// RemoveWorkerPool and ResizeWorkerPool; ReplaceWorker would be a terminal BadRequest.
+			// Classify maps E1437 only for RemoveWorkerPool and ResizeWorkerPool, so on RemoveWorker and ReplaceWorker it
+			// would be a terminal BadRequest. IBM does not apply its minimum to a replace (ClusterMinimumHoldsReplace),
+			// so on ReplaceWorker this is the fallback should it ever refuse one for it: hold with the Node cordoned.
 			return kubernetesservice.ClassClusterMinimum
 		case apiErr.StatusCode == http.StatusConflict:
 			// A 409 on a removal call means that an operation is in progress: wait and look again. Classify knows a 409
