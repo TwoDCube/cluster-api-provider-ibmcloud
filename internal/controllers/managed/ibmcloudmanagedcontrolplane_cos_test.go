@@ -186,7 +186,7 @@ func TestControlPlaneCreateResolvesTheRegistryInstance(t *testing.T) {
 			observed := cpCluster("deploying")
 			observed.Type = "openshift"
 			observed.ControlPlaneKubeVersion, observed.TargetVersion = "4.21.35_1537_openshift", "4.21.35_1537_openshift"
-			f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(observed, nil)
+			f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(observed, nil)
 			_, err = f.reconcile()
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(f.controlPlane().Status.COSInstance).To(Equal(cpTestCOSResolved), "the record of what the create carried stays")
