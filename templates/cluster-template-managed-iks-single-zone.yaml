@@ -99,3 +99,11 @@ spec:
     policy: "${WORKER_UPDATE_POLICY:=Manual}"
   # To replace every worker on request, set spec.rollout.after; see
   # https://cluster-api-ibmcloud.sigs.k8s.io/topics/managed/upgrades.html#rolling-workers-on-request-specrolloutafter
+  # How workers are replaced is spec.rollout.strategy; omitted means MachineDeployment's defaults, a surge of one
+  # worker per zone (it needs quota and a free subnet address for it):
+  # rollout:
+  #   strategy:
+  #     rollingUpdate:
+  #       maxSurge: 1        # per zone; 0 with maxUnavailable: 1 replaces in place, with a gap
+  #       maxUnavailable: 0  # across the pool
+  # https://cluster-api-ibmcloud.sigs.k8s.io/topics/managed/worker-pools.html#rolling-update-strategy
