@@ -375,12 +375,13 @@ protection as IBM reports it, and setting the field is what makes CAPIBM change 
   yours to replace (`ibmcloud ks worker replace --update`). A `Manual` ROKS pool needs a rollout before every second
   master minor upgrade, a `Manual` IKS pool before every third
   ([worker skew](./upgrades.md#worker-skew-and-the-manual-policy)).
-* **`BlockedByCARotation`**: IBM holds master updates until a CA rotation reaches `rotation_complete`. While IBM creates
-  the new CA or rotates to it, wait (30 to 50 minutes each). While IBM waits for the workers (`ready_for_rotation`),
-  the workers are replaced (by CAPIBM in `Automatic` pools, by their `spec.rollout.after` in `Manual` pools) and CAPIBM
-  rotates when `spec.certificateAuthority.rotateAfter` asks for it; for a rotation started by hand, set `rotateAfter` as
-  the message says. The update follows within minutes of `rotation_complete`.
-  A status CAPIBM does not know is quoted in the message and holds the update until IBM reports a known one.
+* **`BlockedByCARotation`**: IBM refuses control plane minor updates until a CA rotation reaches `rotation_complete` (it
+  applies patches meanwhile), so CAPIBM holds the update, and the message names that refusal. While IBM
+  creates the new CA or rotates to it, wait (30 to 50 minutes each). While IBM waits for the workers
+  (`ready_for_rotation`), the workers are replaced (by CAPIBM in `Automatic` pools, by their `spec.rollout.after` in
+  `Manual` pools) and CAPIBM rotates when `spec.certificateAuthority.rotateAfter` asks for it; for a rotation started by
+  hand, set `rotateAfter` as the message says. The update follows within minutes of `rotation_complete`. A status CAPIBM
+  does not know is quoted in the message and holds the update until IBM reports a known one.
 * **`BlockedByClusterState`**: wait for IBM's cluster state, or for IBM to finish deploying the master; the message
   names the state. IBM's master health never blocks the update. If IBM refused a request (for example `Ef9cc` while it
   refreshed the master), CAPIBM sends nothing for a minute and then requests again as the same attempt.
@@ -396,8 +397,10 @@ the worker replacements; these are the cases that need you:
 
 * **`WaitingForWorkerRollout`**: every pool left keeps the Manual policy, and CAPIBM replaces no worker of a Manual
   pool on its own, for a CA rotation neither. The message names each pool ("\<pool\>: 2 workers, waiting for its
-  spec.rollout.after (Manual policy)") and the cutoff; each such pool reports `WorkersUpToDate=False`, reason
-  `CARotationWaitingForRollout`, with the same cutoff. Set each pool's `spec.rollout.after` to a time after the cutoff
+  spec.rollout.after (Manual policy)") and the time to set it after: the cutoff, or, when CAPIBM listed the cluster's
+  workers for the rotation later (`status.certificateAuthority.rotation.workers.listTime`), that time; each such pool
+  reports `WorkersUpToDate=False`, reason `CARotationWaitingForRollout`, with the same time. Set each pool's
+  `spec.rollout.after` to a time after it
   ([Rolling workers on request](./upgrades.md#rolling-workers-on-request-specrolloutafter)), or set its
   `spec.workerUpdates.policy: Automatic`; the replacements then follow as for any rollout, and the rotation goes on once
   every pool reports none left. While another pool still replaces workers the reason is `ReplacingWorkers`, and its
@@ -406,20 +409,33 @@ the worker replacements; these are the cases that need you:
   the replacements are ordinary drained replacements and wait for the same things (`DrainBlocked` for a
   PodDisruptionBudget that allows no eviction, `WaitingForWorkloadCluster`, an autoscaled pool,
   see [Workers do not roll or scale](#workers-do-not-roll-or-scale)). A pool "not counted yet" has not reconciled since
-  IBM created the new CA, or cannot read its Nodes.
+  IBM created the new CA, or cannot read its Nodes. Workers that never joined the cluster as a Node and that IBM created
+  before the cutoff are replaced too, first in their pool, and no replace waits for them. A *replacement* that never
+  joins (the pool's `WorkersUpToDate` is `WaitingForReplacement` and names it "not yet deployed, normal and Ready")
+  holds its replace, and with it the pool's other replacements and the rotate, until its Node is Ready, as a
+  MachineDeployment rollout waits for a new Machine that never gets a Node. CAPIBM does not replace it again on its
+  own: IBM created it after the cutoff, so IBM's rotate does not count it, and a zone whose new workers cannot join
+  would loop. Check the worker (`ibmcloud ks worker get --cluster <id> --worker <worker>`) and the zone, repair what
+  keeps its Node from joining, or replace it yourself (`ibmcloud ks worker replace --cluster <id> --worker <worker>`);
+  the replace completes once its replacement's Node is Ready, and the rotation goes on.
 * **`WaitingForUnmanagedWorkers`**: IBM refused the rotate with `Effc1` because the cluster has IBM pools no
   IBMCloudManagedMachinePool manages, which the message names with their worker counts (the Warning event
   `CARotationUnmanagedWorkers` says the same once). CAPIBM does not replace workers it does not manage: replace them
   (`ibmcloud ks worker replace --cluster <id> --worker <worker>`), or adopt the pools with IBMCloudManagedMachinePools.
   CAPIBM asks IBM to rotate every five minutes.
-* **`WaitingForIBM` with `Effc1`**: every worker CAPIBM manages was replaced, but IBM still refuses the rotate. A worker
-  that never joined the cluster (no Node) is not replaced by CAPIBM, because it cannot tell when it was created; if IBM
-  created it before the new CA, IBM wants it replaced: find it with `ibmcloud ks worker ls --cluster <id>` (a worker in
-  `provision_failed` or without a Node in `kubectl get nodes`) and replace it, or let CAPIBM replace it by scaling the
-  pool. CAPIBM asks again every five minutes.
-* **`WaitingForIBM` naming a state**: CAPIBM sends no CA request while the master is not `deployed` or the cluster is in
-  a state that holds master updates (a `warning` state does not hold it); it continues on its own once IBM's state
-  allows it.
+* **`WaitingForIBM` with `Effc1`**: every worker CAPIBM counts was replaced, but IBM still refuses the rotate. IBM
+  counts every worker it lists that it created before the cutoff, also one that never joined the cluster as a Node;
+  CAPIBM counts those by the listing of the cluster's workers it took when it first saw the rotation's create step
+  (`status.certificateAuthority.rotation.workers`), so a worker that never joined is replaced too. When CAPIBM did not
+  see the create step (the listing's `step` is `ready_for_rotation`, for example after a `clusterctl move` during the
+  rotation), a worker IBM was creating when the rotation began and whose Node joined after the cutoff is counted by its
+  Node only and missed: find it with `ibmcloud ks worker ls --cluster <id>` (one of the oldest worker IDs whose Node, in
+  `kubectl get nodes`, is newer than the cutoff) and set its pool's `spec.rollout.after` to a time just after that
+  Node's `creationTimestamp`. CAPIBM asks again every five minutes.
+* **`WaitingForIBM` naming a state**: CAPIBM sends no CA request while the control plane is not `deployed` (or updating
+  for a patch of IBM's own, which holds nothing) or the cluster is in a state that holds control plane updates (IBM's
+  steps: creating, deleting, `unavailable`, `updating` for an update that is not a patch); `warning` and `critical` do
+  not hold it, because IBM takes CA requests in both. It continues on its own once IBM's state allows it.
 * **`WaitingForIBM` with HTTP 404**: IBM answered a CA request with "not found" although CAPIBM's `GetCluster` found the
   cluster in the same reconcile, and the message quotes IBM's code and description. IBM took nothing. The request
   targeted the resource group the message names, the IBMCloudManagedCluster's `spec.resourceGroup.id`, and the binding
@@ -438,13 +454,26 @@ the worker replacements; these are the cases that need you:
 * **`ReplacingWorkers` that says CAPIBM cannot count the workers left**: IBM refused the listing of the cluster's worker
   pools (for a 403, grant the role the message names). The pools go on replacing their workers meanwhile; CAPIBM asks
   IBM to rotate once it can count them again.
-* **`ReplacingWorkers` naming a master update**: IBM shows a master update during the rotation. The pools wait only
-  while IBM applies one; one IBM only shows queued (a newer target version) is held by IBM until the rotation has
-  completed and does not stop the replacements.
+* **`ReplacingWorkers` or `CreatingCertificateAuthority` that says CAPIBM cannot list the cluster's workers for the
+  rotation**: IBM refused `ListWorkers`, which CAPIBM calls once per rotation for its record of the workers IBM had
+  created when the rotation began (for a 403, grant the role the message names on the resource group it names; a 5xx
+  or a lost answer goes to the controller's backoff). CAPIBM lists again at the next poll. While IBM creates the new CA
+  nothing waits for the listing; once IBM waits for the workers (`ready_for_rotation`) without one on record, the
+  record carries no cutoff, the pools replace no worker for the rotation, and CAPIBM asks IBM to rotate only after the
+  listing is on record and the pools have counted with it.
+* **`ReplacingWorkers` naming a master update**: IBM shows a control plane update during the rotation that is not a
+  patch (a patch is never named: IBM applies patches during a rotation, and nothing of the rotation waits for one). The
+  pools wait only while IBM applies such an update (one without a target, for example a refresh); a minor update IBM
+  only shows queued is one IBM refuses until `rotation_complete`, so it does not stop the replacements.
 * **`RotationRefused`**: IBM refused a request with 403 (grant the role the message names), or with a 400 or 422 (the
   message quotes IBM's code and description); CAPIBM asks again an hour after the refused request, or at once after you
   change the spec.
-* **`WaitingForMasterUpdate`**: a master update goes first; the rotation starts once it has finished.
+* **`WaitingForMasterUpdate`**: a control plane update in flight that is not a patch goes first; the rotation starts
+  once it has finished. The message says why: a minor update (CAPIBM's own request, or a target on another minor) because
+  IBM refuses minor updates during a CA rotation, and an update CAPIBM cannot classify (IBM shows no target) because it
+  might be one. A patch IBM applies holds nothing. A minor that `spec.version` asks for but that CAPIBM has not
+  requested yet, because IBM applies a patch first (`UpgradePending`), does not hold the rotation either: the rotation
+  starts, and CAPIBM requests the minor right after `rotation_complete` (`BlockedByCARotation` meanwhile).
 * **`CreatingCertificateAuthority` that says the rotation began before `rotateAfter`**: someone started a rotation by
   hand before the time you asked for. CAPIBM finishes it and then starts another one, which needs every worker replaced
   again; to accept the running one instead, set `rotateAfter` to its start (the message names it) or earlier.
