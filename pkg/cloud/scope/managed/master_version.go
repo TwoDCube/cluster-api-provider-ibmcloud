@@ -1554,8 +1554,9 @@ func masterProduct(d controlplanev1.Distribution) string {
 // what IBM works on, or, for ready_for_rotation, what finishes the rotation (caRotationNextStep: the workers are
 // replaced, by CAPIBM in Automatic pools and by spec.rollout.after in Manual ones, and CAPIBM rotates while
 // spec.certificateAuthority.rotateAfter asks for this rotation; otherwise that field is what lets CAPIBM finish it),
-// because IBM holds master updates until the rotation completes. CAPIBM drives the rotation to its end before it
-// requests the update; the owner never runs a CLI step.
+// and IBM's refusal that holds the update (caMinorUpdateRefusal): IBM refuses control plane minor updates until the
+// rotation completes, and CAPIBM requests only minors. CAPIBM drives the rotation to its end before it requests the
+// update; the owner never runs a CLI step.
 //
 // Parameters:
 //   - c: the cluster; CARotationBlocksMasterUpdate is true for its status.
@@ -1568,20 +1569,28 @@ func caRotationBlockMessage(c *kubernetesservice.Cluster, target string, rotateA
 	status := strings.TrimSpace(c.CARotationStatus)
 	switch status {
 	case CARotationStatusCreateInProgress:
-		return fmt.Sprintf("IBM is creating a new CA for cluster %s (CA rotation status %s); IBM holds master updates during a "+
-			"CA rotation, so the update to %s waits until the rotation completes", c.ID, status, target)
+		return fmt.Sprintf("IBM is creating a new CA for cluster %s (CA rotation status %s); %s, so the update to %s waits "+
+			"until the rotation completes", c.ID, status, caMinorUpdateRefusal, target)
 	case CARotationStatusReadyForRotation:
-		return fmt.Sprintf("IBM created a new CA for cluster %s and waits for its rotation (CA rotation status %s): %s; IBM "+
-			"holds master updates until the rotation completes, so the update to %s waits", c.ID, status,
-			caRotationNextStep(c, rotateAfter, record, now), target)
+		return fmt.Sprintf("IBM created a new CA for cluster %s and waits for its rotation (CA rotation status %s): %s; %s, so "+
+			"the update to %s waits until the rotation completes", c.ID, status, caRotationNextStep(c, rotateAfter, record, now),
+			caMinorUpdateRefusal, target)
 	case CARotationStatusRotating:
-		return fmt.Sprintf("IBM is rotating cluster %s to its new CA (CA rotation status %s); the master update to %s waits "+
-			"until the rotation completes", c.ID, status, target)
+		return fmt.Sprintf("IBM is rotating cluster %s to its new CA (CA rotation status %s); %s, so the update to %s waits "+
+			"until the rotation completes", c.ID, status, caMinorUpdateRefusal, target)
 	default:
-		return fmt.Sprintf("IBM reports CA rotation status %q for cluster %s, which CAPIBM does not know; the master update "+
-			"to %s waits until IBM reports %s or another known status", status, c.ID, target, CARotationStatusComplete)
+		return fmt.Sprintf("IBM reports CA rotation status %q for cluster %s, which CAPIBM does not know; CAPIBM holds the "+
+			"update to %s as it does during a rotation, in which IBM refuses control plane minor updates, and the update waits "+
+			"until IBM reports %s or another known status", status, c.ID, target, CARotationStatusComplete)
 	}
 }
+
+// caMinorUpdateRefusal is the reason the BlockedByCARotation messages give for holding a control plane update: IBM's
+// own refusal. Confirmed by the IKS API team (2026-11-28): IBM applies control plane patches while a CA rotation is in
+// progress and denies minor updates; observed on IBM Cloud 2026-11-26: updateMaster answered 409 E27fd in every step
+// (CARotationBlocksMasterUpdate). CAPIBM requests only minors, so what it holds is what IBM refuses, and the patches IBM
+// applies meanwhile need nothing from CAPIBM.
+const caMinorUpdateRefusal = "IBM refuses control plane minor updates during a CA rotation (it applies patches meanwhile)"
 
 // masterCondition returns a MasterVersionUpToDate=False condition.
 //
@@ -1723,8 +1732,8 @@ func masterUpdateOutcome(class kubernetesservice.ErrorClass, err error, request 
 	case kubernetesservice.ClassCARotationInProgress:
 		result.Held = true
 		result.Reason = controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateBlockedByCARotationReason
-		result.Message = masterUpdateHeldPrefix(version) + fmt.Sprintf("a CA rotation of the cluster is in progress%s; "+
-			"IBM holds master updates until the rotation completes, and CAPIBM requests the update again then",
+		result.Message = masterUpdateHeldPrefix(version) + fmt.Sprintf("a CA rotation of the cluster is in progress%s: "+
+			caMinorUpdateRefusal+", and CAPIBM requests the update again once the rotation completes",
 			masterIBMReference(err))
 	case kubernetesservice.ClassMasterNotDeployed:
 		result.Held = true

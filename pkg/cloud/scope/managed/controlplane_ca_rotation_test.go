@@ -52,9 +52,13 @@ import (
 
 // The dates of the IKS captures, as CAPIBM parses them.
 var (
-	caIKSCreated   = time.Date(2026, 11, 25, 23, 45, 58, 0, time.UTC)
-	caIKSStart     = time.Date(2026, 11, 26, 0, 18, 14, 0, time.UTC)
-	caIKSCutoff    = time.Date(2026, 11, 26, 0, 51, 41, 0, time.UTC)
+	caIKSCreated = time.Date(2026, 11, 25, 23, 45, 58, 0, time.UTC)
+	caIKSStart   = time.Date(2026, 11, 26, 0, 18, 14, 0, time.UTC)
+	// caIKSCutoff is the cutoff of the worker replacement: the create's trigger date, the start of the create step
+	// (Confirmed by the IKS API team, 2026-11-28: IBM's Effc1 check compares the workers with it).
+	caIKSCutoff = caIKSStart
+	// caIKSCreateEnd is the end of the create step (actionCompletedDate at ready_for_rotation), which is not the cutoff.
+	caIKSCreateEnd = time.Date(2026, 11, 26, 0, 51, 41, 0, time.UTC)
 	caIKSRotate    = time.Date(2026, 11, 26, 1, 7, 2, 0, time.UTC)
 	caIKSCompleted = time.Date(2026, 11, 26, 1, 40, 54, 0, time.UTC)
 	// caNow is the decisions' clock: after the whole IKS rotation.
@@ -67,6 +71,15 @@ func caCapture(t *testing.T, step string) *kubernetesservice.Cluster {
 	t.Helper()
 	c := loadCluster(t, "iks-getCluster-ca-"+step+".json")
 	return &c
+}
+
+// caWorkers returns a listing of the IKS capture's workers for CARotationInput.Workers: the worker of the live
+// getWorkers capture, and one IBM lists deleted, which no listing records.
+func caWorkers(t *testing.T) CARotationClusterWorkers {
+	t.Helper()
+	workers := loadWorkers(t, "iks-getWorkers-normal.json")
+	workers = append(workers, kubernetesservice.Worker{ID: "kube-iksclusterid00000001-gone", ActualState: WorkerStateDeleted})
+	return CARotationClusterWorkers{Listed: true, IBM: workers}
 }
 
 // caPools returns the listed pools of the IKS capture's cluster: IBM's pool "default" managed by the
@@ -97,6 +110,16 @@ func caLeft(n int32) infrav1.PoolCARotationStatus {
 // caDone is the report of a pool that has replaced every worker for the IKS capture's cutoff.
 func caDone() infrav1.PoolCARotationStatus {
 	return infrav1.PoolCARotationStatus{WorkersCreatedBefore: metav1.NewTime(caIKSCutoff), WorkersToReplace: ptr.To[int32](0)}
+}
+
+// caListedAt returns the record of the IKS capture's rotation as CAPIBM leaves it after the create step it saw: its
+// start, and IBM's listing of the cluster's workers taken during that step at listTime (the cutoff itself, or later when
+// CAPIBM first saw the step later).
+func caListedAt(listTime time.Time) controlplanev1.CertificateAuthorityRotation {
+	return controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caIKSStart.Add(-time.Minute)),
+		StartTime: metav1.NewTime(caIKSStart), Step: CARotationStatusCreateInProgress,
+		Workers: controlplanev1.CertificateAuthorityRotationWorkers{ListTime: metav1.NewTime(listTime),
+			Step: CARotationStatusCreateInProgress, IDs: []string{"kube-iksclusterid00000001-exampletest-example-0000015f"}}}
 }
 
 // caHistoryStart is the start of a rotation the record shows completed before the IKS capture's rotation: five minutes
@@ -145,6 +168,11 @@ func TestDecideCARotation(t *testing.T) {
 		wantUnmanaged bool
 		wantWarn      bool
 		wantCompleted bool
+		// unlisted leaves the cluster's workers unlisted in this reconcile (CARotationInput.Workers); every other row
+		// gets the IKS listing (caWorkers), which rows 5 and 6 record when the record has none.
+		unlisted bool
+		// wantNeedsWorkers expects NeedsWorkers.
+		wantNeedsWorkers bool
 	}{
 		// Unknown: fail safe, nothing is sent.
 		{name: "a status CAPIBM does not know sends nothing", in: func() CARotationInput {
@@ -153,12 +181,20 @@ func TestDecideCARotation(t *testing.T) {
 			return CARotationInput{RotateAfter: caNow.Add(-time.Hour), Cluster: c, Now: caNow}
 		}, wantStatus: unknownStatus, wantReason: reason("UnknownRotationStatus"),
 			wantMessage: []string{`IBM reports CA rotation status "rotation_paused"`, "CAPIBM sends no CA request"}},
-		{name: "a completed date CAPIBM cannot read sends nothing", in: func() CARotationInput {
+		{name: "a trigger date CAPIBM cannot read in ready_for_rotation sends nothing", in: func() CARotationInput {
 			c := caCapture(t, "ready_for_rotation")
-			c.CARotationCompletedDate = "yesterday"
+			c.CARotationTriggerDate = "yesterday"
 			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Cluster: c, Now: caNow}
 		}, wantStatus: unknownStatus, wantReason: reason("UnknownRotationStatus"),
-			wantMessage: []string{`actionCompletedDate "yesterday"`, "CAPIBM replaces no worker and sends no CA request"}},
+			wantMessage: []string{`actionTriggerDate "yesterday"`, "CAPIBM replaces no worker and sends no CA request"}},
+		{name: "H7: the cutoff is IBM's create trigger, so a completed date CAPIBM cannot read in ready_for_rotation does not matter", in: func() CARotationInput {
+			c := caCapture(t, "ready_for_rotation")
+			c.CARotationCompletedDate = "yesterday"
+			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Cluster: c, Pools: caPools(caLeft(1)), Now: caNow}
+		}, wantStatus: falseStatus, wantReason: reason("ReplacingWorkers"), wantMessage: []string{"dev-default: 1 worker"},
+			wantRecord: func(g Gomega, r controlplanev1.CertificateAuthorityRotation) {
+				g.Expect(r.ReplaceWorkersCreatedBefore.Time).To(Equal(caIKSStart), "the create's trigger, not its end")
+			}},
 		{name: "a createdDate CAPIBM cannot read sends nothing", in: func() CARotationInput {
 			c := caCapture(t, "none")
 			c.CreatedDate = ""
@@ -357,20 +393,45 @@ func TestDecideCARotation(t *testing.T) {
 		}, wantStatus: falseStatus, wantReason: reason("RotationRefused"), wantRecheck: caNow.Add(30 * time.Minute)},
 		{name: "row 4: a master update in flight goes first", in: func() CARotationInput {
 			return CARotationInput{RotateAfter: caNow.Add(-time.Minute), Cluster: caCapture(t, "none"), Now: caNow,
-				MasterUpdate: "IBM is updating the master of cluster iksclusterid00000001 to 1.37.1_1549"}
+				MasterUpdate: "IBM is updating the master of cluster iksclusterid00000001 to 1.37.1_1549", UpdateIsMinor: true}
 		}, wantStatus: falseStatus, wantReason: reason("WaitingForMasterUpdate"), wantPoll: IntervalSteadyState,
-			wantMessage: []string{"IBM is updating the master of cluster iksclusterid00000001 to 1.37.1_1549, and IBM holds master " +
-				"updates during a CA rotation, so CAPIBM starts the rotation once the master update has finished"}},
+			wantMessage: []string{"IBM is updating the master of cluster iksclusterid00000001 to 1.37.1_1549, and IBM refuses control " +
+				"plane minor updates during a CA rotation (it applies patches meanwhile), so the update goes first and " +
+				"CAPIBM starts the rotation once it has finished"}},
+		{name: "row 4, H8: an update CAPIBM cannot classify holds the start, and the message does not claim IBM's refusal", in: func() CARotationInput {
+			return CARotationInput{RotateAfter: caNow.Add(-time.Minute), Cluster: caCapture(t, "none"), Now: caNow,
+				MasterUpdate: "IBM is updating the master of cluster iksclusterid00000001 (masterState updating)"}
+		}, wantStatus: falseStatus, wantReason: reason("WaitingForMasterUpdate"), wantPoll: IntervalSteadyState,
+			wantMessage: []string{"IBM is updating the master of cluster iksclusterid00000001 (masterState updating), and CAPIBM " +
+				"cannot tell whether it is a patch, which IBM applies during a CA rotation, or a minor update, which IBM refuses " +
+				"during one, so CAPIBM starts the rotation once it has finished"},
+			wantNoMessage: []string{"IBM refuses control plane minor updates during a CA rotation"}},
+		{name: "row 4, H8: a patch IBM applies on its own holds nothing (MasterUpdate is empty for it), so CAPIBM asks for a new CA", in: func() CARotationInput {
+			c := caCapture(t, "none")
+			c.MasterState, c.TargetVersion = "updating", "1.36.6_1541"
+			c.MasterKubeVersion = "1.36.5_1537"
+			return CARotationInput{RotateAfter: caNow.Add(-time.Minute), Cluster: c, Now: caNow}
+		}, wantStatus: falseStatus, wantReason: reason("CreatingCertificateAuthority"), wantCreate: true, wantPoll: IntervalCARotation},
 		{name: "row 4: a master IBM is refreshing takes no CA request", in: func() CARotationInput {
 			c := caCapture(t, "none")
 			c.MasterState = "updating"
 			return CARotationInput{RotateAfter: caNow.Add(-time.Minute), Cluster: c, Now: caNow}
 		}, wantStatus: falseStatus, wantReason: reason("WaitingForIBM"), wantMessage: []string{"IBM reports masterState updating"}},
-		{name: "row 4: a cluster state that holds master updates holds the CA request", in: func() CARotationInput {
+		{name: "row 4: a cluster state that holds control plane updates holds the CA request", in: func() CARotationInput {
+			c := caCapture(t, "none")
+			c.State = "unavailable"
+			return CARotationInput{RotateAfter: caNow.Add(-time.Minute), Cluster: c, Now: caNow}
+		}, wantStatus: falseStatus, wantReason: reason("WaitingForIBM"), wantMessage: []string{"IBM reports state unavailable"}},
+		{name: "row 4, H9: a critical cluster takes the CA request", in: func() CARotationInput {
 			c := caCapture(t, "none")
 			c.State = "critical"
 			return CARotationInput{RotateAfter: caNow.Add(-time.Minute), Cluster: c, Now: caNow}
-		}, wantStatus: falseStatus, wantReason: reason("WaitingForIBM"), wantMessage: []string{"IBM reports state critical"}},
+		}, wantStatus: falseStatus, wantReason: reason("CreatingCertificateAuthority"), wantCreate: true, wantPoll: IntervalCARotation},
+		{name: "row 4, H9: a cluster in warning takes the CA request", in: func() CARotationInput {
+			c := caCapture(t, "none")
+			c.State = "warning"
+			return CARotationInput{RotateAfter: caNow.Add(-time.Minute), Cluster: c, Now: caNow}
+		}, wantStatus: falseStatus, wantReason: reason("CreatingCertificateAuthority"), wantCreate: true, wantPoll: IntervalCARotation},
 		{name: "row 4: IBM's refusal is kept for an hour", in: func() CARotationInput {
 			record := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caNow.Add(-2 * time.Hour)),
 				CreateRequestTime: metav1.NewTime(caNow.Add(-30 * time.Minute)), CreateAttempts: 1}
@@ -565,6 +626,126 @@ func TestDecideCARotation(t *testing.T) {
 			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Cluster: c, Now: caNow}
 		}, wantStatus: unknownStatus, wantReason: reason("UnknownRotationStatus")},
 
+		// H10: IBM reports no creation date for a worker, so CAPIBM lists the cluster's workers once per rotation it drives,
+		// as early as it sees the rotation, and the pools tell the workers IBM created before the cutoff by that listing.
+		{name: "row 5, H10: the first look at the create step lists the cluster's workers first", in: func() CARotationInput {
+			record := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caIKSStart.Add(-time.Second)),
+				CreateRequestTime: metav1.NewTime(caIKSStart.Add(-time.Second)), CreateAttempts: 1}
+			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Second), Record: record, Cluster: caCapture(t, "create_in_progress"),
+				Now: caIKSStart.Add(time.Minute)}
+		}, unlisted: true, wantNeedsWorkers: true, wantStatus: falseStatus, wantReason: reason("CreatingCertificateAuthority"),
+			wantPoll: IntervalCARotation, wantRecord: func(g Gomega, r controlplanev1.CertificateAuthorityRotation) {
+				g.Expect(r.StartTime.Time).To(Equal(caIKSStart), "the step is on record even should the listing fail")
+				g.Expect(r.Workers.ListTime.IsZero()).To(BeTrue(), "nothing is listed yet")
+			}},
+		{name: "row 5, H10: the listing taken during the create step is recorded with its step, without deleted workers", in: func() CARotationInput {
+			record := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caIKSStart.Add(-time.Second)),
+				CreateRequestTime: metav1.NewTime(caIKSStart.Add(-time.Second)), CreateAttempts: 1}
+			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Second), Record: record, Cluster: caCapture(t, "create_in_progress"),
+				Now: caIKSStart.Add(time.Minute)}
+		}, wantStatus: falseStatus, wantReason: reason("CreatingCertificateAuthority"), wantPoll: IntervalCARotation,
+			wantRecord: func(g Gomega, r controlplanev1.CertificateAuthorityRotation) {
+				g.Expect(r.Workers.ListTime.Time).To(Equal(caIKSStart.Add(time.Minute)))
+				g.Expect(r.Workers.Step).To(Equal(CARotationStatusCreateInProgress))
+				g.Expect(r.Workers.IDs).To(Equal([]string{"kube-iksclusterid00000001-exampletest-example-0000015f"}))
+			}},
+		{name: "row 5, H10: a listing on record for this rotation is kept, and the workers are not listed again", in: func() CARotationInput {
+			record := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caIKSStart.Add(-time.Minute)),
+				StartTime: metav1.NewTime(caIKSStart), Step: "create_in_progress",
+				Workers: controlplanev1.CertificateAuthorityRotationWorkers{ListTime: metav1.NewTime(caIKSStart.Add(time.Second)),
+					Step: "create_in_progress", IDs: []string{"w-old"}}}
+			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Record: record, Cluster: caCapture(t, "create_in_progress"),
+				Now: caNow}
+		}, unlisted: true, wantStatus: falseStatus, wantReason: reason("CreatingCertificateAuthority"),
+			wantRecord: func(g Gomega, r controlplanev1.CertificateAuthorityRotation) {
+				g.Expect(r.Workers.IDs).To(Equal([]string{"w-old"}))
+				g.Expect(r.Workers.ListTime.Time).To(Equal(caIKSStart.Add(time.Second)))
+			}},
+		{name: "row 5, H10: a new create step drops the listing of the rotation before it and lists again", in: func() CARotationInput {
+			record := caHistory(caHistoryStart.Add(-time.Minute))
+			record.Workers = controlplanev1.CertificateAuthorityRotationWorkers{ListTime: metav1.NewTime(caHistoryStart),
+				Step: "create_in_progress", IDs: []string{"w-of-the-last-rotation"}}
+			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Record: record, Cluster: caCapture(t, "create_in_progress"),
+				Now: caNow}
+		}, unlisted: true, wantNeedsWorkers: true, wantStatus: falseStatus, wantReason: reason("CreatingCertificateAuthority"),
+			wantRecord: func(g Gomega, r controlplanev1.CertificateAuthorityRotation) {
+				g.Expect(r.StartTime.Time).To(Equal(caIKSStart))
+				g.Expect(r.Workers.ListTime.IsZero()).To(BeTrue(), "the last rotation's listing says nothing about this one")
+			}},
+		{name: "row 6, H10: a rotation whose create step CAPIBM did not see is listed at ready_for_rotation before the pools, " +
+			"and the cutoff waits for the listing", in: func() CARotationInput {
+			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Cluster: caCapture(t, "ready_for_rotation"), Now: caNow}
+		}, unlisted: true, wantNeedsWorkers: true, wantStatus: falseStatus, wantReason: reason("ReplacingWorkers"),
+			wantPoll: IntervalSteadyState,
+			wantMessage: []string{"; CAPIBM did not see the rotation's create step, so it lists the cluster's workers for the " +
+				"rotation first, and the pools replace workers for it once that listing is on record"},
+			wantRecord: func(g Gomega, r controlplanev1.CertificateAuthorityRotation) {
+				g.Expect(r.Step).To(Equal(CARotationStatusReadyForRotation), "the step is on record should the listing fail")
+				g.Expect(r.StartTime.Time).To(Equal(caIKSStart))
+				g.Expect(r.ReplaceWorkersCreatedBefore.IsZero()).To(BeTrue(),
+					"no cutoff without the listing: a pool must not count for it without the workers that never joined")
+				g.Expect(r.Workers.ListTime.IsZero()).To(BeTrue())
+			}},
+		{name: "row 6, H10: a cutoff on record without a listing is dropped until the listing is taken", in: func() CARotationInput {
+			record := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caIKSStart.Add(-time.Minute)),
+				StartTime: metav1.NewTime(caIKSStart), ReplaceWorkersCreatedBefore: metav1.NewTime(caIKSCutoff),
+				Step: CARotationStatusReadyForRotation}
+			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Record: record, Cluster: caCapture(t, "ready_for_rotation"),
+				Pools: caPools(caDone()), Now: caNow}
+		}, unlisted: true, wantNeedsWorkers: true, wantStatus: falseStatus, wantReason: reason("ReplacingWorkers"),
+			wantRecord: func(g Gomega, r controlplanev1.CertificateAuthorityRotation) {
+				g.Expect(r.ReplaceWorkersCreatedBefore.IsZero()).To(BeTrue(), "a pool report for it was counted without the listing")
+				g.Expect(r.RotateRequestTime.IsZero()).To(BeTrue())
+			}},
+		{name: "row 6, H10: a listing of an earlier rotation is dropped at ready_for_rotation, and the workers are listed again",
+			in: func() CARotationInput {
+				record := caHistory(caHistoryStart.Add(-time.Minute))
+				record.Workers = controlplanev1.CertificateAuthorityRotationWorkers{ListTime: metav1.NewTime(caHistoryStart),
+					Step: CARotationStatusCreateInProgress, IDs: []string{"w-of-the-last-rotation"}}
+				return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Record: record, Cluster: caCapture(t, "ready_for_rotation"),
+					Now: caNow}
+			}, unlisted: true, wantNeedsWorkers: true, wantStatus: falseStatus, wantReason: reason("ReplacingWorkers"),
+			wantRecord: func(g Gomega, r controlplanev1.CertificateAuthorityRotation) {
+				g.Expect(r.StartTime.Time).To(Equal(caIKSStart))
+				g.Expect(r.Workers).To(BeZero(), "the last rotation's listing says nothing about this one")
+				g.Expect(r.ReplaceWorkersCreatedBefore.IsZero()).To(BeTrue())
+			}},
+		{name: "row 6, H10: a listing of an earlier rotation is replaced by this reconcile's, with step ready_for_rotation",
+			in: func() CARotationInput {
+				record := caHistory(caHistoryStart.Add(-time.Minute))
+				record.Workers = controlplanev1.CertificateAuthorityRotationWorkers{ListTime: metav1.NewTime(caHistoryStart),
+					Step: CARotationStatusCreateInProgress, IDs: []string{"w-of-the-last-rotation"}}
+				return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Record: record, Cluster: caCapture(t, "ready_for_rotation"),
+					Now: caNow}
+			}, wantNeeds: true,
+			wantRecord: func(g Gomega, r controlplanev1.CertificateAuthorityRotation) {
+				g.Expect(r.Workers.Step).To(Equal(CARotationStatusReadyForRotation))
+				g.Expect(r.Workers.ListTime.Time).To(Equal(caNow))
+				g.Expect(r.Workers.IDs).To(Equal([]string{"kube-iksclusterid00000001-exampletest-example-0000015f"}))
+			}},
+		{name: "row 6, H10: the listing of a rotation whose create step CAPIBM did not see records ready_for_rotation", in: func() CARotationInput {
+			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Cluster: caCapture(t, "ready_for_rotation"),
+				Pools: caPools(caLeft(1)), Now: caNow}
+		}, wantStatus: falseStatus, wantReason: reason("ReplacingWorkers"),
+			wantRecord: func(g Gomega, r controlplanev1.CertificateAuthorityRotation) {
+				g.Expect(r.Workers.Step).To(Equal(CARotationStatusReadyForRotation))
+				g.Expect(r.Workers.ListTime.Time).To(Equal(caNow))
+				g.Expect(r.Workers.IDs).To(HaveLen(1))
+			}},
+		{name: "row 6, H10: the listing of the create step stays through ready_for_rotation", in: func() CARotationInput {
+			record := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caIKSStart.Add(-time.Minute)),
+				StartTime: metav1.NewTime(caIKSStart), Step: "create_in_progress",
+				Workers: controlplanev1.CertificateAuthorityRotationWorkers{ListTime: metav1.NewTime(caIKSStart.Add(time.Second)),
+					Step: "create_in_progress", IDs: []string{"w-old"}}}
+			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Record: record, Cluster: caCapture(t, "ready_for_rotation"),
+				Pools: caPools(caLeft(1)), Now: caNow}
+		}, unlisted: true, wantStatus: falseStatus, wantReason: reason("ReplacingWorkers"),
+			wantRecord: func(g Gomega, r controlplanev1.CertificateAuthorityRotation) {
+				g.Expect(r.Workers.Step).To(Equal(CARotationStatusCreateInProgress))
+				g.Expect(r.Workers.IDs).To(Equal([]string{"w-old"}))
+				g.Expect(r.ReplaceWorkersCreatedBefore.Time).To(Equal(caIKSStart))
+			}},
+
 		// Row 6: IBM waits for the workers and the rotate.
 		{name: "row 6: the pools are listed first", in: func() CARotationInput {
 			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Cluster: caCapture(t, "ready_for_rotation"), Now: caNow}
@@ -588,25 +769,47 @@ func TestDecideCARotation(t *testing.T) {
 			wantRecord: func(g Gomega, r controlplanev1.CertificateAuthorityRotation) {
 				g.Expect(r.RotateRequestTime.IsZero()).To(BeTrue(), "no rotate is recorded")
 			}},
-		{name: "row 6: every pool done but a cluster state that holds master updates holds the rotate", in: func() CARotationInput {
+		{name: "row 6: every pool done but a cluster state that holds control plane updates holds the rotate", in: func() CARotationInput {
+			c := caCapture(t, "ready_for_rotation")
+			c.State = "deploying"
+			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Cluster: c, Pools: caPools(caDone()), Now: caNow}
+		}, wantStatus: falseStatus, wantReason: reason("WaitingForIBM"), wantMessage: []string{"IBM reports state deploying"}},
+		{name: "row 6, H9: every pool done in state critical sends the rotate", in: func() CARotationInput {
 			c := caCapture(t, "ready_for_rotation")
 			c.State = "critical"
 			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Cluster: c, Pools: caPools(caDone()), Now: caNow}
-		}, wantStatus: falseStatus, wantReason: reason("WaitingForIBM"), wantMessage: []string{"IBM reports state critical"}},
+		}, wantStatus: falseStatus, wantReason: reason("RotatingCertificateAuthority"), wantRotate: true},
+		{name: "row 6, H8: every pool done while IBM applies a patch of its own sends the rotate", in: func() CARotationInput {
+			c := caCapture(t, "ready_for_rotation")
+			c.MasterState, c.TargetVersion = "updating", "1.36.6_1541"
+			c.MasterKubeVersion = "1.36.5_1537"
+			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Cluster: c, Pools: caPools(caDone()), Now: caNow}
+		}, wantStatus: falseStatus, wantReason: reason("RotatingCertificateAuthority"), wantRotate: true},
 		{name: "row 6: every pool done in state warning sends the rotate (D-dca-11)", in: func() CARotationInput {
 			c := caCapture(t, "ready_for_rotation")
 			c.State = "warning"
 			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Cluster: c, Pools: caPools(caDone()), Now: caNow}
 		}, wantStatus: falseStatus, wantReason: reason("RotatingCertificateAuthority"), wantRotate: true},
-		{name: "row 6: a master patch IBM only shows queued does not hold the pools, and the message says so", in: func() CARotationInput {
+		{name: "row 6: a minor update IBM only shows queued does not hold the pools, and the message names IBM's refusal", in: func() CARotationInput {
 			c := caCapture(t, "ready_for_rotation")
-			c.TargetVersion = "1.36.6_1541"
+			c.TargetVersion = "1.37.1_1549"
 			pools := caPools(infrav1.PoolCARotationStatus{WorkersCreatedBefore: metav1.NewTime(caIKSCutoff), WorkersToReplace: ptr.To[int32](1)})
 			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Cluster: c, Pools: pools, Now: caNow,
-				MasterUpdate: "IBM is updating the master of cluster iksclusterid00000001 to 1.36.6_1541"}
+				MasterUpdate: "IBM is updating the master of cluster iksclusterid00000001 to 1.37.1_1549", UpdateIsMinor: true}
 		}, wantStatus: falseStatus, wantReason: reason("ReplacingWorkers"),
 			wantMessage: []string{"left: dev-default: 1 worker; IBM is updating the master of cluster iksclusterid00000001 to " +
-				"1.36.6_1541, which IBM holds until the CA rotation has completed, so the pools do not wait for it"}},
+				"1.37.1_1549: IBM refuses control plane minor updates during a CA rotation (it applies patches meanwhile), so IBM " +
+				"applies it only after the rotation, and the pools do not wait for it"}},
+		{name: "row 6: a queued update CAPIBM cannot classify does not hold the pools, and the message claims no refusal", in: func() CARotationInput {
+			c := caCapture(t, "ready_for_rotation")
+			c.MasterKubeVersion += " (pending)"
+			pools := caPools(caLeft(1))
+			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Cluster: c, Pools: pools, Now: caNow,
+				MasterUpdate: "IBM is updating the master of cluster iksclusterid00000001 (masterState deployed)"}
+		}, wantStatus: falseStatus, wantReason: reason("ReplacingWorkers"),
+			wantMessage: []string{"; IBM is updating the master of cluster iksclusterid00000001 (masterState deployed), which IBM " +
+				"shows queued and does not apply yet, so the pools do not wait for it"},
+			wantNoMessage: []string{"IBM refuses control plane minor updates"}},
 		{name: "row 6: a master update IBM applies now holds the pools, and the message says so", in: func() CARotationInput {
 			c := caCapture(t, "ready_for_rotation")
 			c.State = "updating"
@@ -624,7 +827,7 @@ func TestDecideCARotation(t *testing.T) {
 				CARotationPool{Name: "dev-new"})
 			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Cluster: caCapture(t, "ready_for_rotation"), Pools: pools, Now: caNow}
 		}, wantStatus: falseStatus, wantReason: reason("ReplacingWorkers"), wantPoll: IntervalSteadyState,
-			wantMessage: []string{"IBM created a new CA for cluster iksclusterid00000001 (CA rotation status ready_for_rotation) and rotates to it once every worker whose Node was created before 2026-11-26T00:51:41Z is replaced: CAPIBM replaces those of pools whose spec.workerUpdates.policy is " +
+			wantMessage: []string{"IBM created a new CA for cluster iksclusterid00000001 (CA rotation status ready_for_rotation) and rotates to it once every worker IBM created before 2026-11-26T00:18:14Z, also one that never joined as a Node, is replaced: CAPIBM replaces those of pools whose spec.workerUpdates.policy is " +
 				"Automatic, one at a time and drained, and those of Manual pools once the pool's spec.rollout.after asks for them, " +
 				"then asks IBM to rotate; left: dev-default: 2 workers, dev-spare: not counted yet"},
 			wantNoMessage: []string{"waiting for its spec.rollout.after"},
@@ -634,25 +837,26 @@ func TestDecideCARotation(t *testing.T) {
 				g.Expect(r.Step).To(Equal("ready_for_rotation"))
 			}},
 		{name: "row 6: a count for another cutoff is no count", in: func() CARotationInput {
-			pools := caPools(infrav1.PoolCARotationStatus{WorkersCreatedBefore: metav1.NewTime(caIKSStart), WorkersToReplace: ptr.To[int32](0)})
+			// The end of the create step, the cutoff before H7: a count for it is no count for the trigger date.
+			pools := caPools(infrav1.PoolCARotationStatus{WorkersCreatedBefore: metav1.NewTime(caIKSCreateEnd), WorkersToReplace: ptr.To[int32](0)})
 			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Cluster: caCapture(t, "ready_for_rotation"), Pools: pools, Now: caNow}
 		}, wantStatus: falseStatus, wantReason: reason("ReplacingWorkers"), wantMessage: []string{"dev-default: not counted yet"}},
 		// Manual stays manual: CAPIBM replaces no worker of a Manual pool for the rotation on its own; the pool's owner sets
 		// its spec.rollout.after to a time after the cutoff (caRotationReplacementOf).
 		{name: "row 6: a Manual pool waits for its owner's rollout.after, and nothing else moves", in: func() CARotationInput {
-			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Cluster: caCapture(t, "ready_for_rotation"),
+			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Record: caListedAt(caIKSCutoff), Cluster: caCapture(t, "ready_for_rotation"),
 				Pools: caManualPools(caLeft(2), time.Time{}), Now: caNow}
 		}, wantStatus: falseStatus, wantReason: reason("WaitingForWorkerRollout"), wantPoll: IntervalSteadyState,
 			wantMessage: []string{"; left: dev-default: 2 workers, waiting for its spec.rollout.after (Manual policy); CAPIBM " +
 				"replaces no worker of a Manual pool on its own: set spec.rollout.after of dev-default to a time after " +
-				"2026-11-26T00:51:41Z, which replaces the workers one at a time and drained (with IBM's update, onto the master's " +
+				"2026-11-26T00:18:14Z, which replaces the workers one at a time and drained (with IBM's update, onto the master's " +
 				"minor), or set spec.workerUpdates.policy: Automatic"}},
 		{name: "row 6: a Manual pool whose passed rollout.after lies before the cutoff still waits", in: func() CARotationInput {
-			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Cluster: caCapture(t, "ready_for_rotation"),
+			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Record: caListedAt(caIKSCutoff), Cluster: caCapture(t, "ready_for_rotation"),
 				Pools: caManualPools(caLeft(1), caIKSCutoff.Add(-time.Second)), Now: caNow}
 		}, wantStatus: falseStatus, wantReason: reason("WaitingForWorkerRollout"),
 			wantMessage: []string{"left: dev-default: 1 worker, waiting for its spec.rollout.after (Manual policy); CAPIBM replaces " +
-				"no worker of a Manual pool on its own: set spec.rollout.after of dev-default to a time after 2026-11-26T00:51:41Z"}},
+				"no worker of a Manual pool on its own: set spec.rollout.after of dev-default to a time after 2026-11-26T00:18:14Z"}},
 		{name: "row 6: a Manual pool whose rollout.after lies ahead is named with its time", in: func() CARotationInput {
 			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Cluster: caCapture(t, "ready_for_rotation"),
 				Pools: caManualPools(caLeft(2), caNow.Add(time.Hour)), Now: caNow}
@@ -660,7 +864,7 @@ func TestDecideCARotation(t *testing.T) {
 			wantMessage:   []string{"; left: dev-default: 2 workers, replaced from 2026-11-26T04:00:00Z (spec.rollout.after)"},
 			wantNoMessage: []string{"waiting for its spec.rollout.after", "CAPIBM replaces no worker of a Manual pool"}},
 		{name: "row 6: a Manual pool whose passed rollout.after at the cutoff asks for the workers replaces them", in: func() CARotationInput {
-			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Cluster: caCapture(t, "ready_for_rotation"),
+			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Record: caListedAt(caIKSCutoff), Cluster: caCapture(t, "ready_for_rotation"),
 				Pools: caManualPools(caLeft(2), caIKSCutoff), Now: caNow}
 		}, wantStatus: falseStatus, wantReason: reason("ReplacingWorkers"),
 			wantMessage:   []string{"; left: dev-default: 2 workers"},
@@ -672,12 +876,27 @@ func TestDecideCARotation(t *testing.T) {
 					Zones: []kubernetesservice.WorkerPoolZone{{ID: "eu-de-1", WorkerCount: 1}}})
 				pools.Managed = append(pools.Managed, CARotationPool{Name: "dev-spare", PoolID: "pool-spare", Report: caLeft(1),
 					Policy: infrav1.WorkerUpdatePolicyManual})
-				return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Cluster: caCapture(t, "ready_for_rotation"),
+				return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Record: caListedAt(caIKSCutoff), Cluster: caCapture(t, "ready_for_rotation"),
 					Pools: pools, Now: caNow}
 			}, wantStatus: falseStatus, wantReason: reason("ReplacingWorkers"),
 			wantMessage: []string{"; left: dev-default: 1 worker, dev-spare: 1 worker, waiting for its spec.rollout.after (Manual " +
 				"policy); CAPIBM replaces no worker of a Manual pool on its own: set spec.rollout.after of dev-spare to a time after " +
-				"2026-11-26T00:51:41Z"}},
+				"2026-11-26T00:18:14Z"}},
+		// A listing taken after the cutoff (CAPIBM first saw the create step ten minutes late) also holds the workers IBM
+		// created in between: a Manual pool's spec.rollout.after replaces the listed workers only at or after the listing's
+		// time, and the message names that time, so that the field never replaces a worker IBM created after it.
+		{name: "row 6: a Manual pool whose rollout.after lies at the cutoff but before a later listing still waits, named with the listing's time",
+			in: func() CARotationInput {
+				return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Record: caListedAt(caIKSCutoff.Add(10 * time.Minute)),
+					Cluster: caCapture(t, "ready_for_rotation"), Pools: caManualPools(caLeft(1), caIKSCutoff), Now: caNow}
+			}, wantStatus: falseStatus, wantReason: reason("WaitingForWorkerRollout"),
+			wantMessage: []string{"set spec.rollout.after of dev-default to a time after 2026-11-26T00:28:14Z (when CAPIBM listed the " +
+				"cluster's workers for the rotation; the cutoff is 2026-11-26T00:18:14Z)"}},
+		{name: "row 6: a Manual pool whose passed rollout.after lies at a later listing's time replaces the workers", in: func() CARotationInput {
+			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Record: caListedAt(caIKSCutoff.Add(10 * time.Minute)),
+				Cluster: caCapture(t, "ready_for_rotation"), Pools: caManualPools(caLeft(1), caIKSCutoff.Add(10*time.Minute)), Now: caNow}
+		}, wantStatus: falseStatus, wantReason: reason("ReplacingWorkers"), wantMessage: []string{"; left: dev-default: 1 worker"},
+			wantNoMessage: []string{"waiting for its spec.rollout.after", "CAPIBM replaces no worker of a Manual pool"}},
 		{name: "row 6: a Manual pool that reports none left does not hold the rotate", in: func() CARotationInput {
 			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Cluster: caCapture(t, "ready_for_rotation"),
 				Pools: caManualPools(caDone(), time.Time{}), Now: caNow}
@@ -793,22 +1012,31 @@ func TestDecideCARotation(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-			action, err := DecideCARotation(tc.in())
+			in := tc.in()
+			if !tc.unlisted && !in.Workers.Listed {
+				in.Workers = caWorkers(t)
+			}
+			action, err := DecideCARotation(in)
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(action.NeedsPools).To(Equal(tc.wantNeeds), "NeedsPools")
+			g.Expect(action.NeedsWorkers).To(Equal(tc.wantNeedsWorkers), "NeedsWorkers")
 			if tc.wantNeeds {
-				// Nothing is sent before the pools are listed, but the step, the start and the cutoff are known, and a
-				// listing that fails writes them (caRotationPoolsFailed), so that the pools get the cutoff.
+				// Nothing is sent before the pools are listed, but the step, the start and the cutoff are known (the workers
+				// are listed already), and a listing that fails writes them (caRotationListingFailed), so that the pools get the
+				// cutoff.
 				g.Expect(action.CreateCA || action.RotateCA).To(BeFalse(), "nothing is sent before the pools are listed")
 				g.Expect(action.Record.Step).To(Equal(CARotationStatusReadyForRotation))
 				g.Expect(action.Record.ReplaceWorkersCreatedBefore.Time).To(Equal(caIKSCutoff))
 				g.Expect(action.Record.StartTime.Time).To(Equal(caIKSStart))
 				g.Expect(action.Condition.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateReplacingWorkersReason))
 				g.Expect(action.Condition.Message).To(HavePrefix("IBM created a new CA for cluster iksclusterid00000001 (CA rotation " +
-					"status ready_for_rotation) and rotates to it once every worker whose Node was created before 2026-11-26T00:51:41Z " +
-					"is replaced"))
+					"status ready_for_rotation) and rotates to it once every worker IBM created before 2026-11-26T00:18:14Z, also one " +
+					"that never joined as a Node, is replaced"))
 				g.Expect(action.Poll).To(Equal(IntervalSteadyState))
 				g.Expect(action.Unmanaged).To(BeEmpty())
+				if tc.wantRecord != nil {
+					tc.wantRecord(g, action.Record)
+				}
 				return
 			}
 			g.Expect(action.Condition.Type).To(Equal(controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition))
@@ -869,6 +1097,29 @@ func TestCARotationReplacementOf(t *testing.T) {
 	}
 }
 
+// TestCARotationRolloutFrom pins the rotation's rollout time, the earliest spec.rollout.after that replaces every worker
+// of a Manual pool the rotation counts (H10): the cutoff, or the listing's time when CAPIBM listed the workers later,
+// because the listing places a worker only before its own time; and the text the pool's and the control plane's
+// messages give for it, which names the listing beside the cutoff only when the two differ.
+func TestCARotationRolloutFrom(t *testing.T) {
+	g := NewWithT(t)
+	cutoff := caIKSCutoff
+	g.Expect(caRotationRolloutFrom(cutoff, time.Time{})).To(Equal(cutoff), "no listing")
+	g.Expect(caRotationRolloutFrom(cutoff, cutoff)).To(Equal(cutoff))
+	g.Expect(caRotationRolloutFrom(cutoff, cutoff.Add(-5*time.Second))).To(Equal(cutoff), "a listing a clock skew before the trigger")
+	g.Expect(caRotationRolloutFrom(cutoff, cutoff.Add(45*time.Minute))).To(Equal(cutoff.Add(45*time.Minute)), "a late listing")
+
+	g.Expect(caRolloutFromText(cutoff, cutoff)).To(Equal("2026-11-26T00:18:14Z"))
+	g.Expect(caRolloutFromText(cutoff, cutoff.Add(45*time.Minute))).To(Equal("2026-11-26T01:03:14Z (when CAPIBM listed the " +
+		"cluster's workers for the rotation; the cutoff is 2026-11-26T00:18:14Z)"))
+
+	// A rollout.after between the cutoff and a late listing does not replace the workers the listing counts.
+	from := caRotationRolloutFrom(cutoff, cutoff.Add(45*time.Minute))
+	now := cutoff.Add(2 * time.Hour)
+	g.Expect(caRotationReplacementOf("", cutoff.Add(time.Minute), from, now)).To(Equal(caWaitsForRollout))
+	g.Expect(caRotationReplacementOf("", from, from, now)).To(Equal(caReplacedByRollout))
+}
+
 // TestDecideCARotationROKS runs the decision over the ROKS 4.22 captures of the same night: the same rows, other dates.
 func TestDecideCARotationROKS(t *testing.T) {
 	g := NewWithT(t)
@@ -884,16 +1135,21 @@ func TestDecideCARotationROKS(t *testing.T) {
 
 	ready, err := DecideCARotation(CARotationInput{RotateAfter: rotateAfter, Record: start.Record, Cluster: load("ready_for_rotation"), Now: now})
 	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(ready.NeedsPools).To(BeTrue())
+	g.Expect(ready.NeedsWorkers).To(BeTrue(), "CAPIBM did not see the create step, so it lists the workers now")
+	g.Expect(ready.NeedsPools).To(BeFalse(), "the workers are listed first")
+	g.Expect(ready.Record.ReplaceWorkersCreatedBefore.IsZero()).To(BeTrue(), "no cutoff before the listing")
+	workers := CARotationClusterWorkers{Listed: true, IBM: loadWorkers(t, "roks-getWorkers-normal.json")}
 
 	pools := CARotationPools{Listed: true, IBM: []kubernetesservice.WorkerPool{{ID: "p1", Name: "default", SizePerZone: 2}},
 		Managed: []CARotationPool{{Name: "dev-default", PoolID: "p1", Report: infrav1.PoolCARotationStatus{
-			WorkersCreatedBefore: metav1.NewTime(time.Date(2026, 11, 26, 1, 45, 6, 0, time.UTC)), WorkersToReplace: ptr.To[int32](0)}}}}
+			WorkersCreatedBefore: metav1.NewTime(time.Date(2026, 11, 26, 0, 55, 26, 0, time.UTC)), WorkersToReplace: ptr.To[int32](0)}}}}
 	ready, err = DecideCARotation(CARotationInput{RotateAfter: rotateAfter, Record: start.Record, Cluster: load("ready_for_rotation"),
-		Pools: pools, Now: now})
+		Pools: pools, Workers: workers, Now: now})
 	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(ready.RotateCA).To(BeTrue(), "the cutoff is ROKS's create completion, 01:45:06Z")
+	g.Expect(ready.RotateCA).To(BeTrue(), "the cutoff is ROKS's create trigger, 00:55:26Z")
 	g.Expect(ready.Record.StartTime.Time).To(Equal(time.Date(2026, 11, 26, 0, 55, 26, 0, time.UTC)))
+	g.Expect(ready.Record.Workers.Step).To(Equal(CARotationStatusReadyForRotation), "a listing CAPIBM took after the create step")
+	g.Expect(ready.Record.Workers.IDs).NotTo(BeEmpty())
 
 	done, err := DecideCARotation(CARotationInput{RotateAfter: rotateAfter, Record: ready.Record, Cluster: load("rotation_complete"), Now: now})
 	g.Expect(err).NotTo(HaveOccurred())
@@ -917,9 +1173,9 @@ func TestDecideCARotationOverTime(t *testing.T) {
 		{capture: "none", now: caIKSStart, reason: "CreatingCertificateAuthority"},
 		{capture: "create_in_progress", now: caIKSStart.Add(time.Minute), reason: "CreatingCertificateAuthority"},
 		{capture: "create_in_progress-master_updating", now: caIKSStart.Add(20 * time.Minute), reason: "CreatingCertificateAuthority"},
-		{capture: "ready_for_rotation", now: caIKSCutoff.Add(3 * time.Minute), reason: "ReplacingWorkers",
+		{capture: "ready_for_rotation", now: caIKSCreateEnd.Add(3 * time.Minute), reason: "ReplacingWorkers",
 			pools: caPools(infrav1.PoolCARotationStatus{WorkersCreatedBefore: metav1.NewTime(caIKSCutoff), WorkersToReplace: ptr.To[int32](2)})},
-		{capture: "ready_for_rotation", now: caIKSCutoff.Add(10 * time.Minute), reason: "ReplacingWorkers",
+		{capture: "ready_for_rotation", now: caIKSCreateEnd.Add(10 * time.Minute), reason: "ReplacingWorkers",
 			pools: caPools(infrav1.PoolCARotationStatus{WorkersCreatedBefore: metav1.NewTime(caIKSCutoff), WorkersToReplace: ptr.To[int32](1)})},
 		{capture: "ready_for_rotation", now: caIKSRotate.Add(-time.Second), reason: "RotatingCertificateAuthority", pools: caPools(caDone())},
 		{capture: "ready_for_rotation", now: caIKSRotate, reason: "RotatingCertificateAuthority", pools: caPools(caDone())},
@@ -933,7 +1189,7 @@ func TestDecideCARotationOverTime(t *testing.T) {
 	creates, rotates, completions := 0, 0, 0
 	for _, step := range steps {
 		action, err := DecideCARotation(CARotationInput{RotateAfter: rotateAfter, Record: record, Cluster: caCapture(t, step.capture),
-			Pools: step.pools, Current: current, Now: step.now})
+			Pools: step.pools, Workers: caWorkers(t), Current: current, Now: step.now})
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(action.Condition.Reason).To(Equal(step.reason), "%s at %s", step.capture, step.now)
 		if action.CreateCA {
@@ -952,6 +1208,8 @@ func TestDecideCARotationOverTime(t *testing.T) {
 	g.Expect(completions).To(Equal(1), "the completion is announced once")
 	g.Expect(record.StartTime.Time).To(Equal(caIKSStart))
 	g.Expect(record.CompletionTime.Time).To(Equal(caIKSCompleted))
+	g.Expect(record.Workers.Step).To(Equal(CARotationStatusCreateInProgress), "the workers were listed at the first look at the create step")
+	g.Expect(record.Workers.ListTime.Time).To(Equal(caIKSStart.Add(time.Minute)))
 }
 
 // TestDecideCARotationValidation checks that an invalid input sends nothing and names the field.
@@ -1360,7 +1618,7 @@ func TestDecideCARotationAfterARefusedRequest(t *testing.T) {
 						c.MasterState = "updating"
 					}
 					action, err := DecideCARotation(CARotationInput{RotateAfter: rotateAfter, Record: record, Cluster: c,
-						Pools: step.pools, Current: current, Generation: 1, Now: now})
+						Pools: step.pools, Workers: caWorkers(t), Current: current, Generation: 1, Now: now})
 					g.Expect(err).NotTo(HaveOccurred())
 					return action
 				}
@@ -1440,7 +1698,8 @@ func TestDecideCARotationWarnsOnceAboutUnmanagedPools(t *testing.T) {
 			rotateAfter := caIKSStart.Add(-time.Minute)
 			decide := func(record controlplanev1.CertificateAuthorityRotation, current *metav1.Condition, now time.Time) CARotationAction {
 				action, err := DecideCARotation(CARotationInput{RotateAfter: rotateAfter, Record: record,
-					Cluster: caCapture(t, "ready_for_rotation"), Pools: pools, Current: current, Generation: 1, Now: now})
+					Cluster: caCapture(t, "ready_for_rotation"), Pools: pools, Workers: caWorkers(t), Current: current, Generation: 1,
+					Now: now})
 				g.Expect(err).NotTo(HaveOccurred())
 				return action
 			}
@@ -1652,8 +1911,11 @@ func TestCARotationPoolsFailures(t *testing.T) {
 		"IBM is creating a new CA for cluster iksclusterid00000001 since 2026-11-26T00:18:14Z")
 	waiting := caCondition(metav1.ConditionFalse,
 		controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForUnmanagedWorkersReason, "IBM refused the rotate (Effc1)")
+	// The workers were listed during the create step, so only the pools are listed here.
 	inCreate := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caIKSStart.Add(-time.Minute)),
-		StartTime: metav1.NewTime(caIKSStart), Step: CARotationStatusCreateInProgress}
+		StartTime: metav1.NewTime(caIKSStart), Step: CARotationStatusCreateInProgress,
+		Workers: controlplanev1.CertificateAuthorityRotationWorkers{ListTime: metav1.NewTime(caIKSStart.Add(time.Second)),
+			Step: CARotationStatusCreateInProgress, IDs: []string{"w1"}}}
 	inReady := inCreate
 	inReady.Step, inReady.ReplaceWorkersCreatedBefore = CARotationStatusReadyForRotation, metav1.NewTime(caIKSCutoff)
 	apiErr := func(status int, code string) error {
@@ -1675,7 +1937,7 @@ func TestCARotationPoolsFailures(t *testing.T) {
 	}{
 		{name: "a 403 names the roles the identity needs", record: inCreate, current: creating, ibmErr: apiErr(http.StatusForbidden, "E0033"),
 			wantKind: OutcomeNotDone, wantReason: "ReplacingWorkers",
-			wantMessage: []string{"rotates to it once every worker whose Node was created before 2026-11-26T00:51:41Z is replaced", "; CAPIBM cannot " +
+			wantMessage: []string{"rotates to it once every worker IBM created before 2026-11-26T00:18:14Z, also one that never joined as a Node, is replaced", "; CAPIBM cannot " +
 				"count the workers left: IBM Cloud refused listing the worker pools of IBM cluster iksclusterid00000001 for the CA " +
 				"rotation with HTTP 403 (IBM code E0033): the credentials of the CAPIBM controller identity need", "on resource group rg-1"}},
 		{name: "a 404 names IBM's code", record: inReady, current: waiting, ibmErr: apiErr(http.StatusNotFound, "G0004"),
@@ -1734,6 +1996,309 @@ func TestCARotationPoolsFailures(t *testing.T) {
 			} else {
 				g.Expect(builder.invalidated).To(BeEmpty())
 			}
+		})
+	}
+}
+
+// TestCARotationWorkersListing walks the scope through the listing of the cluster's workers that a rotation CAPIBM
+// drives records once (H10): IBM reports no creation date for a worker, so the listing at the first look at the create
+// step tells the pools which workers IBM had created by the cutoff. The listing is recorded with its step and without
+// the workers IBM lists deleted, and not taken again; a failed listing writes the step and the start without it
+// (CreatingCertificateAuthority), names a definitive answer of IBM, and is taken again at the next poll.
+func TestCARotationWorkersListing(t *testing.T) {
+	inCreate := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caIKSStart.Add(-time.Minute)),
+		CreateRequestTime: metav1.NewTime(caIKSStart), CreateAttempts: 1}
+	listingErr := func(status int, code string) error {
+		return &kubernetesservice.APIError{Operation: kubernetesservice.OpListWorkers, StatusCode: status, Code: code,
+			IncidentID: "incident-9"}
+	}
+	t.Run("the first look at the create step records the listing", func(t *testing.T) {
+		g := NewWithT(t)
+		kube := ksmock.NewMockKubernetesService(gomock.NewController(t))
+		kube.EXPECT().ListWorkers(gomock.Any(), "iksclusterid00000001").Return(caWorkers(t).IBM, nil)
+		scope, _ := caScope(t, kube, inCreate, nil, nil)
+
+		scope.reconcileCARotation(context.Background(), caCapture(t, "create_in_progress"), Done())
+
+		g.Expect(scope.CARotationOutcome().Kind).To(Equal(OutcomeNotDone))
+		record := scope.ControlPlane.Status.CertificateAuthority.Rotation
+		g.Expect(record.StartTime.Time).To(Equal(caIKSStart))
+		g.Expect(record.Workers.Step).To(Equal(CARotationStatusCreateInProgress))
+		g.Expect(record.Workers.ListTime.Time).To(Equal(caNow))
+		g.Expect(record.Workers.IDs).To(Equal([]string{"kube-iksclusterid00000001-exampletest-example-0000015f"}),
+			"the worker IBM lists deleted is not recorded")
+
+		// The next reconcile keeps the listing and makes no call (gomock fails the test on one).
+		scope.reconcileCARotation(context.Background(), caCapture(t, "create_in_progress"), Done())
+		g.Expect(scope.ControlPlane.Status.CertificateAuthority.Rotation.Workers).To(Equal(record.Workers))
+	})
+	testCases := []struct {
+		name        string
+		err         error
+		wantKind    OutcomeKind
+		wantMessage string
+		// wantRoles expects the message to name the resource group the roles are needed on.
+		wantRoles bool
+	}{
+		{name: "a 403 names the roles the identity needs", err: listingErr(http.StatusForbidden, "E0033"), wantKind: OutcomeNotDone,
+			wantMessage: "; CAPIBM cannot list the cluster's workers for the rotation: IBM Cloud refused listing the workers of IBM " +
+				"cluster iksclusterid00000001 for the CA rotation with HTTP 403 (IBM code E0033): the credentials of the CAPIBM " +
+				"controller identity need", wantRoles: true},
+		{name: "a 500 goes to the backoff", err: listingErr(http.StatusInternalServerError, ""), wantKind: OutcomeTransient},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			kube := ksmock.NewMockKubernetesService(gomock.NewController(t))
+			kube.EXPECT().ListWorkers(gomock.Any(), "iksclusterid00000001").Return(nil, tc.err)
+			scope, _ := caScope(t, kube, inCreate, nil, nil)
+
+			scope.reconcileCARotation(context.Background(), caCapture(t, "create_in_progress"), Done())
+
+			g.Expect(scope.CARotationOutcome().Kind).To(Equal(tc.wantKind))
+			record := scope.ControlPlane.Status.CertificateAuthority.Rotation
+			g.Expect(record.StartTime.Time).To(Equal(caIKSStart), "the step is on record without the listing")
+			g.Expect(record.Step).To(Equal(CARotationStatusCreateInProgress))
+			g.Expect(record.Workers.ListTime.IsZero()).To(BeTrue(), "nothing is listed, so the next poll lists again")
+			condition := conditions.Get(scope.ControlPlane, controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition)
+			g.Expect(condition).NotTo(BeNil())
+			g.Expect(condition.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCreatingCertificateAuthorityReason))
+			g.Expect(condition.Message).To(ContainSubstring(tc.wantMessage))
+			if tc.wantRoles {
+				g.Expect(condition.Message).To(ContainSubstring("on resource group rg-1"))
+			}
+			g.Expect(condition.Message).NotTo(ContainSubstring("incident"))
+		})
+	}
+}
+
+// caManagedPool creates, in the scope's management client, the IBMCloudManagedMachinePool dev-default of the Cluster:
+// it manages IBM's pool "pool-default" (caPools), keeps the Automatic policy, and reports report for the CA rotation
+// (status.caRotation; the zero value while it has not counted for any cutoff).
+//
+// Parameters:
+//   - t is the test.
+//   - scope is the control plane scope (caScope).
+//   - report is the pool's status.caRotation.
+func caManagedPool(t *testing.T, scope *ControlPlaneScope, report infrav1.PoolCARotationStatus) *infrav1.IBMCloudManagedMachinePool {
+	t.Helper()
+	pool := &infrav1.IBMCloudManagedMachinePool{ObjectMeta: metav1.ObjectMeta{Name: "dev-default", Namespace: "ns",
+		Labels: map[string]string{clusterv1.ClusterNameLabel: "dev"}}}
+	pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
+	pool.Status.PoolID, pool.Status.CARotation = "pool-default", report
+	NewWithT(t).Expect(scope.params.Client.Create(context.Background(), pool)).To(Succeed())
+	return pool
+}
+
+// TestCARotationLateWorkersListing walks the scope through a rotation whose create step CAPIBM did not see (it was not
+// running, or the status was lost in a clusterctl move), so that the record holds no listing when IBM already waits for
+// the workers (H10, D-r3ca-2 row 6). The reconcile lists the cluster's workers first and records the listing with step
+// ready_for_rotation together with the cutoff, then lists the pools; a pool that has not counted for that cutoff yet
+// holds the rotate, and once it reports none left, the next reconcile sends the rotate. A listing that fails lists no
+// pool, writes the step and the start without the cutoff, so that no pool counts for the cutoff without the listing (the
+// workers that never joined, which IBM's rotate counts, would be missing from that count), names a definitive answer of
+// IBM, and is taken again at the next poll.
+func TestCARotationLateWorkersListing(t *testing.T) {
+	missed := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caIKSStart.Add(-time.Minute))}
+	t.Run("the listing goes on record with the cutoff, and the rotate waits for the pools to count with it", func(t *testing.T) {
+		g := NewWithT(t)
+		kube := ksmock.NewMockKubernetesService(gomock.NewController(t))
+		gomock.InOrder(
+			kube.EXPECT().ListWorkers(gomock.Any(), "iksclusterid00000001").Return(caWorkers(t).IBM, nil),
+			kube.EXPECT().ListWorkerPools(gomock.Any(), "iksclusterid00000001").Return(caPools(caDone()).IBM, nil),
+			kube.EXPECT().ListWorkerPools(gomock.Any(), "iksclusterid00000001").Return(caPools(caDone()).IBM, nil),
+			kube.EXPECT().RotateCACertificate(gomock.Any(), "iksclusterid00000001", "rg-1").Return(nil),
+		)
+		scope, _ := caScope(t, kube, missed, nil, nil)
+		pool := caManagedPool(t, scope, infrav1.PoolCARotationStatus{})
+
+		scope.reconcileCARotation(context.Background(), caCapture(t, "ready_for_rotation"), Done())
+
+		g.Expect(scope.CARotationOutcome().Kind).To(Equal(OutcomeNotDone))
+		record := scope.ControlPlane.Status.CertificateAuthority.Rotation
+		g.Expect(record.Step).To(Equal(CARotationStatusReadyForRotation))
+		g.Expect(record.StartTime.Time).To(Equal(caIKSStart))
+		g.Expect(record.ReplaceWorkersCreatedBefore.Time).To(Equal(caIKSCutoff), "the cutoff goes on record with the listing")
+		g.Expect(record.Workers.Step).To(Equal(CARotationStatusReadyForRotation), "a listing taken after the create step")
+		g.Expect(record.Workers.ListTime.Time).To(Equal(caNow))
+		g.Expect(record.Workers.IDs).To(Equal([]string{"kube-iksclusterid00000001-exampletest-example-0000015f"}))
+		g.Expect(record.RotateRequestTime.IsZero()).To(BeTrue(), "the pool has not counted for the cutoff yet")
+		condition := conditions.Get(scope.ControlPlane, controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition)
+		g.Expect(condition).NotTo(BeNil())
+		g.Expect(condition.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateReplacingWorkersReason))
+		g.Expect(condition.Message).To(ContainSubstring("left: dev-default: not counted yet"))
+
+		// The pool counts with the listing and reports none left; the next reconcile lists no workers and rotates.
+		pool.Status.CARotation = caDone()
+		g.Expect(scope.params.Client.Update(context.Background(), pool)).To(Succeed())
+		scope.reconcileCARotation(context.Background(), caCapture(t, "ready_for_rotation"), Done())
+
+		g.Expect(scope.CARotationOutcome().Kind).To(Equal(OutcomeNotDone))
+		record = scope.ControlPlane.Status.CertificateAuthority.Rotation
+		g.Expect(record.RotateRequestTime.Time).To(Equal(caNow), "the rotate went out")
+		g.Expect(record.Workers.ListTime.Time).To(Equal(caNow), "the listing is kept, not taken again")
+	})
+	listingErr := func(status int, code string) error {
+		return &kubernetesservice.APIError{Operation: kubernetesservice.OpListWorkers, StatusCode: status, Code: code,
+			IncidentID: "incident-9"}
+	}
+	testCases := []struct {
+		name        string
+		err         error
+		wantKind    OutcomeKind
+		wantMessage []string
+	}{
+		{name: "a 403 names the roles the identity needs and lists no pool", err: listingErr(http.StatusForbidden, "E0033"),
+			wantKind: OutcomeNotDone, wantMessage: []string{"; CAPIBM cannot list the cluster's workers for the rotation: IBM Cloud " +
+				"refused listing the workers of IBM cluster iksclusterid00000001 for the CA rotation with HTTP 403 (IBM code E0033): " +
+				"the credentials of the CAPIBM controller identity need", "on resource group rg-1"}},
+		{name: "a 500 goes to the backoff and lists no pool", err: listingErr(http.StatusInternalServerError, ""), wantKind: OutcomeTransient,
+			wantMessage: []string{"so it lists the cluster's workers for the rotation first, and the pools replace workers for it " +
+				"once that listing is on record"}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			kube := ksmock.NewMockKubernetesService(gomock.NewController(t))
+			// Only the failed ListWorkers: gomock fails the test on a ListWorkerPools or a CA request.
+			kube.EXPECT().ListWorkers(gomock.Any(), "iksclusterid00000001").Return(nil, tc.err)
+			scope, _ := caScope(t, kube, missed, nil, nil)
+			caManagedPool(t, scope, infrav1.PoolCARotationStatus{})
+
+			scope.reconcileCARotation(context.Background(), caCapture(t, "ready_for_rotation"), Done())
+
+			g.Expect(scope.CARotationOutcome().Kind).To(Equal(tc.wantKind))
+			record := scope.ControlPlane.Status.CertificateAuthority.Rotation
+			g.Expect(record.Step).To(Equal(CARotationStatusReadyForRotation), "the step is on record without the listing")
+			g.Expect(record.StartTime.Time).To(Equal(caIKSStart))
+			g.Expect(record.Workers.ListTime.IsZero()).To(BeTrue(), "nothing is listed, so the next poll lists again")
+			// The pools count only for a cutoff on record (CARotationCutoff), so none counts without the listing, which holds
+			// the workers that never joined.
+			g.Expect(record.ReplaceWorkersCreatedBefore.IsZero()).To(BeTrue(), "no cutoff without the listing")
+			condition := conditions.Get(scope.ControlPlane, controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition)
+			g.Expect(condition).NotTo(BeNil())
+			g.Expect(condition.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateReplacingWorkersReason))
+			for _, part := range tc.wantMessage {
+				g.Expect(condition.Message).To(ContainSubstring(part))
+			}
+			g.Expect(condition.Message).NotTo(ContainSubstring("incident"))
+		})
+	}
+	t.Run("after a failed listing the next poll lists again, records both, and does not rotate on counts without it", func(t *testing.T) {
+		g := NewWithT(t)
+		kube := ksmock.NewMockKubernetesService(gomock.NewController(t))
+		never := caWorkers(t).IBM
+		never = append(never, kubernetesservice.Worker{ID: "kube-iksclusterid00000001-never-joined", PoolID: "pool-default",
+			ActualState: WorkerStateDeployed, HealthState: "normal"})
+		gomock.InOrder(
+			kube.EXPECT().ListWorkers(gomock.Any(), "iksclusterid00000001").Return(nil, listingErr(http.StatusInternalServerError, "")),
+			kube.EXPECT().ListWorkers(gomock.Any(), "iksclusterid00000001").Return(never, nil),
+			kube.EXPECT().ListWorkerPools(gomock.Any(), "iksclusterid00000001").Return(caPools(caDone()).IBM, nil),
+		)
+		scope, _ := caScope(t, kube, missed, nil, nil)
+		caManagedPool(t, scope, infrav1.PoolCARotationStatus{})
+
+		scope.reconcileCARotation(context.Background(), caCapture(t, "ready_for_rotation"), Done())
+		g.Expect(scope.CARotationOutcome().Kind).To(Equal(OutcomeTransient))
+		g.Expect(scope.ControlPlane.Status.CertificateAuthority.Rotation.ReplaceWorkersCreatedBefore.IsZero()).To(BeTrue(),
+			"the pools got no cutoff to count for without the listing")
+
+		scope.reconcileCARotation(context.Background(), caCapture(t, "ready_for_rotation"), Done())
+		record := scope.ControlPlane.Status.CertificateAuthority.Rotation
+		g.Expect(record.ReplaceWorkersCreatedBefore.Time).To(Equal(caIKSCutoff))
+		g.Expect(record.Workers.IDs).To(ContainElement("kube-iksclusterid00000001-never-joined"))
+		g.Expect(record.RotateRequestTime.IsZero()).To(BeTrue(), "no RotateCACertificate: the pool has not counted with the listing")
+	})
+}
+
+// TestCARotationWorkerListing pins the record of a listing (H10): the workers IBM did not report deleted, sorted and
+// once each, the step and the time; a listing of more workers than the record holds is recorded without IDs, so the
+// pools tell the workers by their Nodes alone instead of missing one.
+func TestCARotationWorkerListing(t *testing.T) {
+	g := NewWithT(t)
+	workers := []kubernetesservice.Worker{{ID: "w2", ActualState: "deployed"}, {ID: "w1", ActualState: "provisioning"},
+		{ID: "w3", ActualState: WorkerStateDeleted}, {ID: "w2", ActualState: "deployed"}, {ID: "", ActualState: "deployed"}}
+	listing := caRotationWorkerListing(workers, CARotationStatusCreateInProgress, caNow)
+	g.Expect(listing).To(Equal(controlplanev1.CertificateAuthorityRotationWorkers{ListTime: metav1.NewTime(caNow),
+		Step: CARotationStatusCreateInProgress, IDs: []string{"w1", "w2"}}))
+
+	none := caRotationWorkerListing(nil, CARotationStatusReadyForRotation, caNow)
+	g.Expect(none.IDs).To(BeEmpty())
+	g.Expect(caRotationListingFor(controlplanev1.CertificateAuthorityRotation{Workers: none})).To(BeTrue(),
+		"a listing of no workers is a listing")
+	g.Expect(caRotationListingFor(controlplanev1.CertificateAuthorityRotation{})).To(BeFalse())
+
+	many := make([]kubernetesservice.Worker, 0, CARotationMaxListedWorkers+1)
+	for i := range CARotationMaxListedWorkers + 1 {
+		many = append(many, kubernetesservice.Worker{ID: fmt.Sprintf("w%04d", i), ActualState: "deployed"})
+	}
+	long := caRotationWorkerListing(many, CARotationStatusCreateInProgress, caNow)
+	g.Expect(long.IDs).To(BeEmpty(), "more than the record holds: none, so the pools decide by their Nodes")
+	g.Expect(long.ListTime.Time).To(Equal(caNow), "the listing is on record, so it is not taken again at every poll")
+	g.Expect(caRotationWorkerListing(many[:CARotationMaxListedWorkers], CARotationStatusCreateInProgress, caNow).IDs).
+		To(HaveLen(CARotationMaxListedWorkers))
+}
+
+// TestControlPlaneUpdateInFlightIgnoresPatches pins what holds the start of a CA rotation (H8): a control plane update IBM
+// shows that is not a patch, or CAPIBM's own request that IBM does not show yet; a patch IBM applies on its own holds
+// nothing, although the control plane's RollingOut is True for it, because IBM applies patches during a CA rotation. It
+// also pins which of them CAPIBM knows to be a minor update, whose message names IBM's refusal: CAPIBM's own request and
+// a target on another minor; an update without a target, or with one CAPIBM cannot read, is not known to be one. And a
+// patch holds nothing also while spec.version asks for a newer minor that the version step does not request yet because
+// of it: that minor is not in flight, so the rotation starts first (D-r3ca-6).
+func TestControlPlaneUpdateInFlightIgnoresPatches(t *testing.T) {
+	rollingOut := func(status metav1.ConditionStatus) *controlplanev1.IBMCloudManagedControlPlane {
+		cp := &controlplanev1.IBMCloudManagedControlPlane{}
+		conditions.Set(cp, metav1.Condition{Type: controlplanev1.IBMCloudManagedControlPlaneRollingOutCondition, Status: status,
+			Reason: "x"})
+		return cp
+	}
+	base := func(mutate func(c *kubernetesservice.Cluster)) *kubernetesservice.Cluster {
+		c := caCapture(t, "none")
+		mutate(c)
+		return c
+	}
+	minorAsked := rollingOut(metav1.ConditionTrue)
+	minorAsked.Spec.Version = "1.37"
+	testCases := []struct {
+		name      string
+		cp        *controlplanev1.IBMCloudManagedControlPlane
+		c         *kubernetesservice.Cluster
+		want      string
+		wantMinor bool
+	}{
+		{name: "a patch IBM applies", cp: rollingOut(metav1.ConditionTrue), c: base(func(c *kubernetesservice.Cluster) {
+			c.MasterState, c.MasterKubeVersion, c.TargetVersion = "updating", "1.36.5_1537", "1.36.6_1541"
+		})},
+		{name: "a patch IBM shows queued", cp: rollingOut(metav1.ConditionTrue), c: base(func(c *kubernetesservice.Cluster) {
+			c.MasterKubeVersion, c.TargetVersion = "1.36.5_1537", "1.36.6_1541"
+		})},
+		{name: "a patch IBM shows queued while spec.version asks for the next minor", cp: minorAsked,
+			c: base(func(c *kubernetesservice.Cluster) {
+				c.MasterKubeVersion, c.TargetVersion = "1.36.5_1537", "1.36.6_1541"
+			})},
+		{name: "a minor update IBM shows", cp: rollingOut(metav1.ConditionTrue), c: base(func(c *kubernetesservice.Cluster) {
+			c.MasterKubeVersion, c.TargetVersion = "1.36.5_1537 --> 1.37.1_1549 (pending)", "1.37.1_1549"
+		}), want: "IBM is updating the master of cluster iksclusterid00000001 to 1.37.1_1549", wantMinor: true},
+		{name: "an update IBM shows without a target", cp: rollingOut(metav1.ConditionTrue), c: base(func(c *kubernetesservice.Cluster) {
+			c.MasterKubeVersion, c.TargetVersion = "1.36.5_1537 (pending)", "1.36.5_1537"
+		}), want: "IBM is updating the master of cluster iksclusterid00000001 to 1.36.5_1537"},
+		{name: "a refresh IBM applies", cp: rollingOut(metav1.ConditionFalse), c: base(func(c *kubernetesservice.Cluster) {
+			c.State = "updating"
+		}), want: "IBM is updating the master of cluster iksclusterid00000001 (masterState deployed)"},
+		{name: "a target CAPIBM cannot read", cp: rollingOut(metav1.ConditionTrue), c: base(func(c *kubernetesservice.Cluster) {
+			c.MasterKubeVersion, c.TargetVersion = "1.36.5_1537", "next"
+		}), want: "IBM is updating the master of cluster iksclusterid00000001 to next"},
+		{name: "CAPIBM's own request IBM does not show yet", cp: rollingOut(metav1.ConditionTrue), c: caCapture(t, "none"),
+			want: "CAPIBM requested a master update of cluster iksclusterid00000001 that IBM does not show yet", wantMinor: true},
+		{name: "nothing in flight", cp: rollingOut(metav1.ConditionFalse), c: caCapture(t, "none")},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			got, minor := masterUpdateInFlight(tc.cp, tc.c)
+			g.Expect(got).To(Equal(tc.want))
+			g.Expect(minor).To(Equal(tc.wantMinor), "known to be a minor update")
 		})
 	}
 }

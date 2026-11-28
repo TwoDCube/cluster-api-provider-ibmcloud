@@ -61,6 +61,23 @@ func ibmDate(t time.Time) string {
 	return t.UTC().Format("2006-01-02T15:04:05-0700")
 }
 
+// caTestCreateStep is how long the test's IBM create step takes (33 minutes, as on IKS on 2026-11-26). The cutoff of
+// the worker replacement is the step's start, IBM's create trigger (Confirmed by the IKS API team, 2026-11-28), not its end.
+const caTestCreateStep = 33 * time.Minute
+
+// caReady returns the test's IBM cluster in ready_for_rotation for a create step that began at start.
+func caReady(start time.Time) *kubernetesservice.Cluster {
+	return caStep("ready_for_rotation", start, start.Add(caTestCreateStep))
+}
+
+// caTestListing returns the record of IBM's listing of the cluster's workers that the control plane took a second after
+// IBM began the create step at start (status.certificateAuthority.rotation.workers), so that a test of a later step does
+// not list them again.
+func caTestListing(start time.Time) controlplanev1.CertificateAuthorityRotationWorkers {
+	return controlplanev1.CertificateAuthorityRotationWorkers{ListTime: metav1.NewTime(start.Add(time.Second)),
+		Step: managedscope.CARotationStatusCreateInProgress, IDs: []string{cpIKSClusterID + "-w1"}}
+}
+
 // caStep returns the test's IBM cluster in a CA rotation step, with the dates IBM sets for it, and masterState as IBM
 // reported it during the step (updating while IBM works, deployed otherwise).
 //
@@ -148,8 +165,9 @@ func TestControlPlaneCARotation(t *testing.T) {
 		g := NewWithT(t)
 		f := newCARotationFixture(t, nil)
 		start := caTestRotateAfter.Add(time.Minute)
-		cutoff := start.Add(33 * time.Minute)
-		rotate := cutoff.Add(40 * time.Minute)
+		// The cutoff is IBM's create trigger (H7); the create step ends caTestCreateStep later.
+		cutoff, createEnd := start, start.Add(caTestCreateStep)
+		rotate := createEnd.Add(40 * time.Minute)
 
 		// The request: the record is on the API server before createCA goes out.
 		f.clock.SetTime(start)
@@ -171,7 +189,7 @@ func TestControlPlaneCARotation(t *testing.T) {
 
 		// IBM creates the new CA (masterState updating for the whole step): CAPIBM records its start and polls every minute.
 		f.clock.SetTime(start.Add(time.Minute))
-		f.expectObserve(caStep("create_in_progress", start, time.Time{}))
+		gomock.InOrder(f.expectObserve(caStep("create_in_progress", start, time.Time{})), f.expectWorkers(masterTestWorkers("1.36.5_1540")))
 		result, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		expectRequeueWithin(g, result, 66*time.Second)
@@ -182,8 +200,8 @@ func TestControlPlaneCARotation(t *testing.T) {
 			controlplanev1.IBMCloudManagedControlPlaneAvailableReason)
 
 		// IBM waits for the workers: the cutoff is recorded and the pools are asked; one still has workers to replace.
-		f.clock.SetTime(cutoff.Add(3 * time.Minute))
-		gomock.InOrder(f.expectObserve(caStep("ready_for_rotation", start, cutoff)), f.expectPools(caIBMPools()))
+		f.clock.SetTime(createEnd.Add(3 * time.Minute))
+		gomock.InOrder(f.expectObserve(caReady(start)), f.expectPools(caIBMPools()))
 		result, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		expectRequeueWithin(g, result, 330*time.Second)
@@ -196,8 +214,8 @@ func TestControlPlaneCARotation(t *testing.T) {
 		cp.Spec.Version = "1.37"
 		g.Expect(f.client.Update(ctx, cp)).To(Succeed())
 		f.setPoolCARotation(cutoff, 1)
-		f.clock.SetTime(cutoff.Add(15 * time.Minute))
-		gomock.InOrder(f.expectObserve(caStep("ready_for_rotation", start, cutoff)), f.expectPools(caIBMPools()))
+		f.clock.SetTime(createEnd.Add(15 * time.Minute))
+		gomock.InOrder(f.expectObserve(caReady(start)), f.expectPools(caIBMPools()))
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(f.caCondition(g, metav1.ConditionFalse, "ReplacingWorkers").Message).To(ContainSubstring(cpTestName + "-default: 1 worker"))
@@ -209,7 +227,7 @@ func TestControlPlaneCARotation(t *testing.T) {
 		// Every pool done: one rotateCACert, recorded before it goes out.
 		f.setPoolCARotation(cutoff, 0)
 		f.clock.SetTime(rotate)
-		gomock.InOrder(f.expectObserve(caStep("ready_for_rotation", start, cutoff)), f.expectPools(caIBMPools()),
+		gomock.InOrder(f.expectObserve(caReady(start)), f.expectPools(caIBMPools()),
 			f.kube.EXPECT().RotateCACertificate(gomock.Any(), cpIKSClusterID, testResourceGroupID).DoAndReturn(func(context.Context, string, string) error {
 				if sent := f.controlPlane().Status.CertificateAuthority.Rotation.RotateRequestTime; !sent.Time.Equal(rotate) {
 					t.Errorf("RotateCACertificate was called before the request was recorded: %s", sent)
@@ -222,7 +240,7 @@ func TestControlPlaneCARotation(t *testing.T) {
 		g.Expect(f.caEvents()).To(ConsistOf(ContainSubstring("Normal CARotationRotateRequested IBM took the request RotateCACertificate")))
 
 		// The reconcile the status write starts sees IBM's old answer once more: nothing is sent again.
-		gomock.InOrder(f.expectObserve(caStep("ready_for_rotation", start, cutoff)), f.expectPools(caIBMPools()))
+		gomock.InOrder(f.expectObserve(caReady(start)), f.expectPools(caIBMPools()))
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 
@@ -254,20 +272,22 @@ func TestControlPlaneCARotation(t *testing.T) {
 	t.Run("Effc1_waits_five_minutes_names_the_unmanaged_pools_and_warns_once", func(t *testing.T) {
 		g := NewWithT(t)
 		start := caTestRotateAfter.Add(time.Minute)
-		cutoff := start.Add(33 * time.Minute)
+		// The cutoff is IBM's create trigger (H7); the create step ends caTestCreateStep later.
+		cutoff, createEnd := start, start.Add(caTestCreateStep)
 		f := newCARotationFixture(t, func(objs *cpObjects) {
 			objs.cp.Status.CertificateAuthority.Rotation = controlplanev1.CertificateAuthorityRotation{
-				RequestedAfter: metav1.NewTime(caTestRotateAfter), StartTime: metav1.NewTime(start), Step: "ready_for_rotation"}
+				RequestedAfter: metav1.NewTime(caTestRotateAfter), StartTime: metav1.NewTime(start), Step: "ready_for_rotation",
+				Workers: caTestListing(start)}
 		})
 		f.setPoolCARotation(cutoff, 0)
 		legacy := kubernetesservice.WorkerPool{ID: cpIKSClusterID + "-legacy0", Name: "legacy", SizePerZone: 1,
 			Zones: []kubernetesservice.WorkerPoolZone{{ID: "us-south-1", WorkerCount: 1}}}
-		ready := caStep("ready_for_rotation", start, cutoff)
+		ready := caReady(start)
 		effc1 := &kubernetesservice.APIError{Operation: kubernetesservice.OpRotateCACertificate, StatusCode: http.StatusBadRequest,
 			Code: "Effc1", Description: "Before you can start this operation, update or reload the classic cluster's worker nodes, " +
 				"or replace the VPC cluster worker nodes.", IncidentID: "incident-effc1"}
 
-		f.clock.SetTime(cutoff.Add(time.Hour))
+		f.clock.SetTime(createEnd.Add(time.Hour))
 		gomock.InOrder(f.expectObserve(ready), f.expectPools(caIBMPools(legacy)),
 			f.kube.EXPECT().RotateCACertificate(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(effc1))
 		result, err := f.reconcile()
@@ -282,7 +302,7 @@ func TestControlPlaneCARotation(t *testing.T) {
 
 		// Within five minutes nothing is sent, whatever starts the reconcile, and the condition stays.
 		for _, after := range []time.Duration{time.Second, time.Minute, 4*time.Minute + 59*time.Second} {
-			f.clock.SetTime(cutoff.Add(time.Hour).Add(after))
+			f.clock.SetTime(createEnd.Add(time.Hour).Add(after))
 			gomock.InOrder(f.expectObserve(ready), f.expectPools(caIBMPools(legacy)))
 			_, err = f.reconcile()
 			g.Expect(err).NotTo(HaveOccurred())
@@ -291,7 +311,7 @@ func TestControlPlaneCARotation(t *testing.T) {
 		g.Expect(f.caEvents()).To(BeEmpty(), "the warning is emitted once per rotation")
 
 		// After five minutes the rotate goes out again; the owner has replaced the legacy workers meanwhile.
-		f.clock.SetTime(cutoff.Add(time.Hour + caRotateRetryForTest))
+		f.clock.SetTime(createEnd.Add(time.Hour + caRotateRetryForTest))
 		gomock.InOrder(f.expectObserve(ready), f.expectPools(caIBMPools(legacy)),
 			f.kube.EXPECT().RotateCACertificate(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil))
 		_, err = f.reconcile()
@@ -458,17 +478,18 @@ func TestControlPlaneCARotation(t *testing.T) {
 func caReadyFixture(t *testing.T) (*cpFixture, time.Time, time.Time) {
 	t.Helper()
 	start := caTestRotateAfter.Add(time.Minute)
-	cutoff := start.Add(33 * time.Minute)
+	// The cutoff is IBM's create trigger (H7); the create step ends caTestCreateStep later.
+	cutoff, createEnd := start, start.Add(caTestCreateStep)
 	f := newCARotationFixture(t, func(objs *cpObjects) {
 		objs.cp.Status.CertificateAuthority.Rotation = controlplanev1.CertificateAuthorityRotation{
 			RequestedAfter: metav1.NewTime(caTestRotateAfter), StartTime: metav1.NewTime(start), CreateRequestTime: metav1.NewTime(start),
-			CreateAttempts: 1, Step: managedscope.CARotationStatusCreateInProgress}
+			CreateAttempts: 1, Step: managedscope.CARotationStatusCreateInProgress, Workers: caTestListing(start)}
 		objs.cp.Status.Conditions = append(objs.cp.Status.Conditions, metav1.Condition{
 			Type: controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition, Status: metav1.ConditionFalse,
 			Reason:  controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCreatingCertificateAuthorityReason,
 			Message: "IBM is creating a new CA", LastTransitionTime: metav1.NewTime(start), ObservedGeneration: masterTestGeneration})
 	})
-	f.clock.SetTime(cutoff.Add(time.Hour))
+	f.clock.SetTime(createEnd.Add(time.Hour))
 	return f, start, cutoff
 }
 
@@ -571,7 +592,7 @@ func TestControlPlaneCARotationCallFailures(t *testing.T) {
 		f, start, cutoff := caReadyFixture(t)
 		f.setPoolCARotation(cutoff, 0)
 		at := f.clock.Now()
-		gomock.InOrder(f.expectObserve(caStep("ready_for_rotation", start, cutoff)), f.expectPools(caIBMPools()),
+		gomock.InOrder(f.expectObserve(caReady(start)), f.expectPools(caIBMPools()),
 			f.kube.EXPECT().RotateCACertificate(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(
 				ibmError(kubernetesservice.OpRotateCACertificate, http.StatusNotFound, "G0004")))
 		result, err := f.reconcile()
@@ -585,13 +606,13 @@ func TestControlPlaneCARotationCallFailures(t *testing.T) {
 		g.Expect(f.caEvents()).To(BeEmpty())
 
 		f.clock.SetTime(at.Add(4 * time.Minute))
-		gomock.InOrder(f.expectObserve(caStep("ready_for_rotation", start, cutoff)), f.expectPools(caIBMPools())) // no rotate
+		gomock.InOrder(f.expectObserve(caReady(start)), f.expectPools(caIBMPools())) // no rotate
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(f.caCondition(g, metav1.ConditionFalse, "WaitingForIBM").Message).To(Equal(condition.Message))
 
 		f.clock.SetTime(at.Add(caRotateRetryForTest))
-		gomock.InOrder(f.expectObserve(caStep("ready_for_rotation", start, cutoff)), f.expectPools(caIBMPools()),
+		gomock.InOrder(f.expectObserve(caReady(start)), f.expectPools(caIBMPools()),
 			f.kube.EXPECT().RotateCACertificate(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil))
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
@@ -602,8 +623,9 @@ func TestControlPlaneCARotationCallFailures(t *testing.T) {
 	t.Run("a_429_to_rotateCACert_waits_for_Retry-After_reaches_the_condition_and_sends_no_second_rotate", func(t *testing.T) {
 		g := NewWithT(t)
 		f, start, cutoff := caReadyFixture(t)
+		createEnd := start.Add(caTestCreateStep)
 		f.setPoolCARotation(cutoff, 0)
-		gomock.InOrder(f.expectObserve(caStep("ready_for_rotation", start, cutoff)), f.expectPools(caIBMPools()),
+		gomock.InOrder(f.expectObserve(caReady(start)), f.expectPools(caIBMPools()),
 			f.kube.EXPECT().RotateCACertificate(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(&kubernetesservice.APIError{
 				Operation: kubernetesservice.OpRotateCACertificate, StatusCode: http.StatusTooManyRequests, RetryAfter: 4 * time.Minute}))
 		result, err := f.reconcile()
@@ -613,10 +635,10 @@ func TestControlPlaneCARotationCallFailures(t *testing.T) {
 		g.Expect(f.caEvents()).To(BeEmpty())
 		condition := f.caCondition(g, metav1.ConditionFalse, "WaitingForIBM")
 		g.Expect(condition.Message).To(ContainSubstring("with HTTP 429: IBM limits the rate of requests, so IBM took nothing; " +
-			"CAPIBM asks again at " + bindingTimeForTest(cutoff.Add(time.Hour+caRotateRetryForTest)) + ", and not before IBM's Retry-After"))
+			"CAPIBM asks again at " + bindingTimeForTest(createEnd.Add(time.Hour+caRotateRetryForTest)) + ", and not before IBM's Retry-After"))
 
-		f.clock.SetTime(cutoff.Add(time.Hour + 2*time.Minute))
-		gomock.InOrder(f.expectObserve(caStep("ready_for_rotation", start, cutoff)), f.expectPools(caIBMPools())) // no rotate
+		f.clock.SetTime(createEnd.Add(time.Hour + 2*time.Minute))
+		gomock.InOrder(f.expectObserve(caReady(start)), f.expectPools(caIBMPools())) // no rotate
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(f.caCondition(g, metav1.ConditionFalse, "WaitingForIBM").Message).To(Equal(condition.Message), "IBM's answer stays")
@@ -670,7 +692,7 @@ func TestControlPlaneCARotationCallFailures(t *testing.T) {
 		f.setPoolCARotation(cutoff, 0)
 		legacy := kubernetesservice.WorkerPool{ID: cpIKSClusterID + "-legacy0", Name: "legacy", SizePerZone: 1,
 			Zones: []kubernetesservice.WorkerPoolZone{{ID: "us-south-1", WorkerCount: 1}}}
-		ready := caStep("ready_for_rotation", start, cutoff)
+		ready := caReady(start)
 		at := f.clock.Now()
 		gomock.InOrder(f.expectObserve(ready), f.expectPools(caIBMPools(legacy)),
 			f.kube.EXPECT().RotateCACertificate(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(
@@ -699,7 +721,7 @@ func TestControlPlaneCARotationCallFailures(t *testing.T) {
 		g := NewWithT(t)
 		f, start, cutoff := caReadyFixture(t)
 		f.setPoolCARotation(cutoff, 0)
-		gomock.InOrder(f.expectObserve(caStep("ready_for_rotation", start, cutoff)),
+		gomock.InOrder(f.expectObserve(caReady(start)),
 			f.kube.EXPECT().ListWorkerPools(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil,
 				ibmError(kubernetesservice.OpListWorkerPools, http.StatusForbidden, "E0033"))) // no rotate
 		result, err := f.reconcile()
@@ -719,7 +741,7 @@ func TestControlPlaneCARotationCallFailures(t *testing.T) {
 		g := NewWithT(t)
 		f, start, cutoff := caReadyFixture(t)
 		f.setPoolCARotation(cutoff, 0)
-		gomock.InOrder(f.expectObserve(caStep("ready_for_rotation", start, cutoff)),
+		gomock.InOrder(f.expectObserve(caReady(start)),
 			f.kube.EXPECT().ListWorkerPools(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil,
 				ibmError(kubernetesservice.OpListWorkerPools, http.StatusInternalServerError, ""))) // no rotate
 		_, err := f.reconcile()
@@ -896,7 +918,7 @@ func TestControlPlaneDayTwoStepsShareTheMaster(t *testing.T) {
 		g := NewWithT(t)
 		f := otpCAFixture(t)
 		start := caTestRotateAfter.Add(time.Minute)
-		cutoff := start.Add(33 * time.Minute)
+		createEnd := start.Add(caTestCreateStep)
 		f.clock.SetTime(start)
 		gomock.InOrder(f.expectObserve(otpEnabled(cpCluster("normal"))),
 			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil)) // no SetOutboundTrafficProtection
@@ -911,14 +933,14 @@ func TestControlPlaneDayTwoStepsShareTheMaster(t *testing.T) {
 
 		// IBM works on the create step: still held, now by IBM's own state.
 		f.clock.SetTime(start.Add(time.Minute))
-		f.expectObserve(otpEnabled(caStep("create_in_progress", start, time.Time{})))
+		gomock.InOrder(f.expectObserve(otpEnabled(caStep("create_in_progress", start, time.Time{}))), f.expectWorkers(masterTestWorkers("1.36.5_1540")))
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(f.otpCondition().Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateWaitingForClusterReason))
 
 		// IBM waits for the workers: the pools replace them, IBM's master is deployed, and the change goes out.
-		f.clock.SetTime(cutoff.Add(3 * time.Minute))
-		gomock.InOrder(f.expectObserve(otpEnabled(caStep("ready_for_rotation", start, cutoff))), f.expectPools(caIBMPools()),
+		f.clock.SetTime(createEnd.Add(3 * time.Minute))
+		gomock.InOrder(f.expectObserve(otpEnabled(caReady(start))), f.expectPools(caIBMPools()),
 			f.expectProtectionChange(kubernetesservice.OutboundTrafficProtectionDisabled, nil))
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
@@ -997,10 +1019,12 @@ func bindingTimeForTest(t time.Time) string {
 func testCARotationWaitsForAManualPool(t *testing.T) {
 	g := NewWithT(t)
 	start := caTestRotateAfter.Add(time.Minute)
-	cutoff := start.Add(33 * time.Minute)
+	// The cutoff is IBM's create trigger (H7); the create step ends caTestCreateStep later.
+	cutoff, createEnd := start, start.Add(caTestCreateStep)
 	f := newCARotationFixture(t, func(objs *cpObjects) {
 		objs.cp.Status.CertificateAuthority.Rotation = controlplanev1.CertificateAuthorityRotation{
-			RequestedAfter: metav1.NewTime(caTestRotateAfter), StartTime: metav1.NewTime(start), Step: "ready_for_rotation"}
+			RequestedAfter: metav1.NewTime(caTestRotateAfter), StartTime: metav1.NewTime(start), Step: "ready_for_rotation",
+			Workers: caTestListing(start)}
 		for _, obj := range objs.extra {
 			if pool, ok := obj.(*infrav1.IBMCloudManagedMachinePool); ok {
 				pool.Spec.WorkerUpdates.Policy = ""
@@ -1008,8 +1032,8 @@ func testCARotationWaitsForAManualPool(t *testing.T) {
 		}
 	})
 	f.setPoolCARotation(cutoff, 2)
-	ready := caStep("ready_for_rotation", start, cutoff)
-	f.clock.SetTime(cutoff.Add(time.Hour))
+	ready := caReady(start)
+	f.clock.SetTime(createEnd.Add(time.Hour))
 	gomock.InOrder(f.expectObserve(ready), f.expectPools(caIBMPools()))
 	result, err := f.reconcile()
 	g.Expect(err).NotTo(HaveOccurred())
@@ -1017,7 +1041,8 @@ func testCARotationWaitsForAManualPool(t *testing.T) {
 	condition := f.caCondition(g, metav1.ConditionFalse, "WaitingForWorkerRollout")
 	g.Expect(condition.Message).To(ContainSubstring("left: " + cpTestName + "-default: 2 workers, waiting for its spec.rollout.after " +
 		"(Manual policy); CAPIBM replaces no worker of a Manual pool on its own: set spec.rollout.after of " + cpTestName +
-		"-default to a time after " + cutoff.UTC().Format(time.RFC3339)))
+		"-default to a time after " + start.Add(time.Second).UTC().Format(time.RFC3339) + " (when CAPIBM listed the cluster's " +
+		"workers for the rotation; the cutoff is " + cutoff.UTC().Format(time.RFC3339) + ")"))
 
 	// The owner sets spec.rollout.after to now, after the cutoff: the pool replaces its workers, the same count is progress.
 	pool := &infrav1.IBMCloudManagedMachinePool{}
