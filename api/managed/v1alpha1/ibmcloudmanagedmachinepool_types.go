@@ -65,17 +65,23 @@ const (
 	PoolCreationAfterCluster PoolCreation = "AfterCluster"
 )
 
-// WorkerUpdatePolicy selects when CAPIBM replaces workers for an update IBM offers them: a worker that runs a minor
-// below the control plane's, and a worker for which IBM offers another fix pack of its minor.
+// WorkerUpdatePolicy selects whether CAPIBM replaces workers on its own: for an update IBM offers them (a worker that
+// runs a minor below the control plane's, a worker for which IBM offers another fix pack of its minor), and for the
+// other reasons to replace a worker (another operating system that spec.operatingSystem asks for, a CA rotation of the
+// control plane).
 // +kubebuilder:validation:Enum=Manual;Automatic
 type WorkerUpdatePolicy string
 
 const (
-	// WorkerUpdatePolicyManual replaces no worker for an update on its own: workers a minor behind the control plane and
-	// workers with a newer fix pack are only reported, until spec.rollout.after has passed.
+	// WorkerUpdatePolicyManual replaces no worker on its own, for any reason: workers a minor behind the control plane,
+	// workers with a newer fix pack, workers on another operating system than spec.operatingSystem asks for and workers
+	// a CA rotation waits for are only reported, until spec.rollout.after has passed, which replaces them with IBM's
+	// update.
 	WorkerUpdatePolicyManual WorkerUpdatePolicy = "Manual"
 	// WorkerUpdatePolicyAutomatic replaces a worker, drained and one at a time per Cluster, once it runs a minor below the
-	// control plane's or IBM reports a newer fix pack for it, as soon as every disruption check allows.
+	// control plane's or IBM reports a newer fix pack for it, once spec.operatingSystem asks for another operating
+	// system, and once a CA rotation of the control plane waits for it, as soon as every disruption check allows. Every
+	// replacement takes IBM's update.
 	WorkerUpdatePolicyAutomatic WorkerUpdatePolicy = "Automatic"
 )
 
@@ -148,14 +154,15 @@ type IBMCloudManagedMachinePoolSpec struct {
 	// as any refusal of that create: on WorkerPoolReady (IBMAPIError, naming spec.operatingSystem among the fields to
 	// check) for a pool CAPIBM adds to the cluster, on the control plane's IBMClusterProvisioned (InvalidConfiguration,
 	// with the IBMCreateRefused event) for the spec.creation WithCluster pool. Mutable: a new value makes CAPIBM set the
-	// pool's operating system at IBM, then replace every worker whose Node is older than that change and that runs
-	// another operating system, one at a time and drained, whatever spec.workerUpdates.policy says (the change is the
-	// request); IBM moves a worker to the new operating system only on a replace with update=true, which also brings a
-	// worker a minor behind onto the control plane's minor, so under the Manual policy such a worker takes that minor
-	// with its new operating system; IBM's refusal of the change is reported on WorkerPoolReady (InvalidConfiguration or
-	// OperatingSystemChangeRefused) with IBM's explanation. A worker whose Node joined after the change and that still
-	// runs another operating system stops these replacements (WorkersUpToDate, OperatingSystemNotApplied), so CAPIBM
-	// never replaces workers for an operating system IBM's replacements do not give. OpenShift: IBM deprecated RHEL
+	// pool's operating system at IBM; IBM's refusal of the change is reported on WorkerPoolReady (InvalidConfiguration
+	// or OperatingSystemChangeRefused) with IBM's explanation. IBM changes no running worker, and moves a worker to the
+	// new operating system only on a replace with update=true, which also brings a worker a minor behind onto the
+	// control plane's minor. Who replaces the workers whose Node is older than the change and that run another
+	// operating system is spec.workerUpdates.policy's: under Automatic CAPIBM replaces them, one at a time and drained;
+	// under Manual CAPIBM replaces none on its own and reports them (WorkersUpToDate, OperatingSystemUpdateAvailable)
+	// until spec.rollout.after replaces them. A worker whose Node joined after the change and that still runs another
+	// operating system stops the replacements for the operating system (WorkersUpToDate, OperatingSystemNotApplied), so
+	// CAPIBM never replaces workers for an operating system IBM's replacements do not give. OpenShift: IBM deprecated RHEL
 	// workers (RHEL_9_64) on VPC, OpenShift 4.22 is the last version that supports them, and IBM's way from RHEL to RHCOS
 	// is a new pool, not a change of this field.
 	// +optional
@@ -201,19 +208,24 @@ type WorkerPoolZone struct {
 // +kubebuilder:validation:MinProperties=1
 type WorkerUpdatesSpec struct {
 	// policy is Manual (also when omitted) or Automatic.
-	// Manual: CAPIBM replaces no worker for an update on its own. Workers that run a minor below the control plane's are
-	// only reported (WorkersUpToDate=False, reason MinorUpdateAvailable), and so are workers with a newer fix pack
-	// (PatchUpdateAvailable), until spec.rollout.after is set to a time that has passed, which replaces them with
+	// Manual: CAPIBM replaces no worker on its own, for any reason. Workers that run a minor below the control plane's
+	// are only reported (WorkersUpToDate=False, reason MinorUpdateAvailable), and so are workers with a newer fix pack
+	// (PatchUpdateAvailable), workers on another operating system than spec.operatingSystem asks for
+	// (OperatingSystemUpdateAvailable) and workers a CA rotation of the control plane waits for
+	// (CARotationWaitingForRollout), until spec.rollout.after is set to a time that has passed, which replaces them with
 	// update=true onto the control plane's minor and IBM's newest fix pack of it. IBM lets workers lag the master by at
 	// most 2 minors on IKS and 1 on OpenShift, and CAPIBM never forces a master update past that (the control plane's
 	// MasterVersionUpToDate, BlockedByWorkerSkew, names the pools to roll), so a Manual OpenShift pool needs a rollout
 	// before every second master minor upgrade and a Manual IKS pool before every third.
 	// Automatic: CAPIBM replaces such workers itself, one at a time per Cluster and drained, once the master update has
-	// finished and every disruption check allows it.
+	// finished and every disruption check allows it, and so it does the workers of a change of spec.operatingSystem and
+	// of a CA rotation; every replacement takes IBM's update (update=true).
 	// How IBM moves a worker's kubeVersion.target when it publishes a fix pack is not yet verified against IBM Cloud:
 	// CAPIBM counts as a newer fix pack any target of the worker's minor other than the version it runs.
-	// Whatever the policy, a CA rotation the control plane drives replaces every worker created before it; on a pool
-	// that is not Automatic it does so with update=false, which keeps the worker's minor (observed on IBM Cloud).
+	// A CA rotation the control plane drives needs every worker created before its cutoff replaced, and IBM rotates to
+	// the new CA only then: under Automatic CAPIBM replaces them; under Manual the pool reports them
+	// (CARotationWaitingForRollout, status.caRotation), the control plane names the pool, and setting spec.rollout.after
+	// to a time after the cutoff replaces them, so that the rotation goes on.
 	// +optional
 	Policy WorkerUpdatePolicy `json:"policy,omitempty"`
 }
@@ -225,7 +237,9 @@ type PoolRolloutSpec struct {
 	// after is a trigger time: once it has passed, every worker whose Node was created before it is replaced, one at
 	// a time and drained, with update=true, whatever spec.workerUpdates.policy says: IBM gives the replacement the
 	// control plane minor (confirmed by IBM's IKS API team) and, per IBM's CLI reference, the newest IBM fix pack of it.
-	// It is how a Manual pool takes a newer minor or fix pack. This is the MachineDeployment semantics (rollout even
+	// It is the only way a Manual pool's workers are replaced: to take a newer minor or fix pack, to move them to a new
+	// spec.operatingSystem, and for a CA rotation of the control plane (set it to a time after the rotation's cutoff,
+	// status.caRotation.workersCreatedBefore). This is the MachineDeployment semantics (rollout even
 	// without changes), so it also recycles workers that are up to date. The time is compared with the creationTimestamp
 	// of each worker's Node in the workload cluster, so the comparison waits for a connected workload cluster, a worker
 	// without a Node is not replaced, and a Node that registers again gets a new timestamp and escapes the rollout.
@@ -233,9 +247,8 @@ type PoolRolloutSpec struct {
 	// or rewrites the field). RFC 3339, for example "2026-11-20T09:00:00Z".
 	// CAPI never reads this field (MachinePool has no rollout field, and the only rollout.after accessor is the control
 	// plane's, used by topology); `clusterctl alpha rollout restart` supports only MachineDeployment and
-	// KubeadmControlPlane, so users set it with kubectl patch (the book gives the command). A CA rotation needs no
-	// rollout.after: the control plane's spec.certificateAuthority.rotateAfter replaces the workers through the same
-	// drained path.
+	// KubeadmControlPlane, so users set it with kubectl patch (the book gives the command). A CA rotation of an
+	// Automatic pool needs no rollout.after: CAPIBM replaces its workers through the same drained path.
 	// +optional
 	After metav1.Time `json:"after,omitempty,omitzero"`
 }
@@ -372,8 +385,9 @@ type IBMCloudManagedMachinePoolStatus struct {
 	LastDisruptionTime metav1.Time `json:"lastDisruptionTime,omitempty,omitzero"`
 
 	// caRotation reports, while the Cluster's IBMCloudManagedControlPlane rotates the cluster's CA and IBM waits for
-	// the workers to be replaced, how many of this pool's workers still carry certificates of the old CA. The control
-	// plane reads it from every pool of the Cluster and asks IBM to rotate once every pool reports none for its cutoff.
+	// the workers to be replaced, how many of this pool's workers still carry certificates of the old CA, whatever the
+	// policy: under Manual it counts the workers that wait for spec.rollout.after too. The control plane reads it from
+	// every pool of the Cluster and asks IBM to rotate once every pool reports none for its cutoff.
 	// Absent while no rotation waits for the workers.
 	// +optional
 	CARotation PoolCARotationStatus `json:"caRotation,omitempty,omitzero"`
