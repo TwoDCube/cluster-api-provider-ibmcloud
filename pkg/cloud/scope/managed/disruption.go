@@ -128,7 +128,8 @@ type DisruptionCheck struct {
 	// feeds the settle delay.
 	Pools []infrav1.IBMCloudManagedMachinePool
 
-	// RemovedReady is the worst-case number of ready workers the removal takes away: 1 for a replace;
+	// RemovedReady is the worst-case number of ready workers the removal takes away: for a replace, the workers it
+	// replaces at once (1, or the workers of an in-place batch);
 	// min((sizePerZone - desired) × zones, ready workers of the pool) for a scale-down; the ready workers of the pool
 	// for a pool deletion. 0 skips rules 1 and 2: such a removal takes no ready capacity away, and it is how a user
 	// stops paying for a stalled scale-up. Must not be negative.
@@ -286,11 +287,15 @@ func (in DisruptionCheck) checkSettleDelay() *DisruptionCheckResult {
 }
 
 // checkCapacity applies rule 3. It returns the result to return when the capacity is too small, else nil; always nil
-// for a replace while ClusterMinimumHoldsReplace is false.
+// for a replacement (an in-place Replace or a Surge) while ClusterMinimumHoldsReplace is false.
 func (in DisruptionCheck) checkCapacity() *DisruptionCheckResult {
-	if in.Operation == infrav1.WorkerDisruptionOperationReplace && !ClusterMinimumHoldsReplace {
+	replacement := in.Operation == infrav1.WorkerDisruptionOperationReplace || in.Operation == infrav1.WorkerDisruptionOperationSurge
+	if replacement && !ClusterMinimumHoldsReplace {
 		// A replace keeps the pool's size: IBM deletes the worker, then creates its replacement in the same pool, and the
-		// cluster may run below its minimum meanwhile (confirmed by the IKS API team, 2026-11-28).
+		// cluster may run below its minimum meanwhile (confirmed by the IKS API team, 2026-11-28). A surge cycle returns
+		// the pool to its size too, and its own availability bound (SelectSurgeVictims: the available workers never
+		// below the desired workers minus maxUnavailable) is stricter than IBM's minimum, which the desired workers
+		// already meet.
 		return nil
 	}
 	ready := 0
@@ -341,7 +346,7 @@ func listWorkers(ids []string) string {
 	return fmt.Sprintf("workers %s and %d more", strings.Join(ids[:maxNamed], ", "), len(ids)-maxNamed)
 }
 
-// validateOperation returns an error when op is not one of the three removal operations.
+// validateOperation returns an error when op is not one of the four removal operations.
 //
 // Parameters:
 //   - field: the name of the field in the error, for example "DisruptionCheck.Operation".
@@ -349,11 +354,12 @@ func listWorkers(ids []string) string {
 func validateOperation(field string, op infrav1.WorkerDisruptionOperation) error {
 	switch op {
 	case infrav1.WorkerDisruptionOperationReplace, infrav1.WorkerDisruptionOperationScaleDown,
-		infrav1.WorkerDisruptionOperationDeletePool:
+		infrav1.WorkerDisruptionOperationDeletePool, infrav1.WorkerDisruptionOperationSurge:
 		return nil
 	default:
-		return fmt.Errorf("%s is %q; want %q, %q or %q", field, op, infrav1.WorkerDisruptionOperationReplace,
-			infrav1.WorkerDisruptionOperationScaleDown, infrav1.WorkerDisruptionOperationDeletePool)
+		return fmt.Errorf("%s is %q; want %q, %q, %q or %q", field, op, infrav1.WorkerDisruptionOperationReplace,
+			infrav1.WorkerDisruptionOperationScaleDown, infrav1.WorkerDisruptionOperationDeletePool,
+			infrav1.WorkerDisruptionOperationSurge)
 	}
 }
 
@@ -426,7 +432,9 @@ const (
 // DecideDisruptionStep reads nothing else. A false gate or a zero DisruptionCheckResult blocks, so a field the caller
 // forgot to fill fails closed.
 type DisruptionObservation struct {
-	// Operation is the removal: Replace, ScaleDown or DeletePool. Required.
+	// Operation is the removal: Replace, ScaleDown, DeletePool or Surge. A Surge is decided as a ScaleDown from Draining
+	// to WaitingForRemoval (a removal of chosen workers by name); its Surging phase, its resize back and its wait for
+	// re-created workers are the surge flow's own. Required.
 	Operation infrav1.WorkerDisruptionOperation
 
 	// Phase is status.disruption.phase as read; "" when no removal is recorded.
@@ -684,14 +692,25 @@ func (o DisruptionObservation) validate() error {
 	if err := validateOperation("DisruptionObservation.Operation", o.Operation); err != nil {
 		return err
 	}
+	if o.Operation == infrav1.WorkerDisruptionOperationSurge && o.Phase == "" {
+		// A surge cycle passes its own gates and records phase Draining with its victims before it asks here; a moved
+		// cycle is rebuilt from the surge-cycle annotation, never from the Node markers alone.
+		return errors.New("DisruptionObservation.Phase is empty for operation Surge; a surge cycle is gated by its own " +
+			"flow and passes phase Draining or later")
+	}
 	switch o.Phase {
 	case "", infrav1.WorkerDisruptionPhaseDraining, infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach,
 		infrav1.WorkerDisruptionPhaseWaitingForIBM, infrav1.WorkerDisruptionPhaseWaitingForRemoval:
 	case infrav1.WorkerDisruptionPhaseWaitingForReplacement:
+		// A Surge waits for the workers its resize back re-creates in its own flow (machinepool_surge.go), which never
+		// passes that phase here.
 		if o.Operation != infrav1.WorkerDisruptionOperationReplace {
 			return fmt.Errorf("DisruptionObservation.Phase is %q for operation %q; only a Replace waits for a replacement",
 				o.Phase, o.Operation)
 		}
+	case infrav1.WorkerDisruptionPhaseSurging:
+		return fmt.Errorf("DisruptionObservation.Phase is %q; it is the surge flow's own phase (FollowSurgeCycle), which "+
+			"never passes it to DecideDisruptionStep", o.Phase)
 	default:
 		return fmt.Errorf("DisruptionObservation.Phase is %q; want \"\" or a WorkerDisruptionPhase", o.Phase)
 	}
@@ -725,7 +744,8 @@ func (o DisruptionObservation) decideGated() DisruptionDecision {
 			Reason: drainingReason(o.Operation), DrainingReason: ReasonDrainingNode, Message: o.firstDrainMessage()}
 	case TokenHeldByOther:
 		return DisruptionDecision{Step: StepWait, Reason: ReasonWaitingForDisruptionToken,
-			Message: "another pool of the Cluster holds the disruption token; one worker removal runs at a time"}
+			Message: "another pool of the Cluster holds the disruption token; one pool of the Cluster removes workers at " +
+				"a time"}
 	default:
 		return DisruptionDecision{Step: StepAcquireToken, Message: "every gate passed; acquiring the disruption token"}
 	}
@@ -769,7 +789,7 @@ func (o DisruptionObservation) failingGate() (DisruptionReason, string) {
 		return ReasonWorkersNotReady, othersUnavailableMessage(g.UnavailableWorkers)
 	case len(g.OtherDrainOwners) > 0:
 		return ReasonWaitingForDisruptionToken, fmt.Sprintf("Nodes are still drained by IBMCloudManagedMachinePool %s; "+
-			"one worker removal runs at a time", strings.Join(g.OtherDrainOwners, ", "))
+			"one pool of the Cluster removes workers at a time", strings.Join(g.OtherDrainOwners, ", "))
 	}
 	return "", ""
 }
@@ -1014,14 +1034,17 @@ func (o DisruptionObservation) waitForRemoval(message string) DisruptionDecision
 }
 
 // waitForWorkloadCluster returns the decision to hold in phase while the workload cluster is not connected: nothing can
-// be drained or checked, so no IBM call is made while evictable pods may remain, until a set time limit runs out.
+// be drained or checked, so no IBM call is made while evictable pods may remain, until a set time limit runs out. The
+// message claims no cordon: in phase Draining the drain may not have cordoned a Node yet, and without the workload
+// cluster no Node can be read to tell.
 //
 // Parameters:
 //   - phase: the phase to keep.
 func (o DisruptionObservation) waitForWorkloadCluster(phase infrav1.WorkerDisruptionPhase) DisruptionDecision {
 	return DisruptionDecision{Step: StepHold, Phase: phase, Reason: ReasonWaitingForWorkloadCluster,
 		DrainingReason: ReasonWaitingForWorkloadCluster,
-		Message:        "the workload cluster is not connected; the Nodes stay cordoned and no IBM call is made"}
+		Message: "the workload cluster is not connected; CAPIBM drains no Node, keeps any cordon it set and makes no IBM " +
+			"call until it is"}
 }
 
 // drainFinished reports whether no evictable pod can remain on a victim: the drain is excluded, timed out, or done
@@ -1163,14 +1186,14 @@ func drainingReason(op infrav1.WorkerDisruptionOperation) DisruptionReason {
 	return ReasonDrainingNode
 }
 
-// removalReason returns the flow reason while IBM removes the victims: ReplacingWorker, Resizing or
-// RemovingWorkerPool.
+// removalReason returns the flow reason while IBM removes the victims: ReplacingWorker (a Replace, and a Surge, whose
+// removal by name replaces due workers), Resizing or RemovingWorkerPool.
 //
 // Parameters:
 //   - op: the removal.
 func removalReason(op infrav1.WorkerDisruptionOperation) DisruptionReason {
 	switch op {
-	case infrav1.WorkerDisruptionOperationReplace:
+	case infrav1.WorkerDisruptionOperationReplace, infrav1.WorkerDisruptionOperationSurge:
 		return ReasonReplacingWorker
 	case infrav1.WorkerDisruptionOperationScaleDown:
 		return ReasonResizing
