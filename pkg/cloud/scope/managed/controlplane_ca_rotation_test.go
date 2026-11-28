@@ -19,6 +19,7 @@ package managed
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -289,6 +290,56 @@ func TestDecideCARotation(t *testing.T) {
 				g.Expect(r.CreateAttempts).To(Equal(int32(2)))
 				g.Expect(r.CreateRequestTime.Time).To(Equal(caNow))
 			}},
+		{name: "row 4: IBM's 404 to that request stays within the grace", in: func() CARotationInput {
+			record := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caNow.Add(-time.Hour)),
+				CreateRequestTime: metav1.NewTime(caNow.Add(-4 * time.Minute)), CreateAttempts: 1}
+			refused := metav1.Condition{Type: controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition,
+				Status: metav1.ConditionFalse, Reason: reason("WaitingForIBM"), Message: "IBM Cloud answered CAPIBM's request asking " +
+					"for a new CA of IBM cluster iksclusterid00000001 with HTTP 404 (IBM code A0006, \"" + caA0006Description + "\"), " +
+					"although GetCluster found the cluster in resource group rg-1 a moment before"}
+			return CARotationInput{RotateAfter: caNow.Add(-time.Hour), Record: record, Cluster: caCapture(t, "none"), Current: &refused,
+				Now: caNow}
+		}, wantStatus: falseStatus, wantReason: reason("WaitingForIBM"), wantPoll: IntervalSteadyState,
+			wantRecheck: caNow.Add(6 * time.Minute), wantMessage: []string{"HTTP 404 (IBM code A0006, \"The specified cluster"},
+			wantNoMessage: []string{"does not show the create step yet"}},
+		{name: "row 4: within the grace a master IBM refreshes keeps IBM's answer, not a state IBM may leave before the resend",
+			in: func() CARotationInput {
+				record := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caNow.Add(-time.Hour)),
+					CreateRequestTime: metav1.NewTime(caNow.Add(-4 * time.Minute)), CreateAttempts: 1}
+				refused := metav1.Condition{Status: metav1.ConditionFalse, Reason: reason("WaitingForIBM"), Message: "IBM answered 404"}
+				c := caCapture(t, "none")
+				c.MasterState = "updating"
+				return CARotationInput{RotateAfter: caNow.Add(-time.Hour), Record: record, Cluster: c, Current: &refused, Now: caNow}
+			}, wantStatus: falseStatus, wantReason: reason("WaitingForIBM"), wantRecheck: caNow.Add(6 * time.Minute),
+			wantMessage: []string{"IBM answered 404"}, wantNoMessage: []string{"masterState"}},
+		{name: "row 4: within the grace a master IBM refreshes keeps a request whose answer was lost in flight",
+			in: func() CARotationInput {
+				record := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caNow.Add(-time.Hour)),
+					CreateRequestTime: metav1.NewTime(caNow.Add(-4 * time.Minute)), CreateAttempts: 1}
+				creating := metav1.Condition{Status: metav1.ConditionFalse, Reason: reason("CreatingCertificateAuthority"),
+					Message: "CAPIBM asks IBM for a new CA (attempt 1)"}
+				c := caCapture(t, "none")
+				c.MasterState = "updating"
+				return CARotationInput{RotateAfter: caNow.Add(-time.Hour), Record: record, Cluster: c, Current: &creating, Now: caNow}
+			}, wantStatus: falseStatus, wantReason: reason("CreatingCertificateAuthority"), wantPoll: IntervalCARotation,
+			wantRecheck: caNow.Add(6 * time.Minute), wantMessage: []string{"IBM does not show the create step yet"}},
+		{name: "row 4: after the grace a master IBM refreshes holds the next request", in: func() CARotationInput {
+			record := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caNow.Add(-time.Hour)),
+				CreateRequestTime: metav1.NewTime(caNow.Add(-caCreateGrace)), CreateAttempts: 1}
+			refused := metav1.Condition{Status: metav1.ConditionFalse, Reason: reason("WaitingForIBM"), Message: "IBM answered 404"}
+			c := caCapture(t, "none")
+			c.MasterState = "updating"
+			return CARotationInput{RotateAfter: caNow.Add(-time.Hour), Record: record, Cluster: c, Current: &refused, Now: caNow}
+		}, wantStatus: falseStatus, wantReason: reason("WaitingForIBM"), wantPoll: IntervalSteadyState,
+			wantMessage: []string{"IBM reports masterState updating"}, wantNoMessage: []string{"IBM answered 404"}},
+		{name: "row 4: IBM's refusal is kept for its hour whatever IBM's state", in: func() CARotationInput {
+			record := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caNow.Add(-2 * time.Hour)),
+				CreateRequestTime: metav1.NewTime(caNow.Add(-30 * time.Minute)), CreateAttempts: 1}
+			c := caCapture(t, "none")
+			c.State = "critical"
+			return CARotationInput{RotateAfter: caNow.Add(-2 * time.Hour), Record: record, Cluster: c, Current: caRefused(),
+				Generation: 1, Now: caNow}
+		}, wantStatus: falseStatus, wantReason: reason("RotationRefused"), wantRecheck: caNow.Add(30 * time.Minute)},
 		{name: "row 4: a master update in flight goes first", in: func() CARotationInput {
 			return CARotationInput{RotateAfter: caNow.Add(-time.Minute), Cluster: caCapture(t, "none"), Now: caNow,
 				MasterUpdate: "IBM is updating the master of cluster iksclusterid00000001 to 1.37.1_1549"}
@@ -320,6 +371,36 @@ func TestDecideCARotation(t *testing.T) {
 			wantRecord: func(g Gomega, r controlplanev1.CertificateAuthorityRotation) {
 				g.Expect(r.CreateAttempts).To(Equal(int32(1)), "the attempts count the requests for one rotateAfter")
 			}},
+		// A refused request is in nobody's hands, so the create grace, which protects a request IBM may have taken, does
+		// not hold it once a change of the spec has ended the refusal's hour: the refusal's "or after a change of the
+		// spec" means at once, not at the end of the grace, and the condition never says IBM may show the step yet.
+		{name: "row 4: a changed spec asks again at once after a refusal, also within the create grace", in: func() CARotationInput {
+			record := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caNow.Add(-2 * time.Hour)),
+				CreateRequestTime: metav1.NewTime(caNow.Add(-2 * time.Minute)), CreateAttempts: 1}
+			return CARotationInput{RotateAfter: caNow.Add(-2 * time.Hour), Record: record, Cluster: caCapture(t, "none"),
+				Current: caRefused(), Generation: 2, Now: caNow}
+		}, wantStatus: falseStatus, wantReason: reason("CreatingCertificateAuthority"), wantCreate: true, wantPoll: IntervalCARotation,
+			wantMessage: []string{"(attempt 2)"}, wantNoMessage: []string{"does not show"},
+			wantRecord: func(g Gomega, r controlplanev1.CertificateAuthorityRotation) {
+				g.Expect(r.CreateAttempts).To(Equal(int32(2)))
+				g.Expect(r.CreateRequestTime.Time).To(Equal(caNow))
+			}},
+		{name: "row 4: within the create grace IBM's refusal of this generation is kept, not the grace text", in: func() CARotationInput {
+			record := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caNow.Add(-2 * time.Hour)),
+				CreateRequestTime: metav1.NewTime(caNow.Add(-2 * time.Minute)), CreateAttempts: 1}
+			return CARotationInput{RotateAfter: caNow.Add(-2 * time.Hour), Record: record, Cluster: caCapture(t, "none"),
+				Current: caRefused(), Generation: 1, Now: caNow}
+		}, wantStatus: falseStatus, wantReason: reason("RotationRefused"), wantPoll: IntervalSteadyState,
+			wantRecheck: caNow.Add(58 * time.Minute), wantNoMessage: []string{"does not show"}},
+		{name: "row 4: a changed spec after a refusal still waits for a master IBM refreshes", in: func() CARotationInput {
+			record := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caNow.Add(-2 * time.Hour)),
+				CreateRequestTime: metav1.NewTime(caNow.Add(-2 * time.Minute)), CreateAttempts: 1}
+			c := caCapture(t, "none")
+			c.MasterState = "updating"
+			return CARotationInput{RotateAfter: caNow.Add(-2 * time.Hour), Record: record, Cluster: c, Current: caRefused(),
+				Generation: 2, Now: caNow}
+		}, wantStatus: falseStatus, wantReason: reason("WaitingForIBM"), wantPoll: IntervalSteadyState,
+			wantMessage: []string{"IBM reports masterState updating"}, wantNoMessage: []string{"does not show"}},
 		{name: "row 4: after an hour the refused request is sent again", in: func() CARotationInput {
 			record := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caNow.Add(-2 * time.Hour)),
 				CreateRequestTime: metav1.NewTime(caNow.Add(-caRefusalRetry)), CreateAttempts: 1}
@@ -584,6 +665,16 @@ func TestDecideCARotation(t *testing.T) {
 			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Record: record, Cluster: caCapture(t, "ready_for_rotation"),
 				Pools: caPools(caDone()), Current: caRefused(), Generation: 1, Now: caNow}
 		}, wantStatus: falseStatus, wantReason: reason("RotationRefused"), wantRecheck: caNow.Add(58 * time.Minute)},
+		{name: "row 6: a changed spec asks again at once after a refused rotate, also within the rotate retry", in: func() CARotationInput {
+			record := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caIKSStart.Add(-time.Minute)),
+				RotateRequestTime: metav1.NewTime(caNow.Add(-2 * time.Minute))}
+			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Record: record, Cluster: caCapture(t, "ready_for_rotation"),
+				Pools: caPools(caDone()), Current: caRefused(), Generation: 2, Now: caNow}
+		}, wantStatus: falseStatus, wantReason: reason("RotatingCertificateAuthority"), wantRotate: true, wantPoll: IntervalCARotation,
+			wantNoMessage: []string{"does not show"},
+			wantRecord: func(g Gomega, r controlplanev1.CertificateAuthorityRotation) {
+				g.Expect(r.RotateRequestTime.Time).To(Equal(caNow))
+			}},
 		{name: "row 6: five minutes after Effc1 the rotate is sent again", in: func() CARotationInput {
 			record := controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(caIKSStart.Add(-time.Minute)),
 				RotateRequestTime: metav1.NewTime(caNow.Add(-caRotateRetry))}
@@ -777,9 +868,30 @@ func TestDecideCARotationValidation(t *testing.T) {
 	g.Expect(err).To(MatchError(ContainSubstring("CARotationInput.Now is not set")))
 }
 
+// The live answers the CA rotation tests replay: IBM's answer to the createCA of 2026-11-27T20:57:02Z, sent without
+// X-Auth-Resource-Group for an existing cluster (kubernetesservice testdata/error-A0006-createCA-no-resource-group.json),
+// and its answer to a createCA for a cluster IBM does not know (2026-11-26, testdata/error-G0004-createCA-unknown-cluster.json).
+const (
+	caA0006Description = "The specified cluster could not be found. If applicable, make sure that you target the correct " +
+		"resource group or region."
+	caG0004Description = "The specified cluster could not be found. If applicable, make sure that you target the correct " +
+		"account and resource group."
+)
+
+// caA0006 returns IBM's live 404 A0006 answer to op, with the fixture's scrubbed incident ID.
+func caA0006(op kubernetesservice.Operation) error {
+	return &kubernetesservice.APIError{Operation: op, StatusCode: http.StatusNotFound, Code: "A0006", Description: caA0006Description,
+		IncidentID: "00000000-0000-4000-8000-0000000000f8"}
+}
+
 // TestCARotationCallOutcome maps IBM's answers to the CA requests: success, the live Effc1 (with and without IBM pools no
-// IBMCloudManagedMachinePool manages), 403 and 400 (RotationRefused, kept for an hour), and the answers the common
-// handling retries.
+// IBMCloudManagedMachinePool manages), 403 and 400 (RotationRefused, kept for an hour), IBM's busy answers and its 404
+// (WaitingForIBM for the request's own hold), the refusals whose outcome the common handling picks (401, the IAM token
+// service's refusal, 429, another 4xx: their answer reaches the condition all the same), and the answers that are no
+// refusal (a 5xx, IBM's internal error, a lost answer: the decision's condition stays). Every refusal names IBM's
+// status, code and description, never its incident ID, and never the decision's "does not show the step yet"; the
+// condition is set exactly when caRequestRefused says the answer is a refusal; and every refusal of the rotate names the
+// IBM pools no IBMCloudManagedMachinePool manages when the decision has any.
 func TestCARotationCallOutcome(t *testing.T) {
 	sent := caNow
 	create := CARotationAction{Record: controlplanev1.CertificateAuthorityRotation{CreateRequestTime: metav1.NewTime(sent)}}
@@ -792,24 +904,36 @@ func TestCARotationCallOutcome(t *testing.T) {
 	apiErr := func(op kubernetesservice.Operation, status int, code string) error {
 		return &kubernetesservice.APIError{Operation: op, StatusCode: status, Code: code, IncidentID: "incident-2"}
 	}
+	described := func(op kubernetesservice.Operation, status int, code, description string) error {
+		return &kubernetesservice.APIError{Operation: op, StatusCode: status, Code: code, Description: description, IncidentID: "incident-3"}
+	}
+	const (
+		createWhat = "IBM Cloud answered CAPIBM's request asking for a new CA of IBM cluster iksclusterid00000001 with "
+		rotateWhat = "IBM Cloud answered CAPIBM's request asking to rotate IBM cluster iksclusterid00000001 to its new CA with "
+		// The ends of the holds of a request sent at caNow.
+		createAgain  = "2026-11-26T03:10:00Z"
+		rotateAgain  = "2026-11-26T03:05:00Z"
+		refusalAgain = "2026-11-26T04:00:00Z"
+	)
 	testCases := []struct {
-		name         string
-		op           kubernetesservice.Operation
-		err          error
-		action       CARotationAction
-		wantAccepted bool
-		wantHandled  bool
-		wantTerminal bool
-		wantReason   string
-		wantMessage  []string
-		wantRecheck  time.Time
+		name          string
+		op            kubernetesservice.Operation
+		err           error
+		action        CARotationAction
+		wantAccepted  bool
+		wantHandled   bool
+		wantTerminal  bool
+		wantReason    string
+		wantMessage   []string
+		wantNoMessage []string
+		wantRecheck   time.Time
 	}{
 		{name: "createCA taken", op: kubernetesservice.OpCreateCA, action: create, wantAccepted: true, wantHandled: true},
 		{name: "rotateCACert taken", op: kubernetesservice.OpRotateCACertificate, action: rotate, wantAccepted: true, wantHandled: true},
 		{name: "Effc1 waits for IBM and quotes it", op: kubernetesservice.OpRotateCACertificate, err: effc1, action: rotate,
 			wantHandled: true, wantReason: "WaitingForIBM", wantRecheck: sent.Add(caRotateRetry),
 			wantMessage: []string{"refused the rotate of cluster iksclusterid00000001 with HTTP 400 (IBM code Effc1): " +
-				"\"Before you can start this operation", "CAPIBM asks again at 2026-11-26T03:05:00Z"}},
+				"\"Before you can start this operation", "CAPIBM asks again at " + rotateAgain}},
 		{name: "Effc1 with unmanaged pools names them", op: kubernetesservice.OpRotateCACertificate, err: effc1, action: unmanaged,
 			wantHandled: true, wantReason: "WaitingForUnmanagedWorkers", wantRecheck: sent.Add(caRotateRetry),
 			wantMessage: []string{caUnmanagedNote + ": legacy (2 workers)"}},
@@ -817,19 +941,42 @@ func TestCARotationCallOutcome(t *testing.T) {
 			err: apiErr(kubernetesservice.OpCreateCA, http.StatusForbidden, "E0033"), action: create, wantHandled: true, wantTerminal: true,
 			wantReason: "RotationRefused", wantRecheck: sent.Add(caRefusalRetry),
 			wantMessage: []string{"IBM Cloud refused asking for a new CA of IBM cluster iksclusterid00000001 with HTTP 403 (IBM code " +
-				"E0033): the credentials of the CAPIBM controller identity need", "CAPIBM asks again at 2026-11-26T04:00:00Z"}},
+				"E0033): the credentials of the CAPIBM controller identity need", "CAPIBM asks again at " + refusalAgain}},
+		{name: "403 with a description quotes it after the code", op: kubernetesservice.OpCreateCA,
+			err:    described(kubernetesservice.OpCreateCA, http.StatusForbidden, "E0033", "You are not authorized to complete this action."),
+			action: create, wantHandled: true, wantTerminal: true, wantReason: "RotationRefused", wantRecheck: sent.Add(caRefusalRetry),
+			wantMessage: []string{"with HTTP 403 (IBM code E0033, \"You are not authorized to complete this action.\"): the " +
+				"credentials of the CAPIBM controller identity need"}},
 		{name: "400 to the rotate without Effc1 is RotationRefused", op: kubernetesservice.OpRotateCACertificate,
 			err: apiErr(kubernetesservice.OpRotateCACertificate, http.StatusBadRequest, "E1234"), action: rotate, wantHandled: true,
 			wantTerminal: true, wantReason: "RotationRefused", wantRecheck: sent.Add(caRefusalRetry),
-			wantMessage: []string{"with HTTP 400 (IBM code E1234)"}},
+			wantMessage: []string{"IBM Cloud refused asking to rotate IBM cluster iksclusterid00000001 to its new CA with HTTP 400 " +
+				"(IBM code E1234); CAPIBM asks again at " + refusalAgain + " or after a change of the spec"}},
+		{name: "400 with a description quotes it instead of pointing at the log", op: kubernetesservice.OpCreateCA,
+			err:    described(kubernetesservice.OpCreateCA, http.StatusBadRequest, "E1234", "The request body is not valid."),
+			action: create, wantHandled: true, wantTerminal: true, wantReason: "RotationRefused", wantRecheck: sent.Add(caRefusalRetry),
+			wantMessage:   []string{"with HTTP 400 (IBM code E1234, \"The request body is not valid.\"); CAPIBM asks again at"},
+			wantNoMessage: []string{"controller log"}},
+		{name: "a request kubernetesservice refused to send names its reason, not an HTTP status", op: kubernetesservice.OpCreateCA,
+			err:    fmt.Errorf("%w: %s: the resource group ID is empty", kubernetesservice.ErrInvalidRequest, kubernetesservice.OpCreateCA),
+			action: create, wantHandled: true, wantTerminal: true, wantReason: "RotationRefused", wantRecheck: sent.Add(caRefusalRetry),
+			wantMessage: []string{"CAPIBM did not send its request asking for a new CA of IBM cluster iksclusterid00000001: " +
+				"kubernetesservice: invalid request, nothing was sent to IBM Cloud: CreateCA: the resource group ID is empty; CAPIBM " +
+				"asks again at " + refusalAgain},
+			wantNoMessage: []string{"HTTP"}},
 		// IBM's busy answers (the codes observed on updateMaster, and any other 409): IBM took nothing, so they wait for
 		// the request's own hold, never an hour.
 		{name: "400 Ef9cc to createCA waits for the create grace", op: kubernetesservice.OpCreateCA,
 			err: apiErr(kubernetesservice.OpCreateCA, http.StatusBadRequest, "Ef9cc"), action: create, wantHandled: true,
 			wantReason: "WaitingForIBM", wantRecheck: sent.Add(caCreateGrace),
-			wantMessage: []string{"IBM Cloud answered CAPIBM's request asking for a new CA of IBM cluster iksclusterid00000001 with " +
-				"HTTP 400 (IBM code Ef9cc): the master is not in the deployed state, for example while IBM refreshes it, so IBM took " +
-				"nothing; CAPIBM asks again at 2026-11-26T03:10:00Z"}},
+			wantMessage: []string{createWhat + "HTTP 400 (IBM code Ef9cc): the master is not in the deployed state, for example while " +
+				"IBM refreshes it, so IBM took nothing; CAPIBM asks again at " + createAgain}},
+		{name: "Ef9cc with IBM's live description quotes it", op: kubernetesservice.OpCreateCA,
+			err: described(kubernetesservice.OpCreateCA, http.StatusBadRequest, "Ef9cc",
+				"The cluster could not be updated. The master must be in the deployed state to perform and update."),
+			action: create, wantHandled: true, wantReason: "WaitingForIBM", wantRecheck: sent.Add(caCreateGrace),
+			wantMessage: []string{createWhat + "HTTP 400 (IBM code Ef9cc, \"The cluster could not be updated. The master must be in " +
+				"the deployed state to perform and update.\"): the master is not in the deployed state"}},
 		{name: "409 E27fd to createCA waits for the create grace", op: kubernetesservice.OpCreateCA,
 			err: apiErr(kubernetesservice.OpCreateCA, http.StatusConflict, "E27fd"), action: create, wantHandled: true,
 			wantReason: "WaitingForIBM", wantRecheck: sent.Add(caCreateGrace),
@@ -837,15 +984,57 @@ func TestCARotationCallOutcome(t *testing.T) {
 		{name: "another 409 to the rotate waits for the rotate retry", op: kubernetesservice.OpRotateCACertificate,
 			err: apiErr(kubernetesservice.OpRotateCACertificate, http.StatusConflict, ""), action: rotate, wantHandled: true,
 			wantReason: "WaitingForIBM", wantRecheck: sent.Add(caRotateRetry),
-			wantMessage: []string{"asking to rotate IBM cluster iksclusterid00000001 to its new CA with HTTP 409: another operation " +
-				"on the cluster is in progress, so IBM took nothing; CAPIBM asks again at 2026-11-26T03:05:00Z"}},
-		{name: "500 is left to the common handling", op: kubernetesservice.OpCreateCA,
+			wantMessage: []string{rotateWhat + "HTTP 409: another operation on the cluster is in progress, so IBM took nothing; CAPIBM " +
+				"asks again at " + rotateAgain}},
+		// IBM's 404 for a cluster this reconcile's GetCluster found: the live A0006 of 2026-11-27, and G0004.
+		{name: "the live 404 A0006 to createCA reaches the condition and waits for the create grace", op: kubernetesservice.OpCreateCA,
+			err: caA0006(kubernetesservice.OpCreateCA), action: create, wantHandled: true, wantReason: "WaitingForIBM",
+			wantRecheck: sent.Add(caCreateGrace),
+			wantMessage: []string{createWhat + "HTTP 404 (IBM code A0006, \"" + caA0006Description + "\"), although GetCluster found " +
+				"the cluster in resource group rg-1 a moment before and the request targeted that resource group; IBM took nothing, " +
+				"and CAPIBM asks again at " + createAgain + " (a cluster that is gone is reported by IBMClusterProvisioned)"}},
+		{name: "a 404 G0004 to the rotate waits for the rotate retry", op: kubernetesservice.OpRotateCACertificate,
+			err: described(kubernetesservice.OpRotateCACertificate, http.StatusNotFound, "G0004", caG0004Description), action: rotate,
+			wantHandled: true, wantReason: "WaitingForIBM", wantRecheck: sent.Add(caRotateRetry),
+			wantMessage: []string{rotateWhat + "HTTP 404 (IBM code G0004, \"" + caG0004Description + "\"), although GetCluster",
+				"CAPIBM asks again at " + rotateAgain}},
+		{name: "a 404 without code or description still names the status", op: kubernetesservice.OpCreateCA,
+			err: apiErr(kubernetesservice.OpCreateCA, http.StatusNotFound, ""), action: create, wantHandled: true,
+			wantReason: "WaitingForIBM", wantRecheck: sent.Add(caCreateGrace),
+			wantMessage: []string{createWhat + "HTTP 404, although GetCluster found the cluster in resource group rg-1"}},
+		// Refusals whose outcome the common handling picks (Handled false), but whose answer reaches the condition.
+		{name: "a 401 reaches the condition and leaves the authenticator to the common handling", op: kubernetesservice.OpRotateCACertificate,
+			err:    described(kubernetesservice.OpRotateCACertificate, http.StatusUnauthorized, "E0001", "The token is expired."),
+			action: rotate, wantReason: "WaitingForIBM", wantRecheck: sent.Add(caRotateRetry),
+			wantMessage: []string{"IBM Cloud rejected the credentials of the CAPIBM controller identity with HTTP 401 while asking to " +
+				"rotate IBM cluster iksclusterid00000001 to its new CA (IBM code E0001, \"The token is expired.\"); IBM took nothing; " +
+				"CAPIBM rebuilds its authenticator and asks again at " + rotateAgain + "; check that the API key of the CAPIBM " +
+				"controller identity is valid and not deleted"}},
+		{name: "the IAM token service's refusal says the request was not sent", op: kubernetesservice.OpCreateCA,
+			err:    &kubernetesservice.CredentialsRejectedError{Operation: kubernetesservice.OpCreateCA, IAMStatus: http.StatusBadRequest},
+			action: create, wantReason: "WaitingForIBM", wantRecheck: sent.Add(caCreateGrace),
+			wantMessage: []string{"The IAM token service of IBM Cloud rejected the credentials of the CAPIBM controller identity with " +
+				"HTTP 400 while asking for a new CA of IBM cluster iksclusterid00000001, so the request was not sent; CAPIBM rebuilds " +
+				"its authenticator and asks again at " + createAgain},
+			wantNoMessage: []string{"IBM took nothing"}},
+		{name: "a 429 reaches the condition and leaves Retry-After to the common handling", op: kubernetesservice.OpCreateCA,
+			err: apiErr(kubernetesservice.OpCreateCA, http.StatusTooManyRequests, ""), action: create, wantReason: "WaitingForIBM",
+			wantRecheck: sent.Add(caCreateGrace),
+			wantMessage: []string{createWhat + "HTTP 429: IBM limits the rate of requests, so IBM took nothing; CAPIBM asks again at " +
+				createAgain + ", and not before IBM's Retry-After"}},
+		{name: "another 4xx without a row reaches the condition", op: kubernetesservice.OpRotateCACertificate,
+			err:    described(kubernetesservice.OpRotateCACertificate, http.StatusMethodNotAllowed, "", "Method Not Allowed"),
+			action: rotate, wantReason: "WaitingForIBM", wantRecheck: sent.Add(caRotateRetry),
+			wantMessage: []string{rotateWhat + "HTTP 405 (\"Method Not Allowed\"), an answer CAPIBM has no rule for; IBM took nothing, " +
+				"and CAPIBM asks again at " + rotateAgain}},
+		// No refusal: IBM may have taken the request, so the decision's condition (a request that may be in flight) stays.
+		{name: "a 500 keeps the decision's condition", op: kubernetesservice.OpCreateCA,
 			err: apiErr(kubernetesservice.OpCreateCA, http.StatusInternalServerError, ""), action: create},
-		{name: "a lost answer is left to the common handling", op: kubernetesservice.OpCreateCA, err: errors.New("timeout"), action: create},
-		{name: "404 G0004 is left to the next GetCluster", op: kubernetesservice.OpCreateCA,
-			err: apiErr(kubernetesservice.OpCreateCA, http.StatusNotFound, "G0004"), action: create},
-		{name: "401 is left to the common handling", op: kubernetesservice.OpRotateCACertificate,
-			err: apiErr(kubernetesservice.OpRotateCACertificate, http.StatusUnauthorized, ""), action: rotate},
+		{name: "IBM's internal error E0004 keeps the decision's condition whatever its status", op: kubernetesservice.OpCreateCA,
+			err: described(kubernetesservice.OpCreateCA, http.StatusBadRequest, "E0004", "An internal error occurred."), action: create},
+		{name: "a lost answer keeps the decision's condition", op: kubernetesservice.OpCreateCA, err: errors.New("timeout"), action: create},
+		{name: "an answer outside 4xx and 5xx keeps the decision's condition", op: kubernetesservice.OpRotateCACertificate,
+			err: apiErr(kubernetesservice.OpRotateCACertificate, http.StatusPermanentRedirect, ""), action: rotate},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -860,12 +1049,66 @@ func TestCARotationCallOutcome(t *testing.T) {
 			for _, part := range tc.wantMessage {
 				g.Expect(result.Condition.Message).To(ContainSubstring(part))
 			}
+			for _, part := range tc.wantNoMessage {
+				g.Expect(result.Condition.Message).NotTo(ContainSubstring(part))
+			}
 			g.Expect(result.Condition.Message).NotTo(ContainSubstring("incident"), "an incident ID changes with every answer")
+			g.Expect(result.Condition.Message).NotTo(ContainSubstring("does not show"), "a refusal is no step IBM may show yet")
+			// Exactly a refusal reaches the condition; an answer that is no refusal leaves the decision's in place.
+			g.Expect(result.Condition.Type != "").To(Equal(caRequestRefused(tc.op, tc.err)), "the condition is set exactly for a refusal")
+			if len(tc.action.Unmanaged) == 0 {
+				g.Expect(result.Condition.Message).NotTo(ContainSubstring(caUnmanagedNote), "only a decision with unmanaged pools names them")
+			}
 			if result.Condition.Type != "" {
+				g.Expect(result.Condition.Type).To(Equal(controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition))
 				g.Expect(result.Condition.Status).To(Equal(metav1.ConditionFalse))
 			}
 		})
 	}
+
+	// Every refusal of the rotate names the IBM pools no IBMCloudManagedMachinePool manages, once and at the end, as every
+	// other message of row 6 does: the decision keeps the refusal until the next request and reads the note to tell that
+	// the Warning was emitted (TestDecideCARotationWarnsOnceAboutUnmanagedPools). An answer that is no refusal sets no
+	// condition, so the decision's, which names them, stays.
+	t.Run("every refusal of the rotate names the unmanaged pools", func(t *testing.T) {
+		op := kubernetesservice.OpRotateCACertificate
+		note := unmanagedNote(unmanaged.Unmanaged)
+		for _, answer := range []struct {
+			name    string
+			err     error
+			refusal bool
+		}{
+			{name: "Effc1", err: effc1, refusal: true},
+			{name: "409", err: apiErr(op, http.StatusConflict, ""), refusal: true},
+			{name: "400 Ef9cc", err: apiErr(op, http.StatusBadRequest, "Ef9cc"), refusal: true},
+			{name: "409 E27fd", err: apiErr(op, http.StatusConflict, "E27fd"), refusal: true},
+			{name: "404 G0004", err: described(op, http.StatusNotFound, "G0004", caG0004Description), refusal: true},
+			{name: "401", err: apiErr(op, http.StatusUnauthorized, ""), refusal: true},
+			{name: "the IAM token service's refusal", err: &kubernetesservice.CredentialsRejectedError{Operation: op,
+				IAMStatus: http.StatusBadRequest}, refusal: true},
+			{name: "429", err: apiErr(op, http.StatusTooManyRequests, ""), refusal: true},
+			{name: "405", err: apiErr(op, http.StatusMethodNotAllowed, ""), refusal: true},
+			{name: "403", err: apiErr(op, http.StatusForbidden, "E0033"), refusal: true},
+			{name: "400", err: described(op, http.StatusBadRequest, "E1234", "The request body is not valid."), refusal: true},
+			{name: "a request kubernetesservice refused to send", err: fmt.Errorf("%w: %s: the resource group ID is empty",
+				kubernetesservice.ErrInvalidRequest, op), refusal: true},
+			{name: "500", err: apiErr(op, http.StatusInternalServerError, "")},
+			{name: "400 E0004", err: apiErr(op, http.StatusBadRequest, "E0004")},
+			{name: "a lost answer", err: context.DeadlineExceeded},
+		} {
+			t.Run(answer.name, func(t *testing.T) {
+				g := NewWithT(t)
+				result, err := CARotationCallOutcome(op, answer.err, unmanaged, "iksclusterid00000001", "the CAPIBM controller identity", "rg-1")
+				g.Expect(err).NotTo(HaveOccurred())
+				if !answer.refusal {
+					g.Expect(result.Condition.Type).To(BeEmpty(), "the decision's condition, which names the pools, stays")
+					return
+				}
+				g.Expect(result.Condition.Message).To(HaveSuffix(note))
+				g.Expect(strings.Count(result.Condition.Message, caUnmanagedNote)).To(Equal(1))
+			})
+		}
+	})
 
 	t.Run("refuses an operation that is no CA request", func(t *testing.T) {
 		g := NewWithT(t)
@@ -877,6 +1120,256 @@ func TestCARotationCallOutcome(t *testing.T) {
 		_, err := CARotationCallOutcome(kubernetesservice.OpRotateCACertificate, nil, create, "c", "id", "rg")
 		g.Expect(err).To(MatchError(ContainSubstring("needs the request time of RotateCACertificate")))
 	})
+}
+
+// TestCAIBMReference pins how a CertificateAuthorityUpToDate message names IBM's code and description: both, either, or
+// nothing; the description folded to one line, quoted (a quote in it escaped) and cut at caMaxIBMDescription characters
+// (not bytes); never the incident ID.
+func TestCAIBMReference(t *testing.T) {
+	answer := func(code, description string) error {
+		return &kubernetesservice.APIError{Operation: kubernetesservice.OpCreateCA, StatusCode: http.StatusNotFound, Code: code,
+			Description: description, IncidentID: "incident-4"}
+	}
+	long := strings.Repeat("é", caMaxIBMDescription+1)
+	testCases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "code and description", err: caA0006(kubernetesservice.OpCreateCA),
+			want: " (IBM code A0006, \"" + caA0006Description + "\")"},
+		{name: "code only", err: answer("G0004", ""), want: " (IBM code G0004)"},
+		{name: "description only", err: answer("", "Not Found"), want: " (\"Not Found\")"},
+		{name: "neither", err: answer("", ""), want: ""},
+		{name: "white space only is no description", err: answer("G0004", " \n\t "), want: " (IBM code G0004)"},
+		{name: "the description is folded to one line", err: answer("E1234", "first line\n\tsecond   line "),
+			want: " (IBM code E1234, \"first line second line\")"},
+		{name: "a quote in the description is escaped", err: answer("E1234", `the "default" group`),
+			want: ` (IBM code E1234, "the \"default\" group")`},
+		{name: "a description at the limit is kept whole", err: answer("", long[:len(long)-len("é")]),
+			want: " (\"" + strings.Repeat("é", caMaxIBMDescription) + "\")"},
+		{name: "a longer description is cut at the limit in characters", err: answer("", long),
+			want: " (\"" + strings.Repeat("é", caMaxIBMDescription) + "...\")"},
+		{name: "an error that is no answer of IBM's", err: errors.New("timeout"), want: ""},
+		{name: "a wrapped answer", err: fmt.Errorf("sending: %w", answer("G0004", "")), want: " (IBM code G0004)"},
+		{name: "nil", want: ""},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			got := caIBMReference(tc.err)
+			g.Expect(got).To(Equal(tc.want))
+			g.Expect(got).NotTo(ContainSubstring("incident"))
+		})
+	}
+}
+
+// TestCARequestRefused pins which answers to a CA request are refusals (IBM took nothing), by kubernetesservice's class
+// as CARotationCallOutcome reads it: every class that names a refusal (whatever its status, for example IBM's busy
+// codes), the two requests that were never sent, and any other 4xx of IBM's; not success, a 5xx, IBM's internal error
+// E0004 whatever its status (Transient, so IBM may have taken the request), an answer outside 4xx without a row, or a
+// lost answer.
+func TestCARequestRefused(t *testing.T) {
+	create, rotate := kubernetesservice.OpCreateCA, kubernetesservice.OpRotateCACertificate
+	answer := func(op kubernetesservice.Operation, status int, code string) error {
+		return &kubernetesservice.APIError{Operation: op, StatusCode: status, Code: code}
+	}
+	testCases := []struct {
+		name string
+		op   kubernetesservice.Operation
+		err  error
+		want bool
+	}{
+		{name: "success", op: create, want: false},
+		{name: "400", op: create, err: answer(create, http.StatusBadRequest, ""), want: true},
+		{name: "401", op: create, err: answer(create, http.StatusUnauthorized, ""), want: true},
+		{name: "403", op: create, err: answer(create, http.StatusForbidden, "E0033"), want: true},
+		{name: "404", op: create, err: answer(create, http.StatusNotFound, "A0006"), want: true},
+		{name: "405, which no row classifies", op: create, err: answer(create, http.StatusMethodNotAllowed, ""), want: true},
+		{name: "409", op: rotate, err: answer(rotate, http.StatusConflict, ""), want: true},
+		{name: "422", op: create, err: answer(create, http.StatusUnprocessableEntity, ""), want: true},
+		{name: "429", op: create, err: answer(create, http.StatusTooManyRequests, ""), want: true},
+		{name: "499", op: create, err: answer(create, 499, ""), want: true},
+		{name: "400 Effc1 to the rotate", op: rotate, err: answer(rotate, http.StatusBadRequest, "Effc1"), want: true},
+		{name: "IBM's busy code Ef9cc whatever its status", op: create, err: answer(create, http.StatusServiceUnavailable, "Ef9cc"),
+			want: true},
+		{name: "a wrapped 404", op: create, err: fmt.Errorf("sending: %w", answer(create, http.StatusNotFound, "")), want: true},
+		{name: "a request kubernetesservice refused to send", op: create,
+			err: fmt.Errorf("%w: CreateCA: empty", kubernetesservice.ErrInvalidRequest), want: true},
+		{name: "the IAM token service's refusal", op: create, err: &kubernetesservice.CredentialsRejectedError{Operation: create,
+			IAMStatus: http.StatusBadRequest}, want: true},
+		{name: "IBM's internal error E0004 with a 400", op: create, err: answer(create, http.StatusBadRequest, "E0004"), want: false},
+		{name: "IBM's internal error E0004 with a 500", op: rotate, err: answer(rotate, http.StatusInternalServerError, "E0004"),
+			want: false},
+		{name: "500", op: create, err: answer(create, http.StatusInternalServerError, ""), want: false},
+		{name: "503", op: create, err: answer(create, http.StatusServiceUnavailable, ""), want: false},
+		{name: "308", op: create, err: answer(create, http.StatusPermanentRedirect, ""), want: false},
+		{name: "a lost answer", op: create, err: context.DeadlineExceeded, want: false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			NewWithT(t).Expect(caRequestRefused(tc.op, tc.err)).To(Equal(tc.want))
+		})
+	}
+}
+
+// TestDecideCARotationAfterARefusedRequest walks the reconciles after each refusal that is sent again at the end of the
+// request's own hold, as the controller does: the decision sends the request (createCA in row 4, rotateCACert in row 6),
+// CARotationCallOutcome makes IBM's refusal the condition, and every reconcile within the hold keeps that condition word
+// for word and sends nothing, also while IBM reports a master it is refreshing in between (the state check comes after
+// the holds), so the condition never falls back to "IBM does not show the step yet"; at the end of the hold the request
+// goes out again as the next attempt. This is the case of the live 404 A0006 of 2026-11-27, whose condition kept the
+// decision's text, retried every ten minutes.
+func TestDecideCARotationAfterARefusedRequest(t *testing.T) {
+	answers := []struct {
+		name string
+		err  func(op kubernetesservice.Operation) error
+	}{
+		{name: "the live 404 A0006", err: caA0006},
+		{name: "a 409", err: func(op kubernetesservice.Operation) error {
+			return &kubernetesservice.APIError{Operation: op, StatusCode: http.StatusConflict}
+		}},
+		{name: "a 401", err: func(op kubernetesservice.Operation) error {
+			return &kubernetesservice.APIError{Operation: op, StatusCode: http.StatusUnauthorized, Description: "The token is expired."}
+		}},
+		{name: "a 429", err: func(op kubernetesservice.Operation) error {
+			return &kubernetesservice.APIError{Operation: op, StatusCode: http.StatusTooManyRequests}
+		}},
+		{name: "a 405", err: func(op kubernetesservice.Operation) error {
+			return &kubernetesservice.APIError{Operation: op, StatusCode: http.StatusMethodNotAllowed}
+		}},
+	}
+	steps := []struct {
+		name    string
+		op      kubernetesservice.Operation
+		hold    time.Duration
+		capture string
+		pools   CARotationPools
+		// sent reports whether the decision sends the step's request.
+		sent func(CARotationAction) bool
+	}{
+		{name: "createCA", op: kubernetesservice.OpCreateCA, hold: caCreateGrace, capture: "none",
+			sent: func(a CARotationAction) bool { return a.CreateCA }},
+		{name: "rotateCACert", op: kubernetesservice.OpRotateCACertificate, hold: caRotateRetry, capture: "ready_for_rotation",
+			pools: caPools(caDone()), sent: func(a CARotationAction) bool { return a.RotateCA }},
+	}
+	for _, step := range steps {
+		for _, answer := range answers {
+			t.Run(step.name+" answered with "+answer.name, func(t *testing.T) {
+				g := NewWithT(t)
+				rotateAfter := caIKSStart.Add(-time.Minute)
+				decide := func(record controlplanev1.CertificateAuthorityRotation, current *metav1.Condition, now time.Time,
+					refreshing bool) CARotationAction {
+					c := caCapture(t, step.capture)
+					if refreshing {
+						c.MasterState = "updating"
+					}
+					action, err := DecideCARotation(CARotationInput{RotateAfter: rotateAfter, Record: record, Cluster: c,
+						Pools: step.pools, Current: current, Generation: 1, Now: now})
+					g.Expect(err).NotTo(HaveOccurred())
+					return action
+				}
+				first := decide(controlplanev1.CertificateAuthorityRotation{}, nil, caNow, false)
+				g.Expect(step.sent(first)).To(BeTrue(), "the request goes out")
+				result, err := CARotationCallOutcome(step.op, answer.err(step.op), first, "iksclusterid00000001",
+					"the CAPIBM controller identity", "rg-1")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(result.Condition.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForIBMReason))
+				g.Expect(result.RecheckAt).To(Equal(caNow.Add(step.hold)))
+				refusal := result.Condition
+				refusal.ObservedGeneration = 1
+
+				for _, after := range []time.Duration{time.Second, time.Minute, step.hold / 2, step.hold - time.Second} {
+					for _, refreshing := range []bool{false, true} {
+						held := decide(first.Record, &refusal, caNow.Add(after), refreshing)
+						g.Expect(step.sent(held)).To(BeFalse(), "nothing is sent within the hold (%s, refreshing %t)", after, refreshing)
+						g.Expect(held.Condition.Reason).To(Equal(refusal.Reason))
+						g.Expect(held.Condition.Message).To(Equal(refusal.Message), "IBM's answer stays (%s, refreshing %t)", after, refreshing)
+						g.Expect(held.RecheckAt).To(Equal(caNow.Add(step.hold)))
+						g.Expect(held.Poll).To(Equal(IntervalSteadyState))
+					}
+				}
+
+				again := decide(first.Record, &refusal, caNow.Add(step.hold), false)
+				g.Expect(step.sent(again)).To(BeTrue(), "the request goes out again when its hold ends")
+				g.Expect(again.Condition.Message).NotTo(Equal(refusal.Message))
+				if step.op == kubernetesservice.OpCreateCA {
+					g.Expect(again.Record.CreateAttempts).To(Equal(int32(2)))
+					g.Expect(again.Condition.Message).To(ContainSubstring("(attempt 2)"))
+				}
+				g.Expect(again.Record.RequestedAfter.Time).To(Equal(rotateAfter))
+
+				// At the end of the hold, a master IBM refreshes holds the next request, and the condition says so.
+				waiting := decide(first.Record, &refusal, caNow.Add(step.hold), true)
+				g.Expect(step.sent(waiting)).To(BeFalse())
+				g.Expect(waiting.Condition.Message).To(ContainSubstring("IBM reports masterState updating"))
+			})
+		}
+	}
+}
+
+// TestDecideCARotationWarnsOnceAboutUnmanagedPools walks the reconciles after IBM's answer to a rotate on a cluster with
+// an IBM pool no IBMCloudManagedMachinePool manages, as the controller does: the decision that sends the rotate warns
+// (WarnUnmanaged), CARotationCallOutcome makes a refusal the condition, and no decision within the hold that follows
+// warns again, because the condition the decision keeps names the pools, as every message of row 6 does ("the caller
+// warns once"). Without the pools in a refusal's message, every reconcile of the hold (five minutes, or the hour of a
+// RotationRefused) emitted the EventCARotationUnmanagedWorkers Warning again.
+func TestDecideCARotationWarnsOnceAboutUnmanagedPools(t *testing.T) {
+	op := kubernetesservice.OpRotateCACertificate
+	pools := caPools(caDone())
+	pools.IBM = append(pools.IBM, kubernetesservice.WorkerPool{ID: "pool-legacy", Name: "legacy", SizePerZone: 1,
+		Zones: []kubernetesservice.WorkerPoolZone{{ID: "eu-de-1", WorkerCount: 1}}})
+	answer := func(status int, code, description string) error {
+		return &kubernetesservice.APIError{Operation: op, StatusCode: status, Code: code, Description: description, IncidentID: "incident-5"}
+	}
+	answers := []struct {
+		name string
+		err  error
+		// hold is how long the decision keeps the condition the answer left.
+		hold time.Duration
+	}{
+		{name: "Effc1", err: answer(http.StatusBadRequest, "Effc1", "Before you can start this operation, replace the VPC cluster "+
+			"worker nodes."), hold: caRotateRetry},
+		{name: "a 409", err: answer(http.StatusConflict, "", ""), hold: caRotateRetry},
+		{name: "a 404 G0004", err: answer(http.StatusNotFound, "G0004", caG0004Description), hold: caRotateRetry},
+		{name: "a 401", err: answer(http.StatusUnauthorized, "", "The token is expired."), hold: caRotateRetry},
+		{name: "a 429", err: answer(http.StatusTooManyRequests, "", ""), hold: caRotateRetry},
+		{name: "a 405", err: answer(http.StatusMethodNotAllowed, "", "Method Not Allowed"), hold: caRotateRetry},
+		{name: "a 403", err: answer(http.StatusForbidden, "E0033", ""), hold: caRefusalRetry},
+		{name: "a 400", err: answer(http.StatusBadRequest, "E1234", "The request body is not valid."), hold: caRefusalRetry},
+		{name: "a 500, which is no refusal", err: answer(http.StatusInternalServerError, "", ""), hold: caRotateRetry},
+	}
+	for _, tc := range answers {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			rotateAfter := caIKSStart.Add(-time.Minute)
+			decide := func(record controlplanev1.CertificateAuthorityRotation, current *metav1.Condition, now time.Time) CARotationAction {
+				action, err := DecideCARotation(CARotationInput{RotateAfter: rotateAfter, Record: record,
+					Cluster: caCapture(t, "ready_for_rotation"), Pools: pools, Current: current, Generation: 1, Now: now})
+				g.Expect(err).NotTo(HaveOccurred())
+				return action
+			}
+			first := decide(controlplanev1.CertificateAuthorityRotation{}, nil, caNow)
+			g.Expect(first.RotateCA).To(BeTrue(), "unmanaged pools do not stop the rotate")
+			g.Expect(first.WarnUnmanaged).To(BeTrue(), "the decision that first names the pools warns")
+			result, err := CARotationCallOutcome(op, tc.err, first, "iksclusterid00000001", "the CAPIBM controller identity", "rg-1")
+			g.Expect(err).NotTo(HaveOccurred())
+			// The condition the reconcile leaves: IBM's refusal, or the decision's, which sendCARequest wrote before the call.
+			current := result.Condition
+			if current.Type == "" {
+				current = first.Condition
+			}
+			current.ObservedGeneration = 1
+			for _, after := range []time.Duration{time.Second, time.Minute, tc.hold / 2, tc.hold - time.Second} {
+				held := decide(first.Record, &current, caNow.Add(after))
+				g.Expect(held.RotateCA).To(BeFalse(), "nothing is sent within the hold (%s)", after)
+				g.Expect(held.WarnUnmanaged).To(BeFalse(), "the Warning is not emitted again (%s)", after)
+				g.Expect(held.Condition.Message).To(ContainSubstring(caUnmanagedNote+": legacy (1 worker)"), "%s", after)
+				current = held.Condition
+				current.ObservedGeneration = 1
+			}
+		})
+	}
 }
 
 // TestCARotationNextStep pins what finishes a rotation IBM waits on in ready_for_rotation: CAPIBM while rotateAfter asks

@@ -322,6 +322,45 @@ func TestControlPlaneCARotation(t *testing.T) {
 		g.Expect(f.controlPlane().Status.CertificateAuthority.Rotation.CreateAttempts).To(Equal(int32(2)))
 	})
 
+	// The refusal's message promises "or after a change of the spec": a change within the create grace sends the request
+	// at once, because the grace protects only a request IBM may have taken, and IBM refused this one.
+	t.Run("a_spec_change_after_a_403_to_createCA_sends_the_request_at_once_also_within_the_grace", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newCARotationFixture(t, nil)
+		at := caTestRotateAfter.Add(time.Minute)
+		f.clock.SetTime(at)
+		gomock.InOrder(f.expectObserve(cpCluster("normal")),
+			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(ibmError(kubernetesservice.OpCreateCA, http.StatusForbidden, "E0033")))
+		_, err := f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		refusal := f.caCondition(g, metav1.ConditionFalse, "RotationRefused")
+		g.Expect(refusal.Message).To(HaveSuffix("CAPIBM asks again at " + bindingTimeForTest(at.Add(time.Hour)) + " or after a change of the spec"))
+
+		// Without a change of the spec the refusal holds, also within the grace.
+		f.clock.SetTime(at.Add(time.Minute))
+		f.expectObserve(cpCluster("normal")) // no CreateCA
+		_, err = f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(f.caCondition(g, metav1.ConditionFalse, "RotationRefused").Message).To(Equal(refusal.Message))
+
+		// A spec change raises metadata.generation (the fake client does not, so the test does), for example after the
+		// owner granted the role: two minutes after the refused request, well within the ten-minute grace.
+		cp := f.controlPlane()
+		cp.Generation++
+		g.Expect(f.client.Update(ctx, cp)).To(Succeed())
+		f.clock.SetTime(at.Add(2 * time.Minute))
+		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil))
+		_, err = f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		record := f.controlPlane().Status.CertificateAuthority.Rotation
+		g.Expect(record.CreateAttempts).To(Equal(int32(2)))
+		g.Expect(record.CreateRequestTime.Time).To(BeTemporally("==", at.Add(2*time.Minute)))
+		condition := f.caCondition(g, metav1.ConditionFalse, "CreatingCertificateAuthority")
+		g.Expect(condition.Message).To(ContainSubstring("(attempt 2)"))
+		g.Expect(condition.Message).NotTo(ContainSubstring("does not show"), "IBM refused the request; it is not in flight")
+		g.Expect(f.caEvents()).To(ConsistOf(ContainSubstring("Normal CARotationCreateRequested IBM took the request CreateCA")))
+	})
+
 	t.Run("a_lost_createCA_answer_is_not_sent_again_within_the_grace", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newCARotationFixture(t, nil)
@@ -427,13 +466,26 @@ func caReadyFixture(t *testing.T) (*cpFixture, time.Time, time.Time) {
 	return f, start, cutoff
 }
 
-// TestControlPlaneCARotationCallFailures covers the answers of IBM that the CA step leaves to its common handling
-// (caCallFailed) and a failed pool listing: a 401 rebuilds the identity's authenticator, a 429 waits for Retry-After, a
-// 404 (G0004) is left to the next GetCluster; none of them sends the request again within its grace or retry, because
-// the request was on record before it went out. A failed ListWorkerPools sends no rotate but still records IBM's step
-// and the cutoff, which the pools read, and says what failed when IBM's answer is definitive.
+// caTestA0006 is IBM's live answer to the createCA of 2026-11-27T20:57:02Z for an existing cluster (kubernetesservice
+// testdata/error-A0006-createCA-no-resource-group.json; incident ID scrubbed), as an answer to op.
+func caTestA0006(op kubernetesservice.Operation) error {
+	return &kubernetesservice.APIError{Operation: op, StatusCode: http.StatusNotFound, Code: "A0006",
+		Description: "The specified cluster could not be found. If applicable, make sure that you target the correct resource " +
+			"group or region.", IncidentID: "00000000-0000-4000-8000-0000000000f8"}
+}
+
+// TestControlPlaneCARotationCallFailures covers the answers of IBM that are no acceptance and no refusal for an hour,
+// and a failed pool listing. IBM's 404 to a CA request while the reconcile's GetCluster finds the cluster (the live
+// A0006 of 2026-11-27) reaches CertificateAuthorityUpToDate with IBM's status, code and description, stays there for the
+// request's hold (ten minutes for createCA, five for rotateCACert) whatever IBM reports in between, and the request goes
+// out again when the hold ends. A 401 rebuilds the identity's authenticator, a 429 waits for Retry-After and a 4xx
+// without a row (405) goes to controller-runtime's backoff (the common handling, caCallFailed), and their answers reach
+// the condition too. A refusal of the rotate names the IBM pools no IBMCloudManagedMachinePool manages, so the Warning
+// about them is emitted once. None of them sends the request again within its hold, because the request was on record
+// before it went out. A failed ListWorkerPools sends no rotate but still
+// records IBM's step and the cutoff, which the pools read, and says what failed when IBM's answer is definitive.
 func TestControlPlaneCARotationCallFailures(t *testing.T) {
-	t.Run("a_401_to_createCA_rebuilds_the_authenticator_and_is_not_sent_again_within_the_grace", func(t *testing.T) {
+	t.Run("a_401_to_createCA_rebuilds_the_authenticator_reaches_the_condition_and_is_not_sent_again_within_the_grace", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newCARotationFixture(t, nil)
 		at := caTestRotateAfter.Add(time.Minute)
@@ -447,38 +499,101 @@ func TestControlPlaneCARotationCallFailures(t *testing.T) {
 		record := f.controlPlane().Status.CertificateAuthority.Rotation
 		g.Expect(record.CreateAttempts).To(Equal(int32(1)), "the request stays on record")
 		g.Expect(record.CreateRequestTime.Time).To(BeTemporally("==", at))
-		f.caCondition(g, metav1.ConditionFalse, "CreatingCertificateAuthority")
+		condition := f.caCondition(g, metav1.ConditionFalse, "WaitingForIBM")
+		g.Expect(condition.Message).To(ContainSubstring("IBM Cloud rejected the credentials of the CAPIBM controller identity with " +
+			"HTTP 401 while asking for a new CA of IBM cluster iksclusterid00000001; IBM took nothing; CAPIBM rebuilds its " +
+			"authenticator and asks again at " + bindingTimeForTest(at.Add(10*time.Minute))))
 		g.Expect(f.caEvents()).To(BeEmpty(), "IBM took nothing")
 
 		f.clock.SetTime(at.Add(5 * time.Minute))
 		f.expectObserve(cpCluster("normal")) // no CreateCA within the grace
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(f.caCondition(g, metav1.ConditionFalse, "CreatingCertificateAuthority").Message).To(ContainSubstring("IBM does not show the create step yet"))
+		g.Expect(f.caCondition(g, metav1.ConditionFalse, "WaitingForIBM").Message).To(Equal(condition.Message), "IBM's answer stays")
 	})
 
-	t.Run("a_404_G0004_to_createCA_is_left_to_the_next_GetCluster_and_not_sent_again_within_the_grace", func(t *testing.T) {
+	t.Run("IBM_s_404_A0006_to_createCA_while_GetCluster_finds_the_cluster_reaches_the_condition_and_is_sent_again_after_the_grace", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newCARotationFixture(t, nil)
 		at := caTestRotateAfter.Add(time.Minute)
 		f.clock.SetTime(at)
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(ibmError(kubernetesservice.OpCreateCA, http.StatusNotFound, "G0004")))
+			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(caTestA0006(kubernetesservice.OpCreateCA)))
 		result, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		expectRequeueWithin(g, result, 5*time.Minute+31*time.Second)
-		condition := f.caCondition(g, metav1.ConditionFalse, "CreatingCertificateAuthority")
-		g.Expect(condition.Message).To(ContainSubstring("CAPIBM asks IBM for a new CA (attempt 1)"), "the decision's condition stays")
+		condition := f.caCondition(g, metav1.ConditionFalse, "WaitingForIBM")
+		g.Expect(condition.Message).To(Equal("IBM Cloud answered CAPIBM's request asking for a new CA of IBM cluster " +
+			"iksclusterid00000001 with HTTP 404 (IBM code A0006, \"The specified cluster could not be found. If applicable, make " +
+			"sure that you target the correct resource group or region.\"), although GetCluster found the cluster in resource " +
+			"group " + testResourceGroupID + " a moment before and the request targeted that resource group; IBM took nothing, " +
+			"and CAPIBM asks again at " + bindingTimeForTest(at.Add(10*time.Minute)) + " (a cluster that is gone is reported by " +
+			"IBMClusterProvisioned)"))
 		g.Expect(f.builder.invalidated).To(BeEmpty())
+		g.Expect(f.caEvents()).To(BeEmpty(), "IBM took nothing")
+		g.Expect(f.controlPlane().Status.CertificateAuthority.Rotation.CreateAttempts).To(Equal(int32(1)))
+		expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition, metav1.ConditionTrue,
+			controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedReason)
 
-		f.clock.SetTime(at.Add(time.Minute))
-		f.expectObserve(cpCluster("normal"))
+		// Within the grace nothing is sent and IBM's answer stays, also while IBM refreshes the master for another change.
+		refreshing := cpCluster("normal")
+		refreshing.MasterState, refreshing.MasterStatus = "updating", "Refresh in progress."
+		for _, step := range []struct {
+			after   time.Duration
+			cluster *kubernetesservice.Cluster
+		}{{time.Second, cpCluster("normal")}, {3 * time.Minute, refreshing}, {9*time.Minute + 59*time.Second, cpCluster("normal")}} {
+			f.clock.SetTime(at.Add(step.after))
+			f.expectObserve(step.cluster) // no CreateCA
+			_, err = f.reconcile()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(f.caCondition(g, metav1.ConditionFalse, "WaitingForIBM").Message).To(Equal(condition.Message),
+				"IBM's answer stays %s after the request", step.after)
+		}
+
+		// When the grace ends, the request goes out again; IBM takes it.
+		f.clock.SetTime(at.Add(10 * time.Minute))
+		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil))
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(f.controlPlane().Status.CertificateAuthority.Rotation.CreateAttempts).To(Equal(int32(1)))
+		g.Expect(f.controlPlane().Status.CertificateAuthority.Rotation.CreateAttempts).To(Equal(int32(2)))
+		g.Expect(f.caCondition(g, metav1.ConditionFalse, "CreatingCertificateAuthority").Message).To(ContainSubstring("(attempt 2)"))
+		g.Expect(f.caEvents()).To(ConsistOf(ContainSubstring("Normal CARotationCreateRequested IBM took the request CreateCA")))
 	})
 
-	t.Run("a_429_to_rotateCACert_waits_for_Retry-After_and_sends_no_second_rotate", func(t *testing.T) {
+	t.Run("IBM_s_404_to_rotateCACert_reaches_the_condition_and_is_sent_again_after_five_minutes", func(t *testing.T) {
+		g := NewWithT(t)
+		f, start, cutoff := caReadyFixture(t)
+		f.setPoolCARotation(cutoff, 0)
+		at := f.clock.Now()
+		gomock.InOrder(f.expectObserve(caStep("ready_for_rotation", start, cutoff)), f.expectPools(caIBMPools()),
+			f.kube.EXPECT().RotateCACertificate(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(
+				ibmError(kubernetesservice.OpRotateCACertificate, http.StatusNotFound, "G0004")))
+		result, err := f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		expectRequeueWithin(g, result, 5*time.Minute+31*time.Second)
+		condition := f.caCondition(g, metav1.ConditionFalse, "WaitingForIBM")
+		g.Expect(condition.Message).To(HavePrefix("IBM Cloud answered CAPIBM's request asking to rotate IBM cluster " +
+			"iksclusterid00000001 to its new CA with HTTP 404 (IBM code G0004), although GetCluster found the cluster"))
+		g.Expect(condition.Message).To(ContainSubstring("CAPIBM asks again at " + bindingTimeForTest(at.Add(caRotateRetryForTest))))
+		g.Expect(condition.Message).NotTo(ContainSubstring("incident"))
+		g.Expect(f.caEvents()).To(BeEmpty())
+
+		f.clock.SetTime(at.Add(4 * time.Minute))
+		gomock.InOrder(f.expectObserve(caStep("ready_for_rotation", start, cutoff)), f.expectPools(caIBMPools())) // no rotate
+		_, err = f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(f.caCondition(g, metav1.ConditionFalse, "WaitingForIBM").Message).To(Equal(condition.Message))
+
+		f.clock.SetTime(at.Add(caRotateRetryForTest))
+		gomock.InOrder(f.expectObserve(caStep("ready_for_rotation", start, cutoff)), f.expectPools(caIBMPools()),
+			f.kube.EXPECT().RotateCACertificate(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil))
+		_, err = f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		f.caCondition(g, metav1.ConditionFalse, "RotatingCertificateAuthority")
+		g.Expect(f.caEvents()).To(ConsistOf(ContainSubstring("Normal CARotationRotateRequested")))
+	})
+
+	t.Run("a_429_to_rotateCACert_waits_for_Retry-After_reaches_the_condition_and_sends_no_second_rotate", func(t *testing.T) {
 		g := NewWithT(t)
 		f, start, cutoff := caReadyFixture(t)
 		f.setPoolCARotation(cutoff, 0)
@@ -490,12 +605,88 @@ func TestControlPlaneCARotationCallFailures(t *testing.T) {
 		g.Expect(result.RequeueAfter).To(BeNumerically(">=", 4*time.Minute), "never before Retry-After")
 		g.Expect(f.controlPlane().Status.CertificateAuthority.Rotation.RotateRequestTime.IsZero()).To(BeFalse())
 		g.Expect(f.caEvents()).To(BeEmpty())
+		condition := f.caCondition(g, metav1.ConditionFalse, "WaitingForIBM")
+		g.Expect(condition.Message).To(ContainSubstring("with HTTP 429: IBM limits the rate of requests, so IBM took nothing; " +
+			"CAPIBM asks again at " + bindingTimeForTest(cutoff.Add(time.Hour+caRotateRetryForTest)) + ", and not before IBM's Retry-After"))
 
 		f.clock.SetTime(cutoff.Add(time.Hour + 2*time.Minute))
 		gomock.InOrder(f.expectObserve(caStep("ready_for_rotation", start, cutoff)), f.expectPools(caIBMPools())) // no rotate
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
-		f.caCondition(g, metav1.ConditionFalse, "RotatingCertificateAuthority")
+		g.Expect(f.caCondition(g, metav1.ConditionFalse, "WaitingForIBM").Message).To(Equal(condition.Message), "IBM's answer stays")
+	})
+
+	// A 4xx that kubernetesservice has no row for (ClassUnknown) is a refusal whose outcome is controller-runtime's
+	// backoff: Reconcile returns the error, and the condition persists through the deferred status patch, not through
+	// the steady poll of a NotDone outcome as after a 401 or a 429.
+	t.Run("a_405_to_createCA_returns_the_error_persists_the_condition_and_is_sent_again_after_the_grace", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newCARotationFixture(t, nil)
+		at := caTestRotateAfter.Add(time.Minute)
+		f.clock.SetTime(at)
+		gomock.InOrder(f.expectObserve(cpCluster("normal")),
+			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(&kubernetesservice.APIError{
+				Operation: kubernetesservice.OpCreateCA, StatusCode: http.StatusMethodNotAllowed, Description: "Method Not Allowed",
+				IncidentID: "incident-405"}))
+		_, err := f.reconcile()
+		g.Expect(err).To(MatchError(ContainSubstring("HTTP 405")), "controller-runtime's backoff brings the next reconcile")
+		condition := f.caCondition(g, metav1.ConditionFalse, "WaitingForIBM")
+		g.Expect(condition.Message).To(Equal("IBM Cloud answered CAPIBM's request asking for a new CA of IBM cluster " +
+			"iksclusterid00000001 with HTTP 405 (\"Method Not Allowed\"), an answer CAPIBM has no rule for; IBM took nothing, and " +
+			"CAPIBM asks again at " + bindingTimeForTest(at.Add(10*time.Minute))))
+		g.Expect(f.controlPlane().Status.CertificateAuthority.Rotation.CreateAttempts).To(Equal(int32(1)), "the request stays on record")
+		g.Expect(f.builder.invalidated).To(BeEmpty())
+		g.Expect(f.caEvents()).To(BeEmpty(), "IBM took nothing")
+
+		// The backoff's reconciles within the grace send nothing and keep IBM's answer word for word.
+		for _, after := range []time.Duration{time.Second, 9*time.Minute + 59*time.Second} {
+			f.clock.SetTime(at.Add(after))
+			f.expectObserve(cpCluster("normal")) // no CreateCA
+			_, err = f.reconcile()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(f.caCondition(g, metav1.ConditionFalse, "WaitingForIBM").Message).To(Equal(condition.Message),
+				"IBM's answer stays %s after the request", after)
+		}
+
+		f.clock.SetTime(at.Add(10 * time.Minute))
+		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil))
+		_, err = f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(f.controlPlane().Status.CertificateAuthority.Rotation.CreateAttempts).To(Equal(int32(2)))
+		g.Expect(f.caCondition(g, metav1.ConditionFalse, "CreatingCertificateAuthority").Message).To(ContainSubstring("(attempt 2)"))
+	})
+
+	// The unmanaged pools are named in IBM's refusal of the rotate too, so the condition the decision keeps through the
+	// rotate's five minutes names them and the Warning is emitted once, as after Effc1.
+	t.Run("a_404_to_rotateCACert_with_unmanaged_pools_names_them_and_warns_once", func(t *testing.T) {
+		g := NewWithT(t)
+		f, start, cutoff := caReadyFixture(t)
+		f.setPoolCARotation(cutoff, 0)
+		legacy := kubernetesservice.WorkerPool{ID: cpIKSClusterID + "-legacy0", Name: "legacy", SizePerZone: 1,
+			Zones: []kubernetesservice.WorkerPoolZone{{ID: "us-south-1", WorkerCount: 1}}}
+		ready := caStep("ready_for_rotation", start, cutoff)
+		at := f.clock.Now()
+		gomock.InOrder(f.expectObserve(ready), f.expectPools(caIBMPools(legacy)),
+			f.kube.EXPECT().RotateCACertificate(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(
+				ibmError(kubernetesservice.OpRotateCACertificate, http.StatusNotFound, "G0004")))
+		_, err := f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		condition := f.caCondition(g, metav1.ConditionFalse, "WaitingForIBM")
+		g.Expect(condition.Message).To(HavePrefix("IBM Cloud answered CAPIBM's request asking to rotate IBM cluster " +
+			"iksclusterid00000001 to its new CA with HTTP 404 (IBM code G0004)"))
+		g.Expect(condition.Message).To(ContainSubstring("; IBM pools no IBMCloudManagedMachinePool manages: legacy (1 worker); IBM " +
+			"refuses the rotate until their workers are replaced as well"))
+		g.Expect(f.caEvents()).To(ConsistOf(ContainSubstring("Warning CARotationUnmanagedWorkers IBM cluster iksclusterid00000001 has " +
+			"IBM pools no IBMCloudManagedMachinePool manages: legacy (1 worker)")))
+
+		for _, after := range []time.Duration{time.Second, time.Minute, 4*time.Minute + 59*time.Second} {
+			f.clock.SetTime(at.Add(after))
+			gomock.InOrder(f.expectObserve(ready), f.expectPools(caIBMPools(legacy))) // no rotate
+			_, err = f.reconcile()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(f.caCondition(g, metav1.ConditionFalse, "WaitingForIBM").Message).To(Equal(condition.Message))
+		}
+		g.Expect(f.caEvents()).To(BeEmpty(), "the warning is emitted once per rotation")
 	})
 
 	t.Run("ListWorkerPools_answering_403_sends_no_rotate_records_the_cutoff_and_names_the_roles", func(t *testing.T) {
@@ -741,6 +932,20 @@ func TestControlPlaneDayTwoStepsShareTheMaster(t *testing.T) {
 		g.Expect(result.RequeueAfter).To(BeNumerically(">=", 3*time.Minute), "never before Retry-After")
 		g.Expect(f.otpCondition()).To(BeNil(), "the step did not run")
 		g.Expect(f.controlPlane().Status.OutboundTrafficProtectionChange).To(BeZero())
+	})
+
+	t.Run("IBM_s_404_to_createCA_is_no_step_in_flight_and_the_protection_change_goes_out", func(t *testing.T) {
+		g := NewWithT(t)
+		f := otpCAFixture(t)
+		f.clock.SetTime(caTestRotateAfter.Add(time.Minute))
+		gomock.InOrder(f.expectObserve(otpEnabled(cpCluster("normal"))),
+			f.kube.EXPECT().CreateCA(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(caTestA0006(kubernetesservice.OpCreateCA)),
+			f.expectProtectionChange(kubernetesservice.OutboundTrafficProtectionDisabled, nil))
+		_, err := f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(f.caCondition(g, metav1.ConditionFalse, "WaitingForIBM").Message).To(ContainSubstring("with HTTP 404 (IBM code A0006"))
+		g.Expect(f.otpCondition().Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateChangingReason),
+			"IBM took nothing, so it refreshes no master for the CA request")
 	})
 
 	t.Run("a_400_Ef9cc_to_createCA_is_WaitingForIBM_kept_through_the_grace_and_asked_again_after_it", func(t *testing.T) {
