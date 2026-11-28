@@ -41,8 +41,9 @@ type ClientOptions struct {
 	// Timeout set; the unit tests pass the httptest server's client).
 	HTTPClient *http.Client
 	// ResourceGroupID limits every listing to one resource group: both clients keep only the items whose resource
-	// group equals it, whatever IBM's answer contains, and the IBM Cloud Kubernetes Service client also sends it with
-	// every request as X-Auth-Resource-Group. Optional: "" means every resource the credentials can see.
+	// group equals it, whatever IBM's answer contains, and the IBM Cloud Kubernetes Service client also sends it with its
+	// listing as X-Auth-Resource-Group. Optional: "" means every resource the credentials can see. A request that names a
+	// cluster always carries that cluster's own resource group instead (ClusterService.DeleteCluster).
 	ResourceGroupID string
 }
 

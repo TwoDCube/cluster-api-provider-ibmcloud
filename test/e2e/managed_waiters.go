@@ -557,9 +557,10 @@ func deleteBlocker(ctx context.Context, workload client.Client, intervals ...int
 }
 
 // workerLister lists the workers of an IBM cluster, deleted ones included; CAPIBM's
-// kubernetesservice.KubernetesService is one.
+// kubernetesservice.KubernetesService is one. resourceGroupID is the cluster's resource group, which IBM needs on every
+// request that names a cluster, Confirmed by the IKS API team (2026-11-28).
 type workerLister interface {
-	ListWorkers(ctx context.Context, clusterID string) ([]kubernetesservice.Worker, error)
+	ListWorkers(ctx context.Context, clusterID, resourceGroupID string) ([]kubernetesservice.Worker, error)
 }
 
 // collectOwnershipFacts reads the facts that a clusterctl move must not change (managedtools.CollectOwnershipFacts)
@@ -585,7 +586,14 @@ func collectOwnershipFacts(ctx context.Context, c client.Client, ibm workerListe
 	var workers []kubernetesservice.Worker
 	// Without a cluster ID there is nothing to ask IBM; CollectOwnershipFacts reports the missing ID.
 	if cp.Status.ClusterID != "" {
-		if workers, err = ibm.ListWorkers(ctx, cp.Status.ClusterID); err != nil {
+		// The listing carries the resource group CAPIBM sends, spec.resourceGroup.id of the IBMCloudManagedCluster.
+		infra := &infrav1.IBMCloudManagedCluster{}
+		key := client.ObjectKey{Namespace: cluster.Namespace, Name: cluster.Spec.InfrastructureRef.Name}
+		if err := c.Get(ctx, key, infra); err != nil {
+			return managedtools.OwnershipFacts{}, fmt.Errorf("reading IBMCloudManagedCluster %s for the resource group of IBM's "+
+				"worker listing: %w", key, err)
+		}
+		if workers, err = ibm.ListWorkers(ctx, cp.Status.ClusterID, infra.Spec.ResourceGroup.ID); err != nil {
 			return managedtools.OwnershipFacts{}, managedtools.IBMWorkerListingError(cp.Status.ClusterID, err)
 		}
 	}

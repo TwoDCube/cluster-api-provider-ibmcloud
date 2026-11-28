@@ -98,6 +98,41 @@ func TestRunJanitorDeletesOnlyStalePrefixedClustersByID(t *testing.T) {
 	g.Expect(report.String()).NotTo(ContainSubstring("capibm-e2e2"))
 }
 
+// TestRunJanitorSendsEachClustersResourceGroup checks that an unscoped janitor addresses every DELETE with the resource
+// group of the cluster it deletes, which IBM needs on every request that names a cluster, Confirmed by the IKS API
+// team (2026-11-28): without it IBM may answer a live cluster with the 404 it gives a deleted one, which the janitor
+// would report as already gone. A listed cluster without a resource group is not deleted but reported as failed.
+func TestRunJanitorSendsEachClustersResourceGroup(t *testing.T) {
+	g := NewWithT(t)
+	fake := newFakeIBM(t)
+	old := ibmDate(janitorNow.Add(-5 * time.Hour))
+	fake.clusters = []map[string]any{
+		ibmClusterInGroup("c0groupaaaaaaaaaaaaa", "capibm-e2e-old111-iks", old, "normal", "rg-a"),
+		ibmClusterInGroup("c0groupbbbbbbbbbbbbb", "capibm-e2e-old222-iks", old, "normal", "rg-b"),
+		ibmClusterInGroup("c0nogroupaaaaaaaaaaa", "capibm-e2e-old333-iks", old, "normal", ""),
+	}
+
+	report, err := RunJanitor(context.Background(), fake.clusterService(""), JanitorOptions{
+		NamePrefix: DefaultNamePrefix, MinAge: JanitorMinimumAge, Now: janitorNow,
+	})
+
+	g.Expect(err).To(MatchError(ContainSubstring("DeleteCluster: the resource group of cluster c0nogroupaaaaaaaaaaa is empty")))
+	groups := map[string]string{}
+	for _, r := range fake.recorded() {
+		if r.Method == http.MethodDelete {
+			groups[r.Path] = r.Header.Get("X-Auth-Resource-Group")
+		}
+	}
+	g.Expect(groups).To(Equal(map[string]string{
+		"/global/v1/clusters/c0groupaaaaaaaaaaaaa": "rg-a",
+		"/global/v1/clusters/c0groupbbbbbbbbbbbbb": "rg-b",
+	}))
+	g.Expect(names(report.Deleted)).To(ConsistOf("capibm-e2e-old111-iks", "capibm-e2e-old222-iks"))
+	g.Expect(report.AlreadyGone).To(BeEmpty())
+	g.Expect(report.Failed).To(HaveLen(1))
+	g.Expect(report.Failed[0].Cluster.Name).To(Equal("capibm-e2e-old333-iks"))
+}
+
 func TestJanitorAndBackstopNeverDeleteOutsideTheResourceGroup(t *testing.T) {
 	g := NewWithT(t)
 	fake := newFakeIBM(t)
@@ -323,13 +358,14 @@ func TestExecutePlanWithFakeAPI(t *testing.T) {
 	g := NewWithT(t)
 	api := &recordingAPI{errs: map[string]error{"c0bbbbbbbbbbbbbbbbbb": errors.New("connection reset")}}
 	plan := DeletionPlan{Delete: []Cluster{
-		{ID: "c0aaaaaaaaaaaaaaaaaa", Name: "capibm-e2e-a-iks", Type: "kubernetes"},
-		{ID: "c0bbbbbbbbbbbbbbbbbb", Name: "capibm-e2e-b-roks", Type: "openshift"},
+		{ID: "c0aaaaaaaaaaaaaaaaaa", Name: "capibm-e2e-a-iks", Type: "kubernetes", ResourceGroupID: "rg-a"},
+		{ID: "c0bbbbbbbbbbbbbbbbbb", Name: "capibm-e2e-b-roks", Type: "openshift", ResourceGroupID: "rg-b"},
 	}, PersistentStorage: kubernetesservice.DeletePersistentStorage, RegistryBucket: kubernetesservice.DeleteRegistryBucket}
 
 	report, err := ExecutePlan(context.Background(), api, plan, false)
 
 	g.Expect(api.deleted).To(Equal([]string{"c0aaaaaaaaaaaaaaaaaa", "c0bbbbbbbbbbbbbbbbbb"}))
+	g.Expect(api.resourceGroups).To(Equal([]string{"rg-a", "rg-b"}), "every DELETE carries its cluster's own resource group")
 	g.Expect(api.options).To(Equal([]kubernetesservice.DeleteClusterOptions{
 		{PersistentStorage: kubernetesservice.DeletePersistentStorage},
 		{PersistentStorage: kubernetesservice.DeletePersistentStorage, RegistryBucket: kubernetesservice.DeleteRegistryBucket},
@@ -419,17 +455,20 @@ func TestDeletionReportStringEmpty(t *testing.T) {
 	g.Expect(DeletionReport{}.String()).To(Equal("no matching cluster\n"))
 }
 
-// recordingAPI is a ClusterAPI that records the deleted IDs and their deletion choices and fails the IDs in errs.
+// recordingAPI is a ClusterAPI that records the deleted IDs, their resource groups and their deletion choices and fails
+// the IDs in errs.
 type recordingAPI struct {
-	deleted []string
-	options []kubernetesservice.DeleteClusterOptions
-	errs    map[string]error
+	deleted        []string
+	resourceGroups []string
+	options        []kubernetesservice.DeleteClusterOptions
+	errs           map[string]error
 }
 
 func (a *recordingAPI) ListClusters(context.Context) ([]Cluster, error) { return nil, nil }
 
-func (a *recordingAPI) DeleteCluster(_ context.Context, clusterID string, options kubernetesservice.DeleteClusterOptions) error {
+func (a *recordingAPI) DeleteCluster(_ context.Context, clusterID, resourceGroupID string, options kubernetesservice.DeleteClusterOptions) error {
 	a.deleted = append(a.deleted, clusterID)
+	a.resourceGroups = append(a.resourceGroups, resourceGroupID)
 	a.options = append(a.options, options)
 	return a.errs[clusterID]
 }
