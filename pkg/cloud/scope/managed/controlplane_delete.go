@@ -691,13 +691,13 @@ func leftoverStorageText(clusterID string, distribution controlplanev1.Distribut
 // cluster, which follows the storage sentence of a DELETE that CAPIBM sent: what that DELETE asked IBM to do with the
 // bucket (RegistryBucketOnDelete), with the bucket named by its pattern so that the user can find it. Like the storage
 // sentence it never says what IBM did: CAPIBM cannot tell whether IBM accepted that DELETE (see recordLeftovers), and
-// neither when IBM deletes a bucket it was asked to delete nor how it handles an explicit false is verified (see
-// RegistryBucketOnDelete). So:
+// when IBM deletes a bucket it was asked to delete is not verified (see RegistryBucketOnDelete). So:
 //   - DeleteRegistryBucket: IBM was asked to delete the bucket, its images and its service key.
-//   - NoRegistryBucket, the form in which CAPIBM sends Retain: CAPIBM did not ask IBM to delete the bucket, and what a
-//     kept bucket means for the user is said only for a bucket that IBM keeps.
-//   - RetainRegistryBucket, an explicit false, which RegistryBucketOnDelete does not send until IBM confirms how it
-//     handles it: CAPIBM asked IBM to keep the bucket, with the same condition.
+//   - NoRegistryBucket, the form in which CAPIBM sends Retain (IBM's default, which keeps the bucket): CAPIBM did not
+//     ask IBM to delete the bucket, and what a kept bucket means for the user is said only for a bucket that IBM keeps.
+//   - RetainRegistryBucket, an explicit false, the IBM Cloud CLI's form of the same default, which
+//     RegistryBucketOnDelete does not send (it sends Retain as no parameter): CAPIBM asked IBM to keep the bucket, with
+//     the same condition.
 //
 // It is "" for an IKS cluster, which has no registry bucket, and for a choice that is none of these.
 //

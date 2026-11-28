@@ -352,8 +352,9 @@ func (s *Service) DeleteCluster(ctx context.Context, clusterID, resourceGroupID 
 		return err
 	}
 	// deleteResources is always sent, never left to IBM's default, so that the request says what happens to the data;
-	// deleteOpenShiftRegistryCOSBucket only when the caller chose a value for it (NoRegistryBucket sends none, the form
-	// IBM was observed to keep a ROKS registry bucket with). validate has checked both.
+	// deleteOpenShiftRegistryCOSBucket only when the caller chose a value for it (NoRegistryBucket sends none: IBM's
+	// default then keeps a ROKS registry bucket, the default that the IBM Cloud CLI asks for with false). validate has
+	// checked both.
 	deleteResources, _ := options.PersistentStorage.deleteResources()
 	deleteBucket, sendBucket, _ := options.RegistryBucket.deleteOpenShiftRegistryCOSBucket()
 	ctx, tracker := trackCall(ctx)

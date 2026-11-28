@@ -57,10 +57,10 @@ func TestLeftoverResourcesMessage(t *testing.T) {
 	const roksBucketDecided = ", and to the registry bucket roks-iksclusterid00000001-* in the Cloud Object Storage instance"
 	const failedROKS = failedIKS + roksBucketDecided
 	// retainBucket, explicitFalseBucket and deleteBucket are the registry bucket sentences of a ROKS DELETE. Each says
-	// only what CAPIBM asked for: when IBM deletes the bucket is not verified, IBM may have refused the DELETE, and how
-	// IBM handles an explicit false is not verified either, so a kept bucket is named on the condition that IBM keeps it.
-	// retainBucket is Retain as CAPIBM sends it, without the parameter; explicitFalseBucket is the explicit false that
-	// RegistryBucketOnDelete does not send until IBM confirms how it handles it.
+	// only what CAPIBM asked for: when IBM deletes the bucket is not verified and IBM may have refused the DELETE, so a
+	// kept bucket is named on the condition that IBM keeps it. retainBucket is Retain as CAPIBM sends it, without the
+	// parameter (IBM's default); explicitFalseBucket is the explicit false, the IBM Cloud CLI's form of that default,
+	// which RegistryBucketOnDelete does not send.
 	const keptBucket = "a bucket IBM keeps stays in the Cloud Object Storage instance with the registry's images until you " +
 		"delete it"
 	const retainBucket = ". It did not ask IBM to delete the registry bucket roks-iksclusterid00000001-* " +
@@ -128,8 +128,8 @@ func TestLeftoverResourcesMessage(t *testing.T) {
 			wantNot:    deny("asked IBM to delete", "registry bucket", "deleteOpenShiftRegistryCOSBucket"),
 		},
 		{
-			// Retain as RegistryBucketOnDelete sends it for OpenShift: no parameter, the form IBM was observed to keep the
-			// bucket with. The message says only that CAPIBM did not ask for the deletion, and what a kept bucket means.
+			// Retain as RegistryBucketOnDelete sends it for OpenShift: no parameter, IBM's default, which keeps the bucket.
+			// The message says only that CAPIBM did not ask for the deletion, and what a kept bucket means.
 			name: "ROKS with Retain for both names the registry bucket CAPIBM did not ask IBM to delete", vpcID: "r006-vpc",
 			distribution: controlplanev1.DistributionOpenShift, sent: roks(retain, kubernetesservice.NoRegistryBucket),
 			want:       "and the VPE gateway iks-iksclusterid00000001. " + fileShareNote + retainStorage + retainBucket + failedROKS,
@@ -137,8 +137,8 @@ func TestLeftoverResourcesMessage(t *testing.T) {
 			wantNot:    deny("asked IBM to delete", "deleteOpenShiftRegistryCOSBucket=", "asked IBM to keep the registry"),
 		},
 		{
-			// An explicit false, which RegistryBucketOnDelete does not send until IBM confirms how it handles it, still
-			// gets a sentence that names only the request.
+			// An explicit false, the CLI's form of IBM's default, which RegistryBucketOnDelete does not send (it sends no
+			// parameter), still gets a sentence that names only the request.
 			name:  "ROKS with an explicit false asks IBM to keep the registry bucket and claims nothing about it",
 			vpcID: "r006-vpc", distribution: controlplanev1.DistributionOpenShift,
 			sent:       roks(retain, kubernetesservice.RetainRegistryBucket),
@@ -247,9 +247,9 @@ func TestStorageOnDelete(t *testing.T) {
 // TestRegistryBucketOnDelete locks the mapping from spec.deletion.registryBucket to IBM's DELETE: an IKS cluster names
 // no registry bucket whatever the field says (the schema refuses it there); for OpenShift only an explicit Delete asks
 // IBM to delete the bucket (deleteOpenShiftRegistryCOSBucket=true), and omitted, Retain and a value the schema would
-// refuse all send no parameter, the form IBM was observed to keep the bucket with. They never send the explicit false
-// (RetainRegistryBucket), whose handling by IBM is not yet verified: a server that took any value of the parameter as
-// a request to delete would otherwise delete the images of every default ROKS deletion.
+// refuse all send no parameter, IBM's default, which keeps the bucket (the IBM Cloud CLI's default too, see
+// RegistryBucketOnDelete). None of them sends the explicit false (RetainRegistryBucket) that the CLI sends for the same
+// default: the control plane keeps the observed form, and a switch to the CLI's form must change this test on purpose.
 func TestRegistryBucketOnDelete(t *testing.T) {
 	testCases := []struct {
 		name         string
@@ -275,7 +275,8 @@ func TestRegistryBucketOnDelete(t *testing.T) {
 			g := NewWithT(t)
 			got := RegistryBucketOnDelete(tc.distribution, tc.policy)
 			g.Expect(got).To(Equal(tc.want))
-			g.Expect(got).NotTo(Equal(kubernetesservice.RetainRegistryBucket), "the explicit false is not sent until IBM confirms it")
+			g.Expect(got).NotTo(Equal(kubernetesservice.RetainRegistryBucket),
+				"Retain is IBM's default, sent as no parameter, the observed form, not as the CLI's explicit false")
 		})
 	}
 }
