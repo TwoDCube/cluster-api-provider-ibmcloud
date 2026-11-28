@@ -267,7 +267,11 @@ on record, binds the cluster as soon as IBM lists it, and asks IBM again about e
 
 ### VersionNotAvailable or IBMAPIError
 
-`VersionNotAvailable` lists the minors IBM offers ("IBM Cloud does not offer Kubernetes 1.33 (offered: ...)"); pick one.
+At creation, `VersionNotAvailable` lists the minors IBM offers for new clusters ("IBM Cloud does not offer Kubernetes
+1.33 (offered: ...)"); pick one. For a control plane update (`VersionUpToDate`) it names what IBM's upgrade path for the
+cluster lists ("IBM's upgrade path for IBM cluster \<id\> does not list Kubernetes 1.38 for its control plane ... (IBM
+lists:
+none)"); pick a minor from `status.controlPlaneVersion.available`, or wait until IBM lists one.
 `IBMAPIError` names the operation, the HTTP status and IBM's code; the controller log has IBM's description.
 
 ## The control plane is not available
@@ -320,13 +324,28 @@ protection as IBM reports it, and setting the field is what makes CAPIBM change 
 
 ## The control plane upgrade does not happen
 
+* **The webhook rejects the raise of `spec.version` because `status.controlPlaneVersion.available` "lists none"**:
+  either IBM's upgrade path lists nothing newer for the cluster (a control plane on the newest version), or CAPIBM
+  cannot read that path. The `True` `VersionUpToDate` message tells which: while CAPIBM cannot read the path it ends
+  with "CAPIBM cannot read IBM's upgrade path for IBM cluster \<id\>[ at \<URL\>]: \<IBM's answer\>, so
+  status.controlPlaneVersion.available and status.controlPlaneVersion.availablePatch keep their last values". Fix what
+  it names (a 403: the roles of [IAM permissions](./prerequisites.md#iam-permissions); a private service endpoint URL
+  that answers 404: IBM's GraphQL API may not be served on that host, see
+  [Upgrades](./upgrades.md#seeing-that-a-newer-minor-is-available)); the list fills in within minutes once the read
+  works.
+* **The webhook rejects the raise because "a control plane update to \<minor\> is in progress"**: an
+  update in progress cannot be redirected, and CAPIBM chains no second update to it. Wait until
+  `status.controlPlaneVersion.current` reports that minor, then raise `spec.version` to a minor the list holds then.
 * **`PermissionDenied`** after the upgrade request: IBM refused `updateMaster` with 403; the message names the missing
   Kubernetes Service role and when CAPIBM asks again. **Accepted limitation**: a role granted meanwhile takes effect
   only at that time, one hour after the refused request; there is no manual trigger ([Upgrades](./upgrades.md#when-ibm-does-not-take-the-update)).
-* **`PermissionDenied`** or **`IBMAPIError`** naming a listing ("refused listing the versions IBM Cloud offers in region
-  ..." or "refused listing the workers of IBM cluster ..."): IBM refused a call CAPIBM makes before the upgrade request,
-  so no request was sent. For a 403, grant the roles the message names; for a 400 or 404, check IBM's code and the
-  description in the controller log. CAPIBM tries the listing again at every poll, so a fix takes effect within minutes
+* **`PermissionDenied`** or **`IBMAPIError`** naming IBM's upgrade path or a listing ("CAPIBM cannot read IBM's upgrade
+  path for IBM cluster ..." or "refused listing the workers of IBM cluster ..."): a call CAPIBM makes before the upgrade
+  request failed, so no request was sent; CAPIBM never requests a version without IBM's upgrade path. For a 403, grant
+  the roles the message names; for a 400 or 404, or IBM's answer that it returned no cluster for the ID and resource
+  group, check IBM's code and the description in the controller log (and that `spec.resourceGroup.id` of the
+  IBMCloudManagedCluster names the cluster's resource group); a 5xx or no answer is IBM's side and passes on its own.
+  CAPIBM tries the call again at every poll or with backoff, so a fix takes effect within minutes
   ([Upgrades](./upgrades.md#when-ibm-does-not-take-the-update)).
 * **`UpgradeFailed`**: the control plane update failed at IBM (IBM reports `update_failed` or `deploy_failed` while the
   control plane is below `spec.version`, or the control plane fell back to the old minor after IBM took the update).
@@ -358,7 +377,9 @@ protection as IBM reports it, and setting the field is what makes CAPIBM change 
   message names the state. IBM's control plane health never blocks the update. If IBM refused a request (for example
   `Ef9cc` while it refreshed the control plane), CAPIBM sends nothing for a minute and then requests again as the same
   attempt.
-* **`VersionSkipNotAllowed`**, **`DowngradeNotAllowed`**: raise `spec.version` by exactly one minor.
+* **`VersionSkipNotAllowed`**, **`DowngradeNotAllowed`**: set `spec.version` to a minor that
+  `status.controlPlaneVersion.available` lists (for `VersionSkipNotAllowed` the message names it), or back to the
+  control plane's minor.
 
 ## The CA rotation does not finish
 

@@ -15,15 +15,29 @@ IBM manages versions differently from self-managed Kubernetes:
 
 ## Upgrading the control plane minor
 
-Raise `spec.version` by exactly **one** minor:
+Raise `spec.version` to a minor that **IBM's upgrade path for the cluster lists**. CAPIBM reads that path from IBM and
+shows it in `status.controlPlaneVersion.available` ([below](#seeing-that-a-newer-minor-is-available)):
 
 ```console
+kubectl get ibmcmcp my-iks-control-plane -n default -o jsonpath='{.status.controlPlaneVersion.available}'
 kubectl patch ibmcmcp my-iks-control-plane -n default --type merge -p '{"spec":{"version":"1.37"}}'
 ```
 
-For ROKS, for example `"4.22"`. The admission webhook rejects a value below the
-running minor or more than one minor above it, when the field changes; the controller checks again, because the control
-plane can move after admission. A minor can never go down: IBM cannot roll a control plane back.
+For ROKS, for example `"4.22"`. IBM's versions do not form a line: from OpenShift 4.22 a control plane can move to 4.23
+or to 5.0, and only IBM knows which versions a given cluster can reach, so CAPIBM never computes "the next minor"
+itself. The admission webhook rejects a value below the running minor, or above it but not in
+`status.controlPlaneVersion.available`, when the field changes; the controller checks again against IBM's answer
+before it sends anything, because the control plane and IBM's path can move after admission. A minor can never go down:
+IBM cannot roll a control plane back.
+
+Choose one minor at a time. While a control plane update to a newer minor is in progress
+(`status.controlPlaneVersion.target` names that minor, or CAPIBM's request waits with `VersionUpToDate`
+`UpgradePending`), the webhook admits only that update's minor, or the control plane's running minor (CAPIBM then
+requests nothing more; IBM finishes an update it has taken). It rejects any other minor, even one the list holds:
+`status.controlPlaneVersion.current` and the list still describe the old minor until IBM is done, so switching from a
+4.23 in progress to 5.0 would make CAPIBM request 5.0 on its own once 4.23 is done, two control plane updates (and, with
+`Automatic` pools, two worker rollouts) chained from one choice. Raise `spec.version` again once
+`status.controlPlaneVersion.current` reports the new minor, to a minor the list holds then.
 
 CAPIBM then:
 
@@ -33,10 +47,13 @@ CAPIBM then:
    allow it, IBM takes no update while it deploys the control plane; while it refreshes the control plane the request
    waits as `UpgradePending`, or as `BlockedByCARotation` during a CA rotation, until CAPIBM has driven the rotation to
    its end; and IBM's control plane health never blocks it, because a health other than `normal` does not mean that the
-   control plane is unusable), IBM offers the minor (`VersionNotAvailable`), and no worker is too far behind
-   (`BlockedByWorkerSkew`: workers may lag the target by at most 2 minors on IKS and 1 on ROKS; CAPIBM never forces; the
-   message names each pool that holds such workers and what brings them onto the control plane's minor,
-   [below](#worker-skew-and-the-manual-policy));
+   control plane is unusable), IBM's upgrade path for the cluster lists the minor (`VersionSkipNotAllowed` when it lists
+   another minor to take first, `VersionNotAvailable` otherwise; no update is ever sent for a version the path does not
+   list, and while CAPIBM cannot read the path the update waits with `IBMAPIError` or `PermissionDenied`, naming IBM's
+   answer), and no worker is too far behind (`BlockedByWorkerSkew`: workers may lag the target by at most 2 minors on
+   IKS and 1 on ROKS; across a major, as from OpenShift 4.22 to 5.0, they must run the control plane's current minor;
+   CAPIBM never forces; the message names each pool that holds such workers and what brings them onto the control
+   plane's minor, [below](#worker-skew-and-the-manual-policy));
 2. records the request in `status.versionUpdateRequest` and sets `VersionUpToDate=False` (`UpgradePending`) and
    `RollingOut=True` (`VersionUpdateInProgress`) **before** it calls IBM, so a request whose answer is lost is sent
    again only after a 5-minute grace, never on every poll; once IBM takes the request (it answers, or shows the update
@@ -56,33 +73,60 @@ CAPIBM then:
 
 `VersionUpToDate` is `True` whenever the control plane runs the requested minor, whatever patch IBM chose. When IBM's
 end of support for the minor is less than 45 days away, the message mentions it; once IBM marks the version
-`unsupported` the message says "IBM no longer supports \<minor\>: upgrade one minor at a time, starting with
-spec.version \<next-minor\>". Minors reach their end
+`unsupported` the message says "IBM no longer supports \<minor\>: raise spec.version to \<minor\>, which IBM's upgrade
+path for this cluster lists", or, while the path lists no newer minor, "IBM no longer supports \<minor\>: raise
+spec.version once IBM's upgrade path for this cluster lists a newer version (status.controlPlaneVersion.available)".
+The end-of-support note names the listed minors the same way ("so plan the update to \<minor\>"), or "a version IBM's
+upgrade path for this cluster lists" while it lists none. Minors reach their end
 of service on IBM's schedule (in November 2026 IBM listed 2027-01-20 for IKS 1.34), so plan regular upgrades; on an
 `unsupported` cluster CAPIBM sends no worker operation at all until the control plane is upgraded (worker operations are
 not safe on an unsupported version, and IBM adds and replaces no workers on it).
 
 ### Seeing that a newer minor is available
 
-`status.controlPlaneVersion.available` lists the minors newer than the control plane's that IBM offers for the cluster's
-distribution, in ascending order, for example `["1.37", "1.38"]` for an IKS control plane on 1.36 or `["4.22"]` for a
-ROKS control plane on 4.21. `kubectl get ibmcmcp -o wide` shows it in the `Upgrades` column. While the list is not
-empty, the `True` message of `VersionUpToDate` ends with a note, for example:
+`status.controlPlaneVersion.available` lists the minors above the control plane's that IBM's upgrade path lists for this
+cluster, in ascending order, for example `["1.37"]` for an IKS control plane on 1.36, `["4.22"]` for a ROKS control
+plane on 4.21, or `["4.23", "5.0"]` for a ROKS control plane on 4.22. It is empty for a control plane with nothing to
+move to (IBM's answer for a control plane on the newest version). `kubectl get ibmcmcp -o wide` shows it in the
+`Upgrades` column. While the list is not empty, the `True` message of `VersionUpToDate` ends with a note, for example:
 
 ```text
-the control plane runs 1.36.5_1537, minor 1.36 as spec.version asks; IBM applies control plane patches itself; update available: IBM offers 1.37, 1.38; raise spec.version to update
+the control plane runs 1.36.5_1537, minor 1.36 as spec.version asks; IBM applies control plane patches itself; update available: IBM's upgrade path for this cluster lists 1.37; raise spec.version to update
 ```
 
-This is information only. The control plane stays up to date (`VersionUpToDate=True`), because it runs the minor you
-asked for, and CAPIBM updates nothing until you raise `spec.version`, one minor at a time as above.
+The list never makes the control plane outdated: it stays up to date (`VersionUpToDate=True`), because it runs the
+minor you asked for, and CAPIBM updates nothing until you raise `spec.version` to one of the listed minors. The list
+does gate that raise: the admission webhook admits a `spec.version` above the running minor only when the list holds
+it, so while the list is empty no raise is admitted.
 
-* CAPIBM reads IBM's list of offered versions at most once an hour per set of credentials and region, so a minor that
-  IBM starts to offer shows up within about an hour.
-* If IBM cannot be asked, the list keeps its last value (without a minor the control plane has reached since), and
-  CAPIBM asks again a few minutes later, after a 429 not before IBM's `Retry-After`.
-* Control plane patches are not listed: IBM applies them itself, and `RollingOut=True` (`VersionUpdateInProgress`, "IBM
-  is applying control plane patch \<version\>") shows one in progress. A control plane patch that IBM offers but has not
-  applied yet is not reported.
+* CAPIBM reads IBM's upgrade path at most once an hour per cluster, and again as soon as the control plane's version
+  changes, so a minor that IBM starts to list shows up within about an hour.
+* If IBM cannot be asked, the list keeps its last value (without a minor the control plane has reached since), CAPIBM
+  asks again a few minutes later, after a 429 not before IBM's `Retry-After`, and the `True` message says why it could
+  not read the path, with the URL it asked when it has one, for example:
+
+  ```text
+  the control plane runs 1.36.5_1537, minor 1.36 as spec.version asks; IBM applies control plane patches itself; CAPIBM cannot read IBM's upgrade path for IBM cluster <id> at https://private.eu-de.containers.cloud.ibm.com/unsafe/graphql: IBM answered HTTP 404, so status.controlPlaneVersion.available and status.controlPlaneVersion.availablePatch keep their last values
+  ```
+
+  An empty list therefore means "IBM lists nothing newer" only when the message has no such note. When the webhook
+  rejects a raise because the list is empty, look at this message first: a note there is what blocks the upgrade.
+* A control plane patch IBM's upgrade path lists above the version the control plane runs goes to
+  `status.controlPlaneVersion.availablePatch` (for example `1.36.6_1550`) and into the same message ("IBM lists control
+  plane patch \<version\> for this cluster, which IBM applies itself"). It is information only too: IBM applies control
+  plane patches itself, and `RollingOut=True` (`VersionUpdateInProgress`, "IBM is applying control plane patch
+  \<version\>") shows one in progress.
+* IBM's upgrade path is served by IBM's GraphQL API (the request behind `ibmcloud ks experimental cluster master
+  update-versions`), today under the path `/unsafe/graphql`, which only means that IBM's API review of it is not done
+  yet; it is the endpoint IBM supports, and CAPIBM moves to the reviewed path once IBM publishes it. Through a private
+  service endpoint, CAPIBM asks the GraphQL API on that endpoint's host. That IBM serves the GraphQL API on its private
+  hosts is not yet verified; if it does not, the note above names the private URL and IBM's answer, and upgrades wait
+  until it does (or until CAPIBM is configured with a public service endpoint).
+* Which version numbers IBM's upgrade path carries for a ROKS control plane (OpenShift's own, such as 4.23, as every
+  other IBM answer about a ROKS control plane) is not yet verified either. If IBM numbers them as Kubernetes versions,
+  CAPIBM does not read that as "nothing newer": the note says "it lists \<version\>, and CAPIBM reads the path of a Red
+  Hat OpenShift control plane only as OpenShift versions (not 1.x)", and a raise waits with `IBMAPIError` saying the
+  same.
 
 ### When IBM does not take the update
 
@@ -122,20 +166,27 @@ asked for, and CAPIBM updates nothing until you raise `spec.version`, one minor 
 * If IBM refuses the request with HTTP 403, the reason is `PermissionDenied`. The message names the missing Kubernetes
   Service role, the credentials ("the CAPIBM controller identity") and the time of the next attempt, one hour after the
   refused request.
-* Before the request, CAPIBM lists the versions IBM offers in the region and the workers of the cluster. If IBM refuses
-  one of these listings, CAPIBM sends no request, and `VersionUpToDate=False` names the listing:
+* Before the request, CAPIBM reads IBM's upgrade path for the cluster and lists the workers of the cluster. CAPIBM
+  never requests a version the upgrade path does not list, so while it cannot read the path, whatever IBM answers (an
+  error, no answer, or an answer CAPIBM cannot read), it sends no request, and `VersionUpToDate=False` says so:
+  "CAPIBM cannot read IBM's upgrade path for IBM cluster \<id\>: IBM answered HTTP \<status\> ..., so the control plane
+  update to \<minor\> waits (CAPIBM requests only a version that path lists)". If IBM refuses the worker listing, CAPIBM
+  sends no request either, and the condition names the listing:
   * HTTP 403, reason `PermissionDenied`: "IBM Cloud Kubernetes Service refused listing the workers of IBM cluster \<id\>
     with HTTP 403 (IBM code \<c\>), so the control plane update to \<minor\> waits: the credentials of the CAPIBM
     controller identity need ...". Grant those credentials the Administrator platform role and the Manager service role
-    of Kubernetes Service on the cluster's resource group ([IAM permissions](./prerequisites.md#iam-permissions)).
+    of Kubernetes Service on the cluster's resource group ([IAM permissions](./prerequisites.md#iam-permissions)). A 403
+    to the upgrade path read is `PermissionDenied` with the same advice.
   * HTTP 400 or 404, reason `IBMAPIError`, with IBM's code. Look the code up together with IBM's description and
-    incident ID in the controller log; if it points to no fix on your side, open an IBM support case with them.
+    incident ID in the controller log; if it points to no fix on your side, open an IBM support case with them. The
+    upgrade path read is `IBMAPIError` for every other failure too (5xx, 429, no answer), with the time CAPIBM asks again.
 
-  Unlike a refused `updateMaster`, a refused listing is tried again at every poll of the control plane (about every
-  5 minutes), so a granted role takes effect within minutes. After a 401, a 429 or a 5xx answer CAPIBM rebuilds the
-  credentials, waits for IBM's `Retry-After`, or retries with a backoff. Once the listings succeed, the
-  update continues. A refused `updateMaster` that the condition showed before the listing failed is not shown again,
-  and the update may be requested once before its resend time; IBM refuses it again while the role is still missing.
+  Unlike a refused `updateMaster`, a refused read or listing is tried again at every poll of the control plane (about
+  every 5 minutes), so a granted role takes effect within minutes. After a 401, a 429 or a 5xx answer CAPIBM rebuilds
+  the credentials, waits for IBM's `Retry-After`, or retries with a backoff. Once the calls succeed, the update
+  continues. While a refused `updateMaster` waits for its resend time, CAPIBM makes neither call; they follow only
+  once that time has passed, when the update is due again anyway, and a failure then replaces the refusal in the
+  condition with the call that fails now.
 * If IBM reports a control plane version that CAPIBM cannot parse, `VersionUpToDate` is `Unknown` with the reason
   `UnparsableVersion`, and the message quotes the value: "IBM reports control plane version "\<value\>" for IBM cluster
   \<id\>, which CAPIBM cannot parse, ...". CAPIBM cannot tell which minor the control plane runs, so it requests no
