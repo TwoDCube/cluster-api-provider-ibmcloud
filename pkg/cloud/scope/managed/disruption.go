@@ -57,11 +57,9 @@ const (
 	// less than DisruptionSettleDelay ago (CheckDisruption rules 1 and 2).
 	ReasonWaitingForSettledCluster DisruptionReason = infrav1.IBMCloudManagedMachinePoolWorkersUpToDateWaitingForSettledClusterReason
 	// ReasonWaitingForClusterMinimum surfaces when removing the workers would leave fewer ready workers than IBM's
-	// minimum (rule 3, scale-down and pool deletion), or when IBM answered E1437.
+	// minimum (rule 3, scale-down and pool deletion; a replace is not held by it, ClusterMinimumHoldsReplace), or when
+	// IBM answered E1437.
 	ReasonWaitingForClusterMinimum DisruptionReason = infrav1.IBMCloudManagedMachinePoolWorkersUpToDateWaitingForClusterMinimumReason
-	// ReasonWaitingForCapacity surfaces when a replace would leave fewer ready workers than IBM's minimum (rule 3,
-	// replace); the message names the MachinePool size that allows a rolling replacement.
-	ReasonWaitingForCapacity DisruptionReason = infrav1.IBMCloudManagedMachinePoolWorkersUpToDateWaitingForCapacityReason
 	// ReasonExternallyAutoscaled surfaces when IBM's cluster autoscaler owns the pool size, so CAPIBM neither resizes
 	// nor replaces.
 	ReasonExternallyAutoscaled DisruptionReason = infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyExternallyAutoscaledReason
@@ -108,8 +106,8 @@ const (
 
 // DisruptionCheck is the input of CheckDisruption: what the pool controller observed for one planned worker removal.
 type DisruptionCheck struct {
-	// Operation is the planned removal: Replace, ScaleDown or DeletePool. It selects the capacity reason:
-	// WaitingForCapacity for a replace, WaitingForClusterMinimum otherwise. Required.
+	// Operation is the planned removal: Replace, ScaleDown or DeletePool. It selects whether rule 3 applies: not to a
+	// replace, which keeps the pool's size (ClusterMinimumHoldsReplace). Required.
 	Operation infrav1.WorkerDisruptionOperation
 
 	// Distribution is the cluster's distribution; it selects ClusterMinimumWorkers. Required.
@@ -137,20 +135,9 @@ type DisruptionCheck struct {
 	RemovedReady int
 
 	// SkipSettleDelay leaves out rule 2. The pre-call gate (DisruptionObservation.PreCallGate) sets it: it re-checks
-	// the settled cluster and the capacity right before the IBM call, while the settle delay was checked before the
-	// drain started.
+	// the settled cluster and, for a scale-down or a pool deletion, the capacity right before the IBM call, while the
+	// settle delay was checked before the drain started.
 	SkipSettleDelay bool
-
-	// MachinePoolName is the caller's MachinePool, named in the WaitingForCapacity message of a replace ("scale
-	// MachinePool <name> to <n>"). Optional; without it the message gives no size.
-	MachinePoolName string
-
-	// Replicas is that MachinePool's spec.replicas, the base of the size the message suggests.
-	Replicas int32
-
-	// ZoneCount is the number of zones of the caller's pool; the suggested size adds whole workers per zone because
-	// IBM sizes pools per zone. Must be at least 1 when MachinePoolName is set.
-	ZoneCount int
 }
 
 // DisruptionCheckResult is CheckDisruption's answer.
@@ -180,9 +167,11 @@ type DisruptionCheckResult struct {
 //  2. Settle delay: Now is at least DisruptionSettleDelay after the newest lastDisruptionTime of the Cluster's pools,
 //     which covers IBM's lag before a removal shows up in the worker list. Else WaitingForSettledCluster. Skipped with
 //     SkipSettleDelay.
-//  3. Capacity: the ready workers of the cluster minus RemovedReady stay at or above ClusterMinimumWorkers (IBM's own
-//     E1437 thresholds, observed on IBM Cloud: 1 worker for IKS, 2 for ROKS). Else WaitingForCapacity for a replace and
-//     WaitingForClusterMinimum otherwise.
+//  3. Capacity, for a scale-down and a pool deletion only: the ready workers of the cluster minus RemovedReady stay at
+//     or above ClusterMinimumWorkers (IBM's own E1437 thresholds, observed on IBM Cloud: 1 worker for IKS, 2 for ROKS).
+//     Else WaitingForClusterMinimum. A replace is not held by it (ClusterMinimumHoldsReplace): it deletes a worker and
+//     creates its replacement in the same pool, so the cluster may run below the minimum until the replacement is up,
+//     and a 1-worker IKS or a 2-worker ROKS cluster replaces its workers without a temporary extra one.
 //
 // With RemovedReady 0, rules 1 and 2 are skipped and rule 3 still runs. The caller still needs the disruption token:
 // these rules read cached state, and only the token keeps two pools from passing them at the same moment.
@@ -224,11 +213,6 @@ func (in DisruptionCheck) validate() error {
 		return errors.New("DisruptionCheck.Now is not set; pass the controller clock's current time")
 	case in.RemovedReady < 0:
 		return fmt.Errorf("DisruptionCheck.RemovedReady is %d; want 0 or more ready workers", in.RemovedReady)
-	case in.MachinePoolName != "" && in.ZoneCount < 1:
-		return fmt.Errorf("DisruptionCheck.ZoneCount is %d for MachinePool %s; want the number of zones of the pool, at least 1",
-			in.ZoneCount, in.MachinePoolName)
-	case in.Replicas < 0:
-		return fmt.Errorf("DisruptionCheck.Replicas is %d; want the MachinePool's spec.replicas", in.Replicas)
 	}
 	return nil
 }
@@ -301,8 +285,14 @@ func (in DisruptionCheck) checkSettleDelay() *DisruptionCheckResult {
 	}
 }
 
-// checkCapacity applies rule 3. It returns the result to return when the capacity is too small, else nil.
+// checkCapacity applies rule 3. It returns the result to return when the capacity is too small, else nil; always nil
+// for a replace while ClusterMinimumHoldsReplace is false.
 func (in DisruptionCheck) checkCapacity() *DisruptionCheckResult {
+	if in.Operation == infrav1.WorkerDisruptionOperationReplace && !ClusterMinimumHoldsReplace {
+		// A replace keeps the pool's size: IBM deletes the worker, then creates its replacement in the same pool, and the
+		// cluster may run below its minimum meanwhile (confirmed by the IKS API team, 2026-11-28).
+		return nil
+	}
 	ready := 0
 	for _, w := range in.Workers {
 		if IsWorkerReady(w) {
@@ -314,24 +304,12 @@ func (in DisruptionCheck) checkCapacity() *DisruptionCheckResult {
 	if left >= minimum {
 		return nil
 	}
-	message := fmt.Sprintf("the cluster has %d ready workers; removing %d would leave %d, below IBM's minimum of %d "+
-		"workers for a %s cluster (%s)", ready, in.RemovedReady, max(left, 0), minimum, in.Distribution, ClusterMinimumErrorCode)
-	if in.Operation != infrav1.WorkerDisruptionOperationReplace {
-		return &DisruptionCheckResult{
-			Reason:  ReasonWaitingForClusterMinimum,
-			Message: message + "; keep more workers, or add ready workers in another pool first",
-		}
+	return &DisruptionCheckResult{
+		Reason: ReasonWaitingForClusterMinimum,
+		Message: fmt.Sprintf("the cluster has %d ready workers; removing %d would leave %d, below IBM's minimum of %d "+
+			"workers for a %s cluster (%s); keep more workers, or add ready workers in another pool first", ready,
+			in.RemovedReady, max(left, 0), minimum, in.Distribution, ClusterMinimumErrorCode),
 	}
-	if in.MachinePoolName == "" {
-		message += "; add ready workers to allow a rolling replacement"
-	} else {
-		// IBM sizes pools per zone, so the suggestion adds whole workers per zone until the shortfall is covered.
-		shortfall := minimum - left
-		perZone := (shortfall + in.ZoneCount - 1) / in.ZoneCount
-		suggested := int(in.Replicas) + perZone*in.ZoneCount
-		message += fmt.Sprintf("; scale MachinePool %s to %d to allow a rolling replacement", in.MachinePoolName, suggested)
-	}
-	return &DisruptionCheckResult{Reason: ReasonWaitingForCapacity, Message: message}
 }
 
 // WorkerBeingRemoved reports whether IBM is already removing a worker: it is deleting or deleted, or it has a pending

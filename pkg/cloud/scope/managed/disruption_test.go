@@ -65,15 +65,12 @@ func disruptionSteadyWorkers() []kubernetesservice.Worker {
 // replaceCheckInput is a replace of one worker of pool-a on an IKS cluster with steady workers.
 func replaceCheckInput() DisruptionCheck {
 	return DisruptionCheck{
-		Operation:       infrav1.WorkerDisruptionOperationReplace,
-		Distribution:    controlplanev1.DistributionKubernetes,
-		Now:             disruptionNow(),
-		Workers:         disruptionSteadyWorkers(),
-		Pools:           []infrav1.IBMCloudManagedMachinePool{newDisruptionPool("pool-a", time.Time{}), newDisruptionPool("pool-b", time.Time{})},
-		RemovedReady:    1,
-		MachinePoolName: "mp-a",
-		Replicas:        2,
-		ZoneCount:       1,
+		Operation:    infrav1.WorkerDisruptionOperationReplace,
+		Distribution: controlplanev1.DistributionKubernetes,
+		Now:          disruptionNow(),
+		Workers:      disruptionSteadyWorkers(),
+		Pools:        []infrav1.IBMCloudManagedMachinePool{newDisruptionPool("pool-a", time.Time{}), newDisruptionPool("pool-b", time.Time{})},
+		RemovedReady: 1,
 	}
 }
 
@@ -109,13 +106,14 @@ func TestCheckDisruption(t *testing.T) {
 			wantMessage: []string{"IBMCloudManagedMachinePool pool-b removed workers at 2026-11-16T11:59:00Z", "waits until 2026-11-16T12:02:00Z"},
 		},
 		{
-			name: "capacity blocks a replace with the size that allows it",
+			// A replace keeps the pool's size, so IBM's minimum does not hold it (ClusterMinimumHoldsReplace): the cluster
+			// runs on 1 worker while IBM replaces the other.
+			name: "a 2-worker ROKS cluster replaces a worker without a third one",
 			modify: func(in *DisruptionCheck) {
 				in.Distribution = controlplanev1.DistributionOpenShift
 				in.Workers = in.Workers[:2]
 			},
-			wantReason:  ReasonWaitingForCapacity,
-			wantMessage: []string{"the cluster has 2 ready workers; removing 1 would leave 1, below IBM's minimum of 2", "E1437", "scale MachinePool mp-a to 3"},
+			wantAllowed: true,
 		},
 		{
 			name: "failed worker does not block",
@@ -267,34 +265,30 @@ func TestCheckDisruption(t *testing.T) {
 			wantMessage: []string{"removing 3 would leave 1, below IBM's minimum of 2 workers for a OpenShift cluster"},
 		},
 		{
-			name: "the one-worker IKS cluster cannot roll",
+			// The cluster has no worker until the replacement is up: the gap IBM's own replace has too.
+			name: "the one-worker IKS cluster replaces its only worker",
 			modify: func(in *DisruptionCheck) {
 				in.Workers = in.Workers[:1]
-				in.Replicas = 1
 			},
-			wantReason:  ReasonWaitingForCapacity,
-			wantMessage: []string{"removing 1 would leave 0", "scale MachinePool mp-a to 2"},
+			wantAllowed: true,
 		},
 		{
-			name: "capacity suggestion adds whole workers per zone",
+			name: "a replace is allowed with no ready worker left in the cluster",
 			modify: func(in *DisruptionCheck) {
 				in.Distribution = controlplanev1.DistributionOpenShift
-				in.Workers = in.Workers[:1]
-				in.Replicas = 3
-				in.ZoneCount = 3
+				in.Workers = []kubernetesservice.Worker{newDisruptionWorker("kube-c1-pool-a-00000001", "c1-aaaaaaa", "deployed", "critical")}
 			},
-			wantReason:  ReasonWaitingForCapacity,
-			wantMessage: []string{"removing 1 would leave 0", "scale MachinePool mp-a to 6"},
+			wantAllowed: true,
 		},
 		{
-			name: "capacity message without a MachinePool name gives no size",
+			name: "a scale-down of a 2-worker ROKS cluster is still held by the minimum",
 			modify: func(in *DisruptionCheck) {
-				in.Workers = in.Workers[:1]
-				in.MachinePoolName = ""
-				in.ZoneCount = 0
+				in.Operation = infrav1.WorkerDisruptionOperationScaleDown
+				in.Distribution = controlplanev1.DistributionOpenShift
+				in.Workers = in.Workers[:2]
 			},
-			wantReason:  ReasonWaitingForCapacity,
-			wantMessage: []string{"add ready workers to allow a rolling replacement"},
+			wantReason:  ReasonWaitingForClusterMinimum,
+			wantMessage: []string{"the cluster has 2 ready workers; removing 1 would leave 1, below IBM's minimum of 2", "E1437", "keep more workers"},
 		},
 		{
 			name: "the zero-ready exemption still checks the capacity",
@@ -398,8 +392,6 @@ func TestCheckDisruptionValidation(t *testing.T) {
 		{name: "unknown distribution", modify: func(in *DisruptionCheck) { in.Distribution = "Other" }, wantErr: `DisruptionCheck.Distribution is "Other"`},
 		{name: "no clock reading", modify: func(in *DisruptionCheck) { in.Now = time.Time{} }, wantErr: "DisruptionCheck.Now is not set"},
 		{name: "negative removed workers", modify: func(in *DisruptionCheck) { in.RemovedReady = -1 }, wantErr: "DisruptionCheck.RemovedReady is -1"},
-		{name: "MachinePool without zones", modify: func(in *DisruptionCheck) { in.ZoneCount = 0 }, wantErr: "DisruptionCheck.ZoneCount is 0 for MachinePool mp-a"},
-		{name: "negative replicas", modify: func(in *DisruptionCheck) { in.Replicas = -2 }, wantErr: "DisruptionCheck.Replicas is -2"},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -433,7 +425,6 @@ func TestDisruptionReasonsMatchTheAPI(t *testing.T) {
 		infrav1.IBMCloudManagedMachinePoolDrainingWaitingForWorkloadClusterReason)
 	sameToken(ReasonDrainingNode, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyDrainingNodeReason,
 		infrav1.IBMCloudManagedMachinePoolDrainingNodeReason)
-	sameToken(ReasonWaitingForCapacity, "WaitingForCapacity")
 	sameToken(ReasonWorkerOperationStuck, "WorkerOperationStuck")
 }
 
@@ -519,9 +510,9 @@ func TestDecideDisruptionStep(t *testing.T) {
 		{name: "cluster state gate", op: replace, phase: gated, modify: func(o *DisruptionObservation) { o.Gates.ClusterStateAllows = false }, want: StepWait, wantReason: ReasonWaitingForClusterState, wantRelease: true},
 		{name: "control plane update blocks a replace", op: replace, phase: gated, modify: func(o *DisruptionObservation) { o.Gates.ControlPlaneUpdating = true; o.Token = TokenNotHeld }, want: StepWait, wantReason: ReasonWaitingForControlPlaneUpgrade},
 		{name: "control plane update does not block a scale-down", op: scaleDown, phase: gated, modify: func(o *DisruptionObservation) { o.Gates.ControlPlaneUpdating = true }, want: StepDrain, wantPhase: draining, wantReason: ReasonDrainingNode, wantDrain: ReasonDrainingNode},
-		{name: "disruption guard reason and message pass through", op: replace, phase: gated, modify: func(o *DisruptionObservation) {
-			o.Gates.Disruption = DisruptionCheckResult{Reason: ReasonWaitingForCapacity, Message: "scale MachinePool mp-a to 3"}
-		}, want: StepWait, wantReason: ReasonWaitingForCapacity, wantRelease: true, wantMessage: "scale MachinePool mp-a to 3"},
+		{name: "disruption guard reason and message pass through", op: scaleDown, phase: gated, modify: func(o *DisruptionObservation) {
+			o.Gates.Disruption = DisruptionCheckResult{Reason: ReasonWaitingForClusterMinimum, Message: "keep more workers"}
+		}, want: StepWait, wantReason: ReasonWaitingForClusterMinimum, wantRelease: true, wantMessage: "keep more workers"},
 		{name: "an unevaluated disruption guard fails closed", op: replace, phase: gated, modify: func(o *DisruptionObservation) { o.Gates.Disruption = DisruptionCheckResult{} }, want: StepWait, wantReason: ReasonWaitingForSettledCluster, wantRelease: true},
 		{name: "autoscaled pool is not replaced", op: replace, phase: gated, modify: func(o *DisruptionObservation) { o.Gates.Autoscaled = true }, want: StepWait, wantReason: ReasonExternallyAutoscaled, wantRelease: true},
 		{name: "autoscaled pool is not shrunk", op: scaleDown, phase: gated, modify: func(o *DisruptionObservation) { o.Gates.Autoscaled = true }, want: StepWait, wantReason: ReasonExternallyAutoscaled, wantRelease: true},
@@ -768,7 +759,6 @@ func TestDecideDisruptionStepFirstDrainMessage(t *testing.T) {
 	// longer than WorkerStuckAfter, as the pool reconciler's first-seen map reports it.
 	in := replaceCheckInput()
 	in.Operation = infrav1.WorkerDisruptionOperationDeletePool
-	in.MachinePoolName = ""
 	in.Workers = append(in.Workers, newDisruptionWorker(stuckWorker, "c1-bbbbbbb", "provision_pending", ""))
 	in.TransitionalSince = map[string]time.Time{stuckWorker: disruptionNow().Add(-WorkerStuckAfter - time.Minute)}
 	stuckGate, err := CheckDisruption(in)

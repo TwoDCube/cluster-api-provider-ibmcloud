@@ -1239,10 +1239,11 @@ func ProvesOwnership(r workloadprobe.Result) bool {
 // Disruption guards and the drain (CheckDisruption, DecideDisruptionStep).
 
 // ClusterMinimumWorkers returns IBM's minimum number of workers of a cluster: 1 for Kubernetes and 2 for OpenShift.
-// CheckDisruption keeps the ready workers at or above it. An unknown distribution gets the higher value, 2.
-// Observed on IBM Cloud: IBM refused a resize or a pool removal below these counts with E1437 on IKS and on ROKS; on
-// 2026-11-26 (IKS 1.36 in eu-de) it did not refuse removeWorker of the cluster's last worker, so for a removal by name
-// CheckDisruption's capacity rule is the only guard.
+// CheckDisruption keeps the ready workers at or above it for a removal that lowers the worker count (a scale-down or a
+// pool deletion; a replace is not held by it, ClusterMinimumHoldsReplace). An unknown distribution gets the higher
+// value, 2. Observed on IBM Cloud: IBM refused a resize or a pool removal below these counts with E1437 on IKS and on
+// ROKS; on 2026-11-26 (IKS 1.36 in eu-de) it did not refuse removeWorker of the cluster's last worker, so for a
+// removal by name CheckDisruption's capacity rule is the only guard.
 //
 // Parameters:
 //   - d: the control plane's spec.distribution.
@@ -1252,6 +1253,22 @@ func ClusterMinimumWorkers(d controlplanev1.Distribution) int {
 	}
 	return 2
 }
+
+// ClusterMinimumHoldsReplace says whether IBM's cluster minimum (ClusterMinimumWorkers) must hold while a worker is
+// replaced: it need not. A replace deletes a worker and then creates its replacement in the same pool, and never
+// changes the pool's size, so the cluster may run below the minimum until the replacement is up: a 1-worker IKS
+// cluster has no worker for that time, a 2-worker ROKS cluster one. CheckDisruption therefore applies its capacity
+// rule only to the removals that lower the worker count for good, a scale-down and a pool deletion, which IBM refuses
+// below the minimum (ClusterMinimumErrorCode), and a replace needs no temporary extra worker.
+// Confirmed by the IKS API team (2026-11-28): "Technically, nothing prevents a 2-worker cluster from temporarily being
+// just 1 workers, so I don't see why it's so strictly necessary. If we replace a single worker, like many users do
+// today, that's gonna be a delete and a gap between the delete and the new worker coming up". The other guards of a
+// replace stay: rules 1 and 2, and the drain, which honours every PodDisruptionBudget (a budget that allows no
+// eviction keeps the drain in DrainBlocked, as for any replace). Should IBM ever refuse a replace with
+// ClusterMinimumErrorCode anyway, DisruptionCallOutcome holds it as WaitingForClusterMinimum with the drained Node
+// cordoned and asks again at most once per DisruptionSettleDelay. Setting it to true would make rule 3 hold, before
+// its first cordon, every replace that would leave fewer ready workers than the minimum (WaitingForClusterMinimum).
+const ClusterMinimumHoldsReplace = false
 
 // ClusterMinimumErrorCode is the IBM error code of a resize or pool removal below ClusterMinimumWorkers;
 // kubernetesservice.Classify maps it to ClassClusterMinimum, and DisruptionCallOutcome matches it on every removal call,
