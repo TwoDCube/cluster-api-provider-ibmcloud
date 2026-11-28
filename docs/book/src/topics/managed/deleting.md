@@ -144,12 +144,26 @@ CAPIBM deletes the IBM cluster:
 
 | Value | IBM's `DELETE` | What CAPIBM asks for |
 |---|---|---|
-| `Retain` (also when omitted) | no `deleteOpenShiftRegistryCOSBucket` | Keep the bucket, the images in it and its service key: IBM was observed to keep the bucket without the parameter, and a kept bucket stays in the instance, billed, until you delete it. |
-| `Delete` | `deleteOpenShiftRegistryCOSBucket=true` | Delete the bucket, with every image in it, and its service key. **Deleted images cannot be recovered.** |
+| `Retain` (also when omitted) | no `deleteOpenShiftRegistryCOSBucket`: IBM's default | Keep the bucket, the images in it and its service key: the outcome of `ibmcloud ks cluster rm -f` without `--delete-openshift-registry-cos-bucket`, or of answering no to the CLI's bucket prompt. A kept bucket stays in the instance, billed, until you delete it. |
+| `Delete` | `deleteOpenShiftRegistryCOSBucket=true` | Delete the bucket, with every image in it, and its service key, as `ibmcloud ks cluster rm --delete-openshift-registry-cos-bucket` does. **Deleted images cannot be recovered.** |
+
+`Retain` is IBM's own default. IBM's API keeps the bucket and its service key when the `DELETE` does not name them,
+the same default as the IBM Cloud CLI (confirmed by the IKS API team). IBM's CLI reference says so for
+`cluster rm -f`, which runs without prompts: "The COS bucket and it's associated service key is not deleted unless
+the `delete-openshift-registry-cos-bucket` option is also provided"; without `-f` the CLI asks whether to delete them
+([IBM: CLI reference, `cluster rm`](https://cloud.ibm.com/docs/openshift?topic=openshift-kubernetes-service-cli#cluster-rm-cli)).
+IBM's registry documentation, which does not mention that option, says that the bucket's data "remains even if you
+delete the cluster"
+([IBM: Backing up your internal image registry](https://cloud.ibm.com/docs/openshift?topic=openshift-registry#cos_image_registry)).
+CAPIBM sends `Retain` as no parameter, the form observed to keep the bucket (below); the CLI asks for the same default
+with an explicit `deleteOpenShiftRegistryCOSBucket=false`.
 
 The field is for OpenShift only: an IKS cluster has no registry bucket, and the API refuses the field on a control
 plane with `distribution: Kubernetes`. It is independent of `persistentStorage`, so either one can be `Retain` while
 the other is `Delete`. IBM deletes the bucket and the service key itself; CAPIBM never calls Cloud Object Storage.
+IBM documents one Cloud Object Storage role for the registry, the **Administrator** platform role on the instance,
+which the [IAM permissions](./prerequisites.md#iam-permissions) ask for; it documents no role of its own for deleting
+the bucket and the service key.
 
 What IBM did, observed on IBM Cloud with ROKS 4.22 on 2026-11-26: after a `DELETE` with
 `deleteOpenShiftRegistryCOSBucket=true`, the instance listed no bucket at the first check, 8 minutes and 15 minutes
@@ -158,10 +172,13 @@ yet verified:
 
 * when IBM deletes the bucket, before or after it stops listing the cluster. If the bucket is still listed shortly
   after the `LeftoverResources` event, check again some minutes later before you delete it yourself;
-* that an explicit `deleteOpenShiftRegistryCOSBucket=false` keeps the bucket as an absent parameter does. IBM's API
-  description documents only `true`. That is why `Retain` sends no parameter at all, the form IBM was observed to keep
-  the bucket with, rather than `false`: deleted images cannot be recovered, so CAPIBM does not rely on how IBM reads a
-  value nobody has sent yet.
+* that the Administrator platform role on the instance is all IBM needs to delete the bucket and its service key: IBM
+  documents that role for creating them and none for deleting them, and the deletions above ran with a test key
+  scoped to one resource group whose Cloud Object Storage roles were not recorded. If a bucket that a `Delete` asked
+  IBM to delete is still listed long after the cluster is gone,
+  check that role for the CAPIBM service ID and for the owner of the
+  [infrastructure key](./prerequisites.md#the-infrastructure-key-of-a-region-and-resource-group) of the cluster's
+  region and resource group.
 
 The field is mutable; the templates of the ROKS flavors set it from `DELETION_REGISTRY_BUCKET` (default `Retain`).
 CAPIBM reads it each time it sends the `DELETE`, as it reads `persistentStorage`, so set it **before** you delete the
@@ -189,7 +206,7 @@ storage and, for ROKS, with its registry bucket.
   snapshots ([above](#what-ibm-deletes)).
 * For ROKS with `spec.deletion.registryBucket: Retain` (the default), the internal registry bucket
   `roks-<clusterID>-*` in your Cloud Object Storage instance, with its images and its service key: CAPIBM's `DELETE`
-  does not ask IBM to delete them, and IBM was observed to keep them. Delete them yourself when you no longer need the
+  does not ask IBM to delete them, and keeping them is IBM's default. Delete them yourself when you no longer need the
   registry's images, or set `Delete` before you delete the Cluster ([above](#registry-bucket)).
 
 The event names only what CAPIBM asked for, never what IBM did with the storage or the registry bucket; it names what
