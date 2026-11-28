@@ -59,11 +59,18 @@ func newDeletingCPObjects() *cpObjects {
 
 // expectGetByID expects one GetCluster by cpIKSClusterID; c nil answers 404.
 func (f *cpFixture) expectGetByID(c *kubernetesservice.Cluster) *gomock.Call {
-	call := f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "")
+	call := f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID)
 	if c == nil {
 		return call.Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusNotFound, ""))
 	}
 	return call.Return(c, nil)
+}
+
+// expectListed expects one ListClusters, the account-wide listing that the delete flow sends after IBM answered the
+// lookup by ID with 404 (binding row 4), and answers it with listed. No argument lists no cluster, which lets the
+// deletion go on as if the listing had not been sent.
+func (f *cpFixture) expectListed(listed ...kubernetesservice.ListedCluster) *gomock.Call {
+	return f.kube.EXPECT().ListClusters(gomock.Any()).Return(listed, nil)
 }
 
 // expectDelete expects one DeleteCluster of cpIKSClusterID in the test resource group that keeps the persistent storage
@@ -150,6 +157,7 @@ func TestControlPlaneDeleteKnownCluster(t *testing.T) {
 		// goes.
 		f.clock.SetTime(cpTestStart.Add(6 * time.Minute))
 		f.expectGetByID(nil)
+		f.expectListed()
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(f.controlPlane()).To(BeNil(), "the finalizer is removed")
@@ -193,6 +201,7 @@ func TestControlPlaneDeleteKnownCluster(t *testing.T) {
 			expectDeleting(g, f, controlplanev1.IBMCloudManagedControlPlaneDeletingDeletionRequestedReason)
 			f.clock.SetTime(cpTestStart.Add(6 * time.Minute))
 			f.expectGetByID(nil)
+			f.expectListed()
 			_, err = f.reconcile()
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(f.controlPlane()).To(BeNil(), "the finalizer is removed")
@@ -253,6 +262,7 @@ func TestControlPlaneDeleteKnownCluster(t *testing.T) {
 			// The cluster is deleted elsewhere, for example in the IBM Cloud console, before CAPIBM sends the DELETE again.
 			f.clock.SetTime(cpTestStart.Add(6 * time.Minute))
 			f.expectGetByID(nil)
+			f.expectListed()
 			_, err = f.reconcile()
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(f.controlPlane()).To(BeNil(), "the finalizer is removed")
@@ -510,6 +520,7 @@ func TestControlPlaneDeleteROKSRegistryBucket(t *testing.T) {
 			g.Expect(cp.Status.DeletionRequest).To(Equal(tc.wantRequest), "status.deletionRequest records the DELETE's choices")
 			f.clock.SetTime(cpTestStart.Add(6 * time.Minute))
 			f.expectGetByID(nil)
+			f.expectListed()
 			_, err = f.reconcile()
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(f.controlPlane()).To(BeNil(), "the finalizer is removed")
@@ -590,6 +601,7 @@ func TestControlPlaneDeleteROKSRegistryBucket(t *testing.T) {
 
 			f.clock.SetTime(cpTestStart.Add(16 * time.Minute))
 			f.expectGetByID(nil)
+			f.expectListed()
 			_, err = f.reconcile()
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(f.controlPlane()).To(BeNil(), "the finalizer is removed")
@@ -608,7 +620,7 @@ func TestControlPlaneDeleteROKSRegistryBucket(t *testing.T) {
 		g := NewWithT(t)
 		f := newCPFixture(t, newDeletingROKSObjects())
 		// Without a DELETE of CAPIBM's on record, the flow also looks for a same-named cluster; IBM lists none.
-		gomock.InOrder(f.expectGetByID(nil), f.expectLookupByName(nil))
+		gomock.InOrder(f.expectGetByID(nil), f.expectListed(), f.expectLookupByName(nil))
 
 		_, err := f.reconcile()
 
@@ -704,7 +716,8 @@ func TestControlPlaneDeleteGuards(t *testing.T) {
 			controlplanev1.IBMCloudManagedControlPlaneDeletingCondition, metav1.ConditionTrue,
 			controlplanev1.IBMCloudManagedControlPlaneDeletingWaitingForInfrastructureReason)
 		g.Expect(condition.Message).To(Equal("IBMCloudManagedCluster/gone is gone; CAPIBM needs its resource group to prove which IBM " +
-			"cluster to delete; re-apply it from its manifest, or remove the finalizer " +
+			"cluster to delete; re-apply it from its manifest with the same spec.resourceGroup.id, the IBM cluster's resource " +
+			"group, which CAPIBM sends with every lookup, or remove the finalizer " +
 			"ibmcloudmanagedcontrolplane.controlplane.cluster.x-k8s.io by hand to orphan the IBM cluster"))
 		g.Expect(f.resolver.Holders()).To(BeEmpty(), "zero IBM calls")
 	})
@@ -786,7 +799,7 @@ func TestControlPlaneDeleteBinding(t *testing.T) {
 	t.Run("row 4 by the Secret's cluster-id names no leftovers", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newCPFixture(t, row4BySecret())
-		gomock.InOrder(f.expectGetByID(nil), f.expectLookupByName(nil)) // no DeleteCluster expectation
+		gomock.InOrder(f.expectGetByID(nil), f.expectListed(), f.expectLookupByName(nil)) // no DeleteCluster expectation
 
 		_, err := f.reconcile()
 
@@ -800,7 +813,7 @@ func TestControlPlaneDeleteBinding(t *testing.T) {
 		f := newCPFixture(t, row4BySecret())
 		other := cpCluster("normal")
 		other.ID = "iksclusterid00000002"
-		gomock.InOrder(f.expectGetByID(nil), f.expectLookupByName(other))
+		gomock.InOrder(f.expectGetByID(nil), f.expectListed(), f.expectLookupByName(other))
 
 		_, err := f.reconcile()
 
@@ -818,7 +831,7 @@ func TestControlPlaneDeleteBinding(t *testing.T) {
 		f := newCPFixture(t, objs)
 		other := cpCluster("normal")
 		other.ID = "iksclusterid00000002"
-		gomock.InOrder(f.expectGetByID(nil), f.expectLookupByName(other))
+		gomock.InOrder(f.expectGetByID(nil), f.expectListed(), f.expectLookupByName(other))
 
 		_, err := f.reconcile()
 
@@ -832,6 +845,134 @@ func TestControlPlaneDeleteBinding(t *testing.T) {
 		g.Expect(events[0]).NotTo(ContainSubstring("asked IBM"))
 		g.Expect(events[1]).To(HavePrefix("Warning IBMClusterNotDeleted IBM cluster dev (ID iksclusterid00000002"))
 	})
+
+	// Cluster.spec.infrastructureRef points at an IBMCloudManagedCluster of another resource group than the bound
+	// cluster's (Cluster API's webhook allows that), so the lookup by ID sends that group, and IBM may answer it with 404
+	// A0006 (not yet verified against IBM Cloud). No CAPIBM kubeconfig Secret exists. Without the account-wide listing the
+	// finalizer went without a DELETE and left the live cluster running unmanaged; the listing, which carries no resource
+	// group, still shows the cluster, so the finalizer stays and nothing else is called (no DELETE, no lookup by name).
+	t.Run("row 4 for a cluster IBM lists in another resource group keeps the finalizer and sends no DELETE", func(t *testing.T) {
+		g := NewWithT(t)
+		const otherGroup = "fedcba9876543210fedcba9876543210"
+		objs := newDeletingCPObjects()
+		objs.infra.Spec.ResourceGroup.ID = otherGroup
+		f := newCPFixture(t, objs)
+		gomock.InOrder(
+			f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, otherGroup).
+				Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusNotFound, "A0006")),
+			f.expectListed(
+				kubernetesservice.ListedCluster{ID: "iksclusterid00000009", Name: "someone-else", ResourceGroupID: otherGroup, State: "normal"},
+				kubernetesservice.ListedCluster{ID: cpIKSClusterID, Name: cpTestName, ResourceGroupID: testResourceGroupID, State: "normal"}),
+		)
+
+		result, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		expectRequeue(g, result, 15*time.Minute)
+		reason := controlplanev1.IBMCloudManagedControlPlaneDeletingOwnershipNotProvenReason
+		condition := expectCondition(g, expectDeleting(g, f, reason), controlplanev1.IBMCloudManagedControlPlaneDeletingCondition,
+			metav1.ConditionTrue, reason)
+		g.Expect(condition.Message).To(Equal("IBM Cloud answers 404 for IBM cluster iksclusterid00000001 in resource group " +
+			"fedcba9876543210fedcba9876543210, spec.resourceGroup.id of IBMCloudManagedCluster/dev, but lists it in resource " +
+			"group 0123456789abcdef0123456789abcdef (state normal), so the cluster is not gone; CAPIBM never deletes a cluster " +
+			"outside the resource group of the IBMCloudManagedCluster that Cluster.spec.infrastructureRef names, and keeps the " +
+			"finalizer ibmcloudmanagedcontrolplane.controlplane.cluster.x-k8s.io. If that reference was pointed at another " +
+			"IBMCloudManagedCluster, point it back at the one with spec.resourceGroup.id 0123456789abcdef0123456789abcdef, and " +
+			"CAPIBM deletes the cluster; or delete the cluster in IBM Cloud, and CAPIBM removes the finalizer once IBM no longer " +
+			"lists it alive; or remove the finalizer by hand, which leaves the IBM cluster alone"))
+		g.Expect(f.events()).To(BeEmpty(), "no LeftoverResources for a cluster that IBM lists alive")
+	})
+
+	// IBM's listing shows the cluster in the resource group the lookup sent, although getCluster answered 404 there (a read
+	// lag between the two, most likely): the cluster is not gone, and the check is repeated at the delete cadence.
+	for _, state := range []string{"normal", "delete_failed"} {
+		t.Run("row 4 for a cluster IBM still lists "+state+" in its resource group keeps the finalizer", func(t *testing.T) {
+			g := NewWithT(t)
+			f := newCPFixture(t, newDeletingCPObjects())
+			gomock.InOrder(f.expectGetByID(nil),
+				f.expectListed(kubernetesservice.ListedCluster{ID: cpIKSClusterID, Name: cpTestName, ResourceGroupID: testResourceGroupID,
+					State: state}))
+
+			result, err := f.reconcile()
+
+			g.Expect(err).NotTo(HaveOccurred())
+			expectRequeue(g, result, time.Minute)
+			reason := controlplanev1.IBMCloudManagedControlPlaneDeletingOwnershipNotProvenReason
+			condition := expectCondition(g, expectDeleting(g, f, reason), controlplanev1.IBMCloudManagedControlPlaneDeletingCondition,
+				metav1.ConditionTrue, reason)
+			g.Expect(condition.Message).To(Equal("IBM Cloud answers 404 for IBM cluster iksclusterid00000001 in resource group " +
+				"0123456789abcdef0123456789abcdef, but its listing of the account still shows the cluster (resource group " +
+				"\"0123456789abcdef0123456789abcdef\", state " + state + "); CAPIBM counts a cluster as gone only once IBM no " +
+				"longer lists it alive, so it keeps the finalizer ibmcloudmanagedcontrolplane.controlplane.cluster.x-k8s.io, " +
+				"sends no DELETE and checks again"))
+			g.Expect(f.events()).To(BeEmpty())
+		})
+	}
+
+	// A cluster IBM lists as being deleted, or as deleted, is going away: the deletion goes on as before the listing.
+	for _, state := range []string{"deleting", "deleted", "aborted"} {
+		t.Run("row 4 for a cluster IBM lists as "+state+" names the leftovers and removes the finalizer", func(t *testing.T) {
+			g := NewWithT(t)
+			f := newCPFixture(t, newDeletingCPObjects())
+			gomock.InOrder(f.expectGetByID(nil),
+				f.expectListed(kubernetesservice.ListedCluster{ID: cpIKSClusterID, Name: cpTestName, ResourceGroupID: testResourceGroupID,
+					State: state}),
+				f.expectLookupByName(nil))
+
+			_, err := f.reconcile()
+
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(f.controlPlane()).To(BeNil(), "the finalizer is removed")
+			events := f.events()
+			g.Expect(events).To(HaveLen(1))
+			g.Expect(events[0]).To(HavePrefix("Warning LeftoverResources IBM cluster iksclusterid00000001 is deleted."))
+		})
+	}
+
+	// The listing is an IBM call like any other of the delete flow: a failure keeps the finalizer, and a 403 names the
+	// call, the missing roles and the resource group, and is checked again every 15 minutes.
+	listingFailures := []struct {
+		name       string
+		err        error
+		wantReason string
+		wantErr    bool
+		// wantRequeue is the requeue of a reconcile that returns no error.
+		wantRequeue time.Duration
+		// wantMessage is the exact Deleting message; "" leaves it unchecked (a transient failure keeps the one before).
+		wantMessage string
+	}{
+		{name: "a 503", err: ibmError(kubernetesservice.OpListClusters, http.StatusServiceUnavailable, ""),
+			wantReason: controlplanev1.IBMCloudManagedControlPlaneDeletingWaitingForIBMDeletionReason, wantErr: true},
+		{name: "a 403", err: ibmError(kubernetesservice.OpListClusters, http.StatusForbidden, ""),
+			wantReason: controlplanev1.IBMCloudManagedControlPlaneDeletingPermissionDeniedReason, wantRequeue: 15 * time.Minute,
+			wantMessage: "IBM Cloud refused listing the IBM clusters of the account to check whether IBM cluster " +
+				"iksclusterid00000001 is gone with HTTP 403: the credentials of the CAPIBM controller identity need the " +
+				"Administrator platform role and the Manager service role of Kubernetes Service on resource group " +
+				"0123456789abcdef0123456789abcdef; the IAM page of the managed Kubernetes book lists every role"},
+	}
+	for _, tc := range listingFailures {
+		t.Run("row 4 with "+tc.name+" to the account-wide listing keeps the finalizer", func(t *testing.T) {
+			g := NewWithT(t)
+			f := newCPFixture(t, newDeletingCPObjects())
+			gomock.InOrder(f.expectGetByID(nil), f.kube.EXPECT().ListClusters(gomock.Any()).Return(nil, tc.err))
+
+			result, err := f.reconcile()
+
+			if tc.wantErr {
+				g.Expect(err).To(HaveOccurred())
+			} else {
+				g.Expect(err).NotTo(HaveOccurred())
+				expectRequeue(g, result, tc.wantRequeue)
+			}
+			cp := expectDeleting(g, f, tc.wantReason)
+			if tc.wantMessage != "" {
+				condition := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneDeletingCondition, metav1.ConditionTrue,
+					tc.wantReason)
+				g.Expect(condition.Message).To(Equal(tc.wantMessage))
+			}
+			g.Expect(f.events()).To(BeEmpty(), "no LeftoverResources for a cluster CAPIBM could not check")
+		})
+	}
 
 	t.Run("row 8 endpoint set and nothing found removes the finalizer", func(t *testing.T) {
 		g := NewWithT(t)
@@ -893,7 +1034,7 @@ func TestControlPlaneDeleteBinding(t *testing.T) {
 		expectDeleting(g, f, controlplanev1.IBMCloudManagedControlPlaneDeletingWaitingForIBMDeletionReason)
 
 		f.clock.SetTime(cpTestStart.Add(31 * time.Minute))
-		gomock.InOrder(f.expectGetByID(nil), f.expectLookupByName(nil))
+		gomock.InOrder(f.expectGetByID(nil), f.expectListed(), f.expectLookupByName(nil))
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(f.controlPlane()).To(BeNil())
@@ -921,7 +1062,7 @@ func TestControlPlaneDeleteBinding(t *testing.T) {
 		g.Expect(cp.Status.CreateIntent).To(BeZero(), "row 1 observed the cluster")
 
 		f.clock.SetTime(cpTestStart.Add(6 * time.Minute))
-		gomock.InOrder(f.expectGetByID(nil), f.expectLookupByName(nil))
+		gomock.InOrder(f.expectGetByID(nil), f.expectListed(), f.expectLookupByName(nil))
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(f.controlPlane()).To(BeNil())
@@ -1006,7 +1147,7 @@ func TestControlPlaneDeleteBinding(t *testing.T) {
 		})
 		f := newCPFixture(t, objs)
 		// The operator deleted the mismatched cluster in IBM Cloud: its ID answers 404 and no same-named cluster exists.
-		gomock.InOrder(f.expectGetByID(nil), f.expectLookupByName(nil))
+		gomock.InOrder(f.expectGetByID(nil), f.expectListed(), f.expectLookupByName(nil))
 
 		_, err := f.reconcile()
 
@@ -1044,7 +1185,7 @@ func TestControlPlaneDeleteBinding(t *testing.T) {
 		expectDeleting(g, f, controlplanev1.IBMCloudManagedControlPlaneDeletingWaitingForIBMDeletionReason)
 
 		f.clock.SetTime(attempt.Add(managedscope.DeleteLookupGracePeriod))
-		gomock.InOrder(f.expectGetByID(nil), f.expectLookupByName(nil))
+		gomock.InOrder(f.expectGetByID(nil), f.expectListed(), f.expectLookupByName(nil))
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(f.controlPlane()).To(BeNil())
@@ -1053,7 +1194,7 @@ func TestControlPlaneDeleteBinding(t *testing.T) {
 	t.Run("a 401 on delete rebuilds only that identity", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newCPFixture(t, newDeletingCPObjects())
-		f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusUnauthorized, ""))
+		f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusUnauthorized, ""))
 
 		result, err := f.reconcile()
 
@@ -1075,7 +1216,7 @@ func TestControlPlaneDeleteBinding(t *testing.T) {
 			LastTransitionTime: metav1.NewTime(cpTestStart),
 		})
 		f := newCPFixture(t, objs)
-		f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusBadGateway, ""))
+		f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusBadGateway, ""))
 
 		_, err := f.reconcile()
 
@@ -1140,7 +1281,7 @@ func TestControlPlaneEnvtestDelete(t *testing.T) {
 	resolver := &recordingResolver{}
 	r.Resolver, r.ClientBuilder = resolver, &stubClientBuilder{kubernetes: kube}
 	gomock.InOrder(
-		kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(cpCluster("normal"), nil),
+		kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(cpCluster("normal"), nil),
 		kube.EXPECT().DeleteCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID,
 			kubernetesservice.DeleteClusterOptions{PersistentStorage: kubernetesservice.DeletePersistentStorage}).Return(nil),
 	)
@@ -1157,8 +1298,10 @@ func TestControlPlaneEnvtestDelete(t *testing.T) {
 	g.Expect(resolver.Holders()).To(HaveLen(1))
 	g.Expect(resolver.Holders()[0].GetName()).To(Equal(infra.Name), "the holder on delete is the IBMCloudManagedCluster")
 
-	// IBM reports the cluster gone: the finalizer goes and the object with it.
-	kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusNotFound, ""))
+	// IBM reports the cluster gone, and its account-wide listing no longer shows it: the finalizer goes and the object
+	// with it.
+	kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusNotFound, ""))
+	kube.EXPECT().ListClusters(gomock.Any()).Return(nil, nil)
 	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Eventually(func() *controlplanev1.IBMCloudManagedControlPlane { return getEnvtestControlPlane(t, key) },

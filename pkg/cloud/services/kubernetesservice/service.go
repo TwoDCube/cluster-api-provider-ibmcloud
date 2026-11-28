@@ -337,9 +337,16 @@ func (s *Service) CreateCluster(ctx context.Context, req CreateClusterRequest) (
 // limited transport, the SDK's retries (off) and the error model. Without a registry bucket choice (IKS, and a ROKS
 // cluster whose bucket is kept) the request is the SDK's own, header for header (TestDeleteClusterMatchesTheSDKRequest). Delete when RemoveClusterOptions carries
 // DeleteOpenShiftRegistryCOSBucket: RemoveClusterWithContext then sends it; callers do not change.
+//
+// The request carries the cluster's resource group as X-Auth-Resource-Group, and an empty resourceGroupID is refused
+// without a request (requireResourceGroup): IBM needs the header on every request that names a cluster, Confirmed by
+// the IKS API team (2026-11-28).
 func (s *Service) DeleteCluster(ctx context.Context, clusterID, resourceGroupID string, options DeleteClusterOptions) error {
 	if clusterID == "" {
 		return invalidRequest(OpDeleteCluster, "the cluster ID is empty; pass status.clusterID of the IBMCloudManagedControlPlane (CAPIBM never deletes by name)")
+	}
+	if err := requireResourceGroup(OpDeleteCluster, resourceGroupID); err != nil {
+		return err
 	}
 	if err := options.validate(); err != nil {
 		return err
@@ -359,9 +366,7 @@ func (s *Service) DeleteCluster(ctx context.Context, clusterID, resourceGroupID 
 	for name, value := range common.GetSdkHeaders("kubernetes_service_api", "V1", "RemoveCluster") {
 		builder.AddHeader(name, value)
 	}
-	if resourceGroupID != "" {
-		builder.AddHeader("X-Auth-Resource-Group", resourceGroupID)
-	}
+	builder.AddHeader("X-Auth-Resource-Group", resourceGroupID)
 	builder.AddQuery("deleteResources", deleteResources)
 	if sendBucket {
 		builder.AddQuery("deleteOpenShiftRegistryCOSBucket", deleteBucket)
@@ -375,6 +380,35 @@ func (s *Service) DeleteCluster(ctx context.Context, clusterID, resourceGroupID 
 		return callError(OpDeleteCluster, tracker, response, err)
 	}
 	return nil
+}
+
+// ListClusters implements KubernetesService with the SDK's VpcGetClusters (GET /v2/vpc/getClusters?provider=vpc-gen2).
+// XAuthResourceGroup stays nil, so no X-Auth-Resource-Group is sent: the request names no cluster, and IBM's API
+// description of the call says that without the header "all the clusters in the account that you have access to are
+// listed", which is what the caller needs (a cluster of every resource group). Location stays nil, so IBM lists every
+// location. A cluster IBM lists without an ID is dropped: no caller can match it.
+func (s *Service) ListClusters(ctx context.Context) ([]ListedCluster, error) {
+	ctx, tracker := trackCall(ctx)
+	result, response, err := s.sdk.VpcGetClustersWithContext(ctx, &kubernetesserviceapiv1.VpcGetClustersOptions{
+		Provider: core.StringPtr(providerVPCGen2),
+	})
+	if err != nil {
+		return nil, callError(OpListClusters, tracker, response, err)
+	}
+	clusters := make([]ListedCluster, 0, len(result))
+	for i := range result {
+		listed := ListedCluster{
+			ID:              core.StringNilMapper(result[i].ID),
+			Name:            core.StringNilMapper(result[i].Name),
+			ResourceGroupID: core.StringNilMapper(result[i].ResourceGroup),
+			State:           core.StringNilMapper(result[i].State),
+		}
+		if listed.ID == "" {
+			continue
+		}
+		clusters = append(clusters, listed)
+	}
+	return clusters, nil
 }
 
 // UpdateMaster implements KubernetesService.

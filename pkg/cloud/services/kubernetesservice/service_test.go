@@ -915,13 +915,16 @@ func TestDeleteCluster(t *testing.T) {
 		})
 	}
 
-	t.Run("no resource group header when none is given", func(t *testing.T) {
+	t.Run("an empty resource group is refused before sending", func(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
-		service, _ := newTestService(t, fake)
-		g.Expect(service.DeleteCluster(context.Background(), testROKSClusterID, "",
-			DeleteClusterOptions{PersistentStorage: RetainPersistentStorage, RegistryBucket: RetainRegistryBucket})).To(Succeed())
-		g.Expect(fake.last(t).Header.Values("X-Auth-Resource-Group")).To(BeEmpty())
+		service, limiter := newTestService(t, fake)
+		err := service.DeleteCluster(context.Background(), testROKSClusterID, "",
+			DeleteClusterOptions{PersistentStorage: RetainPersistentStorage, RegistryBucket: RetainRegistryBucket})
+		g.Expect(err).To(MatchError(ErrInvalidRequest))
+		g.Expect(err.Error()).To(HaveSuffix(string(OpDeleteCluster) + ": " + resourceGroupRefusal))
+		g.Expect(fake.received()).To(BeEmpty())
+		g.Expect(limiter.count()).To(BeZero())
 	})
 
 	// The delete flow maps these classes itself and never treats one as terminal.
@@ -942,7 +945,7 @@ func TestDeleteCluster(t *testing.T) {
 			g := NewWithT(t)
 			fake := newFakeIKS(t, reply(tc.status, tc.body))
 			service, _ := newTestService(t, fake)
-			err := service.DeleteCluster(context.Background(), testIKSClusterID, "",
+			err := service.DeleteCluster(context.Background(), testIKSClusterID, testResourceGroupID,
 				DeleteClusterOptions{PersistentStorage: RetainPersistentStorage, RegistryBucket: DeleteRegistryBucket})
 			g.Expect(Classify(OpDeleteCluster, err)).To(Equal(tc.expected))
 			var apiErr *APIError
@@ -1007,7 +1010,7 @@ func TestDeleteCluster(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 		service, _ := newTestService(t, fake)
-		err := service.DeleteCluster(context.Background(), testROKSClusterID, "", DeleteClusterOptions{RegistryBucket: "yes"})
+		err := service.DeleteCluster(context.Background(), testROKSClusterID, testResourceGroupID, DeleteClusterOptions{RegistryBucket: "yes"})
 		g.Expect(err).To(MatchError(ErrInvalidRequest))
 		g.Expect(err.Error()).To(ContainSubstring(`the persistent storage choice "" is neither`))
 		g.Expect(err.Error()).To(ContainSubstring(`; the registry bucket choice "yes" is none of`))
@@ -1028,7 +1031,6 @@ func TestDeleteClusterMatchesTheSDKRequest(t *testing.T) {
 	}{
 		{name: "Retain with a resource group", storage: RetainPersistentStorage, resourceGroupID: testResourceGroupID},
 		{name: "Delete with a resource group", storage: DeletePersistentStorage, resourceGroupID: testResourceGroupID},
-		{name: "Retain without a resource group", storage: RetainPersistentStorage},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1039,11 +1041,9 @@ func TestDeleteClusterMatchesTheSDKRequest(t *testing.T) {
 			deleteResources, ok := tc.storage.deleteResources()
 			g.Expect(ok).To(BeTrue())
 			sdkOptions := &kubernetesserviceapiv1.RemoveClusterOptions{
-				IdOrName:        core.StringPtr(testIKSClusterID),
-				DeleteResources: core.StringPtr(deleteResources),
-			}
-			if tc.resourceGroupID != "" {
-				sdkOptions.XAuthResourceGroup = core.StringPtr(tc.resourceGroupID)
+				IdOrName:           core.StringPtr(testIKSClusterID),
+				DeleteResources:    core.StringPtr(deleteResources),
+				XAuthResourceGroup: core.StringPtr(tc.resourceGroupID),
 			}
 			_, err := service.sdk.RemoveClusterWithContext(context.Background(), sdkOptions)
 			g.Expect(err).NotTo(HaveOccurred())
@@ -1063,6 +1063,65 @@ func TestDeleteClusterMatchesTheSDKRequest(t *testing.T) {
 			g.Expect(compatRequest.Header.Get("User-Agent")).To(Equal(testUserAgent))
 		})
 	}
+}
+
+// TestListClusters pins the account-wide listing: GET /v2/vpc/getClusters?provider=vpc-gen2 without
+// X-Auth-Resource-Group, decoded to the ID, name, resource group and state of every listed cluster. The fixture's first
+// entry is a scrubbed live listing (observed on IBM Cloud 2026-11-28, eu-de, IKS 1.37); the second is that entry moved to
+// another resource group and to state deleting, and the third has no ID: both are synthetic, because no listing with two
+// resource groups, or with an entry without an ID, has been observed.
+func TestListClusters(t *testing.T) {
+	t.Run("lists every cluster of the account without a resource group header", func(t *testing.T) {
+		g := NewWithT(t)
+		fake := newFakeIKS(t, reply(http.StatusOK, fixture(t, "listClusters-two-groups.json")))
+		service, limiter := newTestService(t, fake)
+		clusters, err := service.ListClusters(context.Background())
+		g.Expect(err).ToNot(HaveOccurred())
+		request := fake.last(t)
+		g.Expect(request.Method).To(Equal(http.MethodGet))
+		g.Expect(request.Path).To(Equal("/global/v2/vpc/getClusters"))
+		g.Expect(request.RawQuery).To(Equal("provider=vpc-gen2"), "every location: no location filter")
+		g.Expect(request.Header.Values("X-Auth-Resource-Group")).To(BeEmpty(),
+			"the request names no cluster, and without the header IBM lists the clusters of every resource group")
+		g.Expect(request.Header.Get("Authorization")).To(Equal("Bearer " + testToken))
+		g.Expect(limiter.count()).To(Equal(1))
+		g.Expect(clusters).To(Equal([]ListedCluster{
+			{ID: testIKSClusterID, Name: "example-test-cluster-probe-iks", ResourceGroupID: testResourceGroupID, State: "normal"},
+			{ID: testROKSClusterID, Name: "example-test-cluster-probe-roks", ResourceGroupID: "fedcba9876543210fedcba9876543210",
+				State: "deleting"},
+		}), "an entry without an ID is dropped: no caller can match it")
+	})
+
+	t.Run("an empty listing is an empty list", func(t *testing.T) {
+		g := NewWithT(t)
+		fake := newFakeIKS(t, reply(http.StatusOK, []byte(`[]`)))
+		service, _ := newTestService(t, fake)
+		clusters, err := service.ListClusters(context.Background())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(clusters).To(BeEmpty())
+	})
+
+	t.Run("IBM's errors are APIErrors of ListClusters", func(t *testing.T) {
+		testCases := []struct {
+			status   int
+			expected ErrorClass
+		}{
+			{status: http.StatusUnauthorized, expected: ClassUnauthorized},
+			{status: http.StatusForbidden, expected: ClassPermissionDenied},
+			{status: http.StatusServiceUnavailable, expected: ClassTransient},
+		}
+		for _, tc := range testCases {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, reply(tc.status, []byte(`{"code":"G0001","description":"test"}`)))
+			service, _ := newTestService(t, fake)
+			_, err := service.ListClusters(context.Background())
+			g.Expect(Classify(OpListClusters, err)).To(Equal(tc.expected), "HTTP %d", tc.status)
+			var apiErr *APIError
+			g.Expect(errors.As(err, &apiErr)).To(BeTrue())
+			g.Expect(apiErr.Operation).To(Equal(OpListClusters))
+			g.Expect(fake.received()).To(HaveLen(1), "a GET is sent once: the SDK's retries stay off")
+		}
+	})
 }
 
 // servePath returns a handler that answers status and body on path and 404 on any other path, so that a test also

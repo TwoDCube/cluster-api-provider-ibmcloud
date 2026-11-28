@@ -71,7 +71,15 @@ func limiterCalls(t *testing.T) []limiterCall {
 			name:   "DeleteCluster",
 			answer: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) },
 			call: func(ctx context.Context, s *Service) error {
-				return s.DeleteCluster(ctx, testIKSClusterID, "", DeleteClusterOptions{PersistentStorage: RetainPersistentStorage})
+				return s.DeleteCluster(ctx, testIKSClusterID, testResourceGroupID, DeleteClusterOptions{PersistentStorage: RetainPersistentStorage})
+			},
+		},
+		{
+			name:   "ListClusters",
+			answer: reply(http.StatusOK, fixture(t, "listClusters-two-groups.json")),
+			call: func(ctx context.Context, s *Service) error {
+				_, err := s.ListClusters(ctx)
+				return err
 			},
 		},
 		{
