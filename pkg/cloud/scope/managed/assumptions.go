@@ -1521,15 +1521,19 @@ const ScaleDownSettleResize = true
 
 // Master minor update.
 
-// MasterUpdateVersion returns the version CAPIBM sends to updateMaster for the next minor: "1.37" for Kubernetes and
-// "4.22_openshift" for OpenShift. Confirmed by the IKS API team (2026-11-23): the minor-only form is the intended one
-// for both flavors (a full version is accepted too, but changes with every version IBM publishes). Observed on IBM
-// Cloud 2026-11-17 and 2026-11-18 (IKS e2e lane): updateMaster with "1.36" updated a 1.35 master to 1.36.5_1537. An
-// unknown distribution returns "", which kubernetesservice.UpdateMaster rejects before sending anything.
+// MasterUpdateVersion returns the version CAPIBM sends to updateMaster for a minor IBM's upgrade path lists for the
+// cluster: "1.37" for Kubernetes and "4.22_openshift" for OpenShift. Confirmed by the IKS API team (2026-11-23): the
+// minor-only form is the intended one for both flavors (a full version is accepted too, but changes with every version
+// IBM publishes). Observed on IBM Cloud 2026-11-17 and 2026-11-18 (IKS e2e lane): updateMaster with "1.36" updated a
+// 1.35 master to 1.36.5_1537. Not yet verified against IBM Cloud for a new major (OpenShift 5.0, not generally
+// available yet): default "5.0_openshift", the same form; fallback: IBM's refusal is reported with its code
+// (MasterUpdateCallOutcome). An unknown distribution returns "", which kubernetesservice.UpdateMaster rejects before
+// sending anything.
 //
 // Parameters:
 //   - d: the control plane's spec.distribution.
-//   - minor: the minor to update to (the observed minor's Next()).
+//   - minor: the minor to update to, one that IBM's upgrade path lists for the cluster (DecideMasterAction rows 7
+//     and 8).
 func MasterUpdateVersion(d controlplanev1.Distribution, minor ibmversion.Minor) string {
 	return ibmMinorVersion(d, minor)
 }

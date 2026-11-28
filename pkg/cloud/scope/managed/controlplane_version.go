@@ -34,22 +34,25 @@ import (
 	controlplanev1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/controlplane/v1alpha1"
 	infrav1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/v1alpha1"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
+	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/util/ibmversion"
 )
 
 // This file is the master version step of the control plane flow: the master minor update. The decision is the pure
 // DecideMasterAction (master_version.go); the scope only gathers its inputs, makes the IBM calls it names and writes
 // its answer into status.masterUpdate and the MasterVersionUpToDate and RollingOut conditions:
 //
-//   - The inputs that cost a call are fetched only when the decision asks for them: IBM's offered versions through the
-//     VersionsCache, keyed by identity and region (NeedsOfferedVersions), and the workers through one ListWorkers
-//     (NeedsWorkers, together with the Cluster's IBMCloudManagedMachinePools from the cache, which the BlockedByWorkerSkew
-//     message names), each followed by a fresh decision.
-//   - After the decision, the newer minors IBM offers go to status.availableDistributionVersions and into the True
-//     MasterVersionUpToDate message (reconcileAvailableVersions). They are informational and never make the master
-//     outdated. They need the offered versions on every run, which the VersionsCache answers: IBM is asked at most once
-//     an hour per identity and region, and a failed listing at most once per VersionsFailureHold, or after a 429 once
-//     IBM's Retry-After is over. A reconcile that requests nothing therefore makes GetCluster and, about once an hour,
-//     ListVersions.
+//   - The inputs that cost a call are fetched only when the decision asks for them: IBM's upgrade path of the cluster
+//     through the VersionsCache, keyed by identity, region, cluster and master version (NeedsUpgradePath), and the
+//     workers through one ListWorkers (NeedsWorkers, together with the Cluster's IBMCloudManagedMachinePools from the
+//     cache, which the BlockedByWorkerSkew message names), each followed by a fresh decision.
+//   - After the decision, the newer minors IBM's upgrade path lists go to status.availableDistributionVersions, the
+//     master patch it lists to status.availablePatchVersion, and both into the True MasterVersionUpToDate message
+//     (reconcileAvailableVersions), or, when the path cannot be read, a note that says why. They never make the master
+//     outdated, but the list gates a raise of spec.version in the admission webhook. They need the upgrade
+//     path on every run, which the VersionsCache answers: IBM is asked at most once an hour per cluster and again when
+//     the master's version moves, and a failed read at most once per VersionsFailureHold, or after a 429 once IBM's
+//     Retry-After is over. A reconcile that requests nothing therefore makes GetCluster and, about once an hour, one
+//     upgrade path read.
 //   - A request first writes status.masterUpdate with MasterVersionUpToDate=False/UpgradePending and RollingOut=True in
 //     a direct status patch (PersistFunc). Only when that write succeeded is UpdateMaster sent, so that every request IBM
 //     may have received is on record and the grace row holds the next one. When IBM takes it (204 or 409), or later shows
@@ -67,10 +70,12 @@ import (
 //     answer's hold) goes to the controller through MasterVersionRequeueAfter, which requeues no later than it: a
 //     request IBM refused with 403, canceled or held is sent again at that time without a spec change or a manual
 //     trigger; a failed update is never sent again.
-//   - A call for an input that IBM answers definitively after a raise of spec.version (a 403, 400 or 404 to
-//     ListVersions or ListWorkers) sets MasterVersionUpToDate=False with PermissionDenied or IBMAPIError
-//     (masterInputFailure), so the condition no longer says the master runs the minor the spec asks for; the call is
-//     made again at the next poll.
+//   - After a raise of spec.version, a failed read of IBM's upgrade path, whatever IBM answered, sets
+//     MasterVersionUpToDate=False with PermissionDenied or IBMAPIError (masterUpgradePathFailure): the update waits,
+//     because CAPIBM never requests a version the path did not list, and the condition says why. A ListWorkers that
+//     IBM answers definitively (a 403, 400 or 404) does the same (masterInputFailure). Either way the condition no
+//     longer says the master runs the minor the spec asks for, and the call is made again at the next poll or with
+//     backoff.
 //
 // The step runs only for an initialized control plane: until then IBM is still creating the master at
 // spec.version. It does not run in a reconcile in which IBM answered a call of the access steps with 429
@@ -112,7 +117,7 @@ func (s *ControlPlaneScope) MasterVersionRequeueAfter() time.Duration {
 //   - before initialization;
 //   - when IBM answered a call of the access steps of this reconcile with 429 (flow is RateLimited, for example a
 //     kubeconfig refresh, fetchFailed). IBM's Retry-After is a lower bound for the next call, and the process-wide
-//     request limiter is a token bucket that does not know it, so the step's ListVersions, ListWorkers or
+//     request limiter is a token bucket that does not know it, so the step's upgrade path read, ListWorkers or
 //     UpdateMaster would go out inside IBM's wait. An UpdateMaster that IBM then refused with 429 would still be on
 //     record in status.masterUpdate, and the grace row would hold the next request for a request IBM never took. The controller keeps the flow's Retry-After requeue
 //     (resultWithMasterVersion), and the next reconcile runs the step from the persisted status and IBM's state, so
@@ -129,8 +134,8 @@ func (s *ControlPlaneScope) reconcileMasterVersion(ctx context.Context, c *kuber
 	s.masterStep = s.masterVersion(ctx, c)
 }
 
-// masterVersion decides the master update, reports the newer minors IBM offers (reconcileAvailableVersions), writes the
-// decision, and makes the request when it says so.
+// masterVersion decides the master update, reports the newer versions IBM's upgrade path lists
+// (reconcileAvailableVersions), writes the decision, and makes the request when it says so.
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -142,8 +147,9 @@ func (s *ControlPlaneScope) masterVersion(ctx context.Context, c *kubernetesserv
 		return failed
 	}
 	if s.reconcileAvailableVersions(ctx, &in) && action.UpToDate.Status == metav1.ConditionTrue {
-		// The True message names the newer minors (MasterVersionInput.Available), which have just changed. The input is
-		// the one decided a moment ago, so the decision does not fail, and a True needs no input that costs a call.
+		// The True message names the newer minors and the master patch (MasterVersionInput.Available and
+		// AvailablePatch), which have just changed, and a failed read of the path (UpgradePathProblem). The input is the
+		// one decided a moment ago, so the decision does not fail, and a True needs no input that costs a call.
 		if decided, err := DecideMasterAction(in); err == nil {
 			action = decided
 		}
@@ -172,67 +178,93 @@ func (s *ControlPlaneScope) masterInput(c *kubernetesservice.Cluster) MasterVers
 		CurrentUpToDate: masterConditionCopy(cp, controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateCondition),
 		Generation:      cp.Generation,
 		Available:       cp.Status.AvailableDistributionVersions,
+		AvailablePatch:  cp.Status.AvailablePatchVersion,
 		CARotateAfter:   cp.Spec.CertificateAuthority.RotateAfter.Time,
 		CARotation:      cp.Status.CertificateAuthority.Rotation,
 		Now:             s.now().Time,
 	}
 }
 
-// reconcileAvailableVersions sets status.availableDistributionVersions to the minors newer than the master's that IBM
-// offers for its distribution (newerOfferedMinors), sets in.Available to the same list for the True
-// MasterVersionUpToDate message, and reports whether the list changed; status is written only on a change. It runs
-// after the decision and uses the offered versions the decision fetched (in.Offered), or else lists them through the
-// VersionsCache (listOfferedVersions), so that a step lists at most once.
+// reconcileAvailableVersions reports what IBM's upgrade path lists for the cluster: status.availableDistributionVersions
+// gets the minors above the master's (upgradeMinors) and status.availablePatchVersion the newest patch of the master's
+// minor above the version it runs (upgradePatch). It sets in.Available and in.AvailablePatch to the same values for
+// the True MasterVersionUpToDate message, and reports whether either changed; status is written only on a change. It
+// runs after the decision and uses the path the decision read (in.UpgradePath), or else reads it through the
+// VersionsCache (listMasterUpgrades), so that a step reads it at most once.
 //
-// The list never changes MasterVersionUpToDate. A listing that fails here is logged and changes nothing else: the list
-// keeps its last value, without the minors the master has reached since (keptNewerMinors), and the VersionsCache holds
-// the failure for VersionsFailureHold (a 429 for IBM's Retry-After), so that an IBM outage is not called on every
-// reconcile. A failed listing that the decision itself needs, after a raise of spec.version, ends the step
-// before this runs (masterInputFailed), and the list keeps its value then too. Nothing is done when IBM's master
-// version does not parse: the decision reports that as Unknown, and the minors newer than an unknown one are unknown.
+// Neither value ever changes MasterVersionUpToDate's status, and CAPIBM requests none of them: the minors wait for the
+// user to raise spec.version, and IBM applies the patch itself. A read that fails here, or a path CAPIBM cannot map to
+// the master's product (upgradePathNumbering), changes nothing else: both keep their last value, without what the
+// master has reached since (keptNewerMinors, keptPatch), the failure is logged and set as in.UpgradePathProblem for the
+// True message (upgradePathNote), and the VersionsCache holds the failure for VersionsFailureHold (a 429 for IBM's
+// Retry-After), so that an IBM outage is not called on every reconcile. The message is the only place the failure
+// shows while spec.version is not raised: the admission webhook admits a raise only to a minor the list holds, so a
+// path that can never be read (a private service endpoint host without IBM's GraphQL API, for example) would
+// otherwise block every upgrade without a reason in the object. A failed read that the decision itself needs, after a
+// raise of spec.version, ends the step before this runs and is reported in the condition (masterInputFailed); both
+// keep their value then too. Nothing is done when IBM's master version does not parse: the decision reports that as
+// Unknown, and what lies above an unknown version is unknown.
 //
 // Parameters:
 //   - ctx is the reconcile context.
-//   - in is the decided input; Available is set on it.
+//   - in is the decided input; Available, AvailablePatch, UpgradePathProblem and UpgradePath (when read here) are set
+//     on it.
+//
+// It reports whether the True message must be decided again: status changed, or the read failed (the first decision
+// had no UpgradePathProblem).
 func (s *ControlPlaneScope) reconcileAvailableVersions(ctx context.Context, in *MasterVersionInput) bool {
 	v, err := in.parse()
 	if err != nil || !v.masterParsed {
 		return false
 	}
 	status := &s.ControlPlane.Status
-	offered := in.Offered
-	if offered == nil {
-		versions, callErr, err := s.listOfferedVersions(ctx)
+	if in.UpgradePath == nil {
+		upgrades, callErr, err := s.listMasterUpgrades(ctx, in.Cluster, v.master)
 		switch {
 		case err != nil:
-			ctrl.LoggerFrom(ctx).Info("CAPIBM cannot list the versions IBM Cloud offers, so status.availableDistributionVersions "+
-				"keeps its last value", "problem", err.Error())
+			ctrl.LoggerFrom(ctx).Info("CAPIBM cannot read IBM's upgrade path for the cluster, so "+
+				"status.availableDistributionVersions and status.availablePatchVersion keep their last values",
+				"problem", err.Error())
+			in.UpgradePathProblem = fmt.Sprintf("CAPIBM cannot read IBM's upgrade path for IBM cluster %s: the IBM Cloud "+
+				"clients could not be built (the controller log names the cause)", in.Cluster.ID)
 		case callErr != nil:
-			ctrl.LoggerFrom(ctx).Info("IBM Cloud did not list the versions it offers, so status.availableDistributionVersions "+
-				"keeps its last value", "call", callErr.action, "error", callErr.err.Error())
+			ctrl.LoggerFrom(ctx).Info("IBM did not answer the upgrade path of the cluster, so "+
+				"status.availableDistributionVersions and status.availablePatchVersion keep their last values",
+				"call", callErr.action, "error", callErr.err.Error())
+			in.UpgradePathProblem = upgradePathUnreadable(in.Cluster.ID, callErr.err)
 		}
-		offered = versions
+		in.UpgradePath = upgrades
+	}
+	readable := in.UpgradePath != nil
+	if problem := upgradePathNumbering(in.Distribution, in.UpgradePath); problem != "" {
+		ctrl.LoggerFrom(ctx).Info("IBM's upgrade path for the cluster lists versions of the other product, so "+
+			"status.availableDistributionVersions and status.availablePatchVersion keep their last values", "problem", problem)
+		in.UpgradePathProblem = fmt.Sprintf("CAPIBM cannot read IBM's upgrade path for IBM cluster %s: it %s",
+			in.Cluster.ID, problem)
+		readable = false
 	}
 	var available []string
-	if offered != nil {
-		available = newerOfferedMinors(in.Distribution, v.observed, offered)
+	var patch string
+	if readable {
+		available = upgradeMinors(in.Distribution, v.observed, in.UpgradePath)
+		patch = upgradePatch(in.Distribution, v.master, in.UpgradePath)
 	} else {
 		available = keptNewerMinors(status.AvailableDistributionVersions, v.observed)
+		patch = keptPatch(status.AvailablePatchVersion, v.master)
 	}
-	in.Available = available
-	if slices.Equal(status.AvailableDistributionVersions, available) {
-		return false
+	in.Available, in.AvailablePatch = available, patch
+	if slices.Equal(status.AvailableDistributionVersions, available) && status.AvailablePatchVersion == patch {
+		return in.UpgradePathProblem != ""
 	}
-	status.AvailableDistributionVersions = available
+	status.AvailableDistributionVersions, status.AvailablePatchVersion = available, patch
 	return true
 }
 
-// decideMaster runs DecideMasterAction and fetches the inputs it asks for, each followed by a fresh decision: the
-// offered versions through the VersionsCache, then the workers through one ListWorkers. It writes the answers into in,
-// so that a decision after the request sees them. ok is false when the step ends without a decision:
+// decideMaster runs DecideMasterAction and fetches the inputs it asks for, each followed by a fresh decision: IBM's
+// upgrade path through the VersionsCache, then the workers through one ListWorkers. It writes the answers into in, so
+// that a decision after the request sees them. ok is false when the step ends without a decision:
 //
-//   - An input call failed; failed says how to go on, and a definitive answer has set MasterVersionUpToDate
-//     (masterInputFailed).
+//   - An input call failed; failed says how to go on, and the condition reports the failure (masterInputFailed).
 //   - DecideMasterAction rejected its input: one of CAPIBM's own (spec.version, status.masterUpdate.version)
 //     does not parse, which the webhooks and this step's own writes prevent. It is logged and nothing is written; the
 //     step waits for the next steady poll. A masterKubeVersion of IBM's that does not parse is no error: the decision
@@ -249,22 +281,22 @@ func (s *ControlPlaneScope) decideMaster(ctx context.Context, in *MasterVersionI
 			return MasterAction{}, masterVersionStep{outcome: Done()}, false
 		}
 		switch {
-		case action.NeedsOfferedVersions && in.Offered == nil:
-			versions, failed, ok := s.masterOfferedVersions(ctx, *in)
+		case action.NeedsUpgradePath && in.UpgradePath == nil:
+			upgrades, failed, ok := s.masterUpgradePath(ctx, *in)
 			if !ok {
 				return MasterAction{}, failed, false
 			}
-			in.Offered = versions
+			in.UpgradePath = upgrades
 		case action.NeedsWorkers && !in.WorkersListed:
 			workers, pools, failed, ok := s.masterWorkers(ctx, *in)
 			if !ok {
 				return MasterAction{}, failed, false
 			}
 			in.Workers, in.Pools, in.WorkersListed = workers, pools, true
-		case action.NeedsOfferedVersions || action.NeedsWorkers:
+		case action.NeedsUpgradePath || action.NeedsWorkers:
 			// DecideMasterAction asks for each input only while it is missing; asking again would loop.
 			return MasterAction{}, masterVersionStep{outcome: Transient(fmt.Errorf("managed: DecideMasterAction asked for an "+
-				"input that is already set (offered %t, workers listed %t; programming error)", in.Offered != nil,
+				"input that is already set (upgrade path %t, workers listed %t; programming error)", in.UpgradePath != nil,
 				in.WorkersListed))}, false
 		default:
 			return action, masterVersionStep{}, true
@@ -272,52 +304,57 @@ func (s *ControlPlaneScope) decideMaster(ctx context.Context, in *MasterVersionI
 	}
 }
 
-// masterOfferedVersions returns IBM's offered versions through the VersionsCache of the identity and region, so that
-// IBM is asked at most once per cache lifetime whatever the number of control planes. ok is false when the list
-// failed; failed then says how to go on (masterInputFailed).
+// masterUpgradePath returns IBM's upgrade path of the cluster through the VersionsCache (listMasterUpgrades), so that
+// IBM is asked at most once per cache lifetime and master version, however often the control plane is reconciled. ok
+// is false when the read failed; failed then says how to go on (masterInputFailed), and no update is requested.
 //
 // Parameters:
 //   - ctx is the reconcile context.
-//   - in is the input of the decision that asked for the versions.
-func (s *ControlPlaneScope) masterOfferedVersions(ctx context.Context, in MasterVersionInput) (*kubernetesservice.Versions, masterVersionStep, bool) {
-	versions, callErr, err := s.listOfferedVersions(ctx)
+//   - in is the input of the decision that asked for the path; its master version parses (DecideMasterAction asks for
+//     the path only then).
+func (s *ControlPlaneScope) masterUpgradePath(ctx context.Context, in MasterVersionInput) (*kubernetesservice.MasterUpgrades, masterVersionStep, bool) {
+	v, err := in.parse()
+	if err != nil || !v.masterParsed {
+		return nil, masterVersionStep{outcome: Transient(fmt.Errorf("managed: the upgrade path was asked for a master "+
+			"version that does not parse (%q; programming error)", in.Cluster.MasterKubeVersion))}, false
+	}
+	upgrades, callErr, err := s.listMasterUpgrades(ctx, in.Cluster, v.master)
 	switch {
 	case err != nil:
 		return nil, masterVersionStep{outcome: Transient(err)}, false
 	case callErr != nil:
 		return nil, masterVersionStep{outcome: s.masterInputFailed(ctx, in, callErr)}, false
 	default:
-		return versions, masterVersionStep{}, true
+		return upgrades, masterVersionStep{}, true
 	}
 }
 
-// listOfferedVersions lists IBM's offered versions through the VersionsCache of the identity and region. It returns
-// the versions, or the failed listing (callErr), or err when the IBM clients cannot be built.
-//
-// TODO: this lists what IBM offers for new clusters (/versions), and the master version step takes the master's next
-// minor in it as the only update. After OpenShift 4.22 a master can move to 4.23 or to 5.0, so the upgrades form a graph
-// and the next version is no longer "the next minor in /versions". IBM's per-cluster upgrade-path endpoint lists the
-// versions a cluster can move to; today it is the GraphQL endpoint https://containers.cloud.ibm.com/unsafe/graphql,
-// which CAPIBM does not call (nothing under /unsafe is a stable API). The IKS API team confirmed (2026-11-23) that it
-// becomes a stable API, the same without /unsafe, once OpenShift 4.23 and 5.0 are generally available, and that
-// everything should use it to determine the next version. Then list the versions this cluster can move to there, for
-// both distributions, for the update and for status.availableDistributionVersions; it is also the way to see a master
-// patch that IBM offers but has not applied (see the TODO on ibmversion.Minor.Next).
+// listMasterUpgrades reads IBM's upgrade path of the cluster through the VersionsCache, keyed by identity, region,
+// cluster and the version the master runs, so that a master whose version moved is asked again at once. The request
+// carries the cluster's resource group (spec.resourceGroup.id of the IBMCloudManagedCluster) as X-Auth-Resource-Group,
+// as every request IBM answered for it on IBM Cloud did. It returns the path, or the failed read (callErr), or err when
+// the IBM clients cannot be built.
 //
 // Parameters:
 //   - ctx is the reconcile context.
-func (s *ControlPlaneScope) listOfferedVersions(ctx context.Context) (*kubernetesservice.Versions, *controlPlaneCallError, error) {
+//   - c is this reconcile's GetCluster answer; c.ID is the IBM cluster ID.
+//   - master is the version the master runs, without IBM's " (pending)" marker.
+func (s *ControlPlaneScope) listMasterUpgrades(ctx context.Context, c *kubernetesservice.Cluster, master ibmversion.Version) (*kubernetesservice.MasterUpgrades, *controlPlaneCallError, error) {
 	clients, err := s.ibm(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	region := s.InfraCluster.Spec.Region
-	versions, err := s.params.VersionsCache.Get(ctx, clients.identity.Key, region, clients.kubernetes.ListVersions)
-	if err != nil {
-		return nil, &controlPlaneCallError{identity: clients.identity, op: kubernetesservice.OpListVersions,
-			action: "listing the versions IBM Cloud offers in region " + region, err: err}, nil
+	clusterID, resourceGroupID := c.ID, s.InfraCluster.Spec.ResourceGroup.ID
+	read := func(ctx context.Context) (*kubernetesservice.MasterUpgrades, error) {
+		return clients.kubernetes.ListMasterUpgrades(ctx, clusterID, resourceGroupID)
 	}
-	return versions, nil, nil
+	upgrades, err := s.params.VersionsCache.MasterUpgrades(ctx, clients.identity.Key, s.InfraCluster.Spec.Region, clusterID,
+		master.WithoutPending().String(), read)
+	if err != nil {
+		return nil, &controlPlaneCallError{identity: clients.identity, op: kubernetesservice.OpListMasterUpgrades,
+			action: "reading IBM's upgrade path for IBM cluster " + clusterID, err: err}, nil
+	}
+	return upgrades, nil, nil
 }
 
 // masterWorkers lists every worker of the cluster with one ListWorkers call, for the worker skew guard of
@@ -354,12 +391,12 @@ func (s *ControlPlaneScope) masterWorkers(ctx context.Context, in MasterVersionI
 	return workers, pools, masterVersionStep{}, true
 }
 
-// masterInputFailed reports a failed call for an input of DecideMasterAction (ListVersions, ListWorkers) and returns how
-// to go on. A definitive answer after a raise of spec.version sets MasterVersionUpToDate from
-// masterInputFailure first, so that the condition no longer says the master runs the minor the spec asks for;
-// masterCallFailed then logs IBM's whole answer and gives the outcome, whose reason is that condition's. The
-// condition's message is the same for the same failure, whatever IBM's incident ID, so a repeated failure writes no
-// status. Every other answer leaves the condition as it is (masterInputFailure).
+// masterInputFailed reports a failed call for an input of DecideMasterAction (the upgrade path, ListWorkers) and returns
+// how to go on. A failed read of the upgrade path after a raise of spec.version always sets MasterVersionUpToDate
+// (masterUpgradePathFailure), because without the path no update may be requested; a ListWorkers sets it only for a
+// definitive answer (masterInputFailure). masterCallFailed then logs IBM's whole answer and gives the outcome, whose
+// reason is that condition's. The condition's message is the same for the same failure, whatever IBM's incident ID, so
+// a repeated failure writes no status. Every other answer leaves the condition as it is.
 //
 // Parameters:
 //   - ctx carries the reconcile's logger.
@@ -367,7 +404,11 @@ func (s *ControlPlaneScope) masterWorkers(ctx context.Context, in MasterVersionI
 //   - callErr is the failed call.
 func (s *ControlPlaneScope) masterInputFailed(ctx context.Context, in MasterVersionInput, callErr *controlPlaneCallError) Outcome {
 	class := kubernetesservice.Classify(callErr.op, callErr.err)
-	if condition, ok := masterInputFailure(in, class, callErr.action, callErr.err, callErr.identity.Description); ok {
+	condition, ok := masterInputFailure(in, class, callErr.action, callErr.err, callErr.identity.Description)
+	if callErr.op == kubernetesservice.OpListMasterUpgrades {
+		condition, ok = masterUpgradePathFailure(in, class, callErr.err, callErr.identity.Description)
+	}
+	if ok {
 		conditions.Set(s.ControlPlane, condition)
 	}
 	return s.masterCallFailed(ctx, callErr)
@@ -386,7 +427,7 @@ func (s *ControlPlaneScope) masterInputFailed(ctx context.Context, in MasterVers
 //
 // Parameters:
 //   - ctx is the reconcile context.
-//   - in is the decision's input, with the offered versions and the workers.
+//   - in is the decision's input, with IBM's upgrade path and the workers.
 //   - action is the RequestUpdate decision.
 func (s *ControlPlaneScope) requestMasterUpdate(ctx context.Context, in MasterVersionInput, action MasterAction) masterVersionStep {
 	cp := s.ControlPlane
@@ -554,9 +595,9 @@ func masterWaitOutcome(action MasterAction, caRotationStatus string) Outcome {
 	}
 }
 
-// masterCallFailed returns how to go on after a failed IBM call of the master version step (ListVersions, ListWorkers,
-// or an UpdateMaster answer MasterUpdateCallOutcome leaves to the caller), by the class that kubernetesservice.Classify
-// gives it. It writes no condition itself: masterInputFailed sets MasterVersionUpToDate for a failed input call before
+// masterCallFailed returns how to go on after a failed IBM call of the master version step (the upgrade path read,
+// ListWorkers, or an UpdateMaster answer MasterUpdateCallOutcome leaves to the caller), by the class that
+// kubernetesservice.Classify gives it. It writes no condition itself: masterInputFailed sets MasterVersionUpToDate for a failed input call before
 // it calls this, the grace row reports a failed UpdateMaster, and IBMClusterProvisioned, which reports the
 // calls of the binding, was set True by the GetCluster of this reconcile, so flipping it here would move its
 // transition time on every reconcile. The outcome's reason is MasterVersionUpToDate's. The classes:
@@ -568,8 +609,8 @@ func masterWaitOutcome(action MasterAction, caRotationStatus string) Outcome {
 //   - Every definitive answer (masterCallDefinitive: 403, 400, 404) is logged with IBM's whole answer, incident ID
 //     included, and the step asks for terminalRecheck. The controller merges that with the flow's requeue
 //     (resultWithMasterVersion), so the step in fact runs again at the next poll of the control plane, usually the
-//     5 m steady poll, and no later than RecheckAt when the decision named one: a failed ListVersions or ListWorkers
-//     is then made again. An UpdateMaster answer of this kind is not sent again then; the grace row holds it, because
+//     5 m steady poll, and no later than RecheckAt when the decision named one: a failed upgrade path read or
+//     ListWorkers is then made again. An UpdateMaster answer of this kind is not sent again then; the grace row holds it, because
 //     status.masterUpdate records the attempt.
 //
 // Parameters:

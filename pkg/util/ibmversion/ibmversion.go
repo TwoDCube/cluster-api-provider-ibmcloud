@@ -44,7 +44,7 @@ const (
 	pendingArrow = " --> "
 
 	// maxDigits bounds every number of a version. IBM's numbers have at most four digits today (build 1537); nine
-	// digits keep every value, and Next's +1, inside 32 bits, so no arithmetic in this package can overflow.
+	// digits keep every value inside 32 bits, so no arithmetic on a parsed version can overflow.
 	maxDigits = 9
 
 	// acceptedForms ends every Parse error, so that the reader sees what a valid IBM version looks like.
@@ -102,16 +102,6 @@ func (m Minor) Compare(other Minor) int {
 		return cmp.Compare(m.Major, other.Major)
 	}
 	return cmp.Compare(m.Minor, other.Minor)
-}
-
-// Next returns the following minor of the same major ("1.36" → "1.37", "4.21" → "4.22"). It never moves to a new
-// major: a new major is a new product line that IBM announces on its own terms, and the controllers must not guess its
-// first minor. It is arithmetic on version numbers, not IBM's rule for where a master may go: IBM's versions do not
-// form a line (after OpenShift 4.22 both 4.23 and 5.0 follow), and the versions a cluster's master can be updated to
-// are the ones IBM's upgrade path lists for that cluster (Confirmed by the IKS API team, 2026-11-23: "Everything should
-// use that endpoint for determining the next version").
-func (m Minor) Next() Minor {
-	return Minor{Major: m.Major, Minor: m.Minor + 1}
 }
 
 // String returns m as MAJOR.MINOR, the form of spec.version, for example "1.36".

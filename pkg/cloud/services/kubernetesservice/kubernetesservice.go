@@ -54,12 +54,25 @@ type KubernetesService interface {
 	// answers 409 when the version is already requested (ClassMasterUpdateAlreadyRequested), and, observed on IBM Cloud
 	// 2026-11-26, 409 E27fd during a CA rotation (ClassCARotationInProgress) and 400 Ef9cc while the master is not
 	// deployed (ClassMasterNotDeployed), both without taking the request. Classify makes a 403
-	// ClassPermissionDenied, most likely a missing Kubernetes Service IAM role, because CAPIBM requests only the observed
-	// minor + 1 and so never provokes IBM's version-skip refusal; only an IBM code recorded as identifying that refusal
-	// (none observed yet) makes a 403 ClassVersionSkipNotAllowed. SDK V2UpdateMasterWithContext (POST /v2/updateMaster).
+	// ClassPermissionDenied, most likely a missing Kubernetes Service IAM role, because CAPIBM requests only a version
+	// that IBM's upgrade path lists for the cluster (ListMasterUpgrades) and so never provokes IBM's version-skip
+	// refusal; only an IBM code recorded as identifying that refusal (none observed yet) makes a 403
+	// ClassVersionSkipNotAllowed. SDK V2UpdateMasterWithContext (POST /v2/updateMaster).
 	UpdateMaster(ctx context.Context, clusterID, version string) error
-	// ListVersions returns the offered Kubernetes and OpenShift versions. SDK GetVersionsWithContext
-	// (GET /v1/versions; the SDK's V2GetVersions decodes the wrong shape).
+	// ListMasterUpgrades returns the versions IBM lists for the cluster's master to be updated to, IBM's upgrade path of
+	// that one cluster (possibleUpgrades of IBM's GraphQL API, the request behind `ibmcloud ks experimental cluster
+	// master update-versions`): the versions of the next minors IBM allows, which after OpenShift 4.22 are 4.23 and 5.0,
+	// and (not yet verified against IBM Cloud) a newer patch of the master's minor; empty when IBM lists none. It is the
+	// only source of the version a master update may request (Confirmed by the IKS API team, 2026-11-23: "Everything
+	// should use that endpoint for determining the next version"). resourceGroupID is required and sent as
+	// X-Auth-Resource-Group. IBM answers a cluster it does not know with no node (ErrUpgradePathClusterNotFound,
+	// ClassNotFound) and a query it cannot complete with GraphQL errors (*GraphQLError). Every error of a request it
+	// sends is an *UpgradePathError, which names the URL it was sent to and unwraps to the error itself. A compat
+	// function (POST /unsafe/graphql, compat_upgradepath.go).
+	ListMasterUpgrades(ctx context.Context, clusterID, resourceGroupID string) (*MasterUpgrades, error)
+	// ListVersions returns the offered Kubernetes and OpenShift versions, which are the versions a NEW cluster can be
+	// created with; where an existing master can go is ListMasterUpgrades'. SDK GetVersionsWithContext (GET
+	// /v1/versions; the SDK's V2GetVersions decodes the wrong shape).
 	ListVersions(ctx context.Context) (*Versions, error)
 
 	// GetAdminKubeconfig returns the parts of IBM's admin kubeconfig (getKubeconfig?admin=true&format=json): the

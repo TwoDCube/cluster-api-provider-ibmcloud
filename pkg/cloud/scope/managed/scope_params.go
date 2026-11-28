@@ -54,8 +54,8 @@ type ScopeParams struct {
 	Clock clock.PassiveClock
 	// Prober verifies kubeconfigs against the workload API server.
 	Prober workloadprobe.Prober
-	// VersionsCache caches IBM's offered versions per identity and region, so that a listing made with one identity's
-	// credentials is never served to another.
+	// VersionsCache caches IBM's offered versions per identity and region, and IBM's upgrade path of each cluster's master
+	// per identity, region and cluster, so that an answer read with one identity's credentials is never served to another.
 	VersionsCache *VersionsCache
 	// ClusterCache gives the workload-cluster clients of managed Clusters; the pool scope gets a client per reconcile
 	// and maps ErrClusterNotConnected to WaitingForWorkloadCluster.

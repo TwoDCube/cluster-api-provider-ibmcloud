@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	. "github.com/onsi/gomega"
 
@@ -40,7 +41,7 @@ import (
 
 // Messages of the control plane validator, kept in one place so a reworded message fails loudly in every case.
 const (
-	tooHighMessage   = "the master moves up one minor at a time"
+	tooHighMessage   = "the master moves only to a minor IBM's upgrade path for this cluster lists"
 	downgradeMessage = "a master cannot be downgraded"
 
 	// unknownClusterTarget stands in for the Cluster name in the warning text when the Cluster cannot be told.
@@ -67,47 +68,151 @@ func controlPlaneDeleteDeniedMessage(clusterName string) string {
 	return "delete Cluster " + clusterName + " instead; deleting the control plane alone would delete the IBM cluster"
 }
 
+// requestedInProgress is what masterUpdatesInProgress returns for CAPIBM's request of version while
+// MasterVersionUpToDate is UpgradePending.
+func requestedInProgress(version string) []masterUpdateInProgress {
+	return []masterUpdateInProgress{{version: version,
+		evidence: "status.masterUpdate.version " + version + ", MasterVersionUpToDate UpgradePending"}}
+}
+
+// targetInProgress is what masterUpdatesInProgress returns for IBM's targetVersion target.
+func targetInProgress(target string) []masterUpdateInProgress {
+	return []masterUpdateInProgress{{version: target, evidence: "status.targetDistributionVersion " + target}}
+}
+
+func TestMasterUpdatesInProgress(t *testing.T) {
+	testCases := []struct {
+		name   string
+		stored func(cp *controlplanev1.IBMCloudManagedControlPlane)
+		want   []masterUpdateInProgress
+	}{
+		{name: "nothing recorded", stored: func(*controlplanev1.IBMCloudManagedControlPlane) {}},
+		{name: "IBM's target", stored: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+			cp.Status.TargetDistributionVersion = "4.23.3_1560_openshift"
+		}, want: targetInProgress("4.23.3_1560_openshift")},
+		{name: "CAPIBM's request while UpgradePending",
+			stored: withMasterUpdate("4.23_openshift", controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradePendingReason),
+			want:   requestedInProgress("4.23_openshift")},
+		{name: "CAPIBM's request IBM refused is not in progress",
+			stored: withMasterUpdate("4.23_openshift", controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDatePermissionDeniedReason)},
+		{name: "CAPIBM's request whose update failed is not in progress",
+			stored: withMasterUpdate("4.23_openshift", controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradeFailedReason)},
+		{name: "both, IBM's first", stored: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+			withMasterUpdate("4.23_openshift", controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradePendingReason)(cp)
+			cp.Status.TargetDistributionVersion = "4.23.3_1560_openshift"
+		}, want: append(targetInProgress("4.23.3_1560_openshift"), requestedInProgress("4.23_openshift")...)},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cp := newControlPlane(unitNamespace, "dev")
+			tc.stored(cp)
+			NewWithT(t).Expect(masterUpdatesInProgress(cp)).To(Equal(tc.want))
+		})
+	}
+}
+
 func TestValidateMinorStep(t *testing.T) {
 	testCases := []struct {
 		name     string
 		observed string
 		desired  string
-		wantErr  string
+		// available is status.availableDistributionVersions: the minors IBM's upgrade path lists for the cluster.
+		available []string
+		// inProgress are the master updates the stored status shows (masterUpdatesInProgress).
+		inProgress []masterUpdateInProgress
+		wantErr    string
 	}{
 		{name: "no observed master: any value", observed: "", desired: "1.40"},
 		{name: "same minor", observed: "1.36.5_1537", desired: "1.36"},
-		{name: "one minor up", observed: "1.36.5_1537", desired: "1.37"},
+		{name: "same minor with nothing listed", observed: "1.37.1_1517", desired: "1.37", available: nil},
+		{name: "a listed minor", observed: "1.36.5_1537", desired: "1.37", available: []string{"1.37"}},
 		{
-			name: "two minors up", observed: "1.36.5_1537", desired: "1.38",
-			wantErr: `spec.version: Invalid value: "1.38": the master moves up one minor at a time: it runs ` +
-				`1.36 (status.distributionVersion 1.36.5_1537), so the highest allowed value is 1.37; raise it again ` +
-				`once status.distributionVersion reports 1.37`,
+			name: "a minor IBM's upgrade path does not list", observed: "1.36.5_1537", desired: "1.38",
+			available: []string{"1.37"},
+			wantErr: `spec.version: Invalid value: "1.38": the master moves only to a minor IBM's upgrade path for this ` +
+				`cluster lists: it runs 1.36 (status.distributionVersion 1.36.5_1537), and ` +
+				`status.availableDistributionVersions lists 1.37; raise spec.version to a minor listed there (the ` +
+				`controller refreshes the list from IBM at least once an hour and whenever the master's version changes)`,
 		},
 		{
-			name: "one minor down", observed: "1.36.5_1537", desired: "1.35",
+			name: "nothing listed yet: the next minor is not guessed", observed: "1.36.5_1537", desired: "1.37",
+			wantErr: "and status.availableDistributionVersions lists none (IBM's upgrade path lists no newer minor for this " +
+				"cluster, or the controller has not read it yet or cannot read it, which the MasterVersionUpToDate message then " +
+				"says);",
+		},
+		{
+			name: "one minor down", observed: "1.36.5_1537", desired: "1.35", available: []string{"1.37"},
 			wantErr: `spec.version: Invalid value: "1.35": a master cannot be downgraded: it runs 1.36 ` +
 				`(status.distributionVersion 1.36.5_1537), so the lowest allowed value is 1.36`,
 		},
-		{name: "new major is more than one minor up", observed: "1.36.5_1537", desired: "2.0", wantErr: tooHighMessage},
+		{name: "a new major IBM does not list", observed: "1.36.5_1537", desired: "2.0", available: []string{"1.37"},
+			wantErr: tooHighMessage},
 		{name: "older major is a downgrade", observed: "4.21.35_1537_openshift", desired: "3.99", wantErr: downgradeMessage},
-		{name: "OpenShift one minor up", observed: "4.21.35_1537_openshift", desired: "4.22"},
-		{name: "OpenShift two minors up", observed: "4.21.35_1537_openshift", desired: "4.23", wantErr: tooHighMessage},
+		{name: "OpenShift: a listed minor", observed: "4.21.35_1537_openshift", desired: "4.22", available: []string{"4.22"}},
+		{name: "OpenShift: two minors up is not listed", observed: "4.21.35_1537_openshift", desired: "4.23",
+			available: []string{"4.22"}, wantErr: tooHighMessage},
+		{name: "OpenShift 4.22 forks: 4.23 is listed", observed: "4.22.16_1540_openshift", desired: "4.23",
+			available: []string{"4.23", "5.0"}},
+		{name: "OpenShift 4.22 forks: 5.0 is listed", observed: "4.22.16_1540_openshift", desired: "5.0",
+			available: []string{"4.23", "5.0"}},
+		{name: "OpenShift 4.22 forks: 5.1 is not listed", observed: "4.22.16_1540_openshift", desired: "5.1",
+			available: []string{"4.23", "5.0"}, wantErr: "status.availableDistributionVersions lists 4.23, 5.0;"},
 		{name: "OpenShift one minor down", observed: "4.21.35_1537_openshift", desired: "4.20", wantErr: downgradeMessage},
-		{name: "observed version with the pending marker", observed: "1.36.5_1537 (pending)", desired: "1.37"},
-		{name: "observed minor-only version", observed: "1.36", desired: "1.37"},
+		{name: "an entry that does not parse is ignored", observed: "1.36.5_1537", desired: "1.37",
+			available: []string{"v1.37", "1.37.1"}, wantErr: "status.availableDistributionVersions lists none ("},
+		{name: "observed version with the pending marker", observed: "1.36.5_1537 (pending)", desired: "1.37",
+			available: []string{"1.37"}},
+		{name: "observed minor-only version", observed: "1.36", desired: "1.37", available: []string{"1.37"}},
 		{
 			name: "unparsable observed version is rejected, not skipped", observed: "v1.36.5", desired: "1.37",
-			wantErr: `cannot check the minor step against status.distributionVersion "v1.36.5"`,
+			available: []string{"1.37"},
+			wantErr:   `cannot check the minor step against status.distributionVersion "v1.36.5"`,
 		},
 		{
 			name: "desired value with a patch", observed: "1.36.5_1537", desired: "1.36.6",
 			wantErr: `invalid minor version "1.36.6"`,
 		},
+		// A master update in progress: status still shows the old minor and its fork, so a switch to the other branch
+		// would chain two updates.
+		{
+			name: "OpenShift 4.22 forks: 5.0 while CAPIBM's update to 4.23 is in progress", observed: "4.22.16_1540_openshift",
+			desired: "5.0", available: []string{"4.23", "5.0"}, inProgress: requestedInProgress("4.23_openshift"),
+			wantErr: `spec.version: Invalid value: "5.0": a master update to 4.23 is in progress ` +
+				`(status.masterUpdate.version 4.23_openshift, MasterVersionUpToDate UpgradePending): an update in progress ` +
+				`cannot be redirected, and CAPIBM runs no unattended upgrade chains, so spec.version can only be 4.23, or ` +
+				`4.22 to request nothing more, until status.distributionVersion reports 4.23; then raise it to a minor ` +
+				`status.availableDistributionVersions lists for 4.23`,
+		},
+		{
+			// The spec was set back to 4.22 while IBM ran 4.23 (the condition is True then), and raised again: IBM's
+			// target still shows the update.
+			name: "OpenShift 4.22 forks: 5.0 while IBM's target is 4.23", observed: "4.22.16_1540_openshift",
+			desired: "5.0", available: []string{"4.23", "5.0"}, inProgress: targetInProgress("4.23.3_1560_openshift"),
+			wantErr: `a master update to 4.23 is in progress (status.targetDistributionVersion 4.23.3_1560_openshift)`,
+		},
+		{name: "OpenShift 4.22 forks: 4.23 while CAPIBM's update to 5.0 is in progress", observed: "4.22.16_1540_openshift",
+			desired: "4.23", available: []string{"4.23", "5.0"}, inProgress: requestedInProgress("5.0_openshift"),
+			wantErr: "a master update to 5.0 is in progress"},
+		{name: "the minor of the update in progress is admitted", observed: "4.22.16_1540_openshift", desired: "4.23",
+			available:  []string{"4.23", "5.0"},
+			inProgress: append(targetInProgress("4.23.3_1560_openshift"), requestedInProgress("4.23_openshift")...)},
+		{name: "back to the observed minor while an update is in progress is admitted", observed: "4.22.16_1540_openshift",
+			desired: "4.22", available: []string{"4.23", "5.0"}, inProgress: requestedInProgress("4.23_openshift")},
+		{name: "a record the master has reached is not in progress", observed: "4.23.3_1560_openshift", desired: "5.0",
+			available: []string{"5.0"}, inProgress: requestedInProgress("4.23_openshift")},
+		{name: "IBM's target equal to the master is no update in progress", observed: "4.22.16_1540_openshift", desired: "5.0",
+			available: []string{"4.23", "5.0"}, inProgress: targetInProgress("4.22.16_1540_openshift")},
+		{name: "a master patch IBM applies is no minor update", observed: "4.22.16_1540_openshift", desired: "5.0",
+			available: []string{"4.23", "5.0"}, inProgress: targetInProgress("4.22.17_1545_openshift")},
+		{name: "an in-progress record that does not parse is ignored", observed: "4.22.16_1540_openshift", desired: "5.0",
+			available: []string{"4.23", "5.0"}, inProgress: requestedInProgress("v4.23")},
+		{name: "the list still gates a raise while an update is in progress", observed: "1.36.5_1537", desired: "1.37",
+			inProgress: requestedInProgress("1.37"), wantErr: "status.availableDistributionVersions lists none ("},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-			err := validateMinorStep(tc.observed, tc.desired)
+			err := validateMinorStep(tc.observed, tc.desired, tc.available, tc.inProgress)
 			if tc.wantErr == "" {
 				g.Expect(err).To(BeNil())
 				return
@@ -372,17 +477,61 @@ func TestIBMCloudClusterNameWarning(t *testing.T) {
 	}
 }
 
+// withMasterUpdate returns a change of the stored control plane that records CAPIBM's master update to version with
+// MasterVersionUpToDate False and reason, as the controller writes it.
+//
+// version is status.masterUpdate.version; reason is the MasterVersionUpToDate reason.
+func withMasterUpdate(version, reason string) func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+	return func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+		cp.Status.MasterUpdate = controlplanev1.MasterUpdateRequest{Version: version,
+			LastRequestTime: metav1.NewTime(time.Date(2026, 11, 28, 1, 0, 0, 0, time.UTC)), Attempts: 1}
+		cp.Status.Conditions = append(cp.Status.Conditions, metav1.Condition{
+			Type:   controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateCondition,
+			Status: metav1.ConditionFalse, Reason: reason, Message: "as the controller writes it",
+		})
+	}
+}
+
 func TestIBMCloudManagedControlPlaneValidateUpdate(t *testing.T) {
 	testCases := []struct {
 		name     string
 		observed string
-		oldSpec  string
-		newSpec  string
-		mutate   func(cp *controlplanev1.IBMCloudManagedControlPlane)
-		wantErr  string
+		// available is the stored status.availableDistributionVersions.
+		available []string
+		oldSpec   string
+		newSpec   string
+		// stored changes the stored object (its status) before the update is built from it.
+		stored  func(cp *controlplanev1.IBMCloudManagedControlPlane)
+		mutate  func(cp *controlplanev1.IBMCloudManagedControlPlane)
+		wantErr string
 	}{
-		{name: "one minor up", observed: "1.36.5_1537", oldSpec: "1.36", newSpec: "1.37"},
-		{name: "two minors up", observed: "1.36.5_1537", oldSpec: "1.36", newSpec: "1.38", wantErr: tooHighMessage},
+		{name: "a minor IBM's upgrade path lists", observed: "1.36.5_1537", available: []string{"1.37"}, oldSpec: "1.36",
+			newSpec: "1.37"},
+		{name: "a switch to the fork's other minor while CAPIBM's update is in progress", observed: "4.22.16_1540_openshift",
+			available: []string{"4.23", "5.0"}, oldSpec: "4.23", newSpec: "5.0",
+			stored:  withMasterUpdate("4.23_openshift", controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradePendingReason),
+			wantErr: "a master update to 4.23 is in progress (status.masterUpdate.version 4.23_openshift"},
+		{name: "a switch to the fork's other minor after IBM refused the update", observed: "4.22.16_1540_openshift",
+			available: []string{"4.23", "5.0"}, oldSpec: "4.23", newSpec: "5.0",
+			stored: withMasterUpdate("4.23_openshift", controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDatePermissionDeniedReason)},
+		{name: "a switch to the fork's other minor after the update failed at IBM", observed: "4.22.16_1540_openshift",
+			available: []string{"4.23", "5.0"}, oldSpec: "4.23", newSpec: "5.0",
+			stored: withMasterUpdate("4.23_openshift", controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradeFailedReason)},
+		{
+			// The spec was set back to 4.22 while IBM ran 4.23, which makes the condition True; a raise to 5.0 must still
+			// wait for IBM's update.
+			name: "a raise to the fork's other minor while IBM's target shows the update", observed: "4.22.16_1540_openshift",
+			available: []string{"4.23", "5.0"}, oldSpec: "4.22", newSpec: "5.0",
+			stored: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				withMasterUpdate("4.23_openshift", controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateReason)(cp)
+				cp.Status.Conditions[0].Status = metav1.ConditionTrue
+				cp.Status.TargetDistributionVersion = "4.23.3_1560_openshift"
+			},
+			wantErr: "a master update to 4.23 is in progress (status.targetDistributionVersion 4.23.3_1560_openshift)"},
+		{name: "a minor it does not list", observed: "1.36.5_1537", available: []string{"1.37"}, oldSpec: "1.36",
+			newSpec: "1.38", wantErr: tooHighMessage},
+		{name: "the next minor while nothing is listed", observed: "1.37.1_1517", oldSpec: "1.37", newSpec: "1.38",
+			wantErr: "status.availableDistributionVersions lists none ("},
 		{name: "downgrade", observed: "1.36.5_1537", oldSpec: "1.36", newSpec: "1.35", wantErr: downgradeMessage},
 		{
 			name: "back to the observed minor cancels a pending upgrade", observed: "1.36.5_1537", oldSpec: "1.37",
@@ -402,6 +551,10 @@ func TestIBMCloudManagedControlPlaneValidateUpdate(t *testing.T) {
 			oldCP := newControlPlane(unitNamespace, "dev")
 			oldCP.Spec.Version = tc.oldSpec
 			oldCP.Status.DistributionVersion = tc.observed
+			oldCP.Status.AvailableDistributionVersions = tc.available
+			if tc.stored != nil {
+				tc.stored(oldCP)
+			}
 			newCP := oldCP.DeepCopy()
 			newCP.Spec.Version = tc.newSpec
 			if tc.mutate != nil {
@@ -784,8 +937,13 @@ func TestIBMCloudManagedControlPlaneWebhookUpdate(t *testing.T) {
 		roks     bool
 		oldSpec  string
 		observed string
-		mutate   func(cp *controlplanev1.IBMCloudManagedControlPlane)
-		wantErr  string
+		// available is status.availableDistributionVersions, written with observed.
+		available []string
+		// inProgress is status.masterUpdate.version, written with observed and MasterVersionUpToDate UpgradePending:
+		// CAPIBM's master update in progress.
+		inProgress string
+		mutate     func(cp *controlplanev1.IBMCloudManagedControlPlane)
+		wantErr    string
 		// byCEL marks a row whose rejection must come from a CEL rule, not from the validator.
 		byCEL bool
 	}{
@@ -809,13 +967,14 @@ func TestIBMCloudManagedControlPlaneWebhookUpdate(t *testing.T) {
 			wantErr: "ibmCloudClusterName is immutable", byCEL: true,
 		},
 		{
-			name: "plus one minor allowed", oldSpec: "1.36", observed: "1.36.5_1537",
+			name: "a listed minor allowed", oldSpec: "1.36", observed: "1.36.5_1537", available: []string{"1.37"},
 			mutate: func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "1.37" },
 		},
 		{
-			name: "plus two minors rejected", oldSpec: "1.36", observed: "1.36.5_1537",
-			mutate:  func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "1.38" },
-			wantErr: "so the highest allowed value is 1.37",
+			name: "a minor IBM's upgrade path does not list rejected", oldSpec: "1.36", observed: "1.36.5_1537",
+			available: []string{"1.37"},
+			mutate:    func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "1.38" },
+			wantErr:   "status.availableDistributionVersions lists 1.37; raise spec.version to a minor listed there",
 		},
 		{
 			name: "downgrade rejected", oldSpec: "1.36", observed: "1.36.5_1537",
@@ -835,13 +994,29 @@ func TestIBMCloudManagedControlPlaneWebhookUpdate(t *testing.T) {
 			mutate: func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "1.38" },
 		},
 		{
-			name: "OpenShift plus one minor allowed", roks: true, oldSpec: "4.21", observed: "4.21.35_1537_openshift",
-			mutate: func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "4.22" },
+			name: "OpenShift: a listed minor allowed", roks: true, oldSpec: "4.21", observed: "4.21.35_1537_openshift",
+			available: []string{"4.22"},
+			mutate:    func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "4.22" },
 		},
 		{
-			name: "OpenShift plus two minors rejected", roks: true, oldSpec: "4.21", observed: "4.21.35_1537_openshift",
-			mutate:  func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "4.23" },
-			wantErr: "so the highest allowed value is 4.22",
+			name: "OpenShift: a minor not listed rejected", roks: true, oldSpec: "4.21", observed: "4.21.35_1537_openshift",
+			available: []string{"4.22"},
+			mutate:    func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "4.23" },
+			wantErr:   "status.availableDistributionVersions lists 4.22;",
+		},
+		{
+			// The CRD admits OpenShift 5 (IBM's versions fork after 4.22), and the webhook takes the fork from status.
+			name: "OpenShift 4.22 to the listed 5.0 allowed", roks: true, oldSpec: "4.22", observed: "4.22.16_1540_openshift",
+			available: []string{"4.23", "5.0"},
+			mutate:    func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "5.0" },
+		},
+		{
+			// status.distributionVersion and the fork stay those of 4.22 while IBM runs the update to 4.23.
+			name: "OpenShift 4.22: a switch to 5.0 while CAPIBM's update to 4.23 is in progress rejected", roks: true,
+			oldSpec: "4.23", observed: "4.22.16_1540_openshift", available: []string{"4.23", "5.0"},
+			inProgress: "4.23_openshift",
+			mutate:     func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "5.0" },
+			wantErr:    "a master update to 4.23 is in progress",
 		},
 	}
 	for i, tc := range testCases {
@@ -857,7 +1032,15 @@ func TestIBMCloudManagedControlPlaneWebhookUpdate(t *testing.T) {
 			}
 			var status *controlplanev1.IBMCloudManagedControlPlaneStatus
 			if tc.observed != "" {
-				status = &controlplanev1.IBMCloudManagedControlPlaneStatus{DistributionVersion: tc.observed}
+				status = &controlplanev1.IBMCloudManagedControlPlaneStatus{DistributionVersion: tc.observed,
+					AvailableDistributionVersions: tc.available}
+			}
+			if tc.inProgress != "" {
+				stored := &controlplanev1.IBMCloudManagedControlPlane{Status: *status}
+				withMasterUpdate(tc.inProgress,
+					controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradePendingReason)(stored)
+				stored.Status.Conditions[len(stored.Status.Conditions)-1].LastTransitionTime = stored.Status.MasterUpdate.LastRequestTime
+				status = &stored.Status
 			}
 			createControlPlane(g, cp, status)
 

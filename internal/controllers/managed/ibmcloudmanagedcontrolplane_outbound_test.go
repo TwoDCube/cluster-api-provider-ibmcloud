@@ -87,7 +87,7 @@ func TestControlPlaneOutboundTrafficProtection(t *testing.T) {
 	t.Run("a cluster IBM reports enabled is changed to Disabled, confirmed at the next poll, and settles", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newMasterFixture(t, "1.36", withProtection(controlplanev1.OutboundTrafficProtectionDisabled))
-		f.expectVersions()
+		f.expectUpgrades()
 		gomock.InOrder(
 			f.expectObserve(otpProtectionCluster("enabled")),
 			f.expectProtectionChange(kubernetesservice.OutboundTrafficProtectionDisabled, nil),
@@ -131,7 +131,7 @@ func TestControlPlaneOutboundTrafficProtection(t *testing.T) {
 	t.Run("a change made outside CAPIBM is changed back", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newMasterFixture(t, "1.36", withProtection(controlplanev1.OutboundTrafficProtectionEnabled))
-		f.expectVersions()
+		f.expectUpgrades()
 		gomock.InOrder(
 			f.expectObserve(otpProtectionCluster("disabled")),
 			f.expectProtectionChange(kubernetesservice.OutboundTrafficProtectionEnabled, nil),
@@ -149,7 +149,7 @@ func TestControlPlaneOutboundTrafficProtection(t *testing.T) {
 		// ownership", has no spec.outboundTrafficProtection: CAPIBM must not cut or open the egress of the running cluster.
 		g := NewWithT(t)
 		f := newMasterFixture(t, "1.36", nil)
-		f.expectVersions()
+		f.expectUpgrades()
 		f.expectObserve(otpProtectionCluster("disabled"))
 		// No SetOutboundTrafficProtection: gomock fails the test on a call.
 
@@ -169,7 +169,7 @@ func TestControlPlaneOutboundTrafficProtection(t *testing.T) {
 	t.Run("a busy answer waits like a lost answer and is sent again after the backoff, without a refusal", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newMasterFixture(t, "1.36", withProtection(controlplanev1.OutboundTrafficProtectionDisabled))
-		f.expectVersions()
+		f.expectUpgrades()
 		gomock.InOrder(
 			f.expectObserve(otpProtectionCluster("enabled")),
 			f.expectProtectionChange(kubernetesservice.OutboundTrafficProtectionDisabled,
@@ -199,7 +199,7 @@ func TestControlPlaneOutboundTrafficProtection(t *testing.T) {
 	t.Run("IBM not reporting it is Unknown and sends nothing", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newMasterFixture(t, "1.36", withProtection(controlplanev1.OutboundTrafficProtectionDisabled))
-		f.expectVersions()
+		f.expectUpgrades()
 		f.expectObserve(otpProtectionCluster(""))
 
 		result, err := f.reconcile()
@@ -215,7 +215,7 @@ func TestControlPlaneOutboundTrafficProtection(t *testing.T) {
 	t.Run("a refusal is held for an hour, and the hold brings the next request", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newMasterFixture(t, "1.36", withProtection(controlplanev1.OutboundTrafficProtectionDisabled))
-		f.expectVersions()
+		f.expectUpgrades()
 		gomock.InOrder(
 			f.expectObserve(otpProtectionCluster("enabled")),
 			f.expectProtectionChange(kubernetesservice.OutboundTrafficProtectionDisabled,
@@ -242,7 +242,7 @@ func TestControlPlaneOutboundTrafficProtection(t *testing.T) {
 		// After the hold the request is sent again as the second attempt.
 		f.clock.SetTime(f.clock.Now().Add(30 * time.Minute))
 		// An hour on, the versions cache of the master version step asks IBM again.
-		f.expectVersions()
+		f.expectUpgrades()
 		gomock.InOrder(
 			f.expectObserve(otpProtectionCluster("enabled")),
 			f.expectProtectionChange(kubernetesservice.OutboundTrafficProtectionDisabled, nil),
@@ -255,7 +255,7 @@ func TestControlPlaneOutboundTrafficProtection(t *testing.T) {
 	t.Run("a master update CAPIBM requests in the same reconcile holds the change", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newMasterFixture(t, "1.37", withProtection(controlplanev1.OutboundTrafficProtectionDisabled))
-		f.expectVersions()
+		f.expectUpgrades()
 		f.expectRequest(otpProtectionCluster("enabled"), masterTestWorkers("1.36.5_1540"), "1.37", nil)
 		// No SetOutboundTrafficProtection: gomock fails the test on a call.
 
@@ -438,7 +438,7 @@ func TestControlPlaneEnvtestOutboundTrafficProtection(t *testing.T) {
 				ibm.gets.Add(1)
 				return ibm.cluster(), nil
 			}).AnyTimes()
-		kube.EXPECT().ListVersions(gomock.Any()).Return(masterTestVersions(), nil).AnyTimes()
+		kube.EXPECT().ListMasterUpgrades(gomock.Any(), gomock.Any(), gomock.Any()).Return(masterTestUpgrades(), nil).AnyTimes()
 		kube.EXPECT().SetOutboundTrafficProtection(gomock.Any(), cpIKSClusterID, testResourceGroupID, gomock.Any()).DoAndReturn(
 			func(_ context.Context, _, _, protection string) error { return ibm.change(protection) }).AnyTimes()
 		prober := &kubeconfigProber{t: t}

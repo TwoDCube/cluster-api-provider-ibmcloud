@@ -33,9 +33,9 @@ import (
 )
 
 // VersionsFailureHold is how long VersionsCache answers a failed listing with the same error instead of asking IBM
-// again; IBM's 429 is the exception and is held for its Retry-After (failureHold). Control plane reconciles read the
-// offered versions often, so without the hold an IBM outage would be called on every status change, watch event and
-// backoff retry of every control plane of the identity and region. It is shorter than steadyStatePoll (5 minutes)
+// again (a failed read of an upgrade path alike); IBM's 429 is the exception and is held for its Retry-After
+// (failureHold). Control plane reconciles read the offered versions and the upgrade paths often, so without the hold
+// an IBM outage would be called on every status change, watch event and backoff retry of every control plane. It is shorter than steadyStatePoll (5 minutes)
 // minus its 10 % jitter, so that each poll of a control plane asks IBM again: the messages that promise a retry "at
 // the next poll of the control plane" stay true, and a role granted after a 403 takes effect at that poll.
 const VersionsFailureHold = 4 * time.Minute
@@ -45,14 +45,17 @@ const VersionsFailureHold = 4 * time.Minute
 // for nothing. A failed listing is held as well, for VersionsFailureHold or, after a 429, for IBM's Retry-After, so
 // that an IBM outage is not called on every reconcile either. The key is (identity, region) because data fetched with
 // one identity's client must never answer another identity's question: the region selects the client URL through the
-// start-up --service-endpoint list, so (identity, region) equals the client's cache key. It is safe for concurrent
-// use.
+// start-up --service-endpoint list, so (identity, region) equals the client's cache key. It also caches IBM's upgrade
+// path of each cluster's master (MasterUpgrades, per identity, region, cluster and master version) with the same TTL
+// and failure hold. It is safe for concurrent use.
 type VersionsCache struct {
 	clock clock.PassiveClock
 	ttl   time.Duration
 
 	mu      sync.Mutex
 	entries map[versionsKey]versionsEntry
+	// upgrades are the cached upgrade paths (MasterUpgrades); guarded by mu.
+	upgrades map[upgradesKey]upgradesEntry
 }
 
 // versionsKey keys one cached answer.
@@ -83,7 +86,8 @@ func NewVersionsCache(clk clock.PassiveClock, ttl time.Duration) (*VersionsCache
 	if ttl <= 0 {
 		return nil, fmt.Errorf("managed: NewVersionsCache TTL is %s; pass a positive duration, for example 1h", ttl)
 	}
-	return &VersionsCache{clock: clk, ttl: ttl, entries: map[versionsKey]versionsEntry{}}, nil
+	return &VersionsCache{clock: clk, ttl: ttl, entries: map[versionsKey]versionsEntry{},
+		upgrades: map[upgradesKey]upgradesEntry{}}, nil
 }
 
 // Get returns the cached versions of (key, region), calling list on a miss or once the entry is ttl old. An error from
@@ -126,7 +130,7 @@ func (c *VersionsCache) Get(ctx context.Context, key credentials.IdentityKey, re
 	}
 	if err != nil {
 		if ctx.Err() == nil {
-			c.store(cacheKey, versionsEntry{err: err, hold: c.failureHold(err), fetchedAt: c.clock.Now()})
+			c.store(cacheKey, versionsEntry{err: err, hold: c.failureHold(kubernetesservice.OpListVersions, err), fetchedAt: c.clock.Now()})
 		}
 		return nil, err
 	}
@@ -135,7 +139,8 @@ func (c *VersionsCache) Get(ctx context.Context, key credentials.IdentityKey, re
 	return copyVersions(*stored), nil
 }
 
-// failureHold returns how long a failed listing is held.
+// failureHold returns how long a failed listing (ListVersions) or a failed read of an upgrade path
+// (ListMasterUpgrades) is held.
 //
 //   - IBM's 429 is held for exactly the wait RateLimitBackoff gives (its Retry-After, at least MinRateLimitBackoff),
 //     also when the TTL is shorter. Retry-After is the earliest time IBM accepts the next call, so no listing may go out
@@ -147,9 +152,10 @@ func (c *VersionsCache) Get(ctx context.Context, key credentials.IdentityKey, re
 //     held longer than an answer.
 //
 // Parameters:
-//   - err is the error of the failed listing.
-func (c *VersionsCache) failureHold(err error) time.Duration {
-	if kubernetesservice.Classify(kubernetesservice.OpListVersions, err) == kubernetesservice.ClassRateLimited {
+//   - op is the operation that failed, for Classify.
+//   - err is the error of the failed call.
+func (c *VersionsCache) failureHold(op kubernetesservice.Operation, err error) time.Duration {
+	if kubernetesservice.Classify(op, err) == kubernetesservice.ClassRateLimited {
 		return kubernetesservice.RateLimitBackoff(err)
 	}
 	return min(VersionsFailureHold, c.ttl)
