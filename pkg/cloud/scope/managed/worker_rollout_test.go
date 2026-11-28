@@ -883,3 +883,178 @@ func TestPickReplacementRejects(t *testing.T) {
 		})
 	}
 }
+
+// TestCreatedBeforeCARotationCutoff pins how CAPIBM tells that IBM created a worker before a CA rotation's cutoff (H10):
+// IBM reports no creation date for a worker, so the Node tells for a worker whose Node is older, and the control
+// plane's listing at the rotation's start for every other: a listing taken during the create step holds every worker
+// IBM had created then (also one whose Node joined after the cutoff, or that never joined); a listing taken later,
+// because CAPIBM did not see the create step, only a worker that never joined (no Node while the Nodes were read, and IBM
+// no longer creates it). A worker IBM created after the listing is never counted.
+func TestCreatedBeforeCARotationCutoff(t *testing.T) {
+	cutoff := rolloutNow().Add(-2 * time.Hour)
+	deployed := rolloutWorker("w1", "z1", "1.36.5_1540")
+	provisioning := deployed
+	provisioning.ActualState = workerStateProvisioning
+	failed := deployed
+	failed.ActualState = "deploy_failed"
+	deleted := deployed
+	deleted.ActualState = WorkerStateDeleted
+	duringCreate := CARotationListing{DuringCreate: true, WorkerIDs: []string{"w1"}}
+	late := CARotationListing{WorkerIDs: []string{"w1"}}
+	testCases := []struct {
+		name        string
+		worker      kubernetesservice.Worker
+		cutoff      time.Time
+		listing     CARotationListing
+		nodeCreated time.Time
+		nodesListed bool
+		want        bool
+	}{
+		{name: "no CA rotation", worker: deployed, nodeCreated: cutoff.Add(-time.Hour), nodesListed: true},
+		{name: "a worker IBM lists deleted", worker: deleted, cutoff: cutoff, listing: duringCreate, nodeCreated: cutoff.Add(-time.Hour),
+			nodesListed: true},
+		{name: "a Node older than the cutoff, without a listing", worker: deployed, cutoff: cutoff, nodeCreated: cutoff.Add(-time.Second),
+			nodesListed: true, want: true},
+		{name: "a Node of the cutoff itself is not older", worker: deployed, cutoff: cutoff, nodeCreated: cutoff, nodesListed: true},
+		{name: "a newer Node without a listing", worker: deployed, cutoff: cutoff, nodeCreated: cutoff.Add(time.Minute), nodesListed: true},
+		{name: "a worker that never joined, without a listing", worker: deployed, cutoff: cutoff, nodesListed: true},
+		{name: "the create step's listing counts a Node that joined after the cutoff", worker: deployed, cutoff: cutoff,
+			listing: duringCreate, nodeCreated: cutoff.Add(5 * time.Minute), nodesListed: true, want: true},
+		{name: "the create step's listing counts a worker that never joined", worker: deployed, cutoff: cutoff, listing: duringCreate,
+			nodesListed: true, want: true},
+		{name: "the create step's listing counts a worker IBM still creates", worker: provisioning, cutoff: cutoff, listing: duringCreate,
+			nodesListed: true, want: true},
+		{name: "the create step's listing needs no Nodes", worker: deployed, cutoff: cutoff, listing: duringCreate, want: true},
+		{name: "a worker IBM created after the listing", worker: rolloutWorker("w9", "z1", "1.36.5_1540"), cutoff: cutoff,
+			listing: duringCreate, nodesListed: true},
+		{name: "a later listing counts a deployed worker that never joined", worker: deployed, cutoff: cutoff, listing: late,
+			nodesListed: true, want: true},
+		{name: "a later listing counts a worker IBM failed for good", worker: failed, cutoff: cutoff, listing: late, nodesListed: true,
+			want: true},
+		{name: "a later listing does not count a worker IBM still creates", worker: provisioning, cutoff: cutoff, listing: late,
+			nodesListed: true},
+		{name: "a later listing does not count a newer Node: another management cluster may have replaced it", worker: deployed,
+			cutoff: cutoff, listing: late, nodeCreated: cutoff.Add(30 * time.Minute), nodesListed: true},
+		{name: "a later listing does not count a worker whose Nodes were not read", worker: deployed, cutoff: cutoff, listing: late},
+		{name: "a later listing still counts an older Node", worker: deployed, cutoff: cutoff, listing: late,
+			nodeCreated: cutoff.Add(-time.Hour), nodesListed: true, want: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			NewWithT(t).Expect(CreatedBeforeCARotationCutoff(tc.worker, tc.cutoff, tc.listing, tc.nodeCreated, tc.nodesListed)).To(Equal(tc.want))
+		})
+	}
+}
+
+// TestClassifyWorkerWithCARotationListing pins the CA rotation's classes of a worker IBM's listing at the rotation's
+// start places before the cutoff, with or without a Node (H10): due for the rotation under Automatic; under Manual only
+// reported, and due for spec.rollout.after once it has passed and lies at or after the listing's time (IBM created every
+// listed worker before it, so before such a rollout.after), never for one before it, and never without a CA rotation. A
+// listing taken after the cutoff (CAPIBM first saw the create step later) also holds workers IBM created between the
+// two: a rollout.after at the cutoff, before the listing's time, replaces none of them by the listing, so that
+// spec.rollout.after never replaces a worker IBM created after it; under Automatic they are replaced for the rotation,
+// once more than IBM needs (CARotationListing.DuringCreate).
+func TestClassifyWorkerWithCARotationListing(t *testing.T) {
+	now := rolloutNow()
+	cutoff := now.Add(-2 * time.Hour)
+	w := rolloutWorker("w1", "z1", "1.36.5_1540")
+	listing := CARotationListing{DuringCreate: true, ListTime: cutoff, WorkerIDs: []string{"w1"}}
+	// late is the listing CAPIBM took 45 minutes into the create step, after an outage: it holds w1, which IBM created
+	// 20 minutes after the cutoff for a scale-up.
+	late := CARotationListing{DuringCreate: true, ListTime: cutoff.Add(45 * time.Minute), WorkerIDs: []string{"w1"}}
+	minor := mustMinor(t, "1.36")
+	testCases := []struct {
+		name         string
+		policy       infrav1.WorkerUpdatePolicy
+		rolloutAfter time.Time
+		caCutoff     time.Time
+		listing      *CARotationListing
+		nodeCreated  time.Time
+		want         WorkerUpdateDecision
+	}{
+		{name: "Automatic replaces a worker that never joined for the rotation", policy: infrav1.WorkerUpdatePolicyAutomatic,
+			caCutoff: cutoff, want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested, Due: true,
+				DueBecause: WorkerUpdateCARotationRequested, WithoutNode: true}},
+		{name: "Automatic replaces a worker whose Node joined after the cutoff", policy: infrav1.WorkerUpdatePolicyAutomatic,
+			caCutoff: cutoff, nodeCreated: cutoff.Add(5 * time.Minute), want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested,
+				Due: true, DueBecause: WorkerUpdateCARotationRequested}},
+		{name: "Manual only reports a worker that never joined", caCutoff: cutoff,
+			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested, WithoutNode: true}},
+		{name: "Manual with rollout.after after the cutoff replaces a worker that never joined", caCutoff: cutoff,
+			rolloutAfter: now.Add(-time.Minute), want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested, Due: true,
+				DueBecause: WorkerUpdateRolloutRequested, WithoutNode: true}},
+		{name: "Manual with rollout.after at the cutoff and the listing replaces it", caCutoff: cutoff, rolloutAfter: cutoff,
+			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested, Due: true, DueBecause: WorkerUpdateRolloutRequested,
+				WithoutNode: true}},
+		{name: "Manual with rollout.after before the cutoff does not", caCutoff: cutoff, rolloutAfter: cutoff.Add(-time.Second),
+			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested, WithoutNode: true}},
+		{name: "Manual with rollout.after ahead does not yet", caCutoff: cutoff, rolloutAfter: now.Add(time.Hour),
+			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested, WithoutNode: true}},
+		{name: "without a CA rotation rollout.after never replaces a worker without a Node", rolloutAfter: now.Add(-time.Minute),
+			want: WorkerUpdateDecision{Class: WorkerUpdateUpToDate, WithoutNode: true}},
+		{name: "a late listing: Automatic replaces a worker IBM created after the cutoff for the rotation, once more than needed",
+			policy: infrav1.WorkerUpdatePolicyAutomatic, caCutoff: cutoff, listing: &late, nodeCreated: cutoff.Add(25 * time.Minute),
+			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested, Due: true, DueBecause: WorkerUpdateCARotationRequested}},
+		{name: "a late listing: Manual rollout.after at the cutoff does not replace a worker whose Node is newer than it",
+			caCutoff: cutoff, listing: &late, rolloutAfter: cutoff, nodeCreated: cutoff.Add(20 * time.Minute),
+			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested}},
+		{name: "a late listing: Manual rollout.after between the cutoff and the listing replaces no worker that never joined",
+			caCutoff: cutoff, listing: &late, rolloutAfter: cutoff.Add(time.Minute),
+			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested, WithoutNode: true}},
+		{name: "a late listing: Manual rollout.after at the listing's time replaces every listed worker",
+			caCutoff: cutoff, listing: &late, rolloutAfter: late.ListTime, nodeCreated: cutoff.Add(20 * time.Minute),
+			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested, Due: true, DueBecause: WorkerUpdateRolloutRequested}},
+		{name: "a late listing: a Node older than rollout.after still replaces the worker, as for every rollout",
+			caCutoff: cutoff, listing: &late, rolloutAfter: cutoff.Add(time.Minute), nodeCreated: cutoff.Add(-time.Hour),
+			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested, Due: true, DueBecause: WorkerUpdateRolloutRequested}},
+		{name: "a listing without a time proves no creation before rollout.after", caCutoff: cutoff,
+			listing: &CARotationListing{DuringCreate: true, WorkerIDs: []string{"w1"}}, rolloutAfter: now.Add(-time.Minute),
+			want: WorkerUpdateDecision{Class: WorkerUpdateCARotationRequested, WithoutNode: true}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			caListing := listing
+			if tc.listing != nil {
+				caListing = *tc.listing
+			}
+			got, err := classifyWorker(workerClassification{worker: w, controlPlaneMinor: minor, policy: tc.policy,
+				rolloutAfter: tc.rolloutAfter, caCutoff: tc.caCutoff, caListing: caListing, nodeCreated: tc.nodeCreated,
+				nodesListed: true, now: now})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(got).To(Equal(tc.want))
+		})
+	}
+	// ClassifyWorkerUpdate decides by the Node alone: no listing, so a worker without a Node is no CA worker there.
+	got, err := ClassifyWorkerUpdate(w, minor, OperatingSystemRollout{}, infrav1.WorkerUpdatePolicyAutomatic, time.Time{}, cutoff,
+		time.Time{}, now)
+	g := NewWithT(t)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(got).To(Equal(WorkerUpdateDecision{Class: WorkerUpdateUpToDate}))
+}
+
+// TestPickReplacementTakesAWorkerWithoutANodeFirst pins that a due worker without a Node goes first, with the unhealthy
+// ones, although IBM lists it healthy: it adds no capacity, and while it is left every other replace of the pool waits
+// for it (DisruptionGates.OthersAvailable), so a CA rotation would stall on it otherwise (H10).
+func TestPickReplacementTakesAWorkerWithoutANodeFirst(t *testing.T) {
+	g := NewWithT(t)
+	now := rolloutNow()
+	cutoff := now.Add(-2 * time.Hour)
+	joined, neverJoined := rolloutWorker("w1", "z1", "1.36.5_1540"), rolloutWorker("w2", "z1", "1.36.5_1540")
+	joined.PoolID, neverJoined.PoolID = "pool", "pool"
+	in := ReplacementCandidates{Workers: []kubernetesservice.Worker{joined, neverJoined}, PoolID: "pool",
+		MasterMinor: mustMinor(t, "1.36"), Policy: infrav1.WorkerUpdatePolicyAutomatic, CARotationCutoff: cutoff,
+		CARotationListing: CARotationListing{DuringCreate: true, WorkerIDs: []string{"w1", "w2"}},
+		NodeCreated:       map[string]time.Time{"w1": cutoff.Add(-time.Hour)}, NodesListed: true, Now: now}
+	pick, found, err := PickReplacement(in)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(found).To(BeTrue())
+	g.Expect(pick.Worker.ID).To(Equal("w2"), "the worker without a Node first, although w1 sorts first by its ID")
+	g.Expect(pick.Decision.WithoutNode).To(BeTrue())
+
+	// While the Nodes are not read, no worker counts as one without a Node, and the order is the ID's.
+	in.NodesListed = false
+	pick, _, err = PickReplacement(in)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(pick.Worker.ID).To(Equal("w1"))
+}

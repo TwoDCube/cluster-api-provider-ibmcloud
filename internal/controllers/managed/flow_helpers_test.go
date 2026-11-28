@@ -1225,7 +1225,8 @@ func (w *flowWorkload) cordoned(t *testing.T) map[string]string {
 // workers, UpdateMaster sets the master's target version, ReplaceWorker deletes the worker and, once it is deleted,
 // provisions its successor, with update=true on the newest fix pack of the master minor (confirmed by the IKS API team,
 // 2026-11-27) and with update=false on the version the worker ran (observed on IBM Cloud 2026-11-27), CreateCA and
-// RotateCACertificate run IBM's two CA rotation steps (Effc1 while a worker created before the new CA is left),
+// RotateCACertificate run IBM's two CA rotation steps (Effc1 while a worker IBM created before the create's trigger is
+// left, with or without a Node),
 // DeleteCluster deletes the cluster. progress moves each of those one step. It is safe for concurrent use.
 type flowIBM struct {
 	t        *testing.T
@@ -1260,11 +1261,27 @@ type flowIBM struct {
 	workerCreated map[string]time.Time
 	// caRounds counts the progress steps left in the CA rotation step IBM works on (create_in_progress, rotating).
 	caRounds int
-	// caCutoff is the end of IBM's last create step: rotateCACert answers Effc1 while a worker created before it is left.
+	// caCutoff is the start of IBM's last create step, its trigger: rotateCACert answers Effc1 while a worker IBM created
+	// before it is left, also one without a Node (Confirmed by the IKS API team, 2026-11-28: IBM's Effc1 check compares
+	// with the create trigger and counts every worker IBM lists).
 	caCutoff time.Time
+	// patchRounds counts the progress steps left until IBM has applied the control plane patch of its own that
+	// queueMasterPatch started; IBM reports masterState updating meanwhile, also during a CA rotation.
+	patchRounds int
 	// caRefusals are the answers IBM gives, in order, to the next CA requests of an operation instead of acting on them
 	// (refuseNextCA); nil until a flow queues one.
 	caRefusals map[kubernetesservice.Operation][]error
+	// withheldNodes counts the next workers IBM deploys whose Node never joins the workload cluster (withholdNodes): IBM
+	// lists them deployed and healthy, as it did for the workers that never joined (H10).
+	withheldNodes int
+}
+
+// withholdNodes makes the next n workers IBM deploys never join the workload cluster as a Node, for example the
+// replacement of a worker in a zone whose new workers cannot bootstrap. n is the number of workers.
+func (ibm *flowIBM) withholdNodes(n int) {
+	ibm.mu.Lock()
+	defer ibm.mu.Unlock()
+	ibm.withheldNodes = n
 }
 
 // refuseNextCA makes IBM answer the next request of op with answer instead of acting on it, after the requests queued
@@ -1716,12 +1733,14 @@ func (ibm *flowIBM) createCA(_ context.Context, clusterID, resourceGroupID strin
 	if refusal := ibm.nextCARefusal(kubernetesservice.OpCreateCA); refusal != nil {
 		return refusal
 	}
-	ibm.setCAStep(managedscope.CARotationStatusCreateInProgress, ibm.clock.Now(), time.Time{})
+	ibm.caCutoff = ibm.clock.Now()
+	ibm.setCAStep(managedscope.CARotationStatusCreateInProgress, ibm.caCutoff, time.Time{})
 	return nil
 }
 
 // rotateCACertificate starts IBM's rotate step, as observed on IBM Cloud 2026-11-26: 400 Effc1 while a worker IBM
-// created before the end of the create step is left, rotating otherwise. A request without the cluster's resource group
+// created before the create's trigger is left, whether or not it has a Node (IBM's check counts every worker it lists),
+// rotating otherwise. A request without the cluster's resource group
 // is answered like createCA's (resourceGroupRefusal). A refusal a flow queued (refuseNextCA) comes before the Effc1
 // check, and IBM takes nothing then.
 func (ibm *flowIBM) rotateCACertificate(_ context.Context, clusterID, resourceGroupID string) error {
@@ -1810,7 +1829,8 @@ func (ibm *flowIBM) setCAStep(status string, trigger, completed time.Time) {
 }
 
 // progressCA moves a CA rotation step IBM works on one step: after flowCASteps, create_in_progress ends in
-// ready_for_rotation (its end is the cutoff of the Effc1 check) and rotating in rotation_complete; the caller holds mu.
+// ready_for_rotation (its start, the trigger, is the cutoff of the Effc1 check) and rotating in rotation_complete; the
+// caller holds mu.
 func (ibm *flowIBM) progressCA() {
 	if !managedscope.IsCARotationInProgress(ibm.cluster.CARotationStatus) {
 		return
@@ -1821,7 +1841,6 @@ func (ibm *flowIBM) progressCA() {
 	}
 	now := ibm.clock.Now()
 	if ibm.cluster.CARotationStatus == managedscope.CARotationStatusCreateInProgress {
-		ibm.caCutoff = now
 		ibm.setCAStep(managedscope.CARotationStatusReadyForRotation, time.Time{}, now)
 		return
 	}
@@ -1840,7 +1859,8 @@ func (ibm *flowIBM) caStatus() string {
 
 // progress moves IBM one step: a deploying cluster becomes ready, a requested master update takes effect (not during a
 // CA rotation, which holds master updates), a deleting cluster is gone; a provisioning worker is deployed (its Node
-// joins the workload cluster), a deleting worker is deleted (its Node leaves) and a replaced one gets its successor.
+// joins the workload cluster, unless withholdNodes keeps it out), a deleting worker is deleted (its Node leaves) and a
+// replaced one gets its successor.
 func (ibm *flowIBM) progress() {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
@@ -1856,9 +1876,20 @@ func (ibm *flowIBM) progress() {
 		return
 	}
 	ibm.progressCA()
-	// IBM holds master updates, its own patches included, during a CA rotation (CARotationBlocksMasterUpdate; updateMaster
-	// answered 409 E27fd in all three steps, observed on IBM Cloud 2026-11-26).
-	if !managedscope.CARotationBlocksMasterUpdate(ibm.cluster.CARotationStatus) {
+	// IBM refuses control plane minor updates during a CA rotation (CARotationBlocksMasterUpdate; updateMaster answered
+	// 409 E27fd in all three steps, observed on IBM Cloud 2026-11-26) and applies its own patches during one (Confirmed
+	// by the IKS API team, 2026-11-28): a patch IBM applies (queueMasterPatch) takes its rounds whatever the rotation
+	// does.
+	switch {
+	case ibm.patchRounds > 0:
+		ibm.patchRounds--
+		if ibm.patchRounds == 0 {
+			ibm.cluster.MasterKubeVersion = ibm.cluster.TargetVersion
+			if !managedscope.IsCARotationInProgress(ibm.cluster.CARotationStatus) {
+				ibm.cluster.MasterState = "deployed"
+			}
+		}
+	case !managedscope.CARotationBlocksMasterUpdate(ibm.cluster.CARotationStatus):
 		ibm.cluster.MasterKubeVersion = ibm.cluster.TargetVersion
 	}
 	for i := range len(ibm.workers) {
@@ -1866,6 +1897,10 @@ func (ibm *flowIBM) progress() {
 		switch w.ActualState {
 		case "provisioning":
 			w.ActualState = managedscope.WorkerStateDeployed
+			if ibm.withheldNodes > 0 {
+				ibm.withheldNodes--
+				continue
+			}
 			NewWithT(ibm.t).Expect(ibm.workload.addNode(w.ID)).To(Succeed())
 		case managedscope.WorkerStateDeleting:
 			w.ActualState = managedscope.WorkerStateDeleted
@@ -1899,12 +1934,17 @@ func (ibm *flowIBM) offerFixPack(minor, version string) {
 	}
 }
 
-// queueMasterPatch makes IBM show a master patch of its own queued: targetVersion names version, a newer fix pack of
-// the master's minor, which progress applies once no CA rotation holds master updates. version is IBM's version.
+// flowPatchRounds is how many progress rounds IBM takes to apply a patch of its own (queueMasterPatch): long enough for a
+// pool to start replacing another worker meanwhile.
+const flowPatchRounds = 12
+
+// queueMasterPatch makes IBM apply a control plane patch of its own: targetVersion names version, a newer fix pack of
+// the control plane's minor, and IBM reports masterState updating for flowPatchRounds progress rounds, then runs it.
+// IBM applies it during a CA rotation too (Confirmed by the IKS API team, 2026-11-28). version is IBM's version.
 func (ibm *flowIBM) queueMasterPatch(version string) {
 	ibm.mu.Lock()
 	defer ibm.mu.Unlock()
-	ibm.cluster.TargetVersion = version
+	ibm.cluster.TargetVersion, ibm.cluster.MasterState, ibm.patchRounds = version, "updating", flowPatchRounds
 }
 
 // masterVersion returns IBM's masterKubeVersion.

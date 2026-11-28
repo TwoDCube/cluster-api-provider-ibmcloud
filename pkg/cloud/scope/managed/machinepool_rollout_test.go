@@ -19,7 +19,9 @@ package managed
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -248,6 +250,19 @@ func TestSummarizeRollout(t *testing.T) {
 	})
 }
 
+// withoutNode returns a copy of the Ready times of the Nodes without those of the workers ids: workers without a Node.
+//
+// Parameters:
+//   - ready: the Ready times, by worker ID.
+//   - ids: the workers whose Node is removed.
+func withoutNode(ready map[string]time.Time, ids ...string) map[string]time.Time {
+	out := maps.Clone(ready)
+	for _, id := range ids {
+		delete(out, id)
+	}
+	return out
+}
+
 func TestReplaceProgress(t *testing.T) {
 	ready := map[string]time.Time{"w1": poolTestNow.Add(-time.Hour), "w2": poolTestNow.Add(-time.Hour), "w3": poolTestNow.Add(-time.Hour),
 		"w4": poolTestNow.Add(-time.Minute)}
@@ -284,6 +299,29 @@ func TestReplaceProgress(t *testing.T) {
 			want: ReplaceProgressResult{Progress: RemovalProgress{Removing: true, Removed: true, ReplacementCreated: true, ReplacementReady: true}}},
 		{name: "a victim IBM no longer lists, the pool still short", in: ReplaceProgressInput{Workers: readyWorkers(4)[1:], NodeReadySince: ready, Zones: 2},
 			want: ReplaceProgressResult{Progress: RemovalProgress{Removing: true, Removed: true}}},
+		// H10: a worker that never joined and that the CA rotation counts and replaces anyway (w2, no Node) is waited for by no
+		// replace, so that two such workers of one pool do not hold each other for good; it still fills its place.
+		{name: "a worker without a Node that the rollout does not replace holds the replace from starting",
+			in:   ReplaceProgressInput{Workers: readyWorkers(4), StillPublished: true, NodeReadySince: withoutNode(ready, "w2")},
+			want: ReplaceProgressResult{Waiting: []string{"w2"}}},
+		{name: "a worker that never joined and that the CA rotation replaces holds no replace from starting",
+			in: ReplaceProgressInput{Workers: readyWorkers(4), StillPublished: true, NodeReadySince: withoutNode(ready, "w2"),
+				ReplacedWithoutNode: []string{"w2"}},
+			want: ReplaceProgressResult{}},
+		{name: "nor from completing, and it fills its place in the victim's zone",
+			in:   ReplaceProgressInput{Workers: replaced, NodeReadySince: withoutNode(ready, "w2"), ReplacedWithoutNode: []string{"w2"}},
+			want: ReplaceProgressResult{Progress: RemovalProgress{Removing: true, Removed: true, ReplacementCreated: true, ReplacementReady: true}}},
+		{name: "it does not stand in for the replacement IBM has not created yet",
+			in: ReplaceProgressInput{Workers: withState(readyWorkers(4), WorkerStateDeleted, "w0"), NodeReadySince: withoutNode(ready, "w2"),
+				ReplacedWithoutNode: []string{"w2"}},
+			want: ReplaceProgressResult{Progress: RemovalProgress{Removing: true, Removed: true}}},
+		{name: "a worker IBM failed to deploy that the CA rotation replaces holds nothing in the victim's zone either",
+			in: ReplaceProgressInput{Workers: withState(replaced, "deploy_failed", "w2"), NodeReadySince: withoutNode(ready, "w2"),
+				ReplacedWithoutNode: []string{"w2"}},
+			want: ReplaceProgressResult{Progress: RemovalProgress{Removing: true, Removed: true, ReplacementCreated: true, ReplacementReady: true}}},
+		{name: "the replacement of such a worker is waited for like any other",
+			in:   ReplaceProgressInput{Workers: replaced, NodeReadySince: withoutNode(ready, "w2", "w4"), ReplacedWithoutNode: []string{"w2"}},
+			want: ReplaceProgressResult{Progress: RemovalProgress{Removing: true, Removed: true, ReplacementCreated: true}, Waiting: []string{"w4"}}},
 		{name: "the victim is required", in: ReplaceProgressInput{Victim: "-"}, wantErr: "needs PoolID and Victim"},
 		{name: "the clock is required", in: ReplaceProgressInput{Now: time.Time{}}, wantErr: "Now is not set"},
 		{name: "a negative soak is rejected", in: ReplaceProgressInput{MinReadySeconds: -1}, wantErr: "none may be negative"},
@@ -384,15 +422,24 @@ func TestMasterUpdateHoldsWorkers(t *testing.T) {
 		{name: "CAPIBM's own request before IBM shows it holds the rollout (RollingOut)", cp: cp("normal", "1.36.5_1537", "", true),
 			wantHold: true, wantMessage: "IBMCloudManagedControlPlane dev reports a master update in progress (RollingOut); workers are " +
 				"replaced once it has finished"},
-		// While the CA rotation waits for the workers, IBM holds master updates until the rotation has completed, and the
-		// rotation waits for these workers: a queued update must not hold them (it would hold both for good); one IBM
-		// applies now still does.
+		// While the CA rotation waits for the workers, IBM refuses minor updates until the rotation has completed and applies
+		// its own patches meanwhile (H8, Confirmed by the IKS API team, 2026-11-28), and the rotation waits for these
+		// workers: neither a queued update nor a patch holds them (it would hold both for good, or wait for a patch for
+		// nothing); an update IBM applies now that is not a patch still does.
 		{name: "a master patch IBM only shows queued does not hold the CA rotation's replacements",
 			cp: withCACutoff(cp("normal", "1.36.5_1537", "1.36.6_1540", false))},
 		{name: "RollingOut for a queued master patch does not hold the CA rotation's replacements",
 			cp: withCACutoff(cp("normal", "1.36.5_1537", "1.36.6_1540", true))},
-		{name: "a master update IBM applies now still holds the CA rotation's replacements",
-			cp: withCACutoff(cp("updating", "1.36.5_1537", "1.36.6_1540", false)), wantHold: true,
+		{name: "H8: a patch IBM applies now does not hold the CA rotation's replacements",
+			cp: withCACutoff(cp("updating", "1.36.5_1537", "1.36.6_1540", false))},
+		{name: "H8: a patch IBM applies now with RollingOut does not hold the CA rotation's replacements",
+			cp: withCACutoff(cp("updating", "1.36.5_1537", "1.36.6_1540", true))},
+		{name: "a minor update IBM applies now still holds the CA rotation's replacements",
+			cp: withCACutoff(cp("updating", "1.36.5_1537", "1.37.1_1550", false)), wantHold: true,
+			wantMessage: "IBM cluster c1 is updating its master from 1.36.5_1537 to 1.37.1_1550; workers are replaced once the master " +
+				"update has finished, so that they come back on the master's version"},
+		{name: "a patch IBM applies without the CA rotation still holds the rollout",
+			cp: cp("updating", "1.36.5_1537", "1.36.6_1540", false), wantHold: true,
 			wantMessage: "IBM cluster c1 is updating its master from 1.36.5_1537 to 1.36.6_1540; workers are replaced once the master " +
 				"update has finished, so that they come back on the master's version"},
 		{name: "a master refresh IBM runs now still holds the CA rotation's replacements", cp: func() *controlplanev1.IBMCloudManagedControlPlane {
@@ -1863,6 +1910,26 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 				"CAPIBM replaces none of them on its own, and spec.rollout.after 2026-11-15T11:59:00Z lies before the cutoff: set " +
 				"spec.rollout.after to a time after 2026-11-16T10:00:00Z to replace them, one at a time and drained, with IBM's update " +
 				"(onto the master's minor and IBM's newest fix pack of it), or set spec.workerUpdates.policy: Automatic"},
+		// H10: a listing the control plane took after the cutoff also holds workers IBM created in between, so a Manual
+		// pool's spec.rollout.after replaces the listed workers only at or after the listing's time, which the message
+		// names (the control plane's message names the same time).
+		{name: "under Manual a CA rotation with a later listing names the listing's time",
+			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason,
+			modify: func(f *rolloutFixture) {
+				withCACutoff(f.cp)
+				rotation := &f.cp.Status.CertificateAuthority.Rotation
+				rotation.Workers = controlplanev1.CertificateAuthorityRotationWorkers{
+					ListTime: metav1.NewTime(rotation.ReplaceWorkersCreatedBefore.Add(10 * time.Minute)),
+					Step:     CARotationStatusCreateInProgress, IDs: []string{"w0", "w1", "w2", "w3"}}
+				f.pool.Spec.Rollout.After = metav1.NewTime(rolloutNodeCreated.Add(-time.Minute))
+			},
+			wantMessage: "4 of 4 workers of pool workers (workers w0, w1, w2 and 1 more) were created before 2026-11-16T10:00:00Z, the " +
+				"cutoff of the control plane's CA rotation, which IBM finishes only once they are replaced; under the Manual policy " +
+				"CAPIBM replaces none of them on its own, and spec.rollout.after 2026-11-15T11:59:00Z lies before 2026-11-16T10:10:00Z, " +
+				"when CAPIBM listed the cluster's workers for the rotation: set spec.rollout.after to a time after 2026-11-16T10:10:00Z " +
+				"(when CAPIBM listed the cluster's workers for the rotation; the cutoff is 2026-11-16T10:00:00Z) to replace them, one " +
+				"at a time and drained, with IBM's update (onto the master's minor and IBM's newest fix pack of it), or set " +
+				"spec.workerUpdates.policy: Automatic"},
 		{name: "under Manual a CA rotation names the rollout.after ahead that replaces the workers", wantRecheck: future,
 			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason,
 			modify: func(f *rolloutFixture) {
@@ -1950,10 +2017,10 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 		wantMessage string
 	}{
 		{policy: infrav1.WorkerUpdatePolicyAutomatic, wantMessage: "the control plane rotates the cluster's CA; CAPIBM replaces " +
-			"every worker of pool workers whose Node was created before 2026-11-16T10:00:00Z, and it reads the Nodes through the " +
+			"every worker of pool workers that IBM created before 2026-11-16T10:00:00Z, and it reads the Nodes through the " +
 			"workload cluster, which is not connected"},
 		{policy: "", wantMessage: "the control plane rotates the cluster's CA, which IBM finishes only once every worker of pool " +
-			"workers whose Node was created before 2026-11-16T10:00:00Z is replaced (under the Manual policy, by " +
+			"workers that IBM created before 2026-11-16T10:00:00Z is replaced (under the Manual policy, by " +
 			"spec.rollout.after); CAPIBM counts them through the workload cluster, which is not connected"},
 	} {
 		t.Run("a_CA_rotation_without_the_workload_cluster_says_what_it_cannot_read_and_keeps_the_pool's_count_"+string(tc.policy), func(t *testing.T) {
@@ -2793,4 +2860,99 @@ func TestNextControlPlaneMinor(t *testing.T) {
 			g.Expect(got).To(Equal(tc.want))
 		})
 	}
+}
+
+// TestCARotationListingOf pins how a pool reads IBM's listing of the cluster's workers that the control plane recorded
+// for its CA rotation (H10): only while the rotation waits for the workers (CARotationCutoff), sorted, with the time it
+// was taken (a Manual pool's spec.rollout.after is compared with it), and DuringCreate exactly for a listing taken in
+// create_in_progress.
+func TestCARotationListingOf(t *testing.T) {
+	now := poolTestNow
+	requested := now.Add(-3 * time.Hour)
+	cutoff := now.Add(-2 * time.Hour)
+	cp := func(step string, listing controlplanev1.CertificateAuthorityRotationWorkers) *controlplanev1.IBMCloudManagedControlPlane {
+		c := &controlplanev1.IBMCloudManagedControlPlane{}
+		c.Spec.CertificateAuthority.RotateAfter = metav1.NewTime(requested)
+		c.Status.CertificateAuthority.Rotation = controlplanev1.CertificateAuthorityRotation{RequestedAfter: metav1.NewTime(requested),
+			StartTime: metav1.NewTime(cutoff), ReplaceWorkersCreatedBefore: metav1.NewTime(cutoff), Step: step, Workers: listing}
+		return c
+	}
+	atCreate := controlplanev1.CertificateAuthorityRotationWorkers{ListTime: metav1.NewTime(cutoff.Add(time.Second)),
+		Step: CARotationStatusCreateInProgress, IDs: []string{"w2", "w1"}}
+	late := atCreate
+	late.Step = CARotationStatusReadyForRotation
+	testCases := []struct {
+		name string
+		cp   *controlplanev1.IBMCloudManagedControlPlane
+		want CARotationListing
+	}{
+		{name: "the create step's listing while the rotation waits for the workers", cp: cp(CARotationStatusReadyForRotation, atCreate),
+			want: CARotationListing{DuringCreate: true, ListTime: cutoff.Add(time.Second), WorkerIDs: []string{"w1", "w2"}}},
+		{name: "a listing taken once IBM waited for the workers", cp: cp(CARotationStatusReadyForRotation, late),
+			want: CARotationListing{ListTime: cutoff.Add(time.Second), WorkerIDs: []string{"w1", "w2"}}},
+		{name: "no listing on record", cp: cp(CARotationStatusReadyForRotation, controlplanev1.CertificateAuthorityRotationWorkers{})},
+		{name: "a step without a cutoff for the pools", cp: cp(CARotationStatusCreateInProgress, atCreate)},
+		{name: "no control plane"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			NewWithT(t).Expect(CARotationListingOf(tc.cp, now)).To(Equal(tc.want))
+		})
+	}
+}
+
+// TestSummarizeRolloutCountsWorkersThatNeverJoined pins the pool's count of a CA rotation (status.caRotation, H10): every
+// worker IBM created before the cutoff by the listing at the rotation's start, also one without a Node, which IBM's
+// rotate counts; a worker IBM created after the listing (a replacement) is not counted, whether or not it joined yet.
+func TestSummarizeRolloutCountsWorkersThatNeverJoined(t *testing.T) {
+	g := NewWithT(t)
+	now := poolTestNow
+	cutoff := now.Add(-2 * time.Hour)
+	worker := func(id string) kubernetesservice.Worker {
+		return kubernetesservice.Worker{ID: id, PoolID: "p1", Zone: "z1", ActualState: WorkerStateDeployed, HealthState: "normal",
+			KubeVersionActual: "1.36.5_1540", KubeVersionTarget: "1.36.5_1540"}
+	}
+	in := RolloutInput{Workers: []kubernetesservice.Worker{worker("old-joined"), worker("old-never-joined"), worker("new-joining")},
+		PoolID: "p1", SizePerZone: 3, Zones: 1, MasterMinor: mustMinor(t, "1.36"), Policy: infrav1.WorkerUpdatePolicyAutomatic,
+		CARotationCutoff:  cutoff,
+		CARotationListing: CARotationListing{DuringCreate: true, ListTime: cutoff, WorkerIDs: []string{"old-joined", "old-never-joined"}},
+		NodeCreated:       map[string]time.Time{"old-joined": cutoff.Add(-time.Hour)}, NodesListed: true, Now: now}
+	summary, err := SummarizeRollout(in)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(summary.CARotationWorkers).To(Equal([]string{"old-joined", "old-never-joined"}))
+	g.Expect(summary.Due).To(Equal(2))
+	g.Expect(summary.Next.Worker.ID).To(Equal("old-never-joined"), "the worker without a Node goes first")
+	g.Expect(summary.ReplacedWithoutNode).To(Equal([]string{"old-never-joined"}),
+		"the replaces of the pool do not wait for it; the worker IBM is still creating is not among them")
+
+	// Under Manual without spec.rollout.after nothing is due, so no replace waits on anything for it either.
+	manual := in
+	manual.Policy = ""
+	summary, err = SummarizeRollout(manual)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(summary.CARotationWorkers).To(Equal([]string{"old-joined", "old-never-joined"}))
+	g.Expect(summary.ReplacedWithoutNode).To(BeEmpty(), "not due under Manual")
+	manual.RolloutAfter = cutoff
+	summary, err = SummarizeRollout(manual)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(summary.ReplacedWithoutNode).To(Equal([]string{"old-never-joined"}), "due through spec.rollout.after at the listing's time")
+
+	// A worker without a Node that is due only for a fix pack is not one of them: nothing proves that IBM did not just
+	// create it as a replacement that is still to join.
+	patch := in
+	patch.CARotationCutoff, patch.CARotationListing = time.Time{}, CARotationListing{}
+	patch.Workers = slices.Clone(in.Workers)
+	patch.Workers[1].KubeVersionTarget = "1.36.6_1541"
+	summary, err = SummarizeRollout(patch)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(summary.Next.Worker.ID).To(Equal("old-never-joined"))
+	g.Expect(summary.Next.Decision.DueBecause).To(Equal(WorkerUpdatePatchAvailable))
+	g.Expect(summary.ReplacedWithoutNode).To(BeEmpty())
+
+	// Without the listing (the rule before H10, or a listing too long to record) only the Node tells.
+	in.CARotationListing = CARotationListing{}
+	summary, err = SummarizeRollout(in)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(summary.CARotationWorkers).To(Equal([]string{"old-joined"}))
+	g.Expect(summary.ReplacedWithoutNode).To(BeEmpty())
 }
