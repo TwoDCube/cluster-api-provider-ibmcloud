@@ -115,33 +115,33 @@ func (mr *MockKubernetesServiceMockRecorder) DeleteCluster(ctx, clusterID, resou
 }
 
 // GetAdminKubeconfig mocks base method.
-func (m *MockKubernetesService) GetAdminKubeconfig(ctx context.Context, clusterID string, endpoint kubernetesservice.KubeconfigEndpoint) (*kubernetesservice.AdminKubeconfig, error) {
+func (m *MockKubernetesService) GetAdminKubeconfig(ctx context.Context, clusterID, resourceGroupID string, endpoint kubernetesservice.KubeconfigEndpoint) (*kubernetesservice.AdminKubeconfig, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetAdminKubeconfig", ctx, clusterID, endpoint)
+	ret := m.ctrl.Call(m, "GetAdminKubeconfig", ctx, clusterID, resourceGroupID, endpoint)
 	ret0, _ := ret[0].(*kubernetesservice.AdminKubeconfig)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // GetAdminKubeconfig indicates an expected call of GetAdminKubeconfig.
-func (mr *MockKubernetesServiceMockRecorder) GetAdminKubeconfig(ctx, clusterID, endpoint any) *gomock.Call {
+func (mr *MockKubernetesServiceMockRecorder) GetAdminKubeconfig(ctx, clusterID, resourceGroupID, endpoint any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAdminKubeconfig", reflect.TypeOf((*MockKubernetesService)(nil).GetAdminKubeconfig), ctx, clusterID, endpoint)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAdminKubeconfig", reflect.TypeOf((*MockKubernetesService)(nil).GetAdminKubeconfig), ctx, clusterID, resourceGroupID, endpoint)
 }
 
 // GetCACertificate mocks base method.
-func (m *MockKubernetesService) GetCACertificate(ctx context.Context, clusterID string) (*kubernetesservice.CACertificate, error) {
+func (m *MockKubernetesService) GetCACertificate(ctx context.Context, clusterID, resourceGroupID string) (*kubernetesservice.CACertificate, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetCACertificate", ctx, clusterID)
+	ret := m.ctrl.Call(m, "GetCACertificate", ctx, clusterID, resourceGroupID)
 	ret0, _ := ret[0].(*kubernetesservice.CACertificate)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // GetCACertificate indicates an expected call of GetCACertificate.
-func (mr *MockKubernetesServiceMockRecorder) GetCACertificate(ctx, clusterID any) *gomock.Call {
+func (mr *MockKubernetesServiceMockRecorder) GetCACertificate(ctx, clusterID, resourceGroupID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetCACertificate", reflect.TypeOf((*MockKubernetesService)(nil).GetCACertificate), ctx, clusterID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetCACertificate", reflect.TypeOf((*MockKubernetesService)(nil).GetCACertificate), ctx, clusterID, resourceGroupID)
 }
 
 // GetCluster mocks base method.

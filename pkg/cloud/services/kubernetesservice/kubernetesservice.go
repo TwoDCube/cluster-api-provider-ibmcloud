@@ -99,13 +99,13 @@ type KubernetesService interface {
 	// exec plugin, an auth provider or a password: the admin certificate is the only credential CAPIBM accepts, never a
 	// token or the OpenShift OAuth server. endpoint selects the kubeconfig's server (endpointType):
 	// KubeconfigEndpointDefault sends none, so IBM names the cluster's masterURL; private and vpe ask for the private
-	// service endpoint or the virtual private endpoint; any other value is refused without a request. A compat function
-	// (compat.go).
-	GetAdminKubeconfig(ctx context.Context, clusterID string, endpoint KubeconfigEndpoint) (*AdminKubeconfig, error)
+	// service endpoint or the virtual private endpoint; any other value is refused without a request. resourceGroupID is
+	// required and sent as X-Auth-Resource-Group, whatever the endpoint. A compat function (compat.go).
+	GetAdminKubeconfig(ctx context.Context, clusterID, resourceGroupID string, endpoint KubeconfigEndpoint) (*AdminKubeconfig, error)
 	// CreateCA starts IBM's first step of a CA rotation, the creation of a new CA (`ibmcloud ks cluster ca create`):
 	// getCluster's caCertRotationStatus goes to create_in_progress and, 30 to 50 minutes later, to ready_for_rotation.
-	// resourceGroupID is the cluster's resource group, sent as X-Auth-Resource-Group and required: without it IBM answers
-	// 404 A0006 for an existing cluster outside the account's default resource group (observed on IBM Cloud), so an
+	// resourceGroupID is the cluster's resource group, sent as X-Auth-Resource-Group and required: without it IBM answered
+	// 404 A0006 for an existing cluster outside the account's default resource group (observed on IBM Cloud), and an
 	// empty one is refused without a request. Never retried by the client. A compat function (POST /v2/createCA),
 	// answered 201 with an empty body (observed on IBM Cloud).
 	CreateCA(ctx context.Context, clusterID, resourceGroupID string) error
@@ -116,8 +116,9 @@ type KubernetesService interface {
 	// compat function (POST /v2/rotateCACert), answered 204 with an empty body (observed on IBM Cloud).
 	RotateCACertificate(ctx context.Context, clusterID, resourceGroupID string) error
 	// GetCACertificate returns the cluster CA (PEM) and IBM's rotatedAt value. It never returns a credential, so the
-	// ownership proof and the CA re-check may call it. A compat function (compat.go).
-	GetCACertificate(ctx context.Context, clusterID string) (*CACertificate, error)
+	// ownership proof and the CA re-check may call it. resourceGroupID is required and sent as X-Auth-Resource-Group. A
+	// compat function (compat.go).
+	GetCACertificate(ctx context.Context, clusterID, resourceGroupID string) (*CACertificate, error)
 	// SetOutboundTrafficProtection asks IBM to turn the outbound traffic protection of a VPC cluster on (protection
 	// OutboundTrafficProtectionEnabled, IBM's operation "enable-outbound-protection") or off
 	// (OutboundTrafficProtectionDisabled, "disable-outbound-protection"); any other value is refused without a request.

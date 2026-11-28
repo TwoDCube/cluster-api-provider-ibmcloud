@@ -94,7 +94,7 @@ func limiterCalls(t *testing.T) []limiterCall {
 			name:   "GetAdminKubeconfig",
 			answer: reply(http.StatusOK, synthesizeKubeconfig(t, "iks-kubeconfig-shape.json", newTestCredentials(t), kubeconfigOptions{})),
 			call: func(ctx context.Context, s *Service) error {
-				_, err := s.GetAdminKubeconfig(ctx, testIKSClusterID, KubeconfigEndpointDefault)
+				_, err := s.GetAdminKubeconfig(ctx, testIKSClusterID, testResourceGroupID, KubeconfigEndpointDefault)
 				return err
 			},
 		},
@@ -102,7 +102,7 @@ func limiterCalls(t *testing.T) []limiterCall {
 			name:   "GetCACertificate",
 			answer: reply(http.StatusOK, []byte(`{"caCert":"`+base64.StdEncoding.EncodeToString(newTestCredentials(t).caPEM)+`","rotatedAt":""}`)),
 			call: func(ctx context.Context, s *Service) error {
-				_, err := s.GetCACertificate(ctx, testIKSClusterID)
+				_, err := s.GetCACertificate(ctx, testIKSClusterID, testResourceGroupID)
 				return err
 			},
 		},
