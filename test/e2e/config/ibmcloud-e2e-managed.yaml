@@ -127,7 +127,8 @@ variables:
   IBMCLOUD_SUBNET_NAME_1: "${IBMCLOUD_SUBNET_NAME_1:-}"
   IBMCLOUD_SUBNET_NAME_2: "${IBMCLOUD_SUBNET_NAME_2:-}"
   IBMCLOUD_SUBNET_NAME_3: "${IBMCLOUD_SUBNET_NAME_3:-}"
-  # The IKS lane creates its cluster at the previous minor and upgrades it by exactly one minor.
+  # The IKS lane creates its cluster at IKS_VERSION and upgrades it to IKS_VERSION_UPGRADE_TO, which IBM's upgrade path
+  # for the cluster must list (for IKS the next minor; the lane waits for status.availableDistributionVersions to list it).
   IKS_VERSION: "${IKS_VERSION:-1.35}"
   IKS_VERSION_UPGRADE_TO: "${IKS_VERSION_UPGRADE_TO:-1.36}"
   ROKS_VERSION: "${ROKS_VERSION:-4.21}"

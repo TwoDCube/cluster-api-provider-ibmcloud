@@ -317,10 +317,11 @@ func (l *managedLane) expectManualPoolWaits(ctx context.Context, c client.Client
 	Consistently(ctx, waits, manualHold, 20*time.Second).Should(Succeed())
 }
 
-// expectMasterUpdateHeld raises spec.version by one minor (IKS_VERSION_UPGRADE_TO) while IBM waits for the workers of
-// the CA rotation, expects MasterVersionUpToDate BlockedByCARotation, and sets spec.version back to IKS_VERSION, so that
-// no master update follows the rotation. The control plane's webhook admits both changes: a raise of one minor, and the
-// master's own minor.
+// expectMasterUpdateHeld raises spec.version to IKS_VERSION_UPGRADE_TO while IBM waits for the workers of the CA
+// rotation, expects MasterVersionUpToDate BlockedByCARotation, and sets spec.version back to IKS_VERSION, so that no
+// master update follows the rotation. The control plane's webhook admits both changes: a raise to a minor IBM's upgrade
+// path lists for the cluster (the lane waits for status.availableDistributionVersions to list it first,
+// expectUpgradeListed), and the master's own minor.
 //
 // Parameters:
 //   - ctx bounds the requests and the wait.
@@ -334,6 +335,7 @@ func (l *managedLane) expectMasterUpdateHeld(ctx context.Context, c client.Clien
 		cp.Spec.Version = version
 		Expect(c.Patch(ctx, cp, patch)).To(Succeed())
 	}
+	l.expectUpgradeListed(ctx, c, e2eConfig.GetVariableOrEmpty(varIKSUpgradeTo))
 	setVersion(e2eConfig.GetVariableOrEmpty(varIKSUpgradeTo))
 	eventually(ctx, func(g Gomega) {
 		cp, err := getControlPlane(ctx, c, l.cluster())

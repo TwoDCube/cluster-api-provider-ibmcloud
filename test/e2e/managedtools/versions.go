@@ -24,9 +24,11 @@ import (
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/util/ibmversion"
 )
 
-// ValidateUpgradeStep returns an error unless to is the minor right after from: the IKS lane creates its cluster
-// at the previous minor and upgrades it by exactly one minor, the only step IBM allows, so a misconfigured pair fails
-// before a cluster is created instead of hours later.
+// ValidateUpgradeStep returns an error unless to is a minor above from: the IKS lane creates its cluster at from and
+// raises spec.version to to, so a misconfigured pair (a downgrade, the same minor, or a value that is not MAJOR.MINOR)
+// fails before a cluster is created instead of hours later. It does not decide whether IBM allows the step: the
+// versions a master can move to are the ones IBM's upgrade path lists for that cluster, which exists only after the
+// create, so the lane checks status.availableDistributionVersions before it raises spec.version (expectUpgradeListed).
 //
 // Parameters:
 //   - from is the create version (IKS_VERSION), MAJOR.MINOR, for example "1.35".
@@ -40,12 +42,10 @@ func ValidateUpgradeStep(from, to string) error {
 	if err != nil {
 		return fmt.Errorf("IKS_VERSION_UPGRADE_TO: %w", err)
 	}
-	// TODO: the check assumes that the next version is the next minor, which holds for IKS. A ROKS upgrade lane could not
-	// use it: after OpenShift 4.22 a master can move to 4.23 or to 5.0. Take the allowed step from IBM's per-cluster
-	// upgrade-path endpoint once it is stable (see the TODO on ibmversion.Minor.Next).
-	if toMinor != fromMinor.Next() {
-		return fmt.Errorf("IKS_VERSION_UPGRADE_TO %q must be the minor after IKS_VERSION %q, "+
-			"that is %q: IBM upgrades a master one minor at a time", to, from, fromMinor.Next())
+	if toMinor.Compare(fromMinor) <= 0 {
+		return fmt.Errorf("IKS_VERSION_UPGRADE_TO %q must be a minor above IKS_VERSION %q: the lane upgrades the master "+
+			"to it, and a master never goes down; pick a minor IBM's upgrade path lists for a %s master (for IKS the next "+
+			"minor)", to, from, from)
 	}
 	return nil
 }
