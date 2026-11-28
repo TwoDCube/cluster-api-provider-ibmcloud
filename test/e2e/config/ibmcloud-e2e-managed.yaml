@@ -140,8 +140,10 @@ variables:
   # (wait-registry-cluster-gone below), waits up to 15 m for IBM to have removed every new bucket named
   # roks-<its cluster ID>-<suffix>; a bucket still listed then fails the lane, naming it. The e2e tooling deletes no
   # bucket. A new bucket of any other name is never attributed to the run: the account scope (E2E_MANAGED_LEFTOVER_SCOPE)
-  # fails the lane naming it, the lane and cluster scopes only name it in the log. The API key needs at least the Reader
-  # role on the instance, for the bucket listing.
+  # fails the lane naming it, the lane and cluster scopes only name it in the log. The API key needs two roles on the
+  # instance: the Administrator platform role, which IBM documents for the registry bucket and its service key (the IAM
+  # page of the managed Kubernetes book), and, for the lane's own bucket listing, at least the Reader service access
+  # role, which a platform role does not include (IBM: https://cloud.ibm.com/docs/cloud-object-storage?topic=cloud-object-storage-iam).
   COS_INSTANCE_CRN: "${COS_INSTANCE_CRN:-}"
   # How the ROKS lane's control plane references that instance (spec.openShift.imageRegistry.cos.reference), so that
   # one run exercises one of CAPIBM's lookups on IBM Cloud: "crn" (default) COS_INSTANCE_CRN itself, "id" its GUID
