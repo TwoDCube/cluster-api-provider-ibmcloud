@@ -76,8 +76,9 @@ type KubernetesService interface {
 	// makes a 403 ClassPermissionDenied, most likely a missing Kubernetes Service IAM role, because CAPIBM requests
 	// only a version that IBM's upgrade path lists for the cluster (ListControlPlaneUpgrades) and so never provokes
 	// IBM's version-skip refusal; only an IBM code recorded as identifying that refusal (none observed yet) makes a 403
-	// ClassVersionSkipNotAllowed. SDK V2UpdateMasterWithContext (POST /v2/updateMaster).
-	UpdateControlPlaneVersion(ctx context.Context, clusterID, version string) error
+	// ClassVersionSkipNotAllowed. resourceGroupID is required and sent as X-Auth-Resource-Group. SDK
+	// V2UpdateMasterWithContext (POST /v2/updateMaster).
+	UpdateControlPlaneVersion(ctx context.Context, clusterID, resourceGroupID, version string) error
 	// ListControlPlaneUpgrades returns the versions IBM lists for the cluster's control plane to be updated to, IBM's
 	// upgrade path of that one cluster (possibleUpgrades of IBM's GraphQL API, the request behind `ibmcloud ks
 	// experimental cluster master update-versions`): the versions of the next minors IBM allows, which after OpenShift
@@ -91,7 +92,8 @@ type KubernetesService interface {
 	ListControlPlaneUpgrades(ctx context.Context, clusterID, resourceGroupID string) (*ControlPlaneUpgrades, error)
 	// ListVersions returns the offered Kubernetes and OpenShift versions, which are the versions a NEW cluster can be
 	// created with; where an existing control plane can go is ListControlPlaneUpgrades'. SDK GetVersionsWithContext
-	// (GET /v1/versions; the SDK's V2GetVersions decodes the wrong shape).
+	// (GET /v1/versions; the SDK's V2GetVersions decodes the wrong shape). Its request names no cluster and carries no
+	// X-Auth-Resource-Group.
 	ListVersions(ctx context.Context) (*Versions, error)
 
 	// GetAdminKubeconfig returns the parts of IBM's admin kubeconfig (getKubeconfig?admin=true&format=json): the
@@ -122,7 +124,7 @@ type KubernetesService interface {
 	// SetOutboundTrafficProtection asks IBM to turn the outbound traffic protection of a VPC cluster on (protection
 	// OutboundTrafficProtectionEnabled, IBM's operation "enable-outbound-protection") or off
 	// (OutboundTrafficProtectionDisabled, "disable-outbound-protection"); any other value is refused without a request.
-	// resourceGroupID ("" = none) is sent as X-Auth-Resource-Group, as on every request observed on IBM Cloud. IBM answers
+	// resourceGroupID is required and sent as X-Auth-Resource-Group, as on every request observed on IBM Cloud. IBM answers
 	// 202 and applies the change asynchronously: GetCluster's OutboundTrafficProtection confirms it (observed on IBM
 	// Cloud within about 25 seconds). Never retried by the client: the caller reads the cluster again before it decides on
 	// another request. A compat function (POST /network/v2/outbound-traffic-protection, compat.go).

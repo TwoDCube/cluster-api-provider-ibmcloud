@@ -159,7 +159,7 @@ func (f *cpFixture) allowUpgrades(upgrades *kubernetesservice.ControlPlaneUpgrad
 
 // expectWorkers expects one ListWorkers of the bound cluster, answered with workers.
 func (f *cpFixture) expectWorkers(workers []kubernetesservice.Worker) *gomock.Call {
-	return f.kube.EXPECT().ListWorkers(gomock.Any(), cpIKSClusterID).Return(workers, nil)
+	return f.kube.EXPECT().ListWorkers(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(workers, nil)
 }
 
 // expectUpdateControlPlaneVersion expects one UpdateControlPlaneVersion of the bound cluster to version, answered with
@@ -168,8 +168,8 @@ func (f *cpFixture) expectWorkers(workers []kubernetesservice.Worker) *gomock.Ca
 // status.versionUpdateRequest for version, VersionUpToDate=False/UpgradePending and RollingOut=True. The interface has
 // no force parameter, so CAPIBM can never send force.
 func (f *cpFixture) expectUpdateControlPlaneVersion(version string, answer error) *gomock.Call {
-	return f.kube.EXPECT().UpdateControlPlaneVersion(gomock.Any(), cpIKSClusterID, version).DoAndReturn(
-		func(context.Context, string, string) error {
+	return f.kube.EXPECT().UpdateControlPlaneVersion(gomock.Any(), cpIKSClusterID, testResourceGroupID, version).DoAndReturn(
+		func(context.Context, string, string, string) error {
 			persisted := f.controlPlane()
 			if persisted.Status.VersionUpdateRequest.Version != version || !persisted.Status.VersionUpdateRequest.LastRequestTime.Time.Equal(f.clock.Now()) {
 				f.t.Errorf("UpdateControlPlaneVersion was called before status.versionUpdateRequest was persisted: %+v", persisted.Status.VersionUpdateRequest)
@@ -743,7 +743,7 @@ func TestControlPlaneVersionCallBudget(t *testing.T) {
 		// No upgrade path read, no ListWorkers and no UpdateControlPlaneVersion inside IBM's wait: gomock fails the
 		// test on any of them.
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(nil, rateLimited))
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, testResourceGroupID, kubernetesservice.KubeconfigEndpointDefault).Return(nil, rateLimited))
 
 		result, err := f.reconcile()
 
@@ -782,7 +782,7 @@ func TestControlPlaneVersionCallBudget(t *testing.T) {
 		})
 		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: ca.pem}, nil),
+			f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(&kubernetesservice.CACertificate{PEM: ca.pem}, nil),
 			f.expectUpgradesAnswer(nil, &kubernetesservice.APIError{Operation: kubernetesservice.OpListControlPlaneUpgrades,
 				StatusCode: http.StatusTooManyRequests, RetryAfter: 10 * time.Minute}))
 
@@ -1064,7 +1064,7 @@ func TestControlPlaneVersionSkewPoolListFailure(t *testing.T) {
 	})
 	f.expectObserve(cpCluster("normal"))
 	listWorkers := f.expectWorkers(controlPlaneTestWorkers("1.36.5_1540", "1.36.5_1540")).
-		Do(func(context.Context, string) { workersListed.Store(true) })
+		Do(func(context.Context, string, string) { workersListed.Store(true) })
 	gomock.InOrder(f.expectUpgrades(), listWorkers) // no UpdateControlPlaneVersion: gomock fails the test on one
 
 	_, err := f.reconcile()
@@ -1378,7 +1378,7 @@ func TestControlPlaneVersionInputFailures(t *testing.T) {
 		"the Administrator platform role and the Manager service role of Kubernetes Service on the cluster's resource group; " +
 		"CAPIBM tries again at the next poll of the control plane"
 	listWorkersFails := func(f *cpFixture, status int, code, incident string) *gomock.Call {
-		return f.kube.EXPECT().ListWorkers(gomock.Any(), cpIKSClusterID).
+		return f.kube.EXPECT().ListWorkers(gomock.Any(), cpIKSClusterID, testResourceGroupID).
 			Return(nil, ibmErrorWithIncident(kubernetesservice.OpListWorkers, status, code, incident))
 	}
 
@@ -1803,18 +1803,18 @@ func TestControlPlaneEnvtestVersionUpdateSettles(t *testing.T) {
 
 			var gets, updates, listings atomic.Int64
 			kube := ksmock.NewMockKubernetesService(gomock.NewController(t))
-			kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").DoAndReturn(
+			kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).DoAndReturn(
 				func(context.Context, string, string) (*kubernetesservice.Cluster, error) {
 					gets.Add(1)
 					return cpCluster("normal"), nil
 				}).AnyTimes()
-			kube.EXPECT().ListControlPlaneUpgrades(gomock.Any(), gomock.Any(), gomock.Any()).Return(controlPlaneTestUpgrades(), nil).AnyTimes()
-			kube.EXPECT().ListWorkers(gomock.Any(), cpIKSClusterID).DoAndReturn(
-				func(context.Context, string) ([]kubernetesservice.Worker, error) {
+			kube.EXPECT().ListControlPlaneUpgrades(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(controlPlaneTestUpgrades(), nil).AnyTimes()
+			kube.EXPECT().ListWorkers(gomock.Any(), cpIKSClusterID, testResourceGroupID).DoAndReturn(
+				func(context.Context, string, string) ([]kubernetesservice.Worker, error) {
 					return tc.workers(listings.Add(1))
 				}).AnyTimes()
-			kube.EXPECT().UpdateControlPlaneVersion(gomock.Any(), cpIKSClusterID, "1.37").DoAndReturn(
-				func(context.Context, string, string) error {
+			kube.EXPECT().UpdateControlPlaneVersion(gomock.Any(), cpIKSClusterID, testResourceGroupID, "1.37").DoAndReturn(
+				func(context.Context, string, string, string) error {
 					return tc.answer(updates.Add(1))
 				}).AnyTimes()
 			prober := &kubeconfigProber{t: t}

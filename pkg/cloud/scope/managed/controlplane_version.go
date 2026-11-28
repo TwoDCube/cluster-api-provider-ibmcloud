@@ -337,8 +337,8 @@ func (s *ControlPlaneScope) controlPlaneUpgradePath(ctx context.Context, in Cont
 // listControlPlaneUpgrades reads IBM's upgrade path of the cluster through the VersionsCache, keyed by identity,
 // region, cluster and the version the control plane runs, so that a control plane whose version moved is asked again at
 // once. The request carries the cluster's resource group (spec.resourceGroup.id of the IBMCloudManagedCluster) as
-// X-Auth-Resource-Group, as every request IBM answered for it on IBM Cloud did. It returns the path, or the failed read
-// (callErr), or err when the IBM clients cannot be built.
+// X-Auth-Resource-Group, as IBM needs on every request that names a cluster, Confirmed by the IKS API team
+// (2026-11-28). It returns the path, or the failed read (callErr), or err when the IBM clients cannot be built.
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -378,7 +378,7 @@ func (s *ControlPlaneScope) controlPlaneWorkers(ctx context.Context, in ControlP
 		return nil, nil, controlPlaneVersionStep{outcome: Transient(err)}, false
 	}
 	clusterID := in.Cluster.ID
-	workers, err := clients.kubernetes.ListWorkers(ctx, clusterID)
+	workers, err := clients.kubernetes.ListWorkers(ctx, clusterID, s.InfraCluster.Spec.ResourceGroup.ID)
 	if err != nil {
 		return nil, nil, controlPlaneVersionStep{outcome: s.controlPlaneInputFailed(ctx, in, &controlPlaneCallError{identity: clients.identity,
 			op: kubernetesservice.OpListWorkers, action: "listing the workers of IBM cluster " + clusterID, err: err})}, false
@@ -452,7 +452,7 @@ func (s *ControlPlaneScope) requestVersionUpdate(ctx context.Context, in Control
 	}
 	ctrl.LoggerFrom(ctx).Info("Requesting the control plane minor update", "version", action.UpdateVersion,
 		"attempt", action.VersionUpdateRequest.Attempts)
-	callErr := clients.kubernetes.UpdateControlPlaneVersion(ctx, in.Cluster.ID, action.UpdateVersion)
+	callErr := clients.kubernetes.UpdateControlPlaneVersion(ctx, in.Cluster.ID, s.InfraCluster.Spec.ResourceGroup.ID, action.UpdateVersion)
 	result, err := VersionUpdateCallOutcome(callErr, action.VersionUpdateRequest, clients.identity.Description)
 	if err != nil {
 		return controlPlaneVersionStep{outcome: Transient(err)}

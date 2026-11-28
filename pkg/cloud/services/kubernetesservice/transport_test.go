@@ -86,7 +86,7 @@ func limiterCalls(t *testing.T) []limiterCall {
 			name:   "UpdateControlPlaneVersion",
 			answer: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) },
 			call: func(ctx context.Context, s *Service) error {
-				return s.UpdateControlPlaneVersion(ctx, testIKSClusterID, "1.37")
+				return s.UpdateControlPlaneVersion(ctx, testIKSClusterID, testResourceGroupID, "1.37")
 			},
 		},
 		{

@@ -531,7 +531,7 @@ func TestOutboundTrafficProtectionStepRequests(t *testing.T) {
 	t.Run("a refusal is kept within its hold: no request, no new condition", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newOTPFixture(t)
-		f.kube.EXPECT().SetOutboundTrafficProtection(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(otpAPIError(http.StatusBadRequest, "E0000"))
+		f.kube.EXPECT().SetOutboundTrafficProtection(gomock.Any(), "iksclusterid00000001", testResourceGroupID, gomock.Any()).Return(otpAPIError(http.StatusBadRequest, "E0000"))
 		f.scope.reconcileOutboundTrafficProtection(context.Background(), otpCluster("enabled"), Done())
 		refusal := *f.condition()
 		f.events()
@@ -547,7 +547,7 @@ func TestOutboundTrafficProtectionStepRequests(t *testing.T) {
 	t.Run("a busy answer is kept within its backoff, then asked again as the next attempt", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newOTPFixture(t)
-		f.kube.EXPECT().SetOutboundTrafficProtection(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(otpAPIError(http.StatusConflict, "E27fd"))
+		f.kube.EXPECT().SetOutboundTrafficProtection(gomock.Any(), "iksclusterid00000001", testResourceGroupID, gomock.Any()).Return(otpAPIError(http.StatusConflict, "E27fd"))
 		f.scope.reconcileOutboundTrafficProtection(context.Background(), otpCluster("enabled"), Done())
 		busy := *f.condition()
 
@@ -557,7 +557,7 @@ func TestOutboundTrafficProtectionStepRequests(t *testing.T) {
 		g.Expect(f.scope.OutboundTrafficProtectionRequeueAfter()).To(Equal(30 * time.Second))
 
 		f.clock.SetTime(otpNow.Add(time.Minute))
-		f.kube.EXPECT().SetOutboundTrafficProtection(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+		f.kube.EXPECT().SetOutboundTrafficProtection(gomock.Any(), "iksclusterid00000001", testResourceGroupID, gomock.Any()).Return(nil)
 		f.scope.reconcileOutboundTrafficProtection(context.Background(), otpCluster("enabled"), Done())
 		g.Expect(f.scope.ControlPlane.Status.OutboundTrafficProtectionChange.Attempts).To(Equal(int32(2)))
 		g.Expect(f.events()).To(ConsistOf(HavePrefix("Normal OutboundTrafficProtectionChanged")), "a busy answer emits no refusal event")
@@ -579,7 +579,7 @@ func TestOutboundTrafficProtectionStepRequests(t *testing.T) {
 	t.Run("an accepted change is confirmed by the next read and the record is cleared", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newOTPFixture(t)
-		f.kube.EXPECT().SetOutboundTrafficProtection(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+		f.kube.EXPECT().SetOutboundTrafficProtection(gomock.Any(), "iksclusterid00000001", testResourceGroupID, gomock.Any()).Return(nil)
 		f.scope.reconcileOutboundTrafficProtection(context.Background(), otpCluster("enabled"), Done())
 
 		f.clock.SetTime(otpNow.Add(time.Minute))

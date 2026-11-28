@@ -333,15 +333,15 @@ func (mr *MockKubernetesServiceMockRecorder) SetWorkerPoolOperatingSystem(ctx, c
 }
 
 // UpdateControlPlaneVersion mocks base method.
-func (m *MockKubernetesService) UpdateControlPlaneVersion(ctx context.Context, clusterID, version string) error {
+func (m *MockKubernetesService) UpdateControlPlaneVersion(ctx context.Context, clusterID, resourceGroupID, version string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "UpdateControlPlaneVersion", ctx, clusterID, version)
+	ret := m.ctrl.Call(m, "UpdateControlPlaneVersion", ctx, clusterID, resourceGroupID, version)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // UpdateControlPlaneVersion indicates an expected call of UpdateControlPlaneVersion.
-func (mr *MockKubernetesServiceMockRecorder) UpdateControlPlaneVersion(ctx, clusterID, version any) *gomock.Call {
+func (mr *MockKubernetesServiceMockRecorder) UpdateControlPlaneVersion(ctx, clusterID, resourceGroupID, version any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateControlPlaneVersion", reflect.TypeOf((*MockKubernetesService)(nil).UpdateControlPlaneVersion), ctx, clusterID, version)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateControlPlaneVersion", reflect.TypeOf((*MockKubernetesService)(nil).UpdateControlPlaneVersion), ctx, clusterID, resourceGroupID, version)
 }

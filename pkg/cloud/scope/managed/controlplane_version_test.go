@@ -802,8 +802,8 @@ func TestReconcileControlPlaneVersionAvailableVersions(t *testing.T) {
 		kube := ksmock.NewMockKubernetesService(gomock.NewController(t))
 		// Once for both: the decision reads it, and the status report reuses it.
 		kube.EXPECT().ListControlPlaneUpgrades(gomock.Any(), "c1", testResourceGroupID).Return(controlPlaneTestPath(37), nil)
-		kube.EXPECT().ListWorkers(gomock.Any(), "c1").Return(nil, nil)
-		kube.EXPECT().UpdateControlPlaneVersion(gomock.Any(), "c1", "1.37").Return(nil)
+		kube.EXPECT().ListWorkers(gomock.Any(), "c1", testResourceGroupID).Return(nil, nil)
+		kube.EXPECT().UpdateControlPlaneVersion(gomock.Any(), "c1", testResourceGroupID, "1.37").Return(nil)
 		cp := newControlPlane("1.37")
 		// The worker skew guard also lists the Cluster's IBMCloudManagedMachinePools from the management cluster
 		// (controlPlaneWorkers, for the pools the BlockedByWorkerSkew message names), so the client must know their
