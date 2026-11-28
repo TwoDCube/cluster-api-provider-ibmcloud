@@ -1683,17 +1683,28 @@ func PoolMutationAllowed(state string, op PoolOperation) bool {
 // next resize or rebalance; without the resize the pool would stay unbalanced with auto-rebalance off, and a later
 // replaceWorker in that zone would remove its worker without creating the replacement (ReasonAutoRebalanceDisabled
 // holds the replace back meanwhile). The resize goes to a size that no zone holds more workers than, so it removes
-// none: CAPIBM never relies on the order in which IBM's resize picks workers. The IKS API team asked (2026-11-23)
-// that CAPIBM remove the chosen workers through the per-worker delete endpoint instead of relying on the order of
+// none: CAPIBM never relies on the order in which IBM's resize picks workers. Confirmed by the IKS API team
+// (2026-11-23) for the direction: "We should not rely on magic, target removing an individual worker" (F1, F3), so
+// CAPIBM removes the chosen workers by name through the per-worker delete endpoint instead of relying on the order of
 // resizeWorkerPool; the behaviour this constant depends on is observed, not confirmed. Observed on IBM Cloud
 // 2026-11-26 (IKS 1.36, eu-de): five removals by name each removed exactly the named worker, kept the pool's size per
 // zone, turned autobalanceEnabled off for that zone only and created no replacement; the following resize to the
 // size the zones held removed and added no worker in 3 of 3 runs and turned autobalanceEnabled back on in every zone;
 // a replaceWorker in a zone left with autobalanceEnabled off deleted its worker and created no replacement in the 7
-// minutes watched. Not yet verified on ROKS (the same /v2 calls; CAPIBM's capacity rule keeps ROKS at its minimum of
-// 2 workers); default true; fallback: false, which ends the scale-down once the victims are deleted and leaves the size
-// to the resize without victims of a later reconcile, should IBM lower the pool's size per zone on a removal by name
-// itself.
+// minutes watched. Observed on IBM Cloud 2026-11-29 (eu-de, IKS 1.36.5_1540, cx2.2x4): 7 of 7 removals by name turned
+// their zone's autobalanceEnabled off by the first listing after the 204 and kept the pool's size, IBM created no
+// replacement until the next resize, and 5 of 5 resizes turned autobalanceEnabled on in every zone; a resize to the
+// unchanged size refilled the zones a removal had left short and removed none. Observed on IBM Cloud 2026-11-29
+// (eu-de, ROKS 4.21.35_1537_openshift, bx2.4x16): the same on OpenShift, a removal by name kept the size, turned the
+// zone's auto-rebalance off and got no replacement in the 10 minutes watched, and the resize to the size the zone then
+// held removed none and turned it back on. One OpenShift difference: removeWorker took a 2-worker ROKS cluster below
+// its minimum, while a resize to that smaller size was refused synchronously with 400 E1437 and changed nothing (a
+// resize to the pool's own size refilled the zone instead). CAPIBM's capacity rule (CheckDisruption rule 3) keeps
+// every removal of its own at the minimum, so this resize never goes below it; should a removal outside CAPIBM take the
+// pool below it during a scale-down, IBM's E1437 holds the resize (settleRefusalMessage), and the scale-down sends it
+// again at most once every DisruptionSettleDelay. false would end the scale-down once the victims are deleted and leave
+// the size to the resize without victims of a later reconcile, should IBM ever lower the pool's size per zone on a
+// removal by name itself.
 const ScaleDownSettleResize = true
 
 // Control plane minor update.
