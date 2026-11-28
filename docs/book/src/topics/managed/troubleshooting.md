@@ -261,7 +261,7 @@ on record, binds the cluster as soon as IBM lists it, and asks IBM again about e
 | `BindingMismatch` | `status.clusterID` names an IBM cluster whose name, resource group, distribution or provider differ from this control plane | nothing is changed; check whether the spec or the IBM cluster was edited |
 | `OwnershipNotProven` | the Secret's `cluster-id` names a cluster, but its credential does not pass the cluster-admin check there | [Recovering from OwnershipNotProven](./clusterctl-move.md#recovering-from-ownershipnotproven) |
 | `OwnershipNotProven` (message "... but IBM does not report the cluster's \<field\> yet (IBM sets it once the control plane is deployed), so the proof has not run ...") | with [`spec.endpoints.management`](./kubeconfig-and-security.md#the-management-endpoint) `Private` or `VirtualPrivateEndpoint`, the proof goes only to the URL that value selects, and IBM does not report it yet | nothing: it is a wait, not a failed proof, and CAPIBM checks every minute; a new Secret does not help |
-| `IBMClusterNotFound` | a known cluster ID or the endpoint exists, but IBM returns 404 | CAPIBM never re-creates a cluster that existed; if the cluster was deleted, delete the Cluster. If the message says that IBM accepted the create request, IBM has not listed the new cluster yet (no documented maximum delay; an IBM incident can queue a create): CAPIBM checks every 15 minutes and goes on once IBM lists it; open an IBM support case if it does not appear |
+| `IBMClusterNotFound` | a known cluster ID or the endpoint exists, but IBM returns 404 in the resource group CAPIBM sends | CAPIBM never re-creates a cluster that existed and changes nothing in IBM Cloud; if the cluster was deleted, delete the Cluster. IBM may answer the same 404 for a live cluster outside the resource group of `spec.resourceGroup.id` of the `IBMCloudManagedCluster`, so if the cluster still exists, check that field. IBM never moves a cluster to another resource group, and the field cannot change, but the `IBMCloudManagedCluster` CAPIBM reads can name another group: `Cluster.spec.infrastructureRef` was pointed at another `IBMCloudManagedCluster`, the `IBMCloudManagedCluster` was re-created with another value, or (when the ID comes from the kubeconfig Secret's `cluster-id`, for example for a newly created `IBMCloudManagedCluster` that adopts a cluster) it never named the cluster's group. The credentials' account and IAM scope can also hide a live cluster. If the message says that IBM accepted the create request, IBM has not listed the new cluster yet (no documented maximum delay; an IBM incident can queue a create): CAPIBM checks every 15 minutes and goes on once IBM lists it; open an IBM support case if it does not appear |
 | `DeletedOutOfBand` | IBM shows the cluster as deleting or deleted while the Cluster is not being deleted | delete the Cluster |
 | `CreateFailed` | IBM reports `create_failed` or `deploy_failed` | delete this Cluster and create it again; CAPIBM never deletes the failed cluster on its own |
 
@@ -569,7 +569,22 @@ the annotations above.
 
 * The last pool: `WaitingForClusterMinimum`; add another pool or delete the Cluster
   ([GitOps](./gitops.md#protect-pool-objects-from-pruning)).
-* `WaitingForInfrastructure`: the `IBMCloudManagedCluster` is gone while the IBM cluster exists; re-apply it.
+* `WaitingForInfrastructure`: the `IBMCloudManagedCluster` is gone while the IBM cluster exists; re-apply it with the
+  same `spec.resourceGroup.id` (the IBM cluster's resource group, which CAPIBM sends with every lookup).
 * `WaitingForControlPlane`: after a move, the control plane has not re-bound its IBM cluster yet; see the control
   plane's conditions.
 * `DrainingNodes` for a long time: see `DrainBlocked` and the `Draining` condition.
+* `IBMClusterNotVisible`: IBM answers 404 for the IBM cluster in the resource group CAPIBM sends, but the workload
+  cluster answers (or answered after IBM's first 404, also while the deletion reported something else, and is not
+  connected now, for example after a controller restart; the pool's `ibm-cluster-not-found-workload-answered-at`
+  annotation records that), so CAPIBM does not count the pool as gone; it checks every 15 minutes. Check
+  `spec.resourceGroup.id` of the `IBMCloudManagedCluster` that `Cluster.spec.infrastructureRef` names, and the account
+  and IAM scope of the credentials; if the IBM cluster is gone, or to leave the IBM pool alone, remove the finalizer by
+  hand.
+* `WaitingForWorkloadCluster` with "IBM Cloud answered HTTP 404 ... since \<time\>": IBM does not find the IBM cluster,
+  and the workload cluster is not connected yet; CAPIBM waits for the connection until 30 minutes after \<time\>, the
+  first 404 since the deletion last reported another reason (the pool's `ibm-cluster-not-found-since` annotation; an
+  `IBMAPIError` or `WaitingForInfrastructure` in between, and a pause of the Cluster or the pool, start the 30 minutes
+  again, while time in which the controller was stopped counts), and then until the controller's
+  own connection attempt has failed ("... this controller has not tried to connect to it since then ..." right after a
+  restart), then counts the pool as gone with its cluster.
