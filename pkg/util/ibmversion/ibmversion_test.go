@@ -292,26 +292,6 @@ func TestMinorCompare(t *testing.T) {
 	}
 }
 
-func TestMinorNext(t *testing.T) {
-	testCases := []struct {
-		name string
-		m    Minor
-		want Minor
-	}{
-		{name: "IKS", m: Minor{Major: 1, Minor: 36}, want: Minor{Major: 1, Minor: 37}},
-		{name: "ROKS", m: Minor{Major: 4, Minor: 21}, want: Minor{Major: 4, Minor: 22}},
-		{name: "minor 0", m: Minor{Major: 1, Minor: 0}, want: Minor{Major: 1, Minor: 1}},
-		{name: "carries into a third digit, never into the major", m: Minor{Major: 1, Minor: 99}, want: Minor{Major: 1, Minor: 100}},
-	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			g := NewWithT(t)
-			g.Expect(tc.m.Next()).To(Equal(tc.want))
-			g.Expect(tc.m.Next().Compare(tc.m)).To(Equal(1), "Next must be newer than its receiver")
-		})
-	}
-}
-
 func TestMinorString(t *testing.T) {
 	testCases := []struct {
 		name string

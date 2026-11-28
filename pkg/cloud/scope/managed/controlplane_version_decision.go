@@ -33,25 +33,35 @@ import (
 )
 
 // This file decides the control plane minor update. The control plane minor is the user's: it is requested by raising
-// spec.version by one. Control plane patches are IBM's: IBM applies them on its own schedule and CAPIBM only
-// reports them, so no row here ever requests a patch. DecideControlPlaneAction evaluates the guards of its rows and
-// names at most one IBM call, UpdateControlPlaneVersion; VersionUpdateCallOutcome maps IBM's answer to it, with an
-// UpdateControlPlaneVersion 403 meaning a missing role, not a version skip: CAPIBM requests only the control plane's
-// next minor, so IBM's documented refusal to skip versions cannot be the cause. IBM shows nothing after it refuses a
-// call, so the refusal outlives the reconcile that made the call only in the condition the caller wrote from that
-// answer: DecideControlPlaneAction reads it back (ControlPlaneVersionInput.CurrentUpToDate) and keeps it until the
-// resend time, instead of reporting an update IBM never took. An update IBM took and that then failed is never
-// requested again (Confirmed by the IKS API team, 2026-11-23:
-// only IBM can repair it); the condition asks for an IBM support case. The
-// inputs that may cost a call, the offered versions (VersionsCache) and the worker listing, are asked for only when a
-// row needs them; the worker listing is therefore made only right before a request. (The caller reads the offered
-// versions on every run anyway, for the newer minors in status; the VersionsCache asks IBM for them at most once an
-// hour per identity and region.) Every version named in a condition comes from masterKubeVersion or targetVersion
-// through ibmversion.Version.WithoutPending, so IBM's " (pending)" marker never reaches status. Two answers keep
-// VersionUpToDate from claiming more than CAPIBM knows: a masterKubeVersion that does not parse is Unknown, and
-// controlPlaneInputFailure reports a call for an input that IBM refused after a raise of spec.version, where the
-// condition of the old minor no longer holds. A newer minor that IBM offers never makes the control plane outdated: the
-// True condition only names it (ControlPlaneVersionInput.Available, status.controlPlaneVersion.available), because the
+// spec.version to a minor that IBM's upgrade path lists for the cluster. Control plane patches are IBM's: IBM applies
+// them on its own schedule and CAPIBM only reports them, so no row here ever requests a patch. DecideControlPlaneAction
+// evaluates the guards of its rows and names at most one IBM call, UpdateControlPlaneVersion; VersionUpdateCallOutcome
+// maps IBM's answer to it, with an UpdateControlPlaneVersion 403 meaning a missing role, not a version skip: CAPIBM
+// requests only a version IBM's upgrade path lists for the cluster, so IBM's documented refusal to skip versions cannot
+// be the cause.
+//
+// IBM's upgrade path (kubernetesservice.ListControlPlaneUpgrades) is the only source of the versions a control plane
+// may move to, for both distributions (Confirmed by the IKS API team, 2026-11-23: "Everything should use that endpoint
+// for determining the next version"): the versions no longer form a line, because from OpenShift 4.22 a control plane
+// can move to 4.23 or to 5.0, so "the next minor" is not a rule CAPIBM can apply. No update is ever requested for a
+// version the path does not list; when IBM cannot be asked for it, the update waits and the condition says why
+// (controlPlaneUpgradePathFailure).
+//
+// IBM shows nothing after it refuses a call, so the refusal outlives the reconcile that made the call only in the
+// condition the caller wrote from that answer: DecideControlPlaneAction reads it back
+// (ControlPlaneVersionInput.CurrentUpToDate) and keeps it until the resend time, instead of reporting an update IBM
+// never took. An update IBM took and that then failed is never requested again (Confirmed by the IKS API team,
+// 2026-11-23: only IBM can repair it); the condition asks for an IBM support case. The inputs that may cost a call, the
+// upgrade path (through the VersionsCache) and the worker listing, are asked for only when a row needs them, which is
+// right before a request. (The caller reads the upgrade path on every run anyway, for the newer minors and the control
+// plane patch in status; the VersionsCache asks IBM for it at most once an hour per cluster and whenever the control
+// plane's version changes.) Every version named in a condition comes from masterKubeVersion or targetVersion through
+// ibmversion.Version.WithoutPending, or from the upgrade path, so IBM's " (pending)" marker never reaches status. Two
+// answers keep VersionUpToDate from claiming more than CAPIBM knows: a masterKubeVersion that does not parse is
+// Unknown, and a failed call for an input after a raise of spec.version is reported (controlPlaneInputFailure,
+// controlPlaneUpgradePathFailure), where the condition of the old minor no longer holds. A newer version that IBM lists
+// never makes the control plane outdated: the True condition only names it (ControlPlaneVersionInput.Available and
+// AvailablePatch, status.controlPlaneVersion.available and status.controlPlaneVersion.availablePatch), because the
 // control plane runs what the spec asks for and only the user decides when to raise it.
 
 // controlPlaneHeldRetry is how long after a request IBM held (VersionUpdateCallResult.Held) CAPIBM sends no other while
@@ -111,14 +121,23 @@ type ControlPlaneVersionInput struct {
 
 	// Generation is the object's metadata.generation. A refusal in CurrentUpToDate is kept only while its
 	// observedGeneration (which util/conditions Set records) equals it: a version-skip refusal lasts until the spec
-	// changes, and row 7 writes the same VersionSkipNotAllowed reason for a spec that may since have been changed back
-	// to the next minor, which must not be taken for IBM's refusal.
+	// changes. Row 7 writes the same VersionSkipNotAllowed reason from IBM's upgrade path, which can list another set
+	// of minors at the next read; only the message prefix of IBM's refusal (versionUpdateSkipPrefix) tells the two
+	// apart, so row 7's own condition is never kept as IBM's refusal (refusal).
 	Generation int64
 
-	// Offered are the versions IBM offers (ListVersions through the VersionsCache, cached per identity and region).
-	// Read only when spec.version is the control plane's next minor and every guard before row 8 passed; nil
-	// otherwise. When it is needed and nil, the decision is NeedsOfferedVersions.
+	// Offered are the versions IBM offers for new clusters (ListVersions through the VersionsCache, cached per identity
+	// and region). Only the create check reads them (checkVersionOffered, through offers and offeredMinors);
+	// DecideControlPlaneAction does not, because where an existing control plane can go is IBM's upgrade path
+	// (UpgradePath), not the list of versions a new cluster can be created with.
 	Offered *kubernetesservice.Versions
+
+	// UpgradePath is IBM's upgrade path of this cluster's control plane (kubernetesservice.ListControlPlaneUpgrades
+	// through the VersionsCache, cached per identity, cluster and control plane version): the versions the control
+	// plane may be updated to, the only ones a request may name. Read only when spec.version is above the control
+	// plane's minor, every guard before row 7 passed and no request on record is held (rows 7 and 8); nil otherwise.
+	// When it is needed and nil, the decision is NeedsUpgradePath.
+	UpgradePath *kubernetesservice.ControlPlaneUpgrades
 
 	// Workers are every worker of the cluster from one ListWorkers call, for the worker skew guard. Read only right
 	// before a request; when they are needed and not listed, the decision is NeedsWorkers.
@@ -133,10 +152,25 @@ type ControlPlaneVersionInput struct {
 	// policy) replaces them. A worker of an IBM pool none of them manages is named with its IBM pool ID. Optional.
 	Pools []ControlPlaneSkewPool
 
-	// Available is status.controlPlaneVersion.available as this reconcile leaves it: the minors newer than the control
-	// plane's that IBM offers for the distribution (newerOfferedMinors). The True VersionUpToDate message names them,
-	// so that an available update is visible while the condition stays True; nil or empty names nothing. Optional.
+	// Available is status.controlPlaneVersion.available as this reconcile leaves it: the minors above the control
+	// plane's that IBM's upgrade path lists for the cluster (upgradeMinors). The True VersionUpToDate message names
+	// them, so that an available update is visible while the condition stays True; nil or empty names nothing.
+	// Optional.
 	Available []string
+
+	// AvailablePatch is status.controlPlaneVersion.availablePatch as this reconcile leaves it: the newest fix pack of
+	// the control plane's minor that IBM's upgrade path lists above the control plane's version (upgradePatch), in
+	// IBM's form such as "1.37.2_1530". The True VersionUpToDate message names it; IBM applies it itself, so it never
+	// changes the decision. "" names nothing. Optional.
+	AvailablePatch string
+
+	// UpgradePathProblem says why this reconcile could not read IBM's upgrade path for status (reconcileAvailableVersions):
+	// a clause such as "CAPIBM cannot read IBM's upgrade path for IBM cluster <id> at <URL>: IBM answered HTTP 404"
+	// (upgradePathUnreadable). The True VersionUpToDate message names it (upgradePathNote), because Available and
+	// AvailablePatch then keep their last values, and an empty status.controlPlaneVersion.available would otherwise
+	// read as "IBM lists nothing newer" while the admission webhook rejects every raise of spec.version for it. "" when
+	// the path was read or not asked for. It never changes the decision. Optional.
+	UpgradePathProblem string
 
 	// CARotateAfter is spec.certificateAuthority.rotateAfter (the zero time when unset); the BlockedByCARotation message
 	// of row 4 says from it what finishes a rotation IBM waits on (caRotationNextStep). Optional.
@@ -166,15 +200,15 @@ type ControlPlaneSkewPool struct {
 
 // ControlPlaneAction is DecideControlPlaneAction's answer.
 type ControlPlaneAction struct {
-	// NeedsOfferedVersions is true when spec.version is the control plane's next minor, every guard before row 8
-	// passed, and Offered is nil: the caller sets Offered from the VersionsCache and decides again. No other field is
-	// set then.
-	NeedsOfferedVersions bool
+	// NeedsUpgradePath is true when spec.version is above the control plane's minor, every guard before row 7 passed,
+	// no request on record is held, and UpgradePath is nil: the caller sets UpgradePath from the VersionsCache (IBM's
+	// upgrade path of the cluster) and decides again. No other field is set then.
+	NeedsUpgradePath bool
 
 	// NeedsWorkers is true when the decision would request the update and WorkersListed is false: the caller lists the
 	// workers (one ListWorkers call), sets Workers and WorkersListed, and decides again. No other field is set then. It
-	// is never set for a minor IBM does not offer, or for a request that waits out its grace or refusal, or failed, so
-	// those reconciles make no ListWorkers call.
+	// is never set for a version IBM's upgrade path does not list, or for a request that waits out its grace or
+	// refusal, or failed, so those reconciles make no ListWorkers call.
 	NeedsWorkers bool
 
 	// RequestUpdate is true when the caller requests the update: first a direct status patch of
@@ -294,8 +328,6 @@ type controlPlaneVersions struct {
 //     does not mean that the control plane is unusable).
 //     unsupported, scaled_down and update_canceled are not blocked: IBM accepts an update in all three.
 //   - Row 6. spec.version below the control plane's minor: DowngradeNotAllowed (IBM cannot roll back).
-//   - Row 7. More than one minor above: VersionSkipNotAllowed.
-//   - Row 8. The next minor, not offered by IBM: VersionNotAvailable.
 //   - Held. status.versionUpdateRequest is for this version and CurrentUpToDate holds IBM's Held answer to it
 //     (heldRefusal: a CA rotation in progress, 409 E27fd, or a control plane that is not deployed, 400 Ef9cc), while
 //     this GetCluster does not show that state: keep it, no call, until controlPlaneHeldRetry after the request; then
@@ -303,8 +335,8 @@ type controlPlaneVersions struct {
 //     its condition: every other decision drops it (ControlPlaneAction.ClearVersionUpdate), so the grace and failure
 //     rows (10 and 11) never hold a request IBM never took.
 //   - Refusal. status.versionUpdateRequest is for this version and CurrentUpToDate holds IBM's terminal answer to it,
-//     written for this generation: keep it, no call; a PermissionDenied until VersionUpdateResendAfter after the
-//     refused request, a version-skip refusal until the spec changes.
+//     written for this generation and recognized by its message prefix (refusal): keep it, no call; a PermissionDenied
+//     until VersionUpdateResendAfter after the refused request, a version-skip refusal until the spec changes.
 //   - Row 10. Requested, or taken by IBM, less than VersionUpdatePendingGrace ago: UpgradePending, no call.
 //   - Row 11. IBM took the request (status.versionUpdateRequest.acceptedTime), nothing is pending and the control plane
 //     is still on the old minor: the update failed at IBM, which returns such a control plane to its previous version.
@@ -312,17 +344,29 @@ type controlPlaneVersions struct {
 //     update cannot be fixed without IBM, do not retry). The message says how to request it again once IBM has repaired
 //     the control plane:
 //     set spec.version back to the control plane's minor (row 2 clears the record), then raise it again.
-//   - Row 9. A worker more than controlPlaneMaxWorkerSkew minors below the target: BlockedByWorkerSkew (never force).
-//     The message names, pool by pool, how the skewed workers reach the control plane's minor (skewRemedy): under the
+//   - Path numbering. IBM's upgrade path (UpgradePath) lists a version numbered for the other product
+//     (upgradePathNumbering; which numbers IBM sends for OpenShift is not yet verified against IBM Cloud): IBMAPIError,
+//     CAPIBM cannot read the path, and nothing is requested from it.
+//   - Row 7. IBM's upgrade path for the cluster (UpgradePath) does not list spec.version but lists a minor between the
+//     control plane's and spec.version: VersionSkipNotAllowed, naming the listed minors to set first.
+//   - Row 8. IBM's upgrade path does not list spec.version, and no listed minor lies below it: VersionNotAvailable,
+//     naming what IBM lists (often nothing: a control plane on the newest version).
+//   - Row 9. A worker further below the target than IBM allows (skewedWorkers), or, across a major, below the control
+//     plane's
+//   - Row 9. A worker further below the target than IBM allows (skewedWorkers), or, across a major, below the control
+//     plane's minor (CAPIBM's own default, lowestWorkerMinorUnder): BlockedByWorkerSkew (never force; skewMessage). The
+//     message names, pool by pool, how the skewed workers reach the control plane's minor (skewRemedy): under the
 //     Manual policy, which holds minors, only through the owner's spec.rollout.after or the Automatic policy.
 //   - Row 12. Otherwise: request the update (RequestUpdate). After the rows above, a request on record that gets here
 //     is one IBM never took (the call failed in transit, or its answer was lost and IBM shows nothing), one whose
 //     refusal or cancellation reached its resend time, or one for another version.
 //
-// Row 9 comes after the rows that hold a request (refusal, 10, 11) because it needs a ListWorkers call and protects
-// only a request: those rows send nothing, and row 9 is evaluated again before every request, so the order changes no
-// call, only that a hold is reported instead of a skew that appeared after the request, and a reconcile that holds a
-// request makes no ListWorkers call.
+// Rows 7 and 8 come after the rows that hold a request (Held, refusal, 10, 11) because they need IBM's upgrade path,
+// which costs a call (through the VersionsCache), and they protect only a request: a request on record was sent for a
+// version the path listed then, and the hold rows send nothing, so a reconcile that holds a request asks IBM for
+// nothing, and a request IBM took and that then failed is reported as failed (row 11) whatever IBM lists now. They are
+// evaluated again before every request, so no request ever names a version the path does not list. Row 9 comes last
+// for the same reason: it needs a ListWorkers call and protects only a request.
 //
 // Parameters:
 //   - in: the observation; see ControlPlaneVersionInput.
@@ -378,7 +422,7 @@ func DecideControlPlaneAction(in ControlPlaneVersionInput) (ControlPlaneAction, 
 		return action, nil
 	}
 	if condition, ok := in.specProblem(v); ok {
-		// Rows 6 and 7: the spec asks for something IBM cannot do.
+		// Row 6: the spec asks for something IBM cannot do.
 		action.UpToDate = condition
 		return action, nil
 	}
@@ -419,11 +463,11 @@ func (in ControlPlaneVersionInput) decideFailed(v controlPlaneVersions, failure 
 
 // decideCanceled decides row C: IBM canceled a control plane update and the control plane is not on spec.version. ok is
 // false, and the rows after it decide, when IBM reports no cancellation, the control plane runs spec.version,
-// spec.version is one IBM cannot reach (rows 6 and 7 report that), no request of CAPIBM's for spec.version is on record
-// (the request rows then send one) or the one on record is a request IBM held and took nothing for (a Held answer: the
-// request rows hold it for controlPlaneHeldRetry and then send it again), the request on record was sent less than
-// VersionUpdatePendingGrace ago (IBM may not have left the canceled state yet), or its resend time has passed (the
-// request rows send it again).
+// spec.version is below the control plane's minor (row 6 reports that), no request of CAPIBM's for spec.version is on
+// record (the request rows then send one) or the one on record is a request IBM held and took nothing for (a Held
+// answer: the request rows hold it for controlPlaneHeldRetry and then send it again), the request on record was sent
+// less than VersionUpdatePendingGrace ago (IBM may not have left the canceled state yet), or its resend time has passed
+// (the request rows send it again).
 //
 // Parameters:
 //   - v: the parsed versions.
@@ -522,43 +566,82 @@ func (in ControlPlaneVersionInput) upToDateCondition(v controlPlaneVersions) met
 	}
 }
 
-// specProblem returns the VersionUpToDate condition of a spec.version IBM cannot reach (rows 6 and
-// 7): DowngradeNotAllowed below the control plane's minor, VersionSkipNotAllowed more than one minor above it. ok is
-// false for the control plane's minor and its next minor.
-//
-// TODO: the skip rule (row 7) and its message assume that the control plane's next version is its next minor. After
-// OpenShift 4.22 a control plane can move to 4.23 or to 5.0; once IBM's per-cluster upgrade-path endpoint is stable,
-// accept every version it lists for the cluster and name those in the message (see the TODO on ibmversion.Minor.Next).
+// specProblem returns the VersionUpToDate condition of a spec.version below the control plane's minor (row 6:
+// DowngradeNotAllowed), which IBM can never reach. ok is false for every other spec.version: whether IBM can move the
+// control plane to a version above its minor is IBM's upgrade path's to say (pathProblem, rows 7 and 8), and the rows
+// that call specProblem before the path is read (row C and row 1) must not guess it. It is pure.
 //
 // Parameters:
 //   - v: the parsed versions.
 func (in ControlPlaneVersionInput) specProblem(v controlPlaneVersions) (metav1.Condition, bool) {
-	switch {
-	case v.desired == v.observed:
-		return metav1.Condition{}, false
-	case v.desired.Compare(v.observed) < 0:
-		return controlPlaneCondition(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateDowngradeNotAllowedReason,
-			fmt.Sprintf("spec.version %s is below the control plane's minor %s (IBM version %s); IBM cannot roll a "+
-				"control plane back, so set spec.version to %s", v.desired, v.observed, v.controlPlane, v.observed)), true
-	case v.desired != v.observed.Next():
-		return controlPlaneCondition(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason,
-			fmt.Sprintf("spec.version %s is more than one minor above the control plane's minor %s; IBM updates a "+
-				"control plane one minor at a time, so set spec.version to %s first", v.desired, v.observed,
-				v.observed.Next())), true
-	default:
+	if v.desired.Compare(v.observed) >= 0 {
 		return metav1.Condition{}, false
 	}
+	return controlPlaneCondition(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateDowngradeNotAllowedReason,
+		fmt.Sprintf("spec.version %s is below the control plane's minor %s (IBM version %s); IBM cannot roll a "+
+			"control plane back, so set spec.version to %s", v.desired, v.observed, v.controlPlane, v.observed)), true
+}
+
+// pathProblem returns the VersionUpToDate condition of a spec.version above the control plane's minor that IBM's
+// upgrade path for the cluster does not list (in.UpgradePath, which must be set): VersionSkipNotAllowed when the path
+// lists a minor between the control plane's and spec.version (row 7: the user sets that one first), VersionNotAvailable
+// otherwise (row 8: IBM lists nothing on the way to spec.version, often nothing at all for a control plane on the
+// newest version). ok is false when the path lists the minor of spec.version, whatever patch it lists for it: CAPIBM
+// sends the minor and IBM picks the patch (UpdateRequestVersion). It is pure.
+//
+// Parameters:
+//   - v: the parsed versions; desired is above observed.
+func (in ControlPlaneVersionInput) pathProblem(v controlPlaneVersions) (metav1.Condition, bool) {
+	listed := upgradeMinorList(in.Distribution, v.observed, in.UpgradePath)
+	if slices.Contains(listed, v.desired) {
+		return metav1.Condition{}, false
+	}
+	id := in.Cluster.ID
+	var before []string
+	for _, minor := range listed {
+		if minor.Compare(v.desired) < 0 {
+			before = append(before, minor.String())
+		}
+	}
+	if len(before) > 0 {
+		return controlPlaneCondition(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason,
+			fmt.Sprintf("IBM's upgrade path for IBM cluster %s lists %s above the control plane's minor %s, not spec.version %s: "+
+				"IBM updates a control plane only to a version it lists, so set spec.version to %s first and raise it again once "+
+				"the control plane runs it", id, minorNames(listed), v.observed, v.desired, oneOf(before))), true
+	}
+	return controlPlaneCondition(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionNotAvailableReason,
+		fmt.Sprintf("IBM's upgrade path for IBM cluster %s does not list %s %s for its control plane, which runs %s (IBM lists: %s); "+
+			"CAPIBM requests only a version IBM lists, and status.controlPlaneVersion.available shows them",
+			id, controlPlaneProduct(in.Distribution), v.desired, v.controlPlane, minorNames(listed))), true
 }
 
 // upToDateMessage is the message of VersionUpToDate=True: the IBM version the control plane runs, and, when they apply,
 // a failure IBM reports (failureNote), that IBM no longer supports the minor (state unsupported) or ends its support
-// within 45 days (supportNote), and the newer minors IBM offers (availableNote).
+// within 45 days (supportNote), the control plane patch IBM lists and applies itself (patchNote), the newer minors
+// IBM's upgrade path lists (availableNote), and that CAPIBM cannot read that path (upgradePathNote).
 //
 // Parameters:
 //   - v: the parsed versions.
 func (in ControlPlaneVersionInput) upToDateMessage(v controlPlaneVersions) string {
 	return fmt.Sprintf("the control plane runs %s, minor %s as spec.version asks; IBM applies control plane patches itself",
-		v.controlPlane, v.observed) + in.failureNote() + in.supportNote(v) + availableNote(in.Available)
+		v.controlPlane, v.observed) + in.failureNote() + in.supportNote(v) + patchNote(in.AvailablePatch) +
+		availableNote(in.Available) + upgradePathNote(in.UpgradePathProblem)
+}
+
+// upgradePathNote returns the part of the True VersionUpToDate message that says CAPIBM cannot read IBM's upgrade
+// path for the cluster (ControlPlaneVersionInput.UpgradePathProblem), or "" when it could. The condition stays True:
+// the control plane runs the minor the spec asks for. The note is what tells "IBM lists nothing newer" from "CAPIBM
+// could not ask", which status.controlPlaneVersion.available alone cannot, so that an operator whose raise of
+// spec.version the admission webhook rejects sees why the list is empty or old. It carries no time and no incident ID,
+// so the same failure gives the same message.
+//
+// Parameters:
+//   - problem: ControlPlaneVersionInput.UpgradePathProblem.
+func upgradePathNote(problem string) string {
+	if problem == "" {
+		return ""
+	}
+	return "; " + problem + ", so status.controlPlaneVersion.available and status.controlPlaneVersion.availablePatch keep their last values"
 }
 
 // failureNote returns the part of the True VersionUpToDate message about a failed control plane update or deployment
@@ -577,18 +660,20 @@ func (in ControlPlaneVersionInput) failureNote() string {
 
 // supportNote returns the part of the True VersionUpToDate message about the end of IBM's support of the control
 // plane's minor: that IBM no longer supports it (state unsupported), or the end of support when it is less than 45 days
-// away or cannot be parsed; "" otherwise.
-//
-// TODO: both notes name the control plane's next minor as the version to update to. After OpenShift 4.22 a control
-// plane can move to 4.23 or to 5.0; once IBM's per-cluster upgrade-path endpoint is stable, name the versions it lists
-// for the cluster (see the TODO on ibmversion.Minor.Next).
+// away or cannot be parsed; "" otherwise. Where it names the version to update to, it names the minors IBM's upgrade
+// path lists for the cluster (ControlPlaneVersionInput.Available), never a minor CAPIBM computes, because after
+// OpenShift 4.22 both 4.23 and 5.0 follow.
 //
 // Parameters:
 //   - v: the parsed versions.
 func (in ControlPlaneVersionInput) supportNote(v controlPlaneVersions) string {
 	if in.Cluster.State == clusterStateUnsupported {
-		return fmt.Sprintf("; IBM no longer supports %s: upgrade one minor at a time, starting with "+
-			"spec.version %s", v.observed, v.observed.Next())
+		if len(in.Available) == 0 {
+			return fmt.Sprintf("; IBM no longer supports %s: raise spec.version once IBM's upgrade path for this cluster "+
+				"lists a newer version (status.controlPlaneVersion.available)", v.observed)
+		}
+		return fmt.Sprintf("; IBM no longer supports %s: raise spec.version to %s, which IBM's upgrade path for this "+
+			"cluster lists", v.observed, oneOf(in.Available))
 	}
 	eos := in.Cluster.VersionEOS
 	if eos == "" {
@@ -599,17 +684,35 @@ func (in ControlPlaneVersionInput) supportNote(v controlPlaneVersions) string {
 	case err != nil:
 		return fmt.Sprintf("; IBM reports the end of support of %s as %s", v.observed, eos)
 	case end.Before(in.Now.Add(controlPlaneEndOfSupportNotice)):
+		target := "a version IBM's upgrade path for this cluster lists"
+		if len(in.Available) > 0 {
+			target = oneOf(in.Available)
+		}
 		return fmt.Sprintf("; IBM ends support for %s on %s, so plan the update to %s", v.observed,
-			end.UTC().Format(time.DateOnly), v.observed.Next())
+			end.UTC().Format(time.DateOnly), target)
 	default:
 		return ""
 	}
 }
 
-// availableNote returns the part of the True VersionUpToDate message that names the newer minors IBM offers
-// (status.controlPlaneVersion.available), or "" when there are none. It only informs: the condition stays True because
-// the control plane runs the minor the spec asks for, and the control plane changes only when the user raises
-// spec.version.
+// patchNote returns the part of the True VersionUpToDate message that names the control plane patch IBM's upgrade path
+// lists for the cluster above the version the control plane runs (status.controlPlaneVersion.availablePatch), or ""
+// when there is none. It only informs: IBM applies control plane patches itself on its own schedule, and CAPIBM never
+// requests one.
+//
+// Parameters:
+//   - patch: the patch in IBM's form (ControlPlaneVersionInput.AvailablePatch).
+func patchNote(patch string) string {
+	if patch == "" {
+		return ""
+	}
+	return fmt.Sprintf("; IBM lists control plane patch %s for this cluster, which IBM applies itself", patch)
+}
+
+// availableNote returns the part of the True VersionUpToDate message that names the newer minors IBM's upgrade
+// path lists for the cluster (status.controlPlaneVersion.available), or "" when there are none. It only informs: the
+// condition stays True because the control plane runs the minor the spec asks for, and the control plane changes only
+// when the user raises spec.version.
 //
 // Parameters:
 //   - available: the newer minors, MAJOR.MINOR in ascending order (ControlPlaneVersionInput.Available).
@@ -617,51 +720,216 @@ func availableNote(available []string) string {
 	if len(available) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("; update available: IBM offers %s; raise spec.version to update",
+	return fmt.Sprintf("; update available: IBM's upgrade path for this cluster lists %s; raise spec.version to update",
 		strings.Join(available, ", "))
 }
 
-// maxAvailableVersions is the MaxItems bound of status.controlPlaneVersion.available. IBM offers about
-// five minors per distribution, so the bound is never reached in practice; should it be, the nearest minors are kept,
-// because an upgrade starts with them.
+// oneOf names versions as a choice: "1.37" for one, "one of 4.23, 5.0" for more.
+//
+// Parameters:
+//   - versions: the names, in the order to name them; at least one.
+func oneOf(versions []string) string {
+	if len(versions) == 1 {
+		return versions[0]
+	}
+	return "one of " + strings.Join(versions, ", ")
+}
+
+// noMinorListed names an empty list of minors in a message.
+const noMinorListed = "none"
+
+// minorNames names minors for a message, ascending as given: "1.37", "4.23, 5.0", or noMinorListed.
+//
+// Parameters:
+//   - minors: the minors.
+func minorNames(minors []ibmversion.Minor) string {
+	if len(minors) == 0 {
+		return noMinorListed
+	}
+	names := make([]string, 0, len(minors))
+	for _, minor := range minors {
+		names = append(names, minor.String())
+	}
+	return strings.Join(names, ", ")
+}
+
+// maxAvailableVersions is the MaxItems bound of status.controlPlaneVersion.available. IBM's upgrade path
+// lists one or two minors (two where IBM's versions fork, after OpenShift 4.22), so the bound is never reached in
+// practice; should it be, the nearest minors are kept, because an upgrade starts with them.
 const maxAvailableVersions = 16
 
 // maxAvailableVersionLength is the items MaxLength bound of status.controlPlaneVersion.available. A minor
 // whose MAJOR.MINOR is longer is left out, because the API server would refuse the whole status write for it.
 const maxAvailableVersionLength = 8
 
-// newerOfferedMinors returns the minors that IBM offers for distribution d above the control plane's minor, MAJOR.MINOR
-// in ascending order and each once, for status.controlPlaneVersion.available. Only the list of the control plane's
-// distribution counts (Kubernetes minors for IKS, OpenShift minors for ROKS), and a minor is newer when Minor.Compare
-// puts it above the control plane's, so a new major counts too. It is pure.
+// maxAvailablePatchLength is the MaxLength bound of status.controlPlaneVersion.availablePatch. A patch whose IBM
+// form is longer is not reported, because the API server would refuse the whole status write for it.
+const maxAvailablePatchLength = 64
+
+// upgradeVersions returns the versions of IBM's upgrade path as IBM versions of distribution d, with the "_openshift"
+// suffix for OpenShift, the form of every other IBM version CAPIBM reads and writes: IBM's path entries carry their
+// numbers without the suffix, and the distribution, not the entry's flavor, says which product it is. Not yet verified
+// against IBM Cloud that an OpenShift control plane's entries carry OpenShift's numbers (only an IKS answer was
+// observed); default: they do; fallback: a path whose numbers belong to the other product is refused before this is
+// called (upgradePathNumbering), so that it is reported instead of read as "nothing listed". nil gives nil. It is pure.
 //
-// TODO: the list is every newer minor of IBM's /versions list, which is what IBM offers for new clusters. Once IBM's
-// per-cluster upgrade-path endpoint is stable, list the versions it offers this cluster instead (after OpenShift 4.22
-// both 4.23 and 5.0), and also report a control plane patch that IBM offers but has not applied (see the TODO on
-// ibmversion.Minor.Next).
+// Parameters:
+//   - d: spec.distribution.
+//   - path: IBM's upgrade path; may be nil.
+func upgradeVersions(d controlplanev1.Distribution, path *kubernetesservice.ControlPlaneUpgrades) []ibmversion.Version {
+	if path == nil {
+		return nil
+	}
+	versions := make([]ibmversion.Version, 0, len(path.Versions))
+	for _, entry := range path.Versions {
+		versions = append(versions, ibmversion.Version{Major: entry.Major, Minor: entry.Minor, Patch: entry.Patch,
+			Build: entry.Build, HasFixPack: true, OpenShift: d == controlplanev1.DistributionOpenShift})
+	}
+	return versions
+}
+
+// upgradePathNumbering returns what makes IBM's upgrade path unreadable for a control plane of distribution d, or ""
+// when nothing does: an entry numbered for the other product, a 1.x entry for an OpenShift control plane or another
+// major than 1 for a Kubernetes control plane, the same split the API's distribution rule makes for spec.version. Such
+// an entry cannot be mapped to a version of the control plane's product: under an OpenShift 4.22 control plane a 1.35
+// entry would be dropped as "below the control plane's minor", and the path would silently read as "IBM lists nothing
+// newer". Not yet verified against IBM Cloud which numbers IBM sends for an OpenShift control plane (see
+// kubernetesservice.ControlPlaneUpgradeVersion); this check is the fallback that makes a wrong default visible: the
+// decision reports it (IBMAPIError) and requests nothing, and the True message names it (upgradePathNote). The text
+// completes "IBM's upgrade path ...", for example "lists 1.35.2_1520 (openshift), and CAPIBM reads the path of a Red
+// Hat OpenShift control plane only as OpenShift versions (not 1.x)". It is pure.
+//
+// Parameters:
+//   - d: spec.distribution.
+//   - path: IBM's upgrade path; nil gives "".
+func upgradePathNumbering(d controlplanev1.Distribution, path *kubernetesservice.ControlPlaneUpgrades) string {
+	if path == nil {
+		return ""
+	}
+	openShift := d == controlplanev1.DistributionOpenShift
+	want := "Kubernetes 1.x versions"
+	if openShift {
+		want = "OpenShift versions (not 1.x)"
+	}
+	for _, entry := range path.Versions {
+		if kubernetesNumbered := entry.Major == 1; kubernetesNumbered == openShift {
+			return fmt.Sprintf("lists %s, and CAPIBM reads the path of a %s control plane only as %s", entry, controlPlaneProduct(d), want)
+		}
+	}
+	return ""
+}
+
+// upgradePathUnreadable returns the clause a message uses for a failed read of IBM's upgrade path: "CAPIBM cannot read
+// IBM's upgrade path for IBM cluster <id> at <URL>: <IBM's answer>". The URL is the one the request went to when the
+// error names it (kubernetesservice.UpgradePathError), because the GraphQL API's host is derived from the service URL
+// and IBM's private hosts are not yet verified to serve it. The answer is upgradePathAnswer's, stable for the same
+// failure. It is pure.
+//
+// Parameters:
+//   - clusterID: the IBM cluster ID.
+//   - err: the error of the read.
+func upgradePathUnreadable(clusterID string, err error) string {
+	at := ""
+	var pathErr *kubernetesservice.UpgradePathError
+	if errors.As(err, &pathErr) && pathErr.URL != "" {
+		at = " at " + pathErr.URL
+	}
+	return fmt.Sprintf("CAPIBM cannot read IBM's upgrade path for IBM cluster %s%s: %s", clusterID, at, upgradePathAnswer(err))
+}
+
+// upgradeMinorList returns the minors above the control plane's minor that IBM's upgrade path lists, ascending and each
+// once, for rows 7 and 8. Entries on the control plane's own minor (a control plane patch) or below it are left out:
+// they are no minor update. It is pure.
 //
 // Parameters:
 //   - d: spec.distribution.
 //   - controlPlane: the control plane's minor.
-//   - offered: IBM's offered versions; nil gives nil.
-func newerOfferedMinors(d controlplanev1.Distribution, controlPlane ibmversion.Minor, offered *kubernetesservice.Versions) []string {
-	if offered == nil {
-		return nil
-	}
-	in := ControlPlaneVersionInput{Distribution: d, Offered: offered}
-	var newer []ibmversion.Minor
-	for _, version := range in.offeredVersions() {
-		if minor := (ibmversion.Minor{Major: version.Major, Minor: version.Minor}); minor.Compare(controlPlane) > 0 {
-			newer = append(newer, minor)
+//   - path: IBM's upgrade path; nil gives nil.
+func upgradeMinorList(d controlplanev1.Distribution, controlPlane ibmversion.Minor, path *kubernetesservice.ControlPlaneUpgrades) []ibmversion.Minor {
+	var minors []ibmversion.Minor
+	for _, version := range upgradeVersions(d, path) {
+		if minor := version.MinorVersion(); minor.Compare(controlPlane) > 0 {
+			minors = append(minors, minor)
 		}
 	}
-	return availableMinorNames(newer)
+	slices.SortFunc(minors, ibmversion.Minor.Compare)
+	return slices.Compact(minors)
+}
+
+// upgradeMinors returns the minors above the control plane's minor that IBM's upgrade path lists, MAJOR.MINOR in
+// ascending order and each once, for status.controlPlaneVersion.available (availableMinorNames bounds them). A new
+// major counts as any other minor: the path, not CAPIBM, says which comes next. It is pure.
+//
+// Parameters:
+//   - d: spec.distribution.
+//   - controlPlane: the control plane's minor.
+//   - path: IBM's upgrade path; nil gives nil.
+func upgradeMinors(d controlplanev1.Distribution, controlPlane ibmversion.Minor, path *kubernetesservice.ControlPlaneUpgrades) []string {
+	return availableMinorNames(upgradeMinorList(d, controlPlane, path))
+}
+
+// upgradePatch returns the newest fix pack of the control plane's minor that IBM's upgrade path lists above the version
+// the control plane runs, in IBM's form ("1.37.2_1530", "4.22.17_1540_openshift"), for
+// status.controlPlaneVersion.availablePatch; "" when the path lists none, or the control plane's version names no fix
+// pack. Not yet verified against IBM Cloud: that IBM lists a control plane patch it has not applied yet in the path
+// (the IKS API team described the endpoint as also the way to see one; no such answer was observed yet); default: an
+// entry on the control plane's minor above its fix pack is that patch; fallback: none is reported, which changes
+// nothing else. It is pure.
+//
+// Parameters:
+//   - d: spec.distribution.
+//   - controlPlane: the version the control plane runs, without the " (pending)" marker.
+//   - path: IBM's upgrade path; nil gives "".
+func upgradePatch(d controlplanev1.Distribution, controlPlane ibmversion.Version, path *kubernetesservice.ControlPlaneUpgrades) string {
+	var newest ibmversion.Version
+	found := false
+	for _, version := range upgradeVersions(d, path) {
+		if version.MinorVersion() != controlPlane.MinorVersion() {
+			continue
+		}
+		if newer, err := version.CompareFixPack(controlPlane); err != nil || newer <= 0 {
+			continue
+		}
+		if !found {
+			newest, found = version, true
+			continue
+		}
+		if newer, err := version.CompareFixPack(newest); err == nil && newer > 0 {
+			newest = version
+		}
+	}
+	if !found || len(newest.String()) > maxAvailablePatchLength {
+		return ""
+	}
+	return newest.String()
+}
+
+// keptPatch returns an earlier status.controlPlaneVersion.availablePatch while it is still a patch of the control
+// plane's minor above the version the control plane runs: the value a reconcile keeps when IBM cannot be asked, without
+// a patch IBM has applied since.
+// A value that does not parse is dropped; only CAPIBM writes the field. It is pure.
+//
+// Parameters:
+//   - kept: status.controlPlaneVersion.availablePatch as the reconcile read it.
+//   - controlPlane: the version the control plane runs, without the " (pending)" marker.
+func keptPatch(kept string, controlPlane ibmversion.Version) string {
+	if kept == "" {
+		return ""
+	}
+	patch, err := ibmversion.Parse(kept)
+	if err != nil || patch.Pending || patch.MinorVersion() != controlPlane.MinorVersion() {
+		return ""
+	}
+	if newer, err := patch.CompareFixPack(controlPlane); err != nil || newer <= 0 {
+		return ""
+	}
+	return kept
 }
 
 // keptNewerMinors returns the entries of an earlier status.controlPlaneVersion.available that are still above the
-// control plane's minor, in the same form as newerOfferedMinors. It is the list a reconcile keeps when IBM cannot be
-// asked: the last answer, without the minors the control plane has reached since, which are no longer an update. An
-// entry that does not parse is dropped; only CAPIBM writes the field. It is pure.
+// control plane's minor, in the same form as upgradeMinors. It is the list a reconcile keeps when IBM cannot be asked:
+// the last answer, without the minors the control plane has reached since, which are no longer an update. An entry that
+// does not parse is dropped; only CAPIBM writes the field. It is pure.
 //
 // Parameters:
 //   - kept: status.controlPlaneVersion.available as the reconcile read it.
@@ -798,23 +1066,16 @@ func (in ControlPlaneVersionInput) pendingMessage(v controlPlaneVersions, inFlig
 	}
 }
 
-// decideUpdate decides the rows for the control plane's next minor: offered (8), the rows that hold a request already
-// sent (refusal, 10 and 11; holdRequest), worker skew (9) and the request (12). It asks for the offered versions and
-// the worker listing only when a row needs them.
+// decideUpdate decides the rows for a spec.version above the control plane's minor: the rows that hold a request
+// already sent (Held, refusal, 10 and 11; holdRequest), IBM's upgrade path (7 and 8; pathProblem), worker skew (9) and
+// the request (12). It asks for the upgrade path and the worker listing only when a row needs them, in that order, so
+// that a request is never sent for a version the path does not list.
 //
 // Parameters:
 //   - v: the parsed versions.
 //   - action: the decision so far (ClearVersionUpdate and RollingOut set).
 func (in ControlPlaneVersionInput) decideUpdate(v controlPlaneVersions, action ControlPlaneAction) ControlPlaneAction {
 	d := in.Distribution
-	if in.Offered == nil {
-		return ControlPlaneAction{NeedsOfferedVersions: true}
-	}
-	if !in.offers(v.desired) {
-		action.UpToDate = controlPlaneCondition(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionNotAvailableReason,
-			fmt.Sprintf("IBM Cloud does not offer %s %s (offered: %s)", controlPlaneProduct(d), v.desired, in.offeredMinors()))
-		return action
-	}
 	version := UpdateRequestVersion(d, v.desired)
 	attempts := int32(1)
 	if in.VersionUpdateRequest.Version == version {
@@ -828,15 +1089,32 @@ func (in ControlPlaneVersionInput) decideUpdate(v controlPlaneVersions, action C
 			attempts = max(in.VersionUpdateRequest.Attempts, 1)
 		}
 	}
+	// Rows 7 and 8 only now: the upgrade path costs a call (through the VersionsCache), and it decides only whether
+	// the request below may go out.
+	if in.UpgradePath == nil {
+		return ControlPlaneAction{NeedsUpgradePath: true}
+	}
+	if problem := upgradePathNumbering(d, in.UpgradePath); problem != "" {
+		// A path CAPIBM cannot map to the control plane's product is no answer to decide on (not yet verified against
+		// IBM Cloud which numbers IBM sends for OpenShift): reported, never read as "nothing listed", and nothing is
+		// requested.
+		action.UpToDate = controlPlaneCondition(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
+			fmt.Sprintf("CAPIBM cannot read IBM's upgrade path for IBM cluster %s: it %s, so the control plane update to %s waits "+
+				"(CAPIBM requests only a version that path lists); CAPIBM reads the path again within the hour",
+				in.Cluster.ID, problem, v.desired))
+		return action
+	}
+	if condition, ok := in.pathProblem(v); ok {
+		action.UpToDate = condition
+		return action
+	}
 	// Row 9 only now: it costs a ListWorkers call and protects only the request below.
 	if !in.WorkersListed {
 		return ControlPlaneAction{NeedsWorkers: true}
 	}
 	if skewed := in.skewedWorkers(v.desired); len(skewed) > 0 {
 		action.UpToDate = controlPlaneCondition(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByWorkerSkewReason,
-			fmt.Sprintf("IBM refuses a control plane update to %s while a worker runs more than %d minor(s) below it: %s; CAPIBM "+
-				"never forces it, so the update waits until they run the control plane's minor: %s", v.desired,
-				controlPlaneMaxWorkerSkew(d), listWorkers(skewed), in.skewRemedy(skewed)))
+			in.skewMessage(v, skewed))
 		return action
 	}
 	action.RequestUpdate, action.UpdateVersion = true, version
@@ -935,27 +1213,34 @@ func (in ControlPlaneVersionInput) holdRequest(v controlPlaneVersions, action Co
 // otherwise. The caller has checked that status.versionUpdateRequest is for the desired version, the version that
 // answer refused.
 //
-// A PermissionDenied counts only when its message starts with versionUpdateDeniedPrefix of that version: a 403 to the
-// ListVersions call of this step has the same reason (controlPlaneInputFailure), and taking it for IBM's refusal of
-// UpdateControlPlaneVersion would keep its message, which names a listing that may work again by now, until the resend
-// time, instead of rows 10 and 11. The message is the record because status has no field for IBM's answer, as with the
-// removal runner's refusalRecord.
+// A PermissionDenied counts only when its message starts with versionUpdateDeniedPrefix of that version: a 403 to a
+// call for an input of this step (the upgrade path or the worker listing) has the same reason
+// (controlPlaneInputFailure, controlPlaneUpgradePathFailure), and taking it for IBM's refusal of
+// UpdateControlPlaneVersion would keep its message, which names a call that may work again by now, until the resend
+// time, instead of rows 10 and 11. A VersionSkipNotAllowed counts only when its message starts with
+// versionUpdateSkipPrefix of that version: row 7 writes the same reason from IBM's upgrade path, also while a request
+// for spec.version is on record (a request IBM never took, after which the path lists another minor first), and taking
+// row 7's condition for IBM's refusal would hold it until the spec changes, without ever reading the path again, even
+// once IBM lists spec.version again. The message is the record because status has no field for IBM's answer, as with
+// the removal runner's refusalRecord.
 func (in ControlPlaneVersionInput) refusal() (metav1.Condition, bool) {
 	c := in.CurrentUpToDate
 	if c == nil || c.Status != metav1.ConditionFalse || c.ObservedGeneration != in.Generation {
 		return metav1.Condition{}, false
 	}
+	prefix := ""
 	switch c.Reason {
 	case controlPlanePermissionDeniedReason:
-		if !strings.HasPrefix(c.Message, versionUpdateDeniedPrefix(in.VersionUpdateRequest.Version)) {
-			return metav1.Condition{}, false
-		}
-		return *c, true
+		prefix = versionUpdateDeniedPrefix(in.VersionUpdateRequest.Version)
 	case controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason:
-		return *c, true
+		prefix = versionUpdateSkipPrefix(in.VersionUpdateRequest.Version)
 	default:
 		return metav1.Condition{}, false
 	}
+	if !strings.HasPrefix(c.Message, prefix) {
+		return metav1.Condition{}, false
+	}
+	return *c, true
 }
 
 // heldRefusal returns CurrentUpToDate when it records IBM's Held answer (VersionUpdateCallResult.Held) to the request
@@ -982,8 +1267,9 @@ func (in ControlPlaneVersionInput) heldRefusal() (metav1.Condition, bool) {
 // keptVersionSkip reports whether CurrentUpToDate records IBM's version-skip refusal (ClassVersionSkipNotAllowed, whose
 // IBM error code is not yet verified against IBM Cloud) of the request that status.versionUpdateRequest records for the
 // desired minor: the record the refusal row keeps until the spec changes (holdRequest). The version check is the one
-// decideUpdate makes before it asks refusal; it also tells IBM's refusal apart from row 7's own VersionSkipNotAllowed,
-// which is written for a desired minor CAPIBM never requests. It is pure.
+// decideUpdate makes before it asks refusal; refusal tells IBM's refusal apart from row 7's own VersionSkipNotAllowed by
+// the message prefix (versionUpdateSkipPrefix), because row 7 can be written while a request for the desired minor is
+// on record. It is pure.
 //
 // Parameters:
 //   - v: the parsed versions; controlPlaneParsed is true.
@@ -995,7 +1281,7 @@ func (in ControlPlaneVersionInput) keptVersionSkip(v controlPlaneVersions) bool 
 	return ok && refusal.Reason == controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason
 }
 
-// offers reports whether IBM offers minor for the distribution (row 8).
+// offers reports whether IBM offers minor for new clusters of the distribution (the create check, checkVersionOffered).
 //
 // Parameters:
 //   - minor: the requested minor.
@@ -1035,19 +1321,14 @@ func (in ControlPlaneVersionInput) offeredMinors() string {
 	return strings.Join(names, ", ")
 }
 
-// skewedWorkers returns, sorted, the IDs of the workers that run a minor more than controlPlaneMaxWorkerSkew below
-// target, or whose version does not parse (fail safe: CAPIBM cannot show they are close enough). Deleted workers and
-// workers without an actual version yet (provisioning) are left out.
-//
-// TODO: the lowest allowed minor is counted back within the target's major, which assumes that versions follow each
-// other minor by minor. A control plane update from OpenShift 4.22 to 5.0 would find every 4.x worker skewed. Once
-// IBM's per-cluster upgrade-path endpoint is stable, take the allowed worker versions from IBM's upgrade graph (see the
-// TODO on ibmversion.Minor.Next).
+// skewedWorkers returns, sorted, the IDs of the workers that run a minor below the lowest one IBM accepts under a
+// control plane on target (lowestWorkerMinor), or whose version does not parse (fail safe: CAPIBM cannot show they are
+// close enough). Deleted workers and workers without an actual version yet (provisioning) are left out.
 //
 // Parameters:
 //   - target: the minor the control plane would be updated to.
 func (in ControlPlaneVersionInput) skewedWorkers(target ibmversion.Minor) []string {
-	lowest := ibmversion.Minor{Major: target.Major, Minor: target.Minor - controlPlaneMaxWorkerSkew(in.Distribution)}
+	lowest := in.lowestWorkerMinor(target)
 	var skewed []string
 	for _, w := range in.Workers {
 		if w.ActualState == WorkerStateDeleted || w.KubeVersionActual == "" {
@@ -1164,6 +1445,67 @@ func nameSkewPools(kind string, names []string) string {
 		return kind + "s " + strings.Join(names, ", ")
 	}
 	return fmt.Sprintf("%ss %s and %d more", kind, strings.Join(names[:maxNamedSkewPools], ", "), len(names)-maxNamedSkewPools)
+}
+
+// skewMessage returns the BlockedByWorkerSkew message of row 9 for the workers skewed under a control plane update to
+// v.desired (skewedWorkers). Within one major it names IBM's documented rule (IKS 2, ROKS 1 minor behind the control
+// plane).
+// Across a major (OpenShift 4.22 to 5.0) the rule is CAPIBM's own default, not yet verified against IBM Cloud
+// (lowestWorkerMinor), and the message says so and names the minor it checks, so that an operator neither takes it for
+// IBM's refusal nor counts minors across two majors. Both end with skewRemedy: pool by pool, how the skewed workers
+// reach the control plane's minor under the pool's policy, because under Manual CAPIBM replaces none of them on its
+// own.
+//
+// Parameters:
+//   - v: the parsed versions; controlPlaneParsed is true and desired is above observed.
+//   - skewed: the IDs of the skewed workers, sorted; at least one.
+func (in ControlPlaneVersionInput) skewMessage(v controlPlaneVersions, skewed []string) string {
+	if v.desired.Major != v.observed.Major {
+		return fmt.Sprintf("CAPIBM requests the control plane update to %s, a new major, only once every worker runs at least %s, "+
+			"the control plane's minor (IBM documents no worker rule across a major, and CAPIBM never forces an update), and an "+
+			"older minor runs on %s; the update waits until they run the control plane's minor: %s", v.desired,
+			in.lowestWorkerMinor(v.desired), listWorkers(skewed), in.skewRemedy(skewed))
+	}
+	return fmt.Sprintf("IBM refuses a control plane update to %s while a worker runs more than %d minor(s) below it: %s; CAPIBM "+
+		"never forces it, so the update waits until they run the control plane's minor: %s", v.desired,
+		controlPlaneMaxWorkerSkew(in.Distribution), listWorkers(skewed), in.skewRemedy(skewed))
+}
+
+// lowestWorkerMinor returns the lowest worker minor IBM accepts under a control plane updated to target, for this
+// input's distribution and control plane (lowestWorkerMinorUnder). A masterKubeVersion that does not parse gives the
+// rule within target's major (never reached: DecideControlPlaneAction decides row 9 only for a control plane version
+// that parses).
+//
+// Parameters:
+//   - target: the minor the control plane would be updated to.
+func (in ControlPlaneVersionInput) lowestWorkerMinor(target ibmversion.Minor) ibmversion.Minor {
+	controlPlane := target
+	if parsed, err := ibmversion.Parse(in.Cluster.ControlPlaneKubeVersion); err == nil {
+		controlPlane = parsed.MinorVersion()
+	}
+	return lowestWorkerMinorUnder(in.Distribution, controlPlane, target)
+}
+
+// lowestWorkerMinorUnder returns the lowest worker minor IBM accepts under a control plane of distribution d that moves
+// from control plane to target. Within one major it is target minus controlPlaneMaxWorkerSkew (IKS 2, ROKS 1 minor).
+// Across a major, which IBM's upgrade path lists after OpenShift 4.22 (4.22 to 5.0), minors of two majors cannot be
+// counted against each other, so the lowest is control plane, the minor the path leads from: a worker on it is one step
+// behind the target, as a worker of the control plane's minor is in every update within a major, and an older one is
+// skewed. Not yet verified against IBM Cloud (no OpenShift 5.0 is generally available, and IBM documents no worker rule
+// across a major):
+// default as above; fallback: IBM refuses the update, which VersionUpdateCallOutcome reports with IBM's code, and
+// CAPIBM never forces it. It is pure, and the one rule for every caller that asks whether workers would block a control
+// plane update (row 9, and a pool that reports what blocks the control plane's next update).
+//
+// Parameters:
+//   - d: spec.distribution.
+//   - controlPlane: the control plane's minor now.
+//   - target: the minor the control plane would be updated to.
+func lowestWorkerMinorUnder(d controlplanev1.Distribution, controlPlane, target ibmversion.Minor) ibmversion.Minor {
+	if controlPlane.Major != target.Major {
+		return controlPlane
+	}
+	return ibmversion.Minor{Major: target.Major, Minor: target.Minor - controlPlaneMaxWorkerSkew(d)}
 }
 
 // controlPlaneProduct names the IBM product of a distribution in messages.
@@ -1285,8 +1627,8 @@ type VersionUpdateCallResult struct {
 // VersionUpdateCallOutcome maps IBM's answer to UpdateControlPlaneVersion. A 403 is ClassPermissionDenied, a missing
 // Kubernetes Service role, unless IBM sent an error code recorded as its version-skip refusal
 // (kubernetesservice.Classify):
-// DecideControlPlaneAction only ever requests the control plane's next minor, so IBM's documented skip refusal cannot
-// be the cause, and VersionSkipNotAllowed would send the operator after the wrong cause.
+// DecideControlPlaneAction only ever requests a version IBM's upgrade path lists for the cluster, so IBM's documented
+// skip refusal cannot be the cause, and VersionSkipNotAllowed would send the operator after the wrong cause.
 //
 // Parameters:
 //   - err: the error UpdateControlPlaneVersion returned; nil for success.
@@ -1316,10 +1658,9 @@ func VersionUpdateCallOutcome(err error, request controlplanev1.VersionUpdateReq
 // the tests can show the VersionSkipNotAllowed row, which Classify returns only once IBM's error code for the skip
 // refusal is recorded (it is not yet verified against IBM Cloud).
 //
-// TODO: both refusal messages assume that the control plane's next version is its next minor ("CAPIBM requests one
-// minor at a time", "set spec.version to the control plane's next minor"). After OpenShift 4.22 a control plane can
-// move to 4.23 or to 5.0; once IBM's per-cluster upgrade-path endpoint is stable, name the versions it lists for the
-// cluster (see the TODO on ibmversion.Minor.Next).
+// Both refusal messages name IBM's upgrade path, not a next minor: CAPIBM requests only a version the path lists, and
+// after OpenShift 4.22 it lists both 4.23 and 5.0, so the versions to choose from are in
+// status.controlPlaneVersion.available.
 //
 // Parameters:
 //   - class: the class of IBM's answer.
@@ -1342,14 +1683,15 @@ func versionUpdateOutcome(class kubernetesservice.ErrorClass, err error, request
 		result.Terminal, result.Reason = true, controlPlanePermissionDeniedReason
 		result.Message = versionUpdateDeniedPrefix(version) + fmt.Sprintf("%s: the credentials of %s need the Administrator "+
 			"platform role and the Manager service role of Kubernetes Service on the cluster's resource group. CAPIBM "+
-			"requests one minor at a time, so this is not IBM's refusal to skip versions; CAPIBM requests the update "+
+			"requests only a version IBM's upgrade path lists for the cluster, so this is not IBM's refusal to skip "+
+			"versions; CAPIBM requests the update "+
 			"again at %s", controlPlaneIBMReference(err), identityDescription, bindingTime(request.LastRequestTime.Add(VersionUpdateResendAfter)))
 	case kubernetesservice.ClassVersionSkipNotAllowed:
 		result.Terminal = true
 		result.Reason = controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason
-		result.Message = fmt.Sprintf("IBM refused the control plane update to %s as a version skip%s; set "+
-			"spec.version to the control plane's next minor; CAPIBM requests no update until the spec changes",
-			version, controlPlaneIBMReference(err))
+		result.Message = versionUpdateSkipPrefix(version) + fmt.Sprintf("%s; set spec.version to a version "+
+			"status.controlPlaneVersion.available lists; CAPIBM requests no update until the spec changes",
+			controlPlaneIBMReference(err))
 	case kubernetesservice.ClassCARotationInProgress:
 		result.Held = true
 		result.Reason = controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason
@@ -1377,6 +1719,16 @@ func versionUpdateOutcome(class kubernetesservice.ErrorClass, err error, request
 //   - version: the version UpdateControlPlaneVersion was sent, status.versionUpdateRequest.version.
 func versionUpdateDeniedPrefix(version string) string {
 	return fmt.Sprintf("IBM Cloud Kubernetes Service refused the control plane update to %s with HTTP 403", version)
+}
+
+// versionUpdateSkipPrefix returns the start of the VersionSkipNotAllowed message of IBM's version-skip refusal of
+// UpdateControlPlaneVersion for version (versionUpdateOutcome). It is the record of that refusal, which the refusal row
+// reads (ControlPlaneVersionInput.refusal): row 7 reports the same reason from IBM's upgrade path with another message.
+//
+// Parameters:
+//   - version: the version UpdateControlPlaneVersion was sent, status.versionUpdateRequest.version.
+func versionUpdateSkipPrefix(version string) string {
+	return fmt.Sprintf("IBM refused the control plane update to %s as a version skip", version)
 }
 
 // versionUpdateHeldPrefix returns the start of the message of IBM's Held answer to UpdateControlPlaneVersion for
@@ -1409,15 +1761,16 @@ func controlPlaneCallDefinitive(class kubernetesservice.ErrorClass) bool {
 }
 
 // controlPlaneInputFailure returns the VersionUpToDate condition for a call that fetched an input of
-// DecideControlPlaneAction (ListVersions for NeedsOfferedVersions, ListWorkers for NeedsWorkers) and failed with a
-// definitive answer (controlPlaneCallDefinitive), and true. DecideControlPlaneAction asks for these inputs only after a
-// raise of spec.version, when the condition of an earlier reconcile may still be the True of the old minor ("the
-// control plane runs ... as spec.version asks"), which would stay until the call succeeds. A 403 is
-// PermissionDenied, named like the UpdateControlPlaneVersion 403: the call, the Kubernetes Service roles (the
-// Administrator platform role and the Manager service role) and the identity by its Description. Every other definitive
-// answer (400, 404, a request kubernetesservice refused to send) is IBMAPIError. The messages carry IBM's HTTP status
-// and error code only, never the incident ID or IBM's description (controlPlaneIBMReference), and no time, so the same
-// failure writes the same condition on every reconcile and no status; the caller logs IBM's whole answer. It is pure.
+// DecideControlPlaneAction other than IBM's upgrade path (ListWorkers for NeedsWorkers; the upgrade path has
+// controlPlaneUpgradePathFailure) and failed with a definitive answer (controlPlaneCallDefinitive), and true.
+// DecideControlPlaneAction asks for these inputs only after a raise of spec.version, when the condition of an earlier
+// reconcile may still be the True of the old minor ("the control plane runs ... as spec.version asks"), which would
+// stay until the call succeeds. A 403 is PermissionDenied, named like the UpdateControlPlaneVersion 403: the call, the
+// Kubernetes Service roles (the Administrator platform role and the Manager service role) and the identity by its
+// Description. Every other definitive answer (400, 404, a request kubernetesservice refused to send) is IBMAPIError.
+// The messages carry IBM's HTTP status and error code only, never the incident ID or IBM's description
+// (controlPlaneIBMReference), and no time, so the same failure writes the same condition on every reconcile and no
+// status; the caller logs IBM's whole answer. It is pure.
 //
 // It returns false, and the caller writes no condition, for:
 //   - an answer that its own handling retries soon (401, 429, 5xx, network errors, unclassified answers): such a blip
@@ -1426,15 +1779,16 @@ func controlPlaneCallDefinitive(class kubernetesservice.ErrorClass) bool {
 //     no input then; the check keeps the condition right should that ever change;
 //   - an input that DecideControlPlaneAction itself rejects or reports (parse);
 //   - IBM's version-skip refusal of the request on record, which the refusal row keeps until the spec changes
-//     (keptVersionSkip). The version listing comes before that row (row 8), so a failed listing would otherwise replace
-//     the record: once the listing worked again, the refusal row would no longer find it, and row 12 would send
+//     (keptVersionSkip). DecideControlPlaneAction decides that row before it asks for any input, so no input call is
+//     made while it holds; the check keeps the record should that order ever change, because a failed call would
+//     otherwise replace it: once the call worked again, the refusal row would no longer find it, and row 12 would send
 //     UpdateControlPlaneVersion once more, only for IBM to refuse it again. The failure is still logged
 //     (controlPlaneCallFailed), and the call is made again at the next poll.
 //
-// A kept PermissionDenied refusal of UpdateControlPlaneVersion, by contrast, is replaced, and the condition then names
-// the input call that fails now: the refusal row keeps that record only until its resend time (VersionUpdateResendAfter
-// after the refused request), so losing it costs at most one UpdateControlPlaneVersion before that time once the
-// listing works again, which IBM refuses with 403 again while the role is still missing.
+// A kept PermissionDenied refusal of UpdateControlPlaneVersion needs no such check: the refusal row holds it, and asks
+// for no input, until its resend time (VersionUpdateResendAfter after the refused request), so an input call follows it
+// only once that time has passed, when the update is due to be requested again anyway; a failure of that call then
+// replaces the refusal with the condition of the call that fails now, which is what blocks the update at that point.
 //
 // Parameters:
 //   - in: the input of the decision that asked for the call.
@@ -1469,6 +1823,78 @@ func controlPlaneInputFailure(in ControlPlaneVersionInput, class kubernetesservi
 		return controlPlaneCondition(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
 			fmt.Sprintf("CAPIBM could not complete %s, so the control plane update to %s waits; %s, and the controller log names "+
 				"the cause", action, v.desired, retry)), true
+	}
+}
+
+// controlPlaneUpgradePathFailure returns the VersionUpToDate condition for a failed read of IBM's upgrade path that
+// DecideControlPlaneAction asked for (NeedsUpgradePath), and true. Unlike controlPlaneInputFailure it reports every
+// failure, the ones the step retries with backoff included (401, 429, 5xx, no answer, an answer CAPIBM cannot read):
+// without the path CAPIBM may not request any update, because it never requests a version the path did not list, so the
+// update waits for as long as the path cannot be read, and the condition must say so instead of keeping the True of the
+// old minor or a stale UpgradePending. The reason is PermissionDenied for a refusal of the credentials (HTTP 403, or
+// the GraphQL code FORBIDDEN), IBMAPIError otherwise. The message names IBM's answer by its HTTP status, IBM code or
+// GraphQL code only, never the incident ID or IBM's text, and no time, so the same failure writes the same condition
+// on every reconcile and no status; the caller logs IBM's whole answer (controlPlaneCallFailed). It is pure.
+//
+// It returns false, and the caller writes no condition, for a desired minor equal to the observed one (row 3's condition
+// is still accurate; DecideControlPlaneAction asks for no path then), for an input DecideControlPlaneAction itself
+// rejects or reports (parse), and for a kept version-skip refusal (keptVersionSkip, as controlPlaneInputFailure).
+//
+// Parameters:
+//   - in: the input of the decision that asked for the path.
+//   - class: kubernetesservice.Classify of the call's error.
+//   - err: the call's error.
+//   - identityDescription: credentials.Identity.Description of the identity the call used.
+func controlPlaneUpgradePathFailure(in ControlPlaneVersionInput, class kubernetesservice.ErrorClass, err error,
+	identityDescription string,
+) (metav1.Condition, bool) {
+	v, parseErr := in.parse()
+	if parseErr != nil || !v.controlPlaneParsed || v.desired == v.observed || in.keptVersionSkip(v) {
+		return metav1.Condition{}, false
+	}
+	retry := "CAPIBM asks again at the next poll of the control plane"
+	switch class {
+	case kubernetesservice.ClassRateLimited:
+		retry = "CAPIBM asks again once IBM's Retry-After has passed"
+	case kubernetesservice.ClassUnauthorized:
+		retry = "CAPIBM renews the credentials and asks again at the next poll of the control plane"
+	case kubernetesservice.ClassTransient, kubernetesservice.ClassUnknown:
+		retry = "CAPIBM asks again with backoff"
+	}
+	prefix := fmt.Sprintf("%s, so the control plane update to %s waits (CAPIBM requests only a version that path lists)",
+		upgradePathUnreadable(in.Cluster.ID, err), v.desired)
+	if class == kubernetesservice.ClassPermissionDenied {
+		return controlPlaneCondition(controlPlanePermissionDeniedReason, fmt.Sprintf("%s: the credentials of %s need %s on the "+
+			"cluster's resource group; %s", prefix, identityDescription, cpKubernetesServiceRoles, retry)), true
+	}
+	return controlPlaneCondition(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
+		fmt.Sprintf("%s; %s, and the controller log has IBM's answer", prefix, retry)), true
+}
+
+// upgradePathAnswer names a failed upgrade path read for a condition message: IBM's HTTP status and code, the GraphQL
+// code, IBM's answer that it does not know the cluster, a request CAPIBM refused to send, or no usable answer. It is
+// stable for the same failure: no incident ID, no IBM text.
+//
+// Parameters:
+//   - err: the error of KubernetesService.ListControlPlaneUpgrades (through the VersionsCache).
+func upgradePathAnswer(err error) string {
+	var apiErr *kubernetesservice.APIError
+	var graphQLErr *kubernetesservice.GraphQLError
+	switch {
+	case errors.As(err, &apiErr):
+		return fmt.Sprintf("IBM answered HTTP %d%s", apiErr.StatusCode, controlPlaneIBMReference(err))
+	case errors.As(err, &graphQLErr) && graphQLErr.Code != "":
+		return fmt.Sprintf("IBM answered with GraphQL errors (code %s)", graphQLErr.Code)
+	case errors.As(err, &graphQLErr):
+		return "IBM answered with GraphQL errors"
+	case errors.Is(err, kubernetesservice.ErrUpgradePathClusterNotFound):
+		return "IBM returned no cluster for its ID and resource group (spec.resourceGroup.id of the IBMCloudManagedCluster)"
+	case errors.Is(err, kubernetesservice.ErrCredentialsRejected):
+		return "the IAM token service rejected the credentials before the request was sent"
+	case errors.Is(err, kubernetesservice.ErrInvalidRequest):
+		return "CAPIBM could not build the request"
+	default:
+		return "IBM gave no usable answer (a timeout, a connection error, or an answer CAPIBM cannot read)"
 	}
 }
 

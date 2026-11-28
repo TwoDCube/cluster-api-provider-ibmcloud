@@ -69,8 +69,9 @@ type IBMCloudManagedControlPlaneReconciler struct {
 	ClientBuilder managedscope.ClientBuilder
 	// Prober verifies kubeconfigs against the workload API server before they are written and on every steady reconcile.
 	Prober workloadprobe.Prober
-	// VersionsCache caches IBM's offered versions per identity and region, so that a listing made with one identity's
-	// credentials is never served to another.
+	// VersionsCache caches IBM's offered versions per identity and region, and IBM's upgrade path of each cluster's
+	// control plane per identity, region and cluster, so that an answer read with one identity's credentials is never
+	// served to another.
 	VersionsCache *managedscope.VersionsCache
 	// Clock is the time source of every time-based decision; clock.RealClock{} in production.
 	Clock clock.PassiveClock

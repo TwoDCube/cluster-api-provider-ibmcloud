@@ -19,8 +19,11 @@ package managed
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -142,7 +145,9 @@ func validateDefaultedClusterName(clusterName string) *field.Error {
 // off every update is allowed without a warning.
 //
 // ctx is unused; oldCP is the stored object, whose status.controlPlaneVersion.current is the observed control plane
-// version; newCP is the object as the request would store it.
+// version, whose status.controlPlaneVersion.available are the minors IBM's upgrade path lists for it, and whose
+// status.controlPlaneVersion.target, status.versionUpdateRequest and VersionUpToDate condition tell a control plane
+// update in progress (controlPlanesUpdatesInProgress); newCP is the object as the request would store it.
 func (r *IBMCloudManagedControlPlane) ValidateUpdate(_ context.Context, oldCP, newCP *controlplanev1.IBMCloudManagedControlPlane) (admission.Warnings, error) {
 	if !r.ManagedKubernetesEnabled {
 		return nil, nil
@@ -154,10 +159,53 @@ func (r *IBMCloudManagedControlPlane) ValidateUpdate(_ context.Context, oldCP, n
 	if oldCP.Spec.Version == newCP.Spec.Version {
 		return warnings, nil
 	}
-	if err := validateMinorStep(oldCP.Status.ControlPlaneVersion.Current, newCP.Spec.Version); err != nil {
+	if err := validateMinorStep(oldCP.Status.ControlPlaneVersion.Current, newCP.Spec.Version,
+		oldCP.Status.ControlPlaneVersion.Available, versionUpdatesInProgress(oldCP)); err != nil {
 		return warnings, apierrors.NewInvalid(controlPlaneGroupKind, newCP.Name, field.ErrorList{err})
 	}
 	return warnings, nil
+}
+
+// versionUpdateInProgress is one sign in the stored status that the control plane is being moved to another version.
+type versionUpdateInProgress struct {
+	// version is the version it moves to, in IBM's grammar: IBM's target ("4.23.3_1560_openshift") or the version
+	// CAPIBM requested ("4.23_openshift").
+	version string
+	// evidence names the status that shows it, for the rejection message.
+	evidence string
+}
+
+// versionUpdatesInProgress returns the control plane updates the stored status shows in progress, from either side:
+//
+//   - IBM's: status.controlPlaneVersion.target, IBM's targetVersion, which IBM sets when it takes an update and keeps
+//     for the update's whole length (Confirmed by the IKS API team, 2026-11-23, and observed on IBM Cloud for IKS 1.35
+//     to 1.36 and ROKS 4.21 to 4.22). It is reported whatever spec.version and the condition say now, because the spec
+//     may have been set back to the control plane's minor meanwhile, which turns the condition True while IBM still
+//     runs the update; validateMinorStep counts it only when its minor is above the control plane's (a patch IBM
+//     applies is no minor update).
+//   - CAPIBM's: status.versionUpdateRequest.version while VersionUpToDate is False with the reason UpgradePending,
+//     which the controller sets when it requests the update and keeps while it waits for IBM to show it (the pending
+//     grace) and while IBM runs it; a refusal, a hold, a cancellation and a failed update each have their own reason,
+//     and nothing of the request is in progress then.
+//
+// The webhook reads what the controller already writes from IBM's state on every poll; it keeps no record of its own.
+//
+// cp is the stored object.
+func versionUpdatesInProgress(cp *controlplanev1.IBMCloudManagedControlPlane) []versionUpdateInProgress {
+	var updates []versionUpdateInProgress
+	if target := cp.Status.ControlPlaneVersion.Target; target != "" {
+		updates = append(updates, versionUpdateInProgress{version: target,
+			evidence: "status.controlPlaneVersion.target " + target})
+	}
+	condition := meta.FindStatusCondition(cp.Status.Conditions,
+		controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateCondition)
+	if requested := cp.Status.VersionUpdateRequest.Version; requested != "" && condition != nil &&
+		condition.Status == metav1.ConditionFalse &&
+		condition.Reason == controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason {
+		updates = append(updates, versionUpdateInProgress{version: requested,
+			evidence: "status.versionUpdateRequest.version " + requested + ", VersionUpToDate UpgradePending"})
+	}
+	return updates
 }
 
 // outboundTrafficProtectionValueBefore returns the outbound traffic protection an update of spec.outboundTrafficProtection
@@ -220,17 +268,35 @@ func (r *IBMCloudManagedControlPlane) ValidateDelete(ctx context.Context, cp *co
 		"delete Cluster %s instead; deleting the control plane alone would delete the IBM cluster", cluster.Name))
 }
 
-// validateMinorStep checks a new spec.version against the control plane's observed minor: it may not go below
-// that minor, because IBM cannot downgrade a control plane, and may be at most one minor above it, because IBM refuses
-// larger skips and CAPIBM runs no unattended upgrade chains. It returns nil when the step is allowed.
+// validateMinorStep checks a new spec.version against the control plane's observed minor and IBM's upgrade path for the
+// cluster: it may not go below the observed minor, because IBM cannot downgrade a control plane, and may go above it
+// only to a minor that IBM's upgrade path lists for the cluster (status.controlPlaneVersion.available), because IBM
+// updates a control plane only to a version it lists and CAPIBM runs no unattended upgrade chains. The versions do not
+// form a line (after OpenShift 4.22 both 4.23 and 5.0 follow), so the webhook names no next minor of its own. It never
+// calls IBM:
+// the controller writes the list from IBM's upgrade path at least once an hour and whenever the control plane's version
+// changes, and checks spec.version against IBM's answer again before it requests anything. It returns nil when the
+// step is allowed.
+//
+// While a control plane update to a minor above the observed one is in progress (inProgress), spec.version may also not
+// move to another minor above the observed one, even one the list holds: status.controlPlaneVersion.current and the
+// list stay those of the old minor until IBM has finished, so after OpenShift 4.22 a switch from a 4.23 in progress to
+// 5.0 would be admitted, and once 4.23 is done the controller would request 5.0 on its own: two control plane updates,
+// and with Automatic pools two worker rollouts, from one decision taken against a state that no longer holds. That is
+// the unattended chain this check exists to prevent, so the user chooses the next minor once
+// status.controlPlaneVersion.current reports the new one. The minor of the update itself and the observed minor (which
+// stops CAPIBM from requesting more; IBM finishes an update it took) are still admitted.
 //
 // observed is the stored status.controlPlaneVersion.current in IBM's grammar ("1.36.5_1537", "4.21.35_1537_openshift");
 // empty means no control plane was observed yet, so there is nothing to step from and every value passes. desired is
-// the new spec.version (MAJOR.MINOR, already checked by CEL). An observed value that does not parse is rejected
-// rather than skipped: the controller writes only values that parse (IBM's version without the " (pending)" marker),
-// so an unparsable one was written by hand, and letting a version change through unchecked could start a two-minor
-// skip.
-func validateMinorStep(observed, desired string) *field.Error {
+// the new spec.version (MAJOR.MINOR, already checked by CEL). available is the stored
+// status.controlPlaneVersion.available; an entry that does not parse is ignored (only the controller writes it).
+// inProgress are the control plane updates the stored status shows (versionUpdatesInProgress); one whose version does
+// not parse, or whose minor is not above the observed one (a patch IBM applies), is ignored (only the controller writes
+// them, and the controller requests nothing for a record it cannot parse). An observed value that does not parse is
+// rejected rather than skipped: the controller writes only values that parse (IBM's version without the " (pending)"
+// marker), so an unparsable one was written by hand, and letting a version change through unchecked could start a skip.
+func validateMinorStep(observed, desired string, available []string, inProgress []versionUpdateInProgress) *field.Error {
 	path := field.NewPath("spec", "version")
 	if observed == "" {
 		return nil
@@ -246,19 +312,47 @@ func validateMinorStep(observed, desired string) *field.Error {
 			"after that", observed, err))
 	}
 	currentMinor := current.MinorVersion()
-	// TODO: the highest allowed value and its message assume that the control plane's next version is its next minor.
-	// After OpenShift 4.22 a control plane can move to 4.23 or to 5.0; once IBM's per-cluster upgrade-path endpoint is
-	// stable, allow the versions it lists for the cluster instead (see the TODO on ibmversion.Minor.Next).
-	switch {
-	case want.Compare(currentMinor) < 0:
+	switch cmp := want.Compare(currentMinor); {
+	case cmp < 0:
 		return field.Invalid(path, desired, fmt.Sprintf("a control plane cannot be downgraded: it runs %s "+
 			"(status.controlPlaneVersion.current %s), so the lowest allowed value is %s", currentMinor, observed, currentMinor))
-	case want.Compare(currentMinor.Next()) > 0:
-		return field.Invalid(path, desired, fmt.Sprintf("the control plane moves up one minor at a time: it runs %s "+
-			"(status.controlPlaneVersion.current %s), so the highest allowed value is %s; raise it again once "+
-			"status.controlPlaneVersion.current reports %s", currentMinor, observed, currentMinor.Next(), currentMinor.Next()))
+	case cmp == 0:
+		return nil
 	}
-	return nil
+	for _, update := range inProgress {
+		moving, err := ibmversion.Parse(update.version)
+		if err != nil {
+			continue
+		}
+		if minor := moving.MinorVersion(); minor.Compare(currentMinor) > 0 && minor != want {
+			return field.Invalid(path, desired, fmt.Sprintf("a control plane update to %s is in progress (%s): an update in "+
+				"progress cannot be redirected, and CAPIBM runs no unattended upgrade chains, so spec.version can only be "+
+				"%s, or %s to request nothing more, until status.controlPlaneVersion.current reports %s; then raise it to a minor "+
+				"status.controlPlaneVersion.available lists for %s", minor, update.evidence, minor, currentMinor, minor, minor))
+		}
+	}
+	var listed []string
+	for _, entry := range available {
+		minor, err := ibmversion.ParseMinor(entry)
+		if err != nil {
+			continue
+		}
+		if minor == want {
+			return nil
+		}
+		listed = append(listed, minor.String())
+	}
+	// An empty list is either IBM's answer (nothing newer) or a path the controller could not read yet; only the
+	// controller knows which, and its VersionUpToDate message says so (it names a failed read).
+	allowed := "none (IBM's upgrade path lists no newer minor for this cluster, or the controller has not read it " +
+		"yet or cannot read it, which the VersionUpToDate message then says)"
+	if len(listed) > 0 {
+		allowed = strings.Join(listed, ", ")
+	}
+	return field.Invalid(path, desired, fmt.Sprintf("the control plane moves only to a minor IBM's upgrade path for this cluster "+
+		"lists: it runs %s (status.controlPlaneVersion.current %s), and status.controlPlaneVersion.available lists %s; raise "+
+		"spec.version to a minor listed there (the controller refreshes the list from IBM at least once an hour and "+
+		"whenever the control plane's version changes)", currentMinor, observed, allowed))
 }
 
 // owningClusterName returns the name of the Cluster that cp belongs to, whose metadata.name becomes the IBM cluster

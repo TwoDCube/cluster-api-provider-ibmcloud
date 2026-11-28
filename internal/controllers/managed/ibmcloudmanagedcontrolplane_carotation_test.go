@@ -44,7 +44,7 @@ import (
 // The CA rotation tests run Reconcile of a bound, initialized control plane through the CA rotation step
 // (ControlPlaneScope.reconcileCARotation, DecideCARotation), with the user-provided kubeconfig Secret of the control
 // plane version tests, so that the kubeconfig step makes no IBM call: every IBM call a test sees is the GetCluster of
-// the binding, the version listing of the control plane version step, or a call of the CA rotation step, and gomock
+// the binding, the upgrade path read of the control plane version step, or a call of the CA rotation step, and gomock
 // fails a test on every call it does not expect. IBM's steps follow the live rotation of 2026-11-26 (create about 33
 // minutes, rotate about 34), moved to the fake clock. The pool side, which replaces the workers, runs in the flow test
 // (crosscutting_test.go); here a pool's status.caRotation is written by the test.
@@ -83,8 +83,8 @@ func caStep(status string, trigger, completed time.Time) *kubernetesservice.Clus
 }
 
 // newCARotationFixture returns the fixture of a bound, initialized control plane that asks for a CA rotation after
-// caTestRotateAfter, with one IBMCloudManagedMachinePool of IBM pool caTestPoolID, and IBM's version listing allowed at
-// any time. setup changes the objects first.
+// caTestRotateAfter, with one IBMCloudManagedMachinePool of IBM pool caTestPoolID, and the read of IBM's upgrade path
+// allowed at any time. setup changes the objects first.
 func newCARotationFixture(t *testing.T, setup func(objs *cpObjects)) *cpFixture {
 	t.Helper()
 	f := newControlPlaneFixture(t, "1.36", func(objs *cpObjects) {
@@ -102,7 +102,7 @@ func newCARotationFixture(t *testing.T, setup func(objs *cpObjects)) *cpFixture 
 			setup(objs)
 		}
 	})
-	f.kube.EXPECT().ListVersions(gomock.Any()).Return(controlPlaneTestVersions(), nil).AnyTimes()
+	f.allowUpgrades(controlPlaneTestUpgrades())
 	return f
 }
 

@@ -1404,8 +1404,10 @@ func TestScaleDownDecisionPoint(t *testing.T) {
 
 func TestUpdateRequestVersion(t *testing.T) {
 	g := NewWithT(t)
-	g.Expect(UpdateRequestVersion(controlplanev1.DistributionKubernetes, ibmversion.Minor{Major: 1, Minor: 36}.Next())).To(Equal("1.37"))
-	g.Expect(UpdateRequestVersion(controlplanev1.DistributionOpenShift, ibmversion.Minor{Major: 4, Minor: 21}.Next())).To(Equal("4.22_openshift"))
+	g.Expect(UpdateRequestVersion(controlplanev1.DistributionKubernetes, ibmversion.Minor{Major: 1, Minor: 37})).To(Equal("1.37"))
+	g.Expect(UpdateRequestVersion(controlplanev1.DistributionOpenShift, ibmversion.Minor{Major: 4, Minor: 22})).To(Equal("4.22_openshift"))
+	// A new major, which IBM's upgrade path lists after OpenShift 4.22, takes the same minor-only form.
+	g.Expect(UpdateRequestVersion(controlplanev1.DistributionOpenShift, ibmversion.Minor{Major: 5, Minor: 0})).To(Equal("5.0_openshift"))
 	g.Expect(UpdateRequestVersion("Other", ibmversion.Minor{Major: 1, Minor: 37})).To(BeEmpty(), "an unknown distribution sends nothing")
 }
 

@@ -94,16 +94,6 @@ func newControlPlaneFixture(t *testing.T, desired string, setup func(objs *cpObj
 	return f
 }
 
-// controlPlaneTestVersions are the versions IBM offers in the control plane version tests: the next minors 1.37 and
-// 4.22 are offered.
-func controlPlaneTestVersions() *kubernetesservice.Versions {
-	return &kubernetesservice.Versions{
-		Kubernetes: []kubernetesservice.ReleaseVersion{{Major: 1, Minor: 35, Patch: 9}, {Major: 1, Minor: 36, Patch: 5, Default: true},
-			{Major: 1, Minor: 37, Patch: 1}},
-		OpenShift: []kubernetesservice.ReleaseVersion{{Major: 4, Minor: 21, Patch: 35}, {Major: 4, Minor: 22, Patch: 3}},
-	}
-}
-
 // controlPlaneTestWorkers returns one deployed worker per version, with IDs w0, w1, ...
 func controlPlaneTestWorkers(versions ...string) []kubernetesservice.Worker {
 	workers := make([]kubernetesservice.Worker, 0, len(versions))
@@ -129,9 +119,42 @@ func expectVersionUpdate(g Gomega, got, want controlplanev1.VersionUpdateRequest
 		got.LastRequestTime.UTC(), want.LastRequestTime.UTC())
 }
 
-// expectVersions expects one ListVersions, answered with controlPlaneTestVersions.
-func (f *cpFixture) expectVersions() *gomock.Call {
-	return f.kube.EXPECT().ListVersions(gomock.Any()).Return(controlPlaneTestVersions(), nil)
+// controlPlaneTestUpgrades is IBM's upgrade path of the fixtures' IKS control plane on 1.36 in the control plane
+// version tests: it can move to 1.37 (1.37.1_1517), and IBM lists no newer patch of 1.36.
+func controlPlaneTestUpgrades() *kubernetesservice.ControlPlaneUpgrades {
+	return &kubernetesservice.ControlPlaneUpgrades{Versions: []kubernetesservice.ControlPlaneUpgradeVersion{
+		{Major: 1, Minor: 37, Patch: 1, Build: 1517}}}
+}
+
+// controlPlaneTestUpgradesOpenShift is controlPlaneTestUpgrades for the fixtures' ROKS control plane on 4.21: it can
+// move to 4.22.
+func controlPlaneTestUpgradesOpenShift() *kubernetesservice.ControlPlaneUpgrades {
+	return &kubernetesservice.ControlPlaneUpgrades{Versions: []kubernetesservice.ControlPlaneUpgradeVersion{
+		{Major: 4, Minor: 22, Patch: 3, Build: 1540, Flavor: "openshift"}}}
+}
+
+// cpNoUpgrades is IBM's upgrade path of a control plane with nothing to move to: the empty list IBM answered on IBM
+// Cloud for a control plane on the newest version.
+func cpNoUpgrades() *kubernetesservice.ControlPlaneUpgrades {
+	return &kubernetesservice.ControlPlaneUpgrades{Versions: []kubernetesservice.ControlPlaneUpgradeVersion{}}
+}
+
+// expectUpgrades expects one read of IBM's upgrade path of the bound cluster, with its resource group, answered with
+// controlPlaneTestUpgrades.
+func (f *cpFixture) expectUpgrades() *gomock.Call {
+	return f.expectUpgradesAnswer(controlPlaneTestUpgrades(), nil)
+}
+
+// expectUpgradesAnswer expects one read of IBM's upgrade path of the bound cluster, with its resource group, answered
+// with upgrades or err.
+func (f *cpFixture) expectUpgradesAnswer(upgrades *kubernetesservice.ControlPlaneUpgrades, err error) *gomock.Call {
+	return f.kube.EXPECT().ListControlPlaneUpgrades(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(upgrades, err)
+}
+
+// allowUpgrades allows any number of reads of IBM's upgrade path of the bound cluster, answered with upgrades, for the
+// tests that are not about it (the status report reads it on every reconcile through the cache).
+func (f *cpFixture) allowUpgrades(upgrades *kubernetesservice.ControlPlaneUpgrades) {
+	f.kube.EXPECT().ListControlPlaneUpgrades(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(upgrades, nil).AnyTimes()
 }
 
 // expectWorkers expects one ListWorkers of the bound cluster, answered with workers.
@@ -163,8 +186,8 @@ func (f *cpFixture) expectUpdateControlPlaneVersion(version string, answer error
 }
 
 // expectRequest expects the calls of one request: GetCluster answering c, ListWorkers answering workers, and
-// UpdateControlPlaneVersion to version answering answer, in this order. The offered versions come from the cache or
-// from an expectation the test sets.
+// UpdateControlPlaneVersion to version answering answer, in this order. IBM's upgrade path comes from the cache or from
+// an expectation the test sets.
 func (f *cpFixture) expectRequest(c *kubernetesservice.Cluster, workers []kubernetesservice.Worker, version string, answer error) {
 	gomock.InOrder(f.expectObserve(c), f.expectWorkers(workers), f.expectUpdateControlPlaneVersion(version, answer))
 }
@@ -225,7 +248,7 @@ func TestControlPlaneVersionUpdateRequest(t *testing.T) {
 	t.Run("status versionUpdateRequest is written before UpdateControlPlaneVersion without force and IBM accepts", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.37", nil)
-		f.expectVersions()
+		f.expectUpgrades()
 		f.expectRequest(cpCluster("normal"), controlPlaneTestWorkers("1.36.5_1540", "1.35.9_1530"), "1.37", nil)
 
 		result, err := f.reconcile()
@@ -260,7 +283,7 @@ func TestControlPlaneVersionUpdateRequest(t *testing.T) {
 	t.Run("ROKS requests the openshift minor", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "4.22", withOpenShift)
-		f.expectVersions()
+		f.expectUpgradesAnswer(controlPlaneTestUpgradesOpenShift(), nil)
 		f.expectRequest(roksCluster(), controlPlaneTestWorkers("4.21.40_1540_openshift"), "4.22_openshift", nil)
 
 		_, err := f.reconcile()
@@ -272,7 +295,7 @@ func TestControlPlaneVersionUpdateRequest(t *testing.T) {
 	t.Run("409 already requested is UpgradePending", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.37", nil)
-		f.expectVersions()
+		f.expectUpgrades()
 		f.expectRequest(cpCluster("normal"), nil, "1.37", ibmError(kubernetesservice.OpUpdateControlPlaneVersion, http.StatusConflict, ""))
 
 		result, err := f.reconcile()
@@ -305,7 +328,7 @@ func TestControlPlaneVersionUpdateRequest(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
 			f := newControlPlaneFixture(t, "1.37", nil)
-			f.expectVersions()
+			f.expectUpgrades()
 			f.expectRequest(cpCluster("normal"), nil, "1.37", ibmError(kubernetesservice.OpUpdateControlPlaneVersion, tc.status, tc.code))
 
 			result, err := f.reconcile()
@@ -328,7 +351,7 @@ func TestControlPlaneVersionUpdateRequest(t *testing.T) {
 
 			// After rotation_complete the request goes out at once, as the first attempt.
 			_, err = f.reconcileAt(2*time.Hour, func() {
-				f.expectVersions() // the hourly listing of the offered versions
+				f.expectUpgrades() // the hourly read of IBM's upgrade path
 				f.expectRequest(withLiveControlPlane(t, cpCluster("normal"), "iks-getCluster-ca-rotation_complete.json"), nil, "1.37", nil)
 			})
 			g.Expect(err).NotTo(HaveOccurred())
@@ -346,7 +369,7 @@ func TestControlPlaneVersionUpdateRequest(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.37", nil)
 		e27fd := ibmError(kubernetesservice.OpUpdateControlPlaneVersion, http.StatusConflict, "E27fd")
-		f.expectVersions()
+		f.expectUpgrades()
 		f.expectRequest(cpCluster("normal"), nil, "1.37", e27fd)
 
 		result, err := f.reconcile()
@@ -384,7 +407,7 @@ func TestControlPlaneVersionUpdateRequest(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.37", nil)
 		f.failStatusPatch = func(body string) bool { return strings.Contains(body, `"versionUpdateRequest"`) }
-		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.expectVersions(), f.expectWorkers(nil)) // no UpdateControlPlaneVersion
+		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.expectUpgrades(), f.expectWorkers(nil)) // no UpdateControlPlaneVersion
 
 		_, err := f.reconcile()
 
@@ -401,7 +424,7 @@ func TestControlPlaneVersionUpdateRequest(t *testing.T) {
 	t.Run("a failed call is retried after the grace only", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.37", nil)
-		f.expectVersions()
+		f.expectUpgrades()
 		f.expectRequest(cpCluster("normal"), nil, "1.37", ibmError(kubernetesservice.OpUpdateControlPlaneVersion, http.StatusBadGateway, ""))
 
 		_, err := f.reconcile()
@@ -418,7 +441,7 @@ func TestControlPlaneVersionUpdateRequest(t *testing.T) {
 	t.Run("a 401 rebuilds only this identity's authenticator", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.37", nil)
-		f.expectVersions()
+		f.expectUpgrades()
 		f.expectRequest(cpCluster("normal"), nil, "1.37", ibmError(kubernetesservice.OpUpdateControlPlaneVersion, http.StatusUnauthorized, ""))
 
 		result, err := f.reconcile()
@@ -431,7 +454,7 @@ func TestControlPlaneVersionUpdateRequest(t *testing.T) {
 	t.Run("a 429 waits for IBM's Retry-After", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.37", nil)
-		f.expectVersions()
+		f.expectUpgrades()
 		f.expectRequest(cpCluster("normal"), nil, "1.37", &kubernetesservice.APIError{Operation: kubernetesservice.OpUpdateControlPlaneVersion,
 			StatusCode: http.StatusTooManyRequests, RetryAfter: 10 * time.Minute})
 
@@ -450,7 +473,7 @@ func TestControlPlaneVersionUpdateBackoff(t *testing.T) {
 	t.Run("no second UpdateControlPlaneVersion within the grace and none ever after IBM took the update", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.37", nil)
-		f.kube.EXPECT().ListVersions(gomock.Any()).Return(controlPlaneTestVersions(), nil).AnyTimes()
+		f.allowUpgrades(controlPlaneTestUpgrades())
 		normal := cpCluster("normal")
 		observeOnly := func() { f.expectObserve(normal) }
 		request := func(version string) func() {
@@ -492,7 +515,7 @@ func TestControlPlaneVersionUpdateBackoff(t *testing.T) {
 		f := newControlPlaneFixture(t, "1.37", func(objs *cpObjects) {
 			objs.cp.Status.VersionUpdateRequest = controlPlaneRecorded("1.37", -10*time.Minute, 1)
 		})
-		f.kube.EXPECT().ListVersions(gomock.Any()).Return(controlPlaneTestVersions(), nil).AnyTimes()
+		f.allowUpgrades(controlPlaneTestUpgrades())
 		f.expectRequest(cpCluster("normal"), nil, "1.37", nil)
 
 		_, err := f.reconcile()
@@ -510,7 +533,7 @@ func TestControlPlaneVersionUpdateBackoff(t *testing.T) {
 		})
 		updating := cpCluster("normal")
 		updating.ControlPlaneKubeVersion, updating.TargetVersion = "1.36.5_1537 --> 1.37.1_1550 (pending)", "1.37.1_1550"
-		f.kube.EXPECT().ListVersions(gomock.Any()).Return(controlPlaneTestVersions(), nil).AnyTimes()
+		f.allowUpgrades(controlPlaneTestUpgrades())
 		f.expectObserve(updating)
 
 		_, err := f.reconcile()
@@ -527,8 +550,8 @@ func TestControlPlaneVersionUpdateBackoff(t *testing.T) {
 func TestControlPlaneVersionUpdateRefusal(t *testing.T) {
 	const deniedMessage = "IBM Cloud Kubernetes Service refused the control plane update to 1.37 with HTTP 403 (IBM code E3c1a): the " +
 		"credentials of the CAPIBM controller identity need the Administrator platform role and the Manager service role of " +
-		"Kubernetes Service on the cluster's resource group. CAPIBM requests one minor at a time, so this is not IBM's " +
-		"refusal to skip versions; CAPIBM requests the update again at 2026-11-16T04:05:30Z"
+		"Kubernetes Service on the cluster's resource group. CAPIBM requests only a version IBM's upgrade path lists for " +
+		"the cluster, so this is not IBM's refusal to skip versions; CAPIBM requests the update again at 2026-11-16T04:05:30Z"
 	forbidden := func(incident string) error {
 		return ibmErrorWithIncident(kubernetesservice.OpUpdateControlPlaneVersion, http.StatusForbidden, "E3c1a", incident)
 	}
@@ -536,7 +559,7 @@ func TestControlPlaneVersionUpdateRefusal(t *testing.T) {
 	t.Run("403 without a skip code is PermissionDenied held until the retry time then one request", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.37", nil)
-		f.kube.EXPECT().ListVersions(gomock.Any()).Return(controlPlaneTestVersions(), nil).AnyTimes()
+		f.allowUpgrades(controlPlaneTestUpgrades())
 		normal := cpCluster("normal")
 		f.expectRequest(normal, nil, "1.37", forbidden("incident-a"))
 
@@ -585,7 +608,7 @@ func TestControlPlaneVersionUpdateRefusal(t *testing.T) {
 		persisted := make([]written, 0, len(incidents))
 		for _, incident := range incidents {
 			f := newControlPlaneFixture(t, "1.37", nil)
-			f.expectVersions()
+			f.expectUpgrades()
 			f.expectRequest(cpCluster("normal"), nil, "1.37", forbidden(incident))
 			_, err := f.reconcile()
 			g.Expect(err).NotTo(HaveOccurred())
@@ -605,7 +628,7 @@ func TestControlPlaneVersionUpdateRefusal(t *testing.T) {
 	t.Run("the incident ID goes to the controller log and not into the condition", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.37", nil)
-		f.expectVersions()
+		f.expectUpgrades()
 		f.expectRequest(cpCluster("normal"), nil, "1.37", forbidden("incident-a"))
 		captured := &capturedLog{}
 
@@ -628,7 +651,7 @@ func TestControlPlaneVersionUpdateRefusal(t *testing.T) {
 	t.Run("a recorded version skip refusal stays until the generation changes", func(t *testing.T) {
 		g := NewWithT(t)
 		refusal := "IBM refused the control plane update to 1.37 as a version skip (IBM code E9999); set spec.version to " +
-			"the control plane's next minor; CAPIBM requests no update until the spec changes"
+			"a version status.controlPlaneVersion.available lists; CAPIBM requests no update until the spec changes"
 		f := newControlPlaneFixture(t, "1.37", func(objs *cpObjects) {
 			objs.cp.Status.VersionUpdateRequest = controlPlaneRecorded("1.37", -2*time.Hour, 1)
 			objs.cp.Status.Conditions = append(objs.cp.Status.Conditions, metav1.Condition{
@@ -636,7 +659,7 @@ func TestControlPlaneVersionUpdateRefusal(t *testing.T) {
 				Reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason,
 				Message: refusal, ObservedGeneration: controlPlaneTestGeneration, LastTransitionTime: metav1.NewTime(cpTestStart.Add(-2 * time.Hour))})
 		})
-		f.kube.EXPECT().ListVersions(gomock.Any()).Return(controlPlaneTestVersions(), nil).AnyTimes()
+		f.allowUpgrades(controlPlaneTestUpgrades())
 
 		result, err := f.reconcileAt(0, func() { f.expectObserve(cpCluster("normal")) })
 
@@ -656,10 +679,10 @@ func TestControlPlaneVersionUpdateRefusal(t *testing.T) {
 }
 
 func TestControlPlaneVersionCallBudget(t *testing.T) {
-	t.Run("an up-to-date control plane costs GetCluster and an hourly version listing", func(t *testing.T) {
+	t.Run("an up-to-date control plane costs GetCluster and an hourly upgrade path read", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.36", nil)
-		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().ListVersions(gomock.Any()).Return(cpOfferedVersions(), nil))
+		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.expectUpgradesAnswer(cpNoUpgrades(), nil))
 
 		result, err := f.reconcile()
 
@@ -678,19 +701,21 @@ func TestControlPlaneVersionCallBudget(t *testing.T) {
 			_, err = f.reconcileAt(after, func() { f.expectObserve(cpCluster("normal")) })
 			g.Expect(err).NotTo(HaveOccurred())
 		}
-		// An hour after the listing IBM is asked again.
+		// An hour after the read IBM is asked again.
 		_, err = f.reconcileAt(time.Hour, func() {
-			gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().ListVersions(gomock.Any()).Return(cpOfferedVersions(), nil))
+			gomock.InOrder(f.expectObserve(cpCluster("normal")), f.expectUpgradesAnswer(cpNoUpgrades(), nil))
 		})
 		g.Expect(err).NotTo(HaveOccurred())
 	})
 
-	t.Run("a held request lists no workers and reads versions through the cache", func(t *testing.T) {
+	t.Run("a held request lists no workers and reads the upgrade path through the cache", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.37", func(objs *cpObjects) {
 			objs.cp.Status.VersionUpdateRequest = controlPlaneRecorded("1.37", -time.Minute, 1)
 		})
-		f.expectVersions().Times(1) // one ListVersions for both reconciles: the per-identity cache answers the second
+		// One read for both reconciles, for status only (the grace row holds the request before the path is needed): the
+		// cache answers the second.
+		f.expectUpgrades().Times(1)
 
 		for _, after := range []time.Duration{0, time.Minute} {
 			_, err := f.reconcileAt(after, func() { f.expectObserve(cpCluster("normal")) })
@@ -715,8 +740,8 @@ func TestControlPlaneVersionCallBudget(t *testing.T) {
 		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
 		rateLimited := &kubernetesservice.APIError{Operation: kubernetesservice.OpGetAdminKubeconfig, StatusCode: http.StatusTooManyRequests,
 			RetryAfter: 10 * time.Minute}
-		// No ListVersions, no ListWorkers and no UpdateControlPlaneVersion inside IBM's wait: gomock fails the test on
-		// any of them.
+		// No upgrade path read, no ListWorkers and no UpdateControlPlaneVersion inside IBM's wait: gomock fails the
+		// test on any of them.
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
 			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, kubernetesservice.KubeconfigEndpointDefault).Return(nil, rateLimited))
 
@@ -733,7 +758,7 @@ func TestControlPlaneVersionCallBudget(t *testing.T) {
 		// Retry-After later the refresh attempt is on record, so the kubeconfig step waits for its own backoff, and the
 		// step requests the update.
 		_, err = f.reconcileAt(10*time.Minute, func() {
-			f.expectVersions()
+			f.expectUpgrades()
 			f.expectRequest(cpCluster("normal"), nil, "1.37", nil)
 		})
 		g.Expect(err).NotTo(HaveOccurred())
@@ -744,7 +769,7 @@ func TestControlPlaneVersionCallBudget(t *testing.T) {
 		g := NewWithT(t)
 		// The Secret is CAPIBM's own and its CA expires in 6 h, so the kubeconfig step fetches the CA again and asks to
 		// look at it again after MinRequeue (1 m). The control plane version step runs after it in the same reconcile,
-		// and IBM answers its ListVersions with 429 and a Retry-After of 10 m.
+		// and IBM answers its upgrade path read with 429 and a Retry-After of 10 m.
 		ca := newTestClusterCA(t, cpTestStart.Add(6*time.Hour))
 		creds := kubeconfigCredentials{ca: ca, admin: ca.issueAdmin(t, cpTestAdminCN, cpTestStart.Add(-time.Hour), cpTestStart.Add(5*time.Hour))}
 		value := buildTestKubeconfig(t, cpTestServer, managedkubeconfig.ClusterCA, creds)
@@ -758,13 +783,13 @@ func TestControlPlaneVersionCallBudget(t *testing.T) {
 		prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
 			f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: ca.pem}, nil),
-			f.kube.EXPECT().ListVersions(gomock.Any()).Return(nil, &kubernetesservice.APIError{Operation: kubernetesservice.OpListVersions,
+			f.expectUpgradesAnswer(nil, &kubernetesservice.APIError{Operation: kubernetesservice.OpListControlPlaneUpgrades,
 				StatusCode: http.StatusTooManyRequests, RetryAfter: 10 * time.Minute}))
 
 		result, err := f.reconcile()
 
 		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(f.controlPlane().Status.VersionUpdateRequest).To(BeZero(), "no UpdateControlPlaneVersion without the offered versions")
+		g.Expect(f.controlPlane().Status.VersionUpdateRequest).To(BeZero(), "no UpdateControlPlaneVersion without IBM's upgrade path")
 		// The next reconcile starts with GetCluster, a call of the same identity, so the CA re-check waits too.
 		g.Expect(result.RequeueAfter).To(BeNumerically(">=", 10*time.Minute), "never before Retry-After, not even for the CA re-check")
 		g.Expect(result.RequeueAfter).To(BeNumerically("<", 11*time.Minute))
@@ -775,7 +800,7 @@ func TestControlPlaneVersionCallBudget(t *testing.T) {
 		f := newControlPlaneFixture(t, "1.36", nil)
 		patching := cpCluster("normal")
 		patching.TargetVersion = "1.36.6_1541"
-		gomock.InOrder(f.expectObserve(patching), f.expectVersions())
+		gomock.InOrder(f.expectObserve(patching), f.expectUpgrades())
 
 		result, err := f.reconcile()
 
@@ -793,7 +818,7 @@ func TestControlPlaneVersionCallBudget(t *testing.T) {
 		f := newControlPlaneFixture(t, "1.36", nil)
 		patched := cpCluster("normal")
 		patched.ControlPlaneKubeVersion, patched.TargetVersion = "1.36.6_1541", "1.36.6_1541"
-		gomock.InOrder(f.expectObserve(patched), f.expectVersions())
+		gomock.InOrder(f.expectObserve(patched), f.expectUpgrades())
 
 		_, err := f.reconcile()
 
@@ -808,7 +833,7 @@ func TestControlPlaneVersionCallBudget(t *testing.T) {
 		f := newControlPlaneFixture(t, "1.37", func(objs *cpObjects) {
 			objs.cp.Status.Initialization.ControlPlaneInitialized = nil
 		})
-		// The user's Secret does not pass the probe, so the control plane stays uninitialized: no ListVersions, no
+		// The user's Secret does not pass the probe, so the control plane stays uninitialized: no upgrade path read, no
 		// ListWorkers and no condition of the control plane version step.
 		f.r.Prober.(*kubeconfigProber).setAnswer(func(probedKubeconfig) (workloadprobe.Result, error) {
 			return workloadprobe.Result{}, probeFailure(workloadprobe.FailureUnreachable, "SelfSubjectReview")
@@ -826,29 +851,31 @@ func TestControlPlaneVersionCallBudget(t *testing.T) {
 }
 
 // controlPlaneAvailableNote is the note the True VersionUpToDate message of the control plane version tests carries
-// while IBM offers 1.37 and 1.38 above the control plane's 1.36.
-const controlPlaneAvailableNote = "; update available: IBM offers 1.37, 1.38; raise spec.version to update"
+// while IBM's upgrade path lists 1.37 and 1.38 above the control plane's 1.36.
+const controlPlaneAvailableNote = "; update available: IBM's upgrade path for this cluster lists 1.37, 1.38; raise spec.version to update"
 
-// controlPlaneTwoNewerVersions are IBM's offered versions with two minors above the control plane's 1.36 and one above
-// ROKS 4.21.
-func controlPlaneTwoNewerVersions() *kubernetesservice.Versions {
-	versions := controlPlaneTestVersions()
-	versions.Kubernetes = append(versions.Kubernetes, kubernetesservice.ReleaseVersion{Major: 1, Minor: 38, Patch: 0})
-	return versions
+// controlPlaneTwoNewerUpgrades is IBM's upgrade path with two minors above the control plane's 1.36 and a newer patch
+// of 1.36.
+func controlPlaneTwoNewerUpgrades() *kubernetesservice.ControlPlaneUpgrades {
+	upgrades := controlPlaneTestUpgrades()
+	upgrades.Versions = append(upgrades.Versions, kubernetesservice.ControlPlaneUpgradeVersion{Major: 1, Minor: 38, Patch: 0, Build: 1520},
+		kubernetesservice.ControlPlaneUpgradeVersion{Major: 1, Minor: 36, Patch: 6, Build: 1550})
+	return upgrades
 }
 
 // TestControlPlaneVersionAvailableUpdates runs the informational "update available" signal through Reconcile: the
-// minors IBM offers above the control plane's go to status.controlPlaneVersion.available and into the message of a
-// VersionUpToDate that stays True, the VersionsCache keeps IBM's listing to once an hour, a repeat writes no
-// status, and a failed listing changes neither the list nor the condition.
+// minors IBM's upgrade path lists above the control plane's go to status.controlPlaneVersion.available, the control
+// plane patch it lists to status.controlPlaneVersion.availablePatch, and both into the message of a VersionUpToDate
+// that stays True; the VersionsCache keeps IBM's read to once an hour per control plane version, a repeat writes no
+// status, and a failed read changes neither the values nor the condition.
 func TestControlPlaneVersionAvailableUpdates(t *testing.T) {
 	const upToDate136 = "the control plane runs 1.36.5_1537, minor 1.36 as spec.version asks; IBM applies control plane patches itself"
+	const patchNote = "; IBM lists control plane patch 1.36.6_1550 for this cluster, which IBM applies itself"
 
-	t.Run("newer minors are listed and named while the control plane stays up to date, and a repeat writes nothing", func(t *testing.T) {
+	t.Run("newer versions are listed and named while the control plane stays up to date, and a repeat writes nothing", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.36", nil)
-		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().ListVersions(gomock.Any()).Return(controlPlaneTwoNewerVersions(), nil))
+		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.expectUpgradesAnswer(controlPlaneTwoNewerUpgrades(), nil))
 
 		result, err := f.reconcile()
 
@@ -856,22 +883,23 @@ func TestControlPlaneVersionAvailableUpdates(t *testing.T) {
 		expectRequeue(g, result, 5*time.Minute)
 		cp := f.controlPlane()
 		g.Expect(cp.Status.ControlPlaneVersion.Available).To(Equal([]string{"1.37", "1.38"}))
+		g.Expect(cp.Status.ControlPlaneVersion.AvailablePatch).To(Equal("1.36.6_1550"))
 		upToDate := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateCondition,
 			metav1.ConditionTrue, controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateReason)
-		g.Expect(upToDate.Message).To(Equal(upToDate136 + controlPlaneAvailableNote))
-		g.Expect(cp.Status.VersionUpdateRequest).To(BeZero(), "an available minor is never requested")
+		g.Expect(upToDate.Message).To(Equal(upToDate136 + patchNote + controlPlaneAvailableNote))
+		g.Expect(cp.Status.VersionUpdateRequest).To(BeZero(), "an available minor or patch is never requested")
 		settled := len(f.patches())
 
-		// The next poll: the VersionsCache answers, and the same list and condition write no status.
+		// The next poll: the VersionsCache answers, and the same values and condition write no status.
 		_, err = f.reconcileAt(5*time.Minute, func() { f.expectObserve(cpCluster("normal")) })
 		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(f.patches()).To(HaveLen(settled), "no status write for the same list")
+		g.Expect(f.patches()).To(HaveLen(settled), "no status write for the same values")
 	})
 
-	t.Run("ROKS lists the newer OpenShift minors only", func(t *testing.T) {
+	t.Run("ROKS lists the OpenShift minors IBM's upgrade path lists for it", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "4.21", withOpenShift)
-		gomock.InOrder(f.expectObserve(roksCluster()), f.kube.EXPECT().ListVersions(gomock.Any()).Return(controlPlaneTwoNewerVersions(), nil))
+		gomock.InOrder(f.expectObserve(roksCluster()), f.expectUpgradesAnswer(controlPlaneTestUpgradesOpenShift(), nil))
 
 		_, err := f.reconcile()
 
@@ -880,81 +908,100 @@ func TestControlPlaneVersionAvailableUpdates(t *testing.T) {
 		g.Expect(cp.Status.ControlPlaneVersion.Available).To(Equal([]string{"4.22"}))
 		upToDate := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateCondition,
 			metav1.ConditionTrue, controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateReason)
-		g.Expect(upToDate.Message).To(HaveSuffix("; update available: IBM offers 4.22; raise spec.version to update"))
+		g.Expect(upToDate.Message).To(HaveSuffix("; update available: IBM's upgrade path for this cluster lists 4.22; raise " +
+			"spec.version to update"))
 	})
 
-	t.Run("a failed listing keeps the list and the condition until IBM answers again", func(t *testing.T) {
+	t.Run("a failed read keeps the values and the True condition, which says why, until IBM answers again", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.36", nil)
-		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.expectVersions())
+		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.expectUpgrades())
 		_, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		before := f.controlPlane()
 		g.Expect(before.Status.ControlPlaneVersion.Available).To(Equal([]string{"1.37"}))
 		kept := conditions.Get(before, controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateCondition).DeepCopy()
-		g.Expect(kept.Message).To(Equal(upToDate136 + "; update available: IBM offers 1.37; raise spec.version to update"))
-		settled := len(f.patches())
+		g.Expect(kept.Message).To(Equal(upToDate136 + "; update available: IBM's upgrade path for this cluster lists 1.37; " +
+			"raise spec.version to update"))
 
-		failures := []error{
-			ibmError(kubernetesservice.OpListVersions, http.StatusInternalServerError, ""),
-			ibmErrorWithIncident(kubernetesservice.OpListVersions, http.StatusForbidden, "E3c1a", "incident-a"),
-			&kubernetesservice.APIError{Operation: kubernetesservice.OpListVersions, StatusCode: http.StatusTooManyRequests,
-				RetryAfter: 3 * time.Minute},
+		failures := []struct {
+			answer error
+			// problem is the note the True message carries for it.
+			problem string
+		}{
+			{answer: ibmError(kubernetesservice.OpListControlPlaneUpgrades, http.StatusInternalServerError, ""),
+				problem: "IBM answered HTTP 500"},
+			{answer: ibmErrorWithIncident(kubernetesservice.OpListControlPlaneUpgrades, http.StatusForbidden, "E3c1a", "incident-a"),
+				problem: "IBM answered HTTP 403 (IBM code E3c1a)"},
+			{answer: &kubernetesservice.APIError{Operation: kubernetesservice.OpListControlPlaneUpgrades,
+				StatusCode: http.StatusTooManyRequests, RetryAfter: 3 * time.Minute}, problem: "IBM answered HTTP 429"},
+			{answer: &kubernetesservice.GraphQLError{Operation: kubernetesservice.OpListControlPlaneUpgrades, StatusCode: http.StatusOK,
+				Code: "GRAPHQL_VALIDATION_FAILED", Count: 1}, problem: "IBM answered with GraphQL errors (code GRAPHQL_VALIDATION_FAILED)"},
 		}
-		for i, answer := range failures {
-			// The first listing is an hour old, and each failure comes once the VersionsCache's hold of the one before
+		for i, failure := range failures {
+			// The first read is an hour old, and each failure comes once the VersionsCache's hold of the one before
 			// is over, so IBM is asked each time.
 			at := time.Hour + time.Duration(i)*managedscope.VersionsFailureHold
 			result, err := f.reconcileAt(at, func() {
-				gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().ListVersions(gomock.Any()).Return(nil, answer))
+				gomock.InOrder(f.expectObserve(cpCluster("normal")), f.expectUpgradesAnswer(nil, failure.answer))
 			})
 
-			g.Expect(err).NotTo(HaveOccurred(), "the listing is informational: its failure is no reconcile error (%v)", answer)
+			g.Expect(err).NotTo(HaveOccurred(), "the read is informational: its failure is no reconcile error (%v)", failure.answer)
 			expectRequeue(g, result, 5*time.Minute)
 			cp := f.controlPlane()
-			g.Expect(cp.Status.ControlPlaneVersion.Available).To(Equal([]string{"1.37"}), "the last list is kept (%v)", answer)
-			g.Expect(conditions.Get(cp, controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateCondition)).To(Equal(kept),
-				"the condition is not touched (%v)", answer)
-			g.Expect(f.patches()).To(HaveLen(settled), "no status write (%v)", answer)
+			g.Expect(cp.Status.ControlPlaneVersion.Available).To(Equal([]string{"1.37"}), "the last list is kept (%v)", failure.answer)
+			upToDate := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateCondition,
+				metav1.ConditionTrue, controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateReason)
+			g.Expect(upToDate.Message).To(Equal(kept.Message+"; CAPIBM cannot read IBM's upgrade path for IBM cluster "+
+				cpIKSClusterID+": "+failure.problem+", so status.controlPlaneVersion.available and "+
+				"status.controlPlaneVersion.availablePatch keep their last values"), "the True message says why (%v)", failure.answer)
+			g.Expect(upToDate.LastTransitionTime.Equal(&kept.LastTransitionTime)).To(BeTrue(), "still True (%v)", failure.answer)
+			settled := len(f.patches())
 
-			// Within the hold the failure is answered from the cache: GetCluster only (gomock fails the test on a call).
+			// Within the hold the failure is answered from the cache: GetCluster only (gomock fails the test on a call),
+			// and the same message, so no status write.
 			_, err = f.reconcileAt(at+time.Minute, func() { f.expectObserve(cpCluster("normal")) })
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(f.patches()).To(HaveLen(settled))
+			g.Expect(f.patches()).To(HaveLen(settled), "the same failure writes nothing (%v)", failure.answer)
 		}
 
-		// IBM answers again, now with a second newer minor: the list and the message follow.
+		// IBM answers again, now with a second newer minor and a patch: the values and the message follow.
 		_, err = f.reconcileAt(time.Hour+time.Duration(len(failures))*managedscope.VersionsFailureHold, func() {
-			gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().ListVersions(gomock.Any()).Return(controlPlaneTwoNewerVersions(), nil))
+			gomock.InOrder(f.expectObserve(cpCluster("normal")), f.expectUpgradesAnswer(controlPlaneTwoNewerUpgrades(), nil))
 		})
 		g.Expect(err).NotTo(HaveOccurred())
 		cp := f.controlPlane()
 		g.Expect(cp.Status.ControlPlaneVersion.Available).To(Equal([]string{"1.37", "1.38"}))
+		g.Expect(cp.Status.ControlPlaneVersion.AvailablePatch).To(Equal("1.36.6_1550"))
 		upToDate := conditions.Get(cp, controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateCondition)
-		g.Expect(upToDate.Message).To(Equal(upToDate136 + controlPlaneAvailableNote))
+		g.Expect(upToDate.Message).To(Equal(upToDate136 + patchNote + controlPlaneAvailableNote))
 		g.Expect(upToDate.LastTransitionTime.Equal(&kept.LastTransitionTime)).To(BeTrue(), "the condition stayed True throughout")
 	})
 
-	t.Run("a failed listing after the control plane reached a listed minor drops that minor", func(t *testing.T) {
+	t.Run("a failed read after the control plane reached a listed minor drops that minor and the old patch", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.37", func(objs *cpObjects) {
 			objs.cp.Status.VersionUpdateRequest = controlPlaneRecorded("1.37", -40*time.Minute, 1)
 			objs.cp.Status.ControlPlaneVersion.Available = []string{"1.37", "1.38"}
+			objs.cp.Status.ControlPlaneVersion.AvailablePatch = "1.36.6_1550"
 		})
 		done := cpCluster("normal")
 		done.ControlPlaneKubeVersion, done.TargetVersion = "1.37.1_1517", "1.37.1_1517"
-		gomock.InOrder(f.expectObserve(done), f.kube.EXPECT().ListVersions(gomock.Any()).
-			Return(nil, ibmError(kubernetesservice.OpListVersions, http.StatusBadGateway, "")))
+		gomock.InOrder(f.expectObserve(done), f.expectUpgradesAnswer(nil,
+			ibmError(kubernetesservice.OpListControlPlaneUpgrades, http.StatusBadGateway, "")))
 
 		_, err := f.reconcile()
 
 		g.Expect(err).NotTo(HaveOccurred())
 		cp := f.controlPlane()
 		g.Expect(cp.Status.ControlPlaneVersion.Available).To(Equal([]string{"1.38"}))
+		g.Expect(cp.Status.ControlPlaneVersion.AvailablePatch).To(BeEmpty())
 		upToDate := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateCondition,
 			metav1.ConditionTrue, controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateReason)
 		g.Expect(upToDate.Message).To(Equal("the control plane runs 1.37.1_1517, minor 1.37 as spec.version asks; IBM " +
-			"applies control plane patches itself; update available: IBM offers 1.38; raise spec.version to update"))
+			"applies control plane patches itself; update available: IBM's upgrade path for this cluster lists 1.38; raise " +
+			"spec.version to update; CAPIBM cannot read IBM's upgrade path for IBM cluster " + cpIKSClusterID + ": IBM " +
+			"answered HTTP 502, so status.controlPlaneVersion.available and status.controlPlaneVersion.availablePatch keep their last values"))
 	})
 }
 
@@ -1036,9 +1083,9 @@ func TestControlPlaneVersionGuards(t *testing.T) {
 		desired string
 		// cluster changes the bound cluster IBM reports.
 		cluster func(c *kubernetesservice.Cluster)
-		// expect sets the IBM calls after the GetCluster; nil expects one ListVersions answering
-		// controlPlaneTestVersions, which the step makes for status.controlPlaneVersion.available when the decision
-		// itself needs no version listing.
+		// expect sets the IBM calls after the GetCluster; nil expects one upgrade path read answering
+		// controlPlaneTestUpgrades, which the step makes for status.controlPlaneVersion.available when the decision
+		// itself does not read it.
 		expect      func(f *cpFixture)
 		wantStatus  metav1.ConditionStatus
 		wantReason  string
@@ -1047,23 +1094,26 @@ func TestControlPlaneVersionGuards(t *testing.T) {
 		// wantAvailable is status.controlPlaneVersion.available afterwards.
 		wantAvailable []string
 	}{
-		{name: "skip more than one minor makes no request", desired: "1.38",
+		{name: "a minor beyond the one IBM lists makes no request", desired: "1.38",
 			wantStatus: metav1.ConditionFalse, wantReason: "VersionSkipNotAllowed", wantRequeue: 5 * time.Minute,
-			wantMessage: "spec.version 1.38 is more than one minor above the control plane's minor 1.36; IBM updates a control plane " +
-				"one minor at a time, so set spec.version to 1.37 first", wantAvailable: []string{"1.37"}},
+			wantMessage: "IBM's upgrade path for IBM cluster iksclusterid00000001 lists 1.37 above the control plane's minor 1.36, " +
+				"not spec.version 1.38: IBM updates a control plane only to a version it lists, so set spec.version to 1.37 first " +
+				"and raise it again once the control plane runs it", wantAvailable: []string{"1.37"}},
 		{name: "downgrade makes no request", desired: "1.35",
 			wantStatus: metav1.ConditionFalse, wantReason: "DowngradeNotAllowed", wantRequeue: 5 * time.Minute,
 			wantMessage: "spec.version 1.35 is below the control plane's minor 1.36 (IBM version 1.36.5_1537); IBM cannot roll " +
 				"a control plane back, so set spec.version to 1.36", wantAvailable: []string{"1.37"}},
-		{name: "a minor IBM does not offer lists no workers", desired: "1.37",
+		{name: "a minor IBM's upgrade path does not list lists no workers", desired: "1.37",
 			expect: func(f *cpFixture) {
-				f.kube.EXPECT().ListVersions(gomock.Any()).Return(cpOfferedVersions(), nil)
+				f.expectUpgradesAnswer(cpNoUpgrades(), nil)
 			},
 			wantStatus: metav1.ConditionFalse, wantReason: "VersionNotAvailable", wantRequeue: 5 * time.Minute,
-			wantMessage: "IBM Cloud does not offer Kubernetes 1.37 (offered: 1.35, 1.36)"},
+			wantMessage: "IBM's upgrade path for IBM cluster iksclusterid00000001 does not list Kubernetes 1.37 for its control plane, " +
+				"which runs 1.36.5_1537 (IBM lists: none); CAPIBM requests only a version IBM lists, and " +
+				"status.controlPlaneVersion.available shows them"},
 		{name: "worker skew blocks the request", desired: "1.37",
 			expect: func(f *cpFixture) {
-				gomock.InOrder(f.expectVersions(), f.expectWorkers(controlPlaneTestWorkers("1.36.5_1540", "1.34.9_1520")))
+				gomock.InOrder(f.expectUpgrades(), f.expectWorkers(controlPlaneTestWorkers("1.36.5_1540", "1.34.9_1520")))
 			},
 			wantStatus: metav1.ConditionFalse, wantReason: "BlockedByWorkerSkew", wantRequeue: 5 * time.Minute,
 			wantMessage: "IBM refuses a control plane update to 1.37 while a worker runs more than 2 minor(s) below it: worker w1; CAPIBM " +
@@ -1144,7 +1194,7 @@ func TestControlPlaneVersionGuards(t *testing.T) {
 					"2026-11-01T10:00:00+0000", "2026-11-01T10:09:00+0000"
 			},
 			expect: func(f *cpFixture) {
-				gomock.InOrder(f.expectVersions(), f.expectWorkers(nil), f.expectUpdateControlPlaneVersion("1.37", nil))
+				gomock.InOrder(f.expectUpgrades(), f.expectWorkers(nil), f.expectUpdateControlPlaneVersion("1.37", nil))
 			},
 			wantStatus: metav1.ConditionFalse, wantReason: "UpgradePending", wantRequeue: 2 * time.Minute, wantAvailable: []string{"1.37"}},
 		{name: "an up-to-date control plane during a CA rotation is UpToDate", desired: "1.36",
@@ -1159,27 +1209,28 @@ func TestControlPlaneVersionGuards(t *testing.T) {
 		{name: "update_canceled is not blocked", desired: "1.37",
 			cluster: func(c *kubernetesservice.Cluster) { c.State = "update_canceled" },
 			expect: func(f *cpFixture) {
-				gomock.InOrder(f.expectVersions(), f.expectWorkers(nil), f.expectUpdateControlPlaneVersion("1.37", nil))
+				gomock.InOrder(f.expectUpgrades(), f.expectWorkers(nil), f.expectUpdateControlPlaneVersion("1.37", nil))
 			},
 			wantStatus: metav1.ConditionFalse, wantReason: "UpgradePending", wantRequeue: 2 * time.Minute, wantAvailable: []string{"1.37"}},
 		{name: "unsupported is not blocked", desired: "1.37",
 			cluster: func(c *kubernetesservice.Cluster) { c.State = "unsupported" },
 			expect: func(f *cpFixture) {
-				gomock.InOrder(f.expectVersions(), f.expectWorkers(nil), f.expectUpdateControlPlaneVersion("1.37", nil))
+				gomock.InOrder(f.expectUpgrades(), f.expectWorkers(nil), f.expectUpdateControlPlaneVersion("1.37", nil))
 			},
 			wantStatus: metav1.ConditionFalse, wantReason: "UpgradePending", wantRequeue: 2 * time.Minute, wantAvailable: []string{"1.37"}},
 		{name: "unsupported on the requested minor stays True with the note", desired: "1.36",
 			cluster:    func(c *kubernetesservice.Cluster) { c.State = "unsupported" },
 			wantStatus: metav1.ConditionTrue, wantReason: "UpToDate", wantRequeue: 5 * time.Minute,
 			wantMessage: "the control plane runs 1.36.5_1537, minor 1.36 as spec.version asks; IBM applies control plane patches " +
-				"itself; IBM no longer supports 1.36: upgrade one minor at a time, starting with spec.version 1.37; " +
-				"update available: IBM offers 1.37; raise spec.version to update", wantAvailable: []string{"1.37"}},
+				"itself; IBM no longer supports 1.36: raise spec.version to 1.37, which IBM's upgrade path for this cluster " +
+				"lists; update available: IBM's upgrade path for this cluster lists 1.37; raise spec.version to update",
+			wantAvailable: []string{"1.37"}},
 		{name: "an end of support within 45 days is mentioned", desired: "1.36",
 			cluster:    func(c *kubernetesservice.Cluster) { c.VersionEOS = "2026-12-20T23:59:59+0000" },
 			wantStatus: metav1.ConditionTrue, wantReason: "UpToDate", wantRequeue: 5 * time.Minute,
 			wantMessage: "the control plane runs 1.36.5_1537, minor 1.36 as spec.version asks; IBM applies control plane patches " +
-				"itself; IBM ends support for 1.36 on 2026-12-20, so plan the update to 1.37; update available: IBM offers 1.37; " +
-				"raise spec.version to update", wantAvailable: []string{"1.37"}},
+				"itself; IBM ends support for 1.36 on 2026-12-20, so plan the update to 1.37; update available: IBM's upgrade " +
+				"path for this cluster lists 1.37; raise spec.version to update", wantAvailable: []string{"1.37"}},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1193,7 +1244,7 @@ func TestControlPlaneVersionGuards(t *testing.T) {
 			if tc.expect != nil {
 				tc.expect(f)
 			} else {
-				f.expectVersions()
+				f.expectUpgrades()
 			}
 
 			result, err := f.reconcile()
@@ -1219,7 +1270,7 @@ func TestControlPlaneVersionUpdateProgress(t *testing.T) {
 		})
 		pending := cpCluster("normal")
 		pending.ControlPlaneKubeVersion, pending.TargetVersion = "1.37.1_1517 (pending)", "1.37.1_1517"
-		gomock.InOrder(f.expectObserve(pending), f.expectVersions())
+		gomock.InOrder(f.expectObserve(pending), f.expectUpgrades())
 
 		result, err := f.reconcile()
 
@@ -1244,7 +1295,7 @@ func TestControlPlaneVersionUpdateProgress(t *testing.T) {
 		updating := cpCluster("updating")
 		updating.ControlPlaneState, updating.ControlPlaneStatus = "updating", "Version update in progress."
 		updating.TargetVersion = "1.37.1_1517"
-		gomock.InOrder(f.expectObserve(updating), f.expectVersions())
+		gomock.InOrder(f.expectObserve(updating), f.expectUpgrades())
 
 		result, err := f.reconcile()
 
@@ -1275,14 +1326,14 @@ func TestControlPlaneVersionUpdateProgress(t *testing.T) {
 		})
 		done := cpCluster("normal")
 		done.ControlPlaneKubeVersion, done.TargetVersion = "1.37.1_1517", "1.37.1_1517"
-		gomock.InOrder(f.expectObserve(done), f.expectVersions())
+		gomock.InOrder(f.expectObserve(done), f.expectUpgrades())
 
 		_, err := f.reconcile()
 
 		g.Expect(err).NotTo(HaveOccurred())
 		cp := f.controlPlane()
 		g.Expect(cp.Status.VersionUpdateRequest).To(BeZero())
-		g.Expect(cp.Status.ControlPlaneVersion.Available).To(BeEmpty(), "IBM offers nothing above the minor the control plane reached")
+		g.Expect(cp.Status.ControlPlaneVersion.Available).To(BeEmpty(), "IBM lists nothing above the minor the control plane reached")
 		upToDate, rolling := f.controlPlaneConditions()
 		g.Expect(upToDate.Status).To(Equal(metav1.ConditionTrue))
 		g.Expect(upToDate.Message).To(Equal("the control plane runs 1.37.1_1517, minor 1.37 as spec.version asks; IBM " +
@@ -1314,12 +1365,13 @@ func (f *cpFixture) expectStaleUpToDate(g Gomega) {
 	g.ExpectWithOffset(1, upToDate.ObservedGeneration).To(Equal(int64(controlPlaneTestGeneration - 1)))
 }
 
-// TestControlPlaneVersionInputFailures runs the failures of the calls for the inputs of the control plane update
-// (ListVersions, ListWorkers) through Reconcile: after a raise of spec.version a definitive answer
-// replaces the stale VersionUpToDate=True of the old minor with False (PermissionDenied for a 403, IBMAPIError
-// for the others) with IBM's code only, writes no status while the same failure repeats, also with a new incident ID,
-// and is looked at again at the next poll; the answers that their own handling retries leave the condition as it is.
-// No UpdateControlPlaneVersion is sent in any of them.
+// TestControlPlaneVersionInputFailures runs the failures of the calls for the inputs of the control plane update (IBM's
+// upgrade path, ListWorkers) through Reconcile: after a raise of spec.version every failed read of the upgrade path, and
+// a definitive answer to ListWorkers, replace the stale VersionUpToDate=True of the old minor with False
+// (PermissionDenied for a 403, IBMAPIError for the others) with IBM's code only, write no status while the same failure
+// repeats, also with a new incident ID, and are looked at again at the next poll or with backoff; the ListWorkers answers
+// that their own handling retries leave the condition as it is. No UpdateControlPlaneVersion is sent in any of them:
+// CAPIBM never requests a version without IBM's upgrade path.
 func TestControlPlaneVersionInputFailures(t *testing.T) {
 	const workersDenied = "IBM Cloud Kubernetes Service refused listing the workers of IBM cluster iksclusterid00000001 with " +
 		"HTTP 403 (IBM code E3e8a), so the control plane update to 1.37 waits: the credentials of the CAPIBM controller identity need " +
@@ -1334,7 +1386,7 @@ func TestControlPlaneVersionInputFailures(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.37", withStaleUpToDate)
 		normal := cpCluster("normal")
-		gomock.InOrder(f.expectObserve(normal), f.expectVersions(), listWorkersFails(f, http.StatusForbidden, "E3e8a", "incident-a"))
+		gomock.InOrder(f.expectObserve(normal), f.expectUpgrades(), listWorkersFails(f, http.StatusForbidden, "E3e8a", "incident-a"))
 
 		result, err := f.reconcile()
 
@@ -1369,11 +1421,11 @@ func TestControlPlaneVersionInputFailures(t *testing.T) {
 		expectVersionUpdate(g, f.controlPlane().Status.VersionUpdateRequest, controlPlaneRecorded("1.37", 10*time.Minute, 1))
 	})
 
-	t.Run("a 403 on ListVersions after a raise replaces the stale UpToDate", func(t *testing.T) {
+	t.Run("a 403 on the upgrade path read after a raise replaces the stale UpToDate", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.37", withStaleUpToDate)
-		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().ListVersions(gomock.Any()).
-			Return(nil, ibmErrorWithIncident(kubernetesservice.OpListVersions, http.StatusForbidden, "", "incident-a")))
+		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.expectUpgradesAnswer(nil,
+			ibmErrorWithIncident(kubernetesservice.OpListControlPlaneUpgrades, http.StatusForbidden, "", "incident-a")))
 
 		result, err := f.reconcile()
 
@@ -1381,16 +1433,17 @@ func TestControlPlaneVersionInputFailures(t *testing.T) {
 		expectRequeue(g, result, 5*time.Minute)
 		upToDate := expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateCondition,
 			metav1.ConditionFalse, controlplanev1.IBMCloudManagedControlPlaneVersionUpToDatePermissionDeniedReason)
-		g.Expect(upToDate.Message).To(Equal("IBM Cloud Kubernetes Service refused listing the versions IBM Cloud offers in region " +
-			"us-south with HTTP 403, so the control plane update to 1.37 waits: the credentials of the CAPIBM controller identity need " +
-			"the Administrator platform role and the Manager service role of Kubernetes Service on the cluster's resource " +
-			"group; CAPIBM tries again at the next poll of the control plane"))
+		g.Expect(upToDate.Message).To(Equal("CAPIBM cannot read IBM's upgrade path for IBM cluster iksclusterid00000001: IBM " +
+			"answered HTTP 403, so the control plane update to 1.37 waits (CAPIBM requests only a version that path lists): the " +
+			"credentials of the CAPIBM controller identity need the Administrator platform role and the Manager service role " +
+			"of Kubernetes Service on the cluster's resource group; CAPIBM asks again at the next poll of the control plane"))
+		g.Expect(f.controlPlane().Status.VersionUpdateRequest).To(BeZero(), "no UpdateControlPlaneVersion")
 	})
 
 	t.Run("a 404 on ListWorkers is IBMAPIError with IBM's code only", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.37", withStaleUpToDate)
-		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.expectVersions(),
+		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.expectUpgrades(),
 			listWorkersFails(f, http.StatusNotFound, "G0004", "incident-a"))
 
 		result, err := f.reconcile()
@@ -1404,42 +1457,42 @@ func TestControlPlaneVersionInputFailures(t *testing.T) {
 			"next poll of the control plane, and the controller log has IBM's description"))
 	})
 
-	t.Run("a 400 on ListVersions is IBMAPIError", func(t *testing.T) {
+	t.Run("a 400 on the upgrade path read is IBMAPIError", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.37", withStaleUpToDate)
-		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().ListVersions(gomock.Any()).
-			Return(nil, ibmErrorWithIncident(kubernetesservice.OpListVersions, http.StatusBadRequest, "E0001", "incident-a")))
+		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.expectUpgradesAnswer(nil,
+			ibmErrorWithIncident(kubernetesservice.OpListControlPlaneUpgrades, http.StatusBadRequest, "E0001", "incident-a")))
 
 		_, err := f.reconcile()
 
 		g.Expect(err).NotTo(HaveOccurred())
 		upToDate := expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateCondition,
 			metav1.ConditionFalse, controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason)
-		g.Expect(upToDate.Message).To(HavePrefix("IBM Cloud Kubernetes Service refused listing the versions IBM Cloud offers in " +
-			"region us-south with HTTP 400 (IBM code E0001), so the control plane update to 1.37 waits"))
+		g.Expect(upToDate.Message).To(HavePrefix("CAPIBM cannot read IBM's upgrade path for IBM cluster iksclusterid00000001: " +
+			"IBM answered HTTP 400 (IBM code E0001), so the control plane update to 1.37 waits"))
 	})
 
-	t.Run("after a ListVersions 403 a recorded request returns to its hold", func(t *testing.T) {
+	t.Run("a failed update is reported whatever the upgrade path read answers", func(t *testing.T) {
 		g := NewWithT(t)
-		// A request IBM took is on record and the control plane is back on the old minor: a failed update. The 403 of
-		// the listing is no refusal of UpdateControlPlaneVersion, so once the listing works again row 11 reports the
-		// failed update, not the listing's refusal, and sends nothing.
+		// A request IBM took is on record and the control plane is back on the old minor: a failed update. Row 11
+		// decides before the upgrade path is needed, so a 403 to the read (made for status only) changes nothing, and
+		// nothing is sent.
 		recorded := controlPlaneRecorded("1.37", -10*time.Minute, 1)
 		recorded.AcceptedTime = recorded.LastRequestTime
 		f := newControlPlaneFixture(t, "1.37", func(objs *cpObjects) {
 			objs.cp.Status.VersionUpdateRequest = recorded
 		})
-		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().ListVersions(gomock.Any()).
-			Return(nil, ibmErrorWithIncident(kubernetesservice.OpListVersions, http.StatusForbidden, "E3c1a", "incident-a")))
+		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.expectUpgradesAnswer(nil,
+			ibmErrorWithIncident(kubernetesservice.OpListControlPlaneUpgrades, http.StatusForbidden, "E3c1a", "incident-a")))
 		_, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		upToDate, _ := f.controlPlaneConditions()
-		g.Expect(upToDate.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDatePermissionDeniedReason))
+		g.Expect(upToDate.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason))
 
-		// The next poll after the VersionsCache's hold of the failed listing lists the versions again. No ListWorkers and no
+		// The next poll after the VersionsCache's hold of the failed read reads the path again. No ListWorkers and no
 		// UpdateControlPlaneVersion: a failed update is never requested again (gomock fails the test on a call).
 		result, err := f.reconcileAt(managedscope.VersionsFailureHold, func() {
-			gomock.InOrder(f.expectObserve(cpCluster("normal")), f.expectVersions())
+			gomock.InOrder(f.expectObserve(cpCluster("normal")), f.expectUpgrades())
 		})
 
 		g.Expect(err).NotTo(HaveOccurred())
@@ -1454,7 +1507,7 @@ func TestControlPlaneVersionInputFailures(t *testing.T) {
 	t.Run("a 401 on ListWorkers keeps the condition and rebuilds only this identity's authenticator", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.37", withStaleUpToDate)
-		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.expectVersions(),
+		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.expectUpgrades(),
 			listWorkersFails(f, http.StatusUnauthorized, "", "incident-a"))
 
 		result, err := f.reconcile()
@@ -1465,52 +1518,61 @@ func TestControlPlaneVersionInputFailures(t *testing.T) {
 		f.expectStaleUpToDate(g)
 	})
 
-	t.Run("a 5xx on ListVersions is returned for the backoff and keeps the condition", func(t *testing.T) {
+	t.Run("a 5xx on the upgrade path read is reported and returned for the backoff", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.37", withStaleUpToDate)
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().ListVersions(gomock.Any()).Return(nil, ibmError(kubernetesservice.OpListVersions, http.StatusInternalServerError, "")))
+			f.expectUpgradesAnswer(nil, ibmError(kubernetesservice.OpListControlPlaneUpgrades, http.StatusInternalServerError, "")))
 
 		_, err := f.reconcile()
 
-		g.Expect(err).To(MatchError(ContainSubstring("listing the versions IBM Cloud offers in region us-south")))
-		f.expectStaleUpToDate(g)
+		g.Expect(err).To(MatchError(ContainSubstring("reading IBM's upgrade path for IBM cluster iksclusterid00000001")))
+		upToDate := expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateCondition,
+			metav1.ConditionFalse, controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason)
+		g.Expect(upToDate.Message).To(Equal("CAPIBM cannot read IBM's upgrade path for IBM cluster iksclusterid00000001: IBM " +
+			"answered HTTP 500, so the control plane update to 1.37 waits (CAPIBM requests only a version that path lists); CAPIBM " +
+			"asks again with backoff, and the controller log has IBM's answer"))
+		g.Expect(f.controlPlane().Status.VersionUpdateRequest).To(BeZero(), "no UpdateControlPlaneVersion without IBM's upgrade path")
 	})
 
-	t.Run("a 429 on ListVersions waits for Retry-After and keeps the condition", func(t *testing.T) {
+	t.Run("a 429 on the upgrade path read is reported and waits for Retry-After", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.37", withStaleUpToDate)
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().ListVersions(gomock.Any()).Return(nil, &kubernetesservice.APIError{Operation: kubernetesservice.OpListVersions,
+			f.expectUpgradesAnswer(nil, &kubernetesservice.APIError{Operation: kubernetesservice.OpListControlPlaneUpgrades,
 				StatusCode: http.StatusTooManyRequests, RetryAfter: 3 * time.Minute}))
 
 		result, err := f.reconcile()
 
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(result.RequeueAfter).To(BeNumerically(">=", 3*time.Minute))
-		f.expectStaleUpToDate(g)
+		upToDate := expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateCondition,
+			metav1.ConditionFalse, controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason)
+		g.Expect(upToDate.Message).To(ContainSubstring("IBM answered HTTP 429, so the control plane update to 1.37 waits"))
+		g.Expect(upToDate.Message).To(ContainSubstring("CAPIBM asks again once IBM's Retry-After has passed"))
 	})
 
-	t.Run("a 429 on ListVersions is asked again at the requeue its Retry-After set", func(t *testing.T) {
+	t.Run("a 429 on the upgrade path read is asked again at the requeue its Retry-After set", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newControlPlaneFixture(t, "1.37", withStaleUpToDate)
 		gomock.InOrder(f.expectObserve(cpCluster("normal")),
-			f.kube.EXPECT().ListVersions(gomock.Any()).Return(nil, &kubernetesservice.APIError{Operation: kubernetesservice.OpListVersions,
+			f.expectUpgradesAnswer(nil, &kubernetesservice.APIError{Operation: kubernetesservice.OpListControlPlaneUpgrades,
 				StatusCode: http.StatusTooManyRequests}))
 
 		result, err := f.reconcile()
 
 		g.Expect(err).NotTo(HaveOccurred())
 		expectRequeue(g, result, kubernetesservice.MinRateLimitBackoff)
-		f.expectStaleUpToDate(g)
+		upToDate, _ := f.controlPlaneConditions()
+		g.Expect(upToDate.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason))
 
-		// The VersionsCache holds the 429 only until the Retry-After the requeue waits for, so the requeue lists the
-		// versions again and requests the raise; a longer hold would answer this requeue, and every one after it until
+		// The VersionsCache holds the 429 only until the Retry-After the requeue waits for, so the requeue reads the
+		// upgrade path again and requests the raise; a longer hold would answer this requeue, and every one after it until
 		// the hold ends, with the same 429 and nothing but a GetCluster. The time is rounded up to a whole second,
 		// which status.versionUpdateRequest keeps.
 		at := result.RequeueAfter.Truncate(time.Second) + time.Second
 		_, err = f.reconcileAt(at, func() {
-			f.expectVersions()
+			f.expectUpgrades()
 			f.expectRequest(cpCluster("normal"), nil, "1.37", nil)
 		})
 		g.Expect(err).NotTo(HaveOccurred())
@@ -1552,7 +1614,7 @@ func TestControlPlaneVersionUnparsable(t *testing.T) {
 	// IBM reports 1.36.5_1537 again, one minor below the spec: the next poll lists the versions and the workers and
 	// requests the update (expectUpdateControlPlaneVersion checks that the request is on record first).
 	result, err = f.reconcileAt(10*time.Minute, func() {
-		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.expectVersions(), f.expectWorkers(controlPlaneTestWorkers("1.36.5_1540")),
+		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.expectUpgrades(), f.expectWorkers(controlPlaneTestWorkers("1.36.5_1540")),
 			f.expectUpdateControlPlaneVersion("1.37", nil))
 	})
 	g.Expect(err).NotTo(HaveOccurred())
@@ -1682,9 +1744,13 @@ func createEnvtestVersionTestControlPlane(t *testing.T, namespace string) client
 	cp.Spec.ControlPlaneEndpoint = cpTestEndpoint
 	g.Expect(testEnv.Update(ctx, cp)).To(Succeed())
 	cp.Status.ClusterID, cp.Status.ControlPlaneVersion.Current = cpIKSClusterID, "1.36.5_1537"
+	// The minors IBM's upgrade path lists for the control plane, as the controller reports them
+	// (controlPlaneTestUpgrades).
+	cp.Status.ControlPlaneVersion.Available = []string{"1.37"}
 	cp.Status.Initialization.ControlPlaneInitialized = ptr.To(true)
 	g.Expect(testEnv.Status().Update(ctx, cp)).To(Succeed())
-	// The webhook allows one minor above the observed one, so the spec is raised after status records 1.36.
+	// The webhook allows a minor that status.controlPlaneVersion.available lists, so the spec is raised after status
+	// records 1.36 and the path.
 	cp.Spec.Version = "1.37"
 	g.Expect(testEnv.Update(ctx, cp)).To(Succeed())
 	creds := newKubeconfigCredentials(t, time.Hour)
@@ -1742,7 +1808,7 @@ func TestControlPlaneEnvtestVersionUpdateSettles(t *testing.T) {
 					gets.Add(1)
 					return cpCluster("normal"), nil
 				}).AnyTimes()
-			kube.EXPECT().ListVersions(gomock.Any()).Return(controlPlaneTestVersions(), nil).AnyTimes()
+			kube.EXPECT().ListControlPlaneUpgrades(gomock.Any(), gomock.Any(), gomock.Any()).Return(controlPlaneTestUpgrades(), nil).AnyTimes()
 			kube.EXPECT().ListWorkers(gomock.Any(), cpIKSClusterID).DoAndReturn(
 				func(context.Context, string) ([]kubernetesservice.Worker, error) {
 					return tc.workers(listings.Add(1))

@@ -55,11 +55,23 @@ type KubernetesService interface {
 	// and, observed on IBM Cloud 2026-11-26, 409 E27fd during a CA rotation (ClassCARotationInProgress) and 400 Ef9cc
 	// while the control plane is not deployed (ClassControlPlaneNotDeployed), both without taking the request. Classify
 	// makes a 403 ClassPermissionDenied, most likely a missing Kubernetes Service IAM role, because CAPIBM requests
-	// only the observed minor + 1 and so never provokes IBM's version-skip refusal; only an IBM code recorded as
-	// identifying that refusal (none observed yet) makes a 403 ClassVersionSkipNotAllowed. SDK
-	// V2UpdateMasterWithContext (POST /v2/updateMaster).
+	// only a version that IBM's upgrade path lists for the cluster (ListControlPlaneUpgrades) and so never provokes
+	// IBM's version-skip refusal; only an IBM code recorded as identifying that refusal (none observed yet) makes a 403
+	// ClassVersionSkipNotAllowed. SDK V2UpdateMasterWithContext (POST /v2/updateMaster).
 	UpdateControlPlaneVersion(ctx context.Context, clusterID, version string) error
-	// ListVersions returns the offered Kubernetes and OpenShift versions. SDK GetVersionsWithContext
+	// ListControlPlaneUpgrades returns the versions IBM lists for the cluster's control plane to be updated to, IBM's
+	// upgrade path of that one cluster (possibleUpgrades of IBM's GraphQL API, the request behind `ibmcloud ks
+	// experimental cluster master update-versions`): the versions of the next minors IBM allows, which after OpenShift
+	// 4.22 are 4.23 and 5.0, and (not yet verified against IBM Cloud) a newer patch of the control plane's minor; empty
+	// when IBM lists none. It is the only source of the version a control plane update may request
+	// (Confirmed by the IKS API team, 2026-11-23: "Everything should use that endpoint for determining the next
+	// version"). resourceGroupID is required and sent as X-Auth-Resource-Group. IBM answers a cluster it does not know
+	// with no node (ErrUpgradePathClusterNotFound, ClassNotFound) and a query it cannot complete with GraphQL errors
+	// (*GraphQLError). Every error of a request it sends is an *UpgradePathError, which names the URL it was sent to
+	// and unwraps to the error itself. A compat function (POST /unsafe/graphql, compat_upgradepath.go).
+	ListControlPlaneUpgrades(ctx context.Context, clusterID, resourceGroupID string) (*ControlPlaneUpgrades, error)
+	// ListVersions returns the offered Kubernetes and OpenShift versions, which are the versions a NEW cluster can be
+	// created with; where an existing control plane can go is ListControlPlaneUpgrades'. SDK GetVersionsWithContext
 	// (GET /v1/versions; the SDK's V2GetVersions decodes the wrong shape).
 	ListVersions(ctx context.Context) (*Versions, error)
 

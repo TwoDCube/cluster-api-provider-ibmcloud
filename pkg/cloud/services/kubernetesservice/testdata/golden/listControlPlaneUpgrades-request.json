@@ -1,0 +1,6 @@
+{
+  "query": "query($id: ID!) {\n\tnode(id: $id) {\n\t\t... on KubernetesCluster {\n\t\t\tcontrolPlane {\n\t\t\t\tpossibleUpgrades {\n\t\t\t\t\tmajor\n\t\t\t\t\tminor\n\t\t\t\t\tpatch\n\t\t\t\t\tbuild\n\t\t\t\t\tflavor\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n",
+  "variables": {
+    "id": "iksclusterid00000001"
+  }
+}

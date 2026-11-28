@@ -70,6 +70,10 @@ const (
 	OpUpdateControlPlaneVersion Operation = "UpdateControlPlaneVersion"
 	// OpSetOutboundTrafficProtection is KubernetesService.SetOutboundTrafficProtection.
 	OpSetOutboundTrafficProtection Operation = "SetOutboundTrafficProtection"
+	// OpListControlPlaneUpgrades is KubernetesService.ListControlPlaneUpgrades. Its answers come from IBM's GraphQL
+	// API, which answers a query it cannot complete with HTTP 200 and GraphQL errors (*GraphQLError, classified by
+	// classifyGraphQL) and a cluster it does not know with a null node (ErrUpgradePathClusterNotFound, ClassNotFound).
+	OpListControlPlaneUpgrades Operation = "ListControlPlaneUpgrades"
 )
 
 // ErrorClass is what an error from KubernetesService means for a controller. Each controller decides what to do for
@@ -143,9 +147,9 @@ const (
 	// IBM's refusal to skip versions ("The master is more than two versions behind the targeted version"). No retry
 	// until the spec changes. Such a code is listed in versionSkipRefusalCodes; none has been observed on IBM Cloud
 	// yet, so Classify does not return this class today. Every other UpdateControlPlaneVersion 403, including one whose
-	// description text names a version skip, is ClassPermissionDenied: the control plane controller refuses a skip
-	// before calling and only ever requests the observed minor + 1, so a 403 is almost certainly a missing Kubernetes
-	// Service IAM role, and VersionSkipNotAllowed would send the operator after the wrong cause.
+	// description text names a version skip, is ClassPermissionDenied: the control plane controller only ever requests
+	// a version that IBM's upgrade path lists for the cluster (ListControlPlaneUpgrades), so a 403 is almost certainly
+	// a missing Kubernetes Service IAM role, and VersionSkipNotAllowed would send the operator after the wrong cause.
 	ClassVersionSkipNotAllowed ErrorClass = "VersionSkipNotAllowed"
 	// ClassCARotationInProgress is code E27fd on UpdateControlPlaneVersion (409, "The cluster master cannot be updated
 	// while a CA rotation is in progress."): IBM refuses a control plane update in every step of a CA rotation before
@@ -309,6 +313,13 @@ func Classify(op Operation, err error) ErrorClass {
 	if errors.Is(err, ErrCredentialsRejected) {
 		return ClassUnauthorized
 	}
+	if errors.Is(err, ErrUpgradePathClusterNotFound) {
+		return ClassNotFound
+	}
+	var graphQLErr *GraphQLError
+	if errors.As(err, &graphQLErr) {
+		return classifyGraphQL(graphQLErr)
+	}
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) {
 		// No answer from IBM Cloud Kubernetes Service: a timeout, a connection error, a limiter wait that ended with
@@ -378,14 +389,9 @@ func classifyUpdateControlPlaneVersion(apiErr *APIError, skipCodes []string) Err
 		return ClassVersionSkipNotAllowed
 	default:
 		// Every other 403 is left to classifyStatus, which makes it ClassPermissionDenied like a 403 on any other
-		// operation. CAPIBM requests only the observed minor + 1, so IBM's documented skip refusal cannot be the cause, and
-		// a 403 is almost certainly a missing Kubernetes Service IAM role.
-		//
-		// TODO: "the observed minor + 1" (here, in the ClassVersionSkipNotAllowed documentation and in the
-		// KubernetesService.UpdateControlPlaneVersion documentation) stops describing the request once IBM's
-		// per-cluster upgrade-path endpoint is used: after OpenShift 4.22 the next version can be 4.23 or 5.0. The
-		// reasoning holds as long as CAPIBM requests only a version that endpoint lists for the cluster; reword these
-		// comments then (see the TODO on ibmversion.Minor.Next).
+		// operation. CAPIBM requests only a version that IBM's upgrade path lists for the cluster
+		// (ListControlPlaneUpgrades), so IBM's documented skip refusal cannot be the cause, and a 403 is almost
+		// certainly a missing Kubernetes Service IAM role.
 		return ClassUnknown
 	}
 }

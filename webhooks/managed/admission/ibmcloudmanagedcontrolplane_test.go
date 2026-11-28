@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	. "github.com/onsi/gomega"
 
@@ -40,7 +41,7 @@ import (
 
 // Messages of the control plane validator, kept in one place so a reworded message fails loudly in every case.
 const (
-	tooHighMessage   = "the control plane moves up one minor at a time"
+	tooHighMessage   = "the control plane moves only to a minor IBM's upgrade path for this cluster lists"
 	downgradeMessage = "a control plane cannot be downgraded"
 
 	// unknownClusterTarget stands in for the Cluster name in the warning text when the Cluster cannot be told.
@@ -67,47 +68,151 @@ func controlPlaneDeleteDeniedMessage(clusterName string) string {
 	return "delete Cluster " + clusterName + " instead; deleting the control plane alone would delete the IBM cluster"
 }
 
+// requestedInProgress is what versionUpdatesInProgress returns for CAPIBM's request of version while
+// VersionUpToDate is UpgradePending.
+func requestedInProgress(version string) []versionUpdateInProgress {
+	return []versionUpdateInProgress{{version: version,
+		evidence: "status.versionUpdateRequest.version " + version + ", VersionUpToDate UpgradePending"}}
+}
+
+// targetInProgress is what versionUpdatesInProgress returns for IBM's targetVersion target.
+func targetInProgress(target string) []versionUpdateInProgress {
+	return []versionUpdateInProgress{{version: target, evidence: "status.controlPlaneVersion.target " + target}}
+}
+
+func TestVersionUpdatesInProgress(t *testing.T) {
+	testCases := []struct {
+		name   string
+		stored func(cp *controlplanev1.IBMCloudManagedControlPlane)
+		want   []versionUpdateInProgress
+	}{
+		{name: "nothing recorded", stored: func(*controlplanev1.IBMCloudManagedControlPlane) {}},
+		{name: "IBM's target", stored: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+			cp.Status.ControlPlaneVersion.Target = "4.23.3_1560_openshift"
+		}, want: targetInProgress("4.23.3_1560_openshift")},
+		{name: "CAPIBM's request while UpgradePending",
+			stored: withVersionUpdate("4.23_openshift", controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason),
+			want:   requestedInProgress("4.23_openshift")},
+		{name: "CAPIBM's request IBM refused is not in progress",
+			stored: withVersionUpdate("4.23_openshift", controlplanev1.IBMCloudManagedControlPlaneVersionUpToDatePermissionDeniedReason)},
+		{name: "CAPIBM's request whose update failed is not in progress",
+			stored: withVersionUpdate("4.23_openshift", controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason)},
+		{name: "both, IBM's first", stored: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+			withVersionUpdate("4.23_openshift", controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason)(cp)
+			cp.Status.ControlPlaneVersion.Target = "4.23.3_1560_openshift"
+		}, want: append(targetInProgress("4.23.3_1560_openshift"), requestedInProgress("4.23_openshift")...)},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cp := newControlPlane(unitNamespace, "dev")
+			tc.stored(cp)
+			NewWithT(t).Expect(versionUpdatesInProgress(cp)).To(Equal(tc.want))
+		})
+	}
+}
+
 func TestValidateMinorStep(t *testing.T) {
 	testCases := []struct {
 		name     string
 		observed string
 		desired  string
-		wantErr  string
+		// available is status.controlPlaneVersion.available: the minors IBM's upgrade path lists for the cluster.
+		available []string
+		// inProgress are the control plane updates the stored status shows (versionUpdatesInProgress).
+		inProgress []versionUpdateInProgress
+		wantErr    string
 	}{
 		{name: "no observed control plane: any value", observed: "", desired: "1.40"},
 		{name: "same minor", observed: "1.36.5_1537", desired: "1.36"},
-		{name: "one minor up", observed: "1.36.5_1537", desired: "1.37"},
+		{name: "same minor with nothing listed", observed: "1.37.1_1517", desired: "1.37", available: nil},
+		{name: "a listed minor", observed: "1.36.5_1537", desired: "1.37", available: []string{"1.37"}},
 		{
-			name: "two minors up", observed: "1.36.5_1537", desired: "1.38",
-			wantErr: `spec.version: Invalid value: "1.38": the control plane moves up one minor at a time: it runs ` +
-				`1.36 (status.controlPlaneVersion.current 1.36.5_1537), so the highest allowed value is 1.37; raise it again ` +
-				`once status.controlPlaneVersion.current reports 1.37`,
+			name: "a minor IBM's upgrade path does not list", observed: "1.36.5_1537", desired: "1.38",
+			available: []string{"1.37"},
+			wantErr: `spec.version: Invalid value: "1.38": the control plane moves only to a minor IBM's upgrade path for this ` +
+				`cluster lists: it runs 1.36 (status.controlPlaneVersion.current 1.36.5_1537), and ` +
+				`status.controlPlaneVersion.available lists 1.37; raise spec.version to a minor listed there (the ` +
+				`controller refreshes the list from IBM at least once an hour and whenever the control plane's version changes)`,
 		},
 		{
-			name: "one minor down", observed: "1.36.5_1537", desired: "1.35",
+			name: "nothing listed yet: the next minor is not guessed", observed: "1.36.5_1537", desired: "1.37",
+			wantErr: "and status.controlPlaneVersion.available lists none (IBM's upgrade path lists no newer minor for this " +
+				"cluster, or the controller has not read it yet or cannot read it, which the VersionUpToDate message then " +
+				"says);",
+		},
+		{
+			name: "one minor down", observed: "1.36.5_1537", desired: "1.35", available: []string{"1.37"},
 			wantErr: `spec.version: Invalid value: "1.35": a control plane cannot be downgraded: it runs 1.36 ` +
 				`(status.controlPlaneVersion.current 1.36.5_1537), so the lowest allowed value is 1.36`,
 		},
-		{name: "new major is more than one minor up", observed: "1.36.5_1537", desired: "2.0", wantErr: tooHighMessage},
+		{name: "a new major IBM does not list", observed: "1.36.5_1537", desired: "2.0", available: []string{"1.37"},
+			wantErr: tooHighMessage},
 		{name: "older major is a downgrade", observed: "4.21.35_1537_openshift", desired: "3.99", wantErr: downgradeMessage},
-		{name: "OpenShift one minor up", observed: "4.21.35_1537_openshift", desired: "4.22"},
-		{name: "OpenShift two minors up", observed: "4.21.35_1537_openshift", desired: "4.23", wantErr: tooHighMessage},
+		{name: "OpenShift: a listed minor", observed: "4.21.35_1537_openshift", desired: "4.22", available: []string{"4.22"}},
+		{name: "OpenShift: two minors up is not listed", observed: "4.21.35_1537_openshift", desired: "4.23",
+			available: []string{"4.22"}, wantErr: tooHighMessage},
+		{name: "OpenShift 4.22 forks: 4.23 is listed", observed: "4.22.16_1540_openshift", desired: "4.23",
+			available: []string{"4.23", "5.0"}},
+		{name: "OpenShift 4.22 forks: 5.0 is listed", observed: "4.22.16_1540_openshift", desired: "5.0",
+			available: []string{"4.23", "5.0"}},
+		{name: "OpenShift 4.22 forks: 5.1 is not listed", observed: "4.22.16_1540_openshift", desired: "5.1",
+			available: []string{"4.23", "5.0"}, wantErr: "status.controlPlaneVersion.available lists 4.23, 5.0;"},
 		{name: "OpenShift one minor down", observed: "4.21.35_1537_openshift", desired: "4.20", wantErr: downgradeMessage},
-		{name: "observed version with the pending marker", observed: "1.36.5_1537 (pending)", desired: "1.37"},
-		{name: "observed minor-only version", observed: "1.36", desired: "1.37"},
+		{name: "an entry that does not parse is ignored", observed: "1.36.5_1537", desired: "1.37",
+			available: []string{"v1.37", "1.37.1"}, wantErr: "status.controlPlaneVersion.available lists none ("},
+		{name: "observed version with the pending marker", observed: "1.36.5_1537 (pending)", desired: "1.37",
+			available: []string{"1.37"}},
+		{name: "observed minor-only version", observed: "1.36", desired: "1.37", available: []string{"1.37"}},
 		{
 			name: "unparsable observed version is rejected, not skipped", observed: "v1.36.5", desired: "1.37",
-			wantErr: `cannot check the minor step against status.controlPlaneVersion.current "v1.36.5"`,
+			available: []string{"1.37"},
+			wantErr:   `cannot check the minor step against status.controlPlaneVersion.current "v1.36.5"`,
 		},
 		{
 			name: "desired value with a patch", observed: "1.36.5_1537", desired: "1.36.6",
 			wantErr: `invalid minor version "1.36.6"`,
 		},
+		// A control plane update in progress: status still shows the old minor and its fork, so a switch to the other
+		// branch would chain two updates.
+		{
+			name: "OpenShift 4.22 forks: 5.0 while CAPIBM's update to 4.23 is in progress", observed: "4.22.16_1540_openshift",
+			desired: "5.0", available: []string{"4.23", "5.0"}, inProgress: requestedInProgress("4.23_openshift"),
+			wantErr: `spec.version: Invalid value: "5.0": a control plane update to 4.23 is in progress ` +
+				`(status.versionUpdateRequest.version 4.23_openshift, VersionUpToDate UpgradePending): an update in progress ` +
+				`cannot be redirected, and CAPIBM runs no unattended upgrade chains, so spec.version can only be 4.23, or ` +
+				`4.22 to request nothing more, until status.controlPlaneVersion.current reports 4.23; then raise it to a minor ` +
+				`status.controlPlaneVersion.available lists for 4.23`,
+		},
+		{
+			// The spec was set back to 4.22 while IBM ran 4.23 (the condition is True then), and raised again: IBM's
+			// target still shows the update.
+			name: "OpenShift 4.22 forks: 5.0 while IBM's target is 4.23", observed: "4.22.16_1540_openshift",
+			desired: "5.0", available: []string{"4.23", "5.0"}, inProgress: targetInProgress("4.23.3_1560_openshift"),
+			wantErr: `a control plane update to 4.23 is in progress (status.controlPlaneVersion.target 4.23.3_1560_openshift)`,
+		},
+		{name: "OpenShift 4.22 forks: 4.23 while CAPIBM's update to 5.0 is in progress", observed: "4.22.16_1540_openshift",
+			desired: "4.23", available: []string{"4.23", "5.0"}, inProgress: requestedInProgress("5.0_openshift"),
+			wantErr: "a control plane update to 5.0 is in progress"},
+		{name: "the minor of the update in progress is admitted", observed: "4.22.16_1540_openshift", desired: "4.23",
+			available:  []string{"4.23", "5.0"},
+			inProgress: append(targetInProgress("4.23.3_1560_openshift"), requestedInProgress("4.23_openshift")...)},
+		{name: "back to the observed minor while an update is in progress is admitted", observed: "4.22.16_1540_openshift",
+			desired: "4.22", available: []string{"4.23", "5.0"}, inProgress: requestedInProgress("4.23_openshift")},
+		{name: "a record the control plane has reached is not in progress", observed: "4.23.3_1560_openshift", desired: "5.0",
+			available: []string{"5.0"}, inProgress: requestedInProgress("4.23_openshift")},
+		{name: "IBM's target equal to the control plane is no update in progress", observed: "4.22.16_1540_openshift", desired: "5.0",
+			available: []string{"4.23", "5.0"}, inProgress: targetInProgress("4.22.16_1540_openshift")},
+		{name: "a control plane patch IBM applies is no minor update", observed: "4.22.16_1540_openshift", desired: "5.0",
+			available: []string{"4.23", "5.0"}, inProgress: targetInProgress("4.22.17_1545_openshift")},
+		{name: "an in-progress record that does not parse is ignored", observed: "4.22.16_1540_openshift", desired: "5.0",
+			available: []string{"4.23", "5.0"}, inProgress: requestedInProgress("v4.23")},
+		{name: "the list still gates a raise while an update is in progress", observed: "1.36.5_1537", desired: "1.37",
+			inProgress: requestedInProgress("1.37"), wantErr: "status.controlPlaneVersion.available lists none ("},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-			err := validateMinorStep(tc.observed, tc.desired)
+			err := validateMinorStep(tc.observed, tc.desired, tc.available, tc.inProgress)
 			if tc.wantErr == "" {
 				g.Expect(err).To(BeNil())
 				return
@@ -372,17 +477,61 @@ func TestIBMCloudClusterNameWarning(t *testing.T) {
 	}
 }
 
+// withVersionUpdate returns a change of the stored control plane that records CAPIBM's control plane update to version
+// with VersionUpToDate False and reason, as the controller writes it.
+//
+// version is status.versionUpdateRequest.version; reason is the VersionUpToDate reason.
+func withVersionUpdate(version, reason string) func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+	return func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+		cp.Status.VersionUpdateRequest = controlplanev1.VersionUpdateRequest{Version: version,
+			LastRequestTime: metav1.NewTime(time.Date(2026, 11, 28, 1, 0, 0, 0, time.UTC)), Attempts: 1}
+		cp.Status.Conditions = append(cp.Status.Conditions, metav1.Condition{
+			Type:   controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateCondition,
+			Status: metav1.ConditionFalse, Reason: reason, Message: "as the controller writes it",
+		})
+	}
+}
+
 func TestIBMCloudManagedControlPlaneValidateUpdate(t *testing.T) {
 	testCases := []struct {
 		name     string
 		observed string
-		oldSpec  string
-		newSpec  string
-		mutate   func(cp *controlplanev1.IBMCloudManagedControlPlane)
-		wantErr  string
+		// available is the stored status.controlPlaneVersion.available.
+		available []string
+		oldSpec   string
+		newSpec   string
+		// stored changes the stored object (its status) before the update is built from it.
+		stored  func(cp *controlplanev1.IBMCloudManagedControlPlane)
+		mutate  func(cp *controlplanev1.IBMCloudManagedControlPlane)
+		wantErr string
 	}{
-		{name: "one minor up", observed: "1.36.5_1537", oldSpec: "1.36", newSpec: "1.37"},
-		{name: "two minors up", observed: "1.36.5_1537", oldSpec: "1.36", newSpec: "1.38", wantErr: tooHighMessage},
+		{name: "a minor IBM's upgrade path lists", observed: "1.36.5_1537", available: []string{"1.37"}, oldSpec: "1.36",
+			newSpec: "1.37"},
+		{name: "a switch to the fork's other minor while CAPIBM's update is in progress", observed: "4.22.16_1540_openshift",
+			available: []string{"4.23", "5.0"}, oldSpec: "4.23", newSpec: "5.0",
+			stored:  withVersionUpdate("4.23_openshift", controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason),
+			wantErr: "a control plane update to 4.23 is in progress (status.versionUpdateRequest.version 4.23_openshift"},
+		{name: "a switch to the fork's other minor after IBM refused the update", observed: "4.22.16_1540_openshift",
+			available: []string{"4.23", "5.0"}, oldSpec: "4.23", newSpec: "5.0",
+			stored: withVersionUpdate("4.23_openshift", controlplanev1.IBMCloudManagedControlPlaneVersionUpToDatePermissionDeniedReason)},
+		{name: "a switch to the fork's other minor after the update failed at IBM", observed: "4.22.16_1540_openshift",
+			available: []string{"4.23", "5.0"}, oldSpec: "4.23", newSpec: "5.0",
+			stored: withVersionUpdate("4.23_openshift", controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason)},
+		{
+			// The spec was set back to 4.22 while IBM ran 4.23, which makes the condition True; a raise to 5.0 must still
+			// wait for IBM's update.
+			name: "a raise to the fork's other minor while IBM's target shows the update", observed: "4.22.16_1540_openshift",
+			available: []string{"4.23", "5.0"}, oldSpec: "4.22", newSpec: "5.0",
+			stored: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				withVersionUpdate("4.23_openshift", controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateReason)(cp)
+				cp.Status.Conditions[0].Status = metav1.ConditionTrue
+				cp.Status.ControlPlaneVersion.Target = "4.23.3_1560_openshift"
+			},
+			wantErr: "a control plane update to 4.23 is in progress (status.controlPlaneVersion.target 4.23.3_1560_openshift)"},
+		{name: "a minor it does not list", observed: "1.36.5_1537", available: []string{"1.37"}, oldSpec: "1.36",
+			newSpec: "1.38", wantErr: tooHighMessage},
+		{name: "the next minor while nothing is listed", observed: "1.37.1_1517", oldSpec: "1.37", newSpec: "1.38",
+			wantErr: "status.controlPlaneVersion.available lists none ("},
 		{name: "downgrade", observed: "1.36.5_1537", oldSpec: "1.36", newSpec: "1.35", wantErr: downgradeMessage},
 		{
 			name: "back to the observed minor cancels a pending upgrade", observed: "1.36.5_1537", oldSpec: "1.37",
@@ -402,6 +551,10 @@ func TestIBMCloudManagedControlPlaneValidateUpdate(t *testing.T) {
 			oldCP := newControlPlane(unitNamespace, "dev")
 			oldCP.Spec.Version = tc.oldSpec
 			oldCP.Status.ControlPlaneVersion.Current = tc.observed
+			oldCP.Status.ControlPlaneVersion.Available = tc.available
+			if tc.stored != nil {
+				tc.stored(oldCP)
+			}
 			newCP := oldCP.DeepCopy()
 			newCP.Spec.Version = tc.newSpec
 			if tc.mutate != nil {
@@ -784,8 +937,13 @@ func TestIBMCloudManagedControlPlaneWebhookUpdate(t *testing.T) {
 		roks     bool
 		oldSpec  string
 		observed string
-		mutate   func(cp *controlplanev1.IBMCloudManagedControlPlane)
-		wantErr  string
+		// available is status.controlPlaneVersion.available, written with observed.
+		available []string
+		// inProgress is status.versionUpdateRequest.version, written with observed and VersionUpToDate UpgradePending:
+		// CAPIBM's control plane update in progress.
+		inProgress string
+		mutate     func(cp *controlplanev1.IBMCloudManagedControlPlane)
+		wantErr    string
 		// byCEL marks a row whose rejection must come from a CEL rule, not from the validator.
 		byCEL bool
 	}{
@@ -809,13 +967,14 @@ func TestIBMCloudManagedControlPlaneWebhookUpdate(t *testing.T) {
 			wantErr: "ibmCloudClusterName is immutable", byCEL: true,
 		},
 		{
-			name: "plus one minor allowed", oldSpec: "1.36", observed: "1.36.5_1537",
+			name: "a listed minor allowed", oldSpec: "1.36", observed: "1.36.5_1537", available: []string{"1.37"},
 			mutate: func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "1.37" },
 		},
 		{
-			name: "plus two minors rejected", oldSpec: "1.36", observed: "1.36.5_1537",
-			mutate:  func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "1.38" },
-			wantErr: "so the highest allowed value is 1.37",
+			name: "a minor IBM's upgrade path does not list rejected", oldSpec: "1.36", observed: "1.36.5_1537",
+			available: []string{"1.37"},
+			mutate:    func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "1.38" },
+			wantErr:   "status.controlPlaneVersion.available lists 1.37; raise spec.version to a minor listed there",
 		},
 		{
 			name: "downgrade rejected", oldSpec: "1.36", observed: "1.36.5_1537",
@@ -835,13 +994,29 @@ func TestIBMCloudManagedControlPlaneWebhookUpdate(t *testing.T) {
 			mutate: func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "1.38" },
 		},
 		{
-			name: "OpenShift plus one minor allowed", roks: true, oldSpec: "4.21", observed: "4.21.35_1537_openshift",
-			mutate: func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "4.22" },
+			name: "OpenShift: a listed minor allowed", roks: true, oldSpec: "4.21", observed: "4.21.35_1537_openshift",
+			available: []string{"4.22"},
+			mutate:    func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "4.22" },
 		},
 		{
-			name: "OpenShift plus two minors rejected", roks: true, oldSpec: "4.21", observed: "4.21.35_1537_openshift",
-			mutate:  func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "4.23" },
-			wantErr: "so the highest allowed value is 4.22",
+			name: "OpenShift: a minor not listed rejected", roks: true, oldSpec: "4.21", observed: "4.21.35_1537_openshift",
+			available: []string{"4.22"},
+			mutate:    func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "4.23" },
+			wantErr:   "status.controlPlaneVersion.available lists 4.22;",
+		},
+		{
+			// The CRD admits OpenShift 5 (IBM's versions fork after 4.22), and the webhook takes the fork from status.
+			name: "OpenShift 4.22 to the listed 5.0 allowed", roks: true, oldSpec: "4.22", observed: "4.22.16_1540_openshift",
+			available: []string{"4.23", "5.0"},
+			mutate:    func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "5.0" },
+		},
+		{
+			// status.controlPlaneVersion.current and the fork stay those of 4.22 while IBM runs the update to 4.23.
+			name: "OpenShift 4.22: a switch to 5.0 while CAPIBM's update to 4.23 is in progress rejected", roks: true,
+			oldSpec: "4.23", observed: "4.22.16_1540_openshift", available: []string{"4.23", "5.0"},
+			inProgress: "4.23_openshift",
+			mutate:     func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "5.0" },
+			wantErr:    "a control plane update to 4.23 is in progress",
 		},
 	}
 	for i, tc := range testCases {
@@ -857,7 +1032,17 @@ func TestIBMCloudManagedControlPlaneWebhookUpdate(t *testing.T) {
 			}
 			var status *controlplanev1.IBMCloudManagedControlPlaneStatus
 			if tc.observed != "" {
-				status = &controlplanev1.IBMCloudManagedControlPlaneStatus{ControlPlaneVersion: controlplanev1.ControlPlaneVersionStatus{Current: tc.observed}}
+				status = &controlplanev1.IBMCloudManagedControlPlaneStatus{ControlPlaneVersion: controlplanev1.ControlPlaneVersionStatus{
+					Current:   tc.observed,
+					Available: tc.available,
+				}}
+			}
+			if tc.inProgress != "" {
+				stored := &controlplanev1.IBMCloudManagedControlPlane{Status: *status}
+				withVersionUpdate(tc.inProgress,
+					controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason)(stored)
+				stored.Status.Conditions[len(stored.Status.Conditions)-1].LastTransitionTime = stored.Status.VersionUpdateRequest.LastRequestTime
+				status = &stored.Status
 			}
 			createControlPlane(g, cp, status)
 

@@ -1,0 +1,569 @@
+/*
+Copyright 2026 The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package kubernetesservice
+
+// The upgrade path of a cluster's control plane: the versions IBM lets one cluster's control plane move to. It is the
+// only source of "the next version" CAPIBM uses for a control plane update, for both distributions, because IBM's
+// versions no longer form a line: from OpenShift 4.22 a control plane can move to 4.23 or to 5.0, and only IBM knows
+// which versions a given cluster can reach. IBM's list of offered versions (ListVersions, /v1/versions) says what a NEW
+// cluster can be created with, not where an existing control plane can go. Confirmed by the IKS API team (2026-11-23):
+// "Everything should use that endpoint for determining the next version".
+//
+// IBM serves it through its GraphQL API only; the REST API has no such operation. This file builds the request IBM's
+// own CLI sends and maps IBM's answer to ControlPlaneUpgrades.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+
+	"github.com/IBM/go-sdk-core/v5/core"
+)
+
+// UpgradePathGraphQLPath is the path of IBM's GraphQL API that answers the upgrade path, relative to the host of the
+// service URL (IBM serves its GraphQL API on the host of the REST API, https://containers.cloud.ibm.com, but outside
+// its /global base path).
+//
+// PATH(/unsafe/graphql -> /graphql): IBM serves the field CAPIBM asks for (KubernetesCluster.controlPlane.
+// possibleUpgrades) under /unsafe until IBM's API review of it is done. Confirmed by the IKS API team (2026-11-28):
+// "/unsafe" only means that the endpoint has not been through IBM's API review yet; it is the endpoint IBM supports,
+// and the path drops /unsafe once the review is done ("Call unsafe for now. We will later change it to path without
+// unsafe."), with the same query and answer (Confirmed by the IKS API team, 2026-11-23: "Assume it will be the same
+// without the unsafe part"). Switch this constant to "/graphql" when IBM announces the reviewed path, and keep the
+// query: callers and the answer's decoding do not change. IBM's published GraphQL reference documents the stable
+// /graphql schema, which does not have controlPlane yet (https://cloud.ibm.com/docs/containers?topic=containers-cs-graphql-api,
+// read 2026-11-28).
+const UpgradePathGraphQLPath = "/unsafe/graphql"
+
+// controlPlaneUpgradesQuery is the GraphQL query of the upgrade path, byte for byte the one IBM's CLI sends for
+// `ibmcloud ks experimental cluster master update-versions` (container-service plugin 1.0.905,
+// ArmadaGraphqlEndpoint.GetClusterMasterPossibleUpgrades, read from the plugin's strings; the plugin was never run).
+// Sending IBM's own query keeps CAPIBM's request one that IBM already serves and reviews. Its $id is the cluster ID:
+// observed on IBM Cloud 2026-11-28 (eu-de), IBM answered the query for an IKS cluster's ID, and the schema's
+// KubernetesCluster.id is "The cluster's unique identifier". Not yet verified against IBM Cloud that the node of a ROKS
+// (OpenShift) cluster matches the fragment "... on KubernetesCluster" (no ROKS cluster was asked; IBM's CLI sends the
+// same query for both products). Default: it does. Fallback: a node the fragment does not match comes back without
+// controlPlane, which decodeControlPlaneUpgrades turns into an error rather than an empty list, so the control plane
+// update waits and the control plane's VersionUpToDate condition says that CAPIBM cannot read the path.
+const controlPlaneUpgradesQuery = "query($id: ID!) {\n" +
+	"\tnode(id: $id) {\n" +
+	"\t\t... on KubernetesCluster {\n" +
+	"\t\t\tcontrolPlane {\n" +
+	"\t\t\t\tpossibleUpgrades {\n" +
+	"\t\t\t\t\tmajor\n" +
+	"\t\t\t\t\tminor\n" +
+	"\t\t\t\t\tpatch\n" +
+	"\t\t\t\t\tbuild\n" +
+	"\t\t\t\t\tflavor\n" +
+	"\t\t\t\t}\n" +
+	"\t\t\t}\n" +
+	"\t\t}\n" +
+	"\t}\n" +
+	"}\n"
+
+// maxControlPlaneUpgradeNumber bounds every number of a listed version. It is ibmversion's bound (nine digits), so that
+// every listed version can be compared and named as an IBM version without overflow.
+const maxControlPlaneUpgradeNumber = 999_999_999
+
+// ControlPlaneUpgrades is the upgrade path IBM lists for one cluster's control plane (ListControlPlaneUpgrades).
+type ControlPlaneUpgrades struct {
+	// Versions are the versions IBM lists for the control plane to be updated to, in IBM's order; empty when IBM lists
+	// none, which is what IBM answers for a control plane on the newest minor with no newer patch (observed on IBM
+	// Cloud 2026-11-28, eu-de: an IKS control plane on 1.37.1_1517 while IBM offered 1.37.1 as its newest version).
+	Versions []ControlPlaneUpgradeVersion
+}
+
+// ControlPlaneUpgradeVersion is one version of IBM's upgrade path (GraphQL type KubernetesControlPlaneVersion, "A
+// specific version of a Kubernetes control plane", from IBM's schema, read through introspection on 2026-11-28). The
+// numbers are passed on as IBM sends them; this package does not know the cluster's product.
+// Not yet verified against IBM Cloud which numbers IBM sends for an OpenShift (ROKS) control plane (only an IKS answer
+// was observed, and the schema describes a "Kubernetes control plane" with a flavor for "variant builds"). Default:
+// OpenShift's own numbers (4.23, 5.0), as in every other IBM answer about a ROKS control plane (masterKubeVersion,
+// targetVersion, /v2/getVersions). Fallback: the control plane controller refuses a path whose numbers belong to the
+// other product (a 1.x entry for an OpenShift control plane, or another major than 1 for a Kubernetes one) as an answer
+// it cannot read, which it reports, and requests nothing from it.
+type ControlPlaneUpgradeVersion struct {
+	// Major is the major version ("The major version number", Int!).
+	Major int
+	// Minor is the minor version ("The minor version number", Int!).
+	Minor int
+	// Patch is the patch version ("The patch version number", Int!).
+	Patch int
+	// Build is IBM's build number, the part after the underscore of an IBM version such as 1.37.1_1517 ("The build
+	// number", Int!).
+	Build int
+	// Flavor is IBM's "optional flavor string distinguishing variant builds" (String, nullable); "" when IBM sends
+	// null or nothing. Not yet verified against IBM Cloud which values IBM sends (no listed version was observed yet,
+	// see ControlPlaneUpgrades.Versions); CAPIBM decides nothing on it: the control plane's distribution, not the
+	// flavor, selects OpenShift.
+	Flavor string
+}
+
+// String returns v in IBM's version form X.Y.Z_BUILD, for example "1.37.1_1517", plus " (<flavor>)" when IBM sent a
+// flavor. It is for logs and errors; the controllers build the form they store from the numbers.
+func (v ControlPlaneUpgradeVersion) String() string {
+	text := fmt.Sprintf("%d.%d.%d_%d", v.Major, v.Minor, v.Patch, v.Build)
+	if v.Flavor != "" {
+		text += " (" + v.Flavor + ")"
+	}
+	return text
+}
+
+// ErrUpgradePathClusterNotFound marks an upgrade path answer without the cluster: IBM's GraphQL API answers HTTP 200
+// with {"data": {"node": null}} for an ID it does not know (observed on IBM Cloud 2026-11-28, eu-de), where the REST
+// API answers 404. Not yet verified against IBM Cloud: whether IBM answers the same for an existing cluster of another
+// resource group than X-Auth-Resource-Group names (default: assumed, so the error names both causes). Classify maps it
+// to ClassNotFound.
+var ErrUpgradePathClusterNotFound = errors.New("kubernetesservice: IBM's GraphQL API returned no cluster for the ID")
+
+// UpgradePathError is every error ListControlPlaneUpgrades returns for a request it sent, or tried to send, to IBM's
+// GraphQL API: the error and the URL of the request. The URL is the service URL's host with UpgradePathGraphQLPath
+// (graphQLURL), and it is not yet verified against IBM Cloud that IBM serves the GraphQL API on its private service
+// endpoint hosts, so a failure must say where CAPIBM asked: a 404 from a host without the API reads like any other 404
+// otherwise. Unwrap gives the error, so Classify, errors.Is and errors.As (APIError, GraphQLError,
+// ErrUpgradePathClusterNotFound, ErrCredentialsRejected) see through it. A request refused before the URL is known (an
+// empty cluster ID or resource group, or a service URL without a host) is an ErrInvalidRequest without it.
+type UpgradePathError struct {
+	// URL is the URL of the request, for example https://containers.cloud.ibm.com/unsafe/graphql.
+	URL string
+	// Err is the error of the request.
+	Err error
+}
+
+// Error implements error: Err's text and the URL.
+func (e *UpgradePathError) Error() string {
+	return fmt.Sprintf("%v (IBM's GraphQL API at %s)", e.Err, e.URL)
+}
+
+// Unwrap returns Err.
+func (e *UpgradePathError) Unwrap() error {
+	return e.Err
+}
+
+// GraphQLError is an answer of IBM's GraphQL API that carries GraphQL errors in a successful HTTP answer (2xx): IBM
+// executed the request but could not answer the query, for example because of a field it no longer has. An answer
+// outside 2xx is an *APIError instead, whatever its body. Classify classifies it by Code.
+type GraphQLError struct {
+	// Operation is the KubernetesService method that received the answer.
+	Operation Operation
+	// StatusCode is the HTTP status of the answer.
+	StatusCode int
+	// Code is extensions.code of the first error that has one, for example "GRAPHQL_VALIDATION_FAILED"; "" when none
+	// has. A GraphQL server's machine-readable error code; IBM's own codes are not yet verified against IBM Cloud.
+	Code string
+	// Message is the first error's message: IBM free text for logs and events, never matched.
+	Message string
+	// Count is the number of errors in the answer.
+	Count int
+	// IncidentID is the X-Request-Id header of the answer, the reference IBM support asks for (IBM's GraphQL API sent
+	// it on every answer observed on IBM Cloud 2026-11-28).
+	IncidentID string
+}
+
+// Error implements error. The message names the operation, the status, the code, the first message and the count.
+func (e *GraphQLError) Error() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "IBM Cloud Kubernetes Service %s: IBM's GraphQL API answered HTTP %d with %d error(s)", e.Operation,
+		e.StatusCode, e.Count)
+	if e.Code != "" {
+		fmt.Fprintf(&b, " (code %s)", e.Code)
+	}
+	if e.Message != "" {
+		fmt.Fprintf(&b, ": %s", e.Message)
+	}
+	if e.IncidentID != "" {
+		fmt.Fprintf(&b, " [incident %s]", e.IncidentID)
+	}
+	return b.String()
+}
+
+// graphQLRequest is the body of a GraphQL request.
+type graphQLRequest struct {
+	// Query is the GraphQL document.
+	Query string `json:"query"`
+	// Variables are the query's variables.
+	Variables map[string]string `json:"variables"`
+}
+
+// graphQLErrorBody is one entry of a GraphQL answer's errors list (the GraphQL specification's response format).
+type graphQLErrorBody struct {
+	// Message is the error's text.
+	Message string `json:"message"`
+	// Extensions holds the server's additions; code is the one CAPIBM reads.
+	Extensions struct {
+		Code string `json:"code"`
+	} `json:"extensions"`
+}
+
+// controlPlaneUpgradesData is the data member of the answer to controlPlaneUpgradesQuery. Every level is a pointer, so
+// that a null or a missing member is told apart from an empty one: each means another IBM answer
+// (decodeControlPlaneUpgrades).
+type controlPlaneUpgradesData struct {
+	Node *struct {
+		ControlPlane *struct {
+			PossibleUpgrades *[]*controlPlaneUpgradeVersionBody `json:"possibleUpgrades"`
+		} `json:"controlPlane"`
+	} `json:"node"`
+}
+
+// controlPlaneUpgradeVersionBody is one possibleUpgrades entry as IBM sends it. The numbers are pointers because the
+// schema makes them non-null (Int!): a missing one is an answer CAPIBM does not understand, not a zero.
+type controlPlaneUpgradeVersionBody struct {
+	Major  *int    `json:"major"`
+	Minor  *int    `json:"minor"`
+	Patch  *int    `json:"patch"`
+	Build  *int    `json:"build"`
+	Flavor *string `json:"flavor"`
+}
+
+// ListControlPlaneUpgrades implements KubernetesService.
+//
+// COMPAT(container-services-go-sdk@61af133): the SDK (and IBM's published REST specification) has no operation that
+// lists the versions a cluster's control plane can be updated to; IBM's CLI asks IBM's GraphQL API for them. Delete
+// when the SDK adds the operation (IBM's SDK team delivers the operations CAPIBM needs); callers do not change. The
+// path's own switch, from /unsafe/graphql to /graphql, is UpgradePathGraphQLPath's.
+//
+// POST <scheme>://<host of the service URL>/unsafe/graphql with {"query": controlPlaneUpgradesQuery, "variables":
+// {"id":
+// clusterID}} and X-Auth-Resource-Group. Observed on IBM Cloud 2026-11-28 (eu-de, an IKS cluster of a resource group
+// other than the account's default, the header sent): HTTP 200 {"data": {"node": {"controlPlane": {"possibleUpgrades":
+// []}}}} for a control plane on the newest version, and {"data": {"node": null}} for an ID IBM does not know. The host
+// is the service URL's, so a private service endpoint gets its own host; not yet verified against IBM Cloud that IBM
+// serves the GraphQL API on its private hosts (default: the service URL's host; fallback: every error of the request is
+// an *UpgradePathError that names the URL, the control plane reports it, and the control plane update waits). The
+// answer holds no credential, so the request goes through BaseService.Request like every SDK call, without retries
+// (NewService disables them).
+//
+// The answer is mapped strictly: a version with a missing or out-of-range number, a null entry, a missing node or
+// controlPlane, a null possibleUpgrades, or an errors member that is not a list is an error naming what is wrong,
+// never an empty list, because an empty list means "IBM lists no update", and CAPIBM must never take an answer it does
+// not understand for that (nor for a list it may request from).
+func (s *Service) ListControlPlaneUpgrades(ctx context.Context, clusterID, resourceGroupID string) (*ControlPlaneUpgrades, error) {
+	switch {
+	case clusterID == "":
+		return nil, invalidRequest(OpListControlPlaneUpgrades, "the cluster ID is empty; pass status.clusterID of the IBMCloudManagedControlPlane")
+	case resourceGroupID == "":
+		return nil, invalidRequest(OpListControlPlaneUpgrades, "the resource group ID is empty; pass spec.resourceGroup.id of the "+
+			"IBMCloudManagedCluster, which CAPIBM sends as X-Auth-Resource-Group so that IBM finds the cluster")
+	}
+	endpoint, err := graphQLURL(s.sdk.Service.GetServiceURL())
+	if err != nil {
+		return nil, invalidRequest(OpListControlPlaneUpgrades, err.Error())
+	}
+	upgrades, err := s.requestControlPlaneUpgrades(ctx, endpoint, clusterID, resourceGroupID)
+	if err != nil {
+		return nil, &UpgradePathError{URL: endpoint, Err: err}
+	}
+	return upgrades, nil
+}
+
+// requestControlPlaneUpgrades sends the upgrade path request of ListControlPlaneUpgrades and maps IBM's answer
+// (decodeControlPlaneUpgrades, graphQLCallError). ListControlPlaneUpgrades has checked the arguments and wraps every
+// error with the URL.
+//
+// Parameters:
+//   - ctx is the call's context.
+//   - endpoint is the URL of IBM's GraphQL API (graphQLURL).
+//   - clusterID is the IBM cluster ID, the query's $id.
+//   - resourceGroupID is sent as X-Auth-Resource-Group.
+func (s *Service) requestControlPlaneUpgrades(ctx context.Context, endpoint, clusterID, resourceGroupID string) (*ControlPlaneUpgrades, error) {
+	ctx, tracker := trackCall(ctx)
+	builder := core.NewRequestBuilder(core.POST).WithContext(ctx)
+	if _, err := builder.ResolveRequestURL(endpoint, "", nil); err != nil {
+		return nil, fmt.Errorf("kubernetesservice: %s: building the request: %w", OpListControlPlaneUpgrades, err)
+	}
+	builder.AddHeader("Accept", "application/json")
+	builder.AddHeader("Content-Type", "application/json")
+	builder.AddHeader("X-Auth-Resource-Group", resourceGroupID)
+	body := graphQLRequest{Query: controlPlaneUpgradesQuery, Variables: map[string]string{"id": clusterID}}
+	if _, err := builder.SetBodyContentJSON(body); err != nil {
+		return nil, fmt.Errorf("kubernetesservice: %s: encoding the body: %w", OpListControlPlaneUpgrades, err)
+	}
+	request, err := builder.Build()
+	if err != nil {
+		return nil, fmt.Errorf("kubernetesservice: %s: building the request: %w", OpListControlPlaneUpgrades, err)
+	}
+	var raw map[string]json.RawMessage
+	response, err := s.sdk.Service.Request(request, &raw)
+	if err != nil {
+		return nil, graphQLCallError(callError(OpListControlPlaneUpgrades, tracker, response, err), response)
+	}
+	return decodeControlPlaneUpgrades(raw, response, clusterID, resourceGroupID)
+}
+
+// graphQLURL returns the URL of IBM's GraphQL API for a service URL: its scheme and host with UpgradePathGraphQLPath,
+// for example https://containers.cloud.ibm.com/unsafe/graphql for https://containers.cloud.ibm.com/global. The error
+// names the service URL when it has no http(s) scheme or no host.
+//
+// Parameters:
+//   - serviceURL is the SDK client's service URL (ServiceOptions.URL, or the SDK's default).
+func graphQLURL(serviceURL string) (string, error) {
+	parsed, err := url.Parse(serviceURL)
+	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
+		return "", fmt.Errorf("the service URL %q has no http(s) scheme and host, so the URL of IBM's GraphQL API (the "+
+			"host with %s) cannot be derived from it; pass the IBM Cloud Kubernetes Service URL, for example "+
+			"https://containers.cloud.ibm.com/global", serviceURL, UpgradePathGraphQLPath)
+	}
+	return (&url.URL{Scheme: parsed.Scheme, Host: parsed.Host, Path: UpgradePathGraphQLPath}).String(), nil
+}
+
+// graphQLCallError adds the first GraphQL error of an answer outside 2xx to its *APIError when IBM's own error members
+// (code, description) are absent: a GraphQL server answers a query it refuses with {"errors": [...]}, which newAPIError
+// does not read. Any other error is returned as it is.
+//
+// Parameters:
+//   - err is callError's result.
+//   - response is the answer (may be nil).
+func graphQLCallError(err error, response *core.DetailedResponse) error {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || response == nil {
+		return err
+	}
+	body, ok := response.GetResultAsMap()
+	if !ok {
+		return err
+	}
+	errorsMember := firstGraphQLError(body["errors"])
+	if errorsMember.count == 0 {
+		// No GraphQL errors, or an errors member of another shape: the APIError already says that IBM refused the
+		// call, so there is nothing to add.
+		return err
+	}
+	if apiErr.Code == "" {
+		apiErr.Code = errorsMember.first.Extensions.Code
+	}
+	if apiErr.Description == "" {
+		apiErr.Description = errorsMember.first.Message
+	}
+	return apiErr
+}
+
+// graphQLErrorsMember is what firstGraphQLError read from a GraphQL answer's errors member.
+type graphQLErrorsMember struct {
+	// first is the first entry's message and the code of the first entry that has one, both trimmed; "" for what the
+	// entries do not carry as a JSON string.
+	first graphQLErrorBody
+	// count is the number of entries; 0 when the member is absent, null, an empty list or malformed.
+	count int
+	// malformed is true when the member is present and not null but not a JSON list (for example "errors": "server
+	// overloaded"): an answer CAPIBM does not understand, which must never be taken for an answer without errors.
+	malformed bool
+}
+
+// firstGraphQLError decodes a GraphQL errors member: the number of entries, the first entry's message and the code of
+// the first entry that has one. Every entry of a list counts, whatever it holds: a message or extensions.code that is
+// not a string, or an entry that is not an object, gives "" for that value, because an answer that carries errors is
+// not one CAPIBM may decide on, whatever their shape. A member that is present but not a list is malformed. An absent
+// member, null and the empty list mean no errors (the GraphQL specification makes the member optional; the empty list
+// is read the same way, leniently).
+//
+// Parameters:
+//   - member is the errors member of a decoded answer: a []any after go-sdk-core's map decoding, or raw JSON (an
+//     empty json.RawMessage when the member is absent).
+func firstGraphQLError(member any) graphQLErrorsMember {
+	var raw []byte
+	switch value := member.(type) {
+	case nil:
+		return graphQLErrorsMember{}
+	case json.RawMessage:
+		if len(value) == 0 {
+			return graphQLErrorsMember{}
+		}
+		raw = value
+	default:
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return graphQLErrorsMember{malformed: true}
+		}
+		raw = encoded
+	}
+	// JSON null decodes into a nil list without an error: no errors, like an absent member.
+	var list []json.RawMessage
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return graphQLErrorsMember{malformed: true}
+	}
+	result := graphQLErrorsMember{count: len(list)}
+	for i, entry := range list {
+		body := graphQLErrorEntry(entry)
+		if i == 0 {
+			result.first.Message = body.Message
+		}
+		if result.first.Extensions.Code == "" {
+			result.first.Extensions.Code = body.Extensions.Code
+		}
+	}
+	return result
+}
+
+// graphQLErrorEntry reads one entry of a GraphQL errors list leniently: its message and extensions.code when they are
+// JSON strings (trimmed), "" otherwise, and both "" for an entry that is not an object.
+//
+// Parameters:
+//   - entry is the entry's raw JSON.
+func graphQLErrorEntry(entry json.RawMessage) graphQLErrorBody {
+	var fields struct {
+		Message    json.RawMessage `json:"message"`
+		Extensions json.RawMessage `json:"extensions"`
+	}
+	var body graphQLErrorBody
+	if json.Unmarshal(entry, &fields) != nil {
+		return body
+	}
+	body.Message = jsonString(fields.Message)
+	var extensions struct {
+		Code json.RawMessage `json:"code"`
+	}
+	if len(fields.Extensions) > 0 && json.Unmarshal(fields.Extensions, &extensions) == nil {
+		body.Extensions.Code = jsonString(extensions.Code)
+	}
+	return body
+}
+
+// jsonString returns raw's value, trimmed, when raw is a JSON string, and "" otherwise.
+//
+// Parameters:
+//   - raw is the JSON value; empty when the member is absent.
+func jsonString(raw json.RawMessage) string {
+	var text string
+	if len(raw) == 0 || json.Unmarshal(raw, &text) != nil {
+		return ""
+	}
+	return strings.TrimSpace(text)
+}
+
+// decodeControlPlaneUpgrades maps IBM's 2xx answer to ControlPlaneUpgrades. GraphQL errors make a *GraphQLError, even
+// when IBM also sent partial data, and whatever their entries hold: an answer IBM could not complete is not a list
+// CAPIBM may decide on. An errors member that is not a list is an answer CAPIBM does not understand, never one without
+// errors. A null node is ErrUpgradePathClusterNotFound. Every other deviation from the schema is an error that names
+// it.
+//
+// Parameters:
+//   - raw is the decoded answer; nil when IBM sent no body.
+//   - response is the answer, for its status and X-Request-Id.
+//   - clusterID and resourceGroupID are the request's, for the not-found error.
+func decodeControlPlaneUpgrades(raw map[string]json.RawMessage, response *core.DetailedResponse, clusterID, resourceGroupID string) (*ControlPlaneUpgrades, error) {
+	if raw == nil {
+		return nil, emptyAnswer(OpListControlPlaneUpgrades, response)
+	}
+	unexpected := func(what string) error {
+		return fmt.Errorf("kubernetesservice: %s: IBM's GraphQL answer (HTTP %d) %s, which the query's schema does not allow; "+
+			"CAPIBM takes no upgrade path from it", OpListControlPlaneUpgrades, statusCode(response), what)
+	}
+	switch errorsMember := firstGraphQLError(raw["errors"]); {
+	case errorsMember.malformed:
+		return nil, unexpected("has an errors member that is not a list")
+	case errorsMember.count > 0:
+		graphQLErr := &GraphQLError{Operation: OpListControlPlaneUpgrades, StatusCode: statusCode(response),
+			Code: errorsMember.first.Extensions.Code, Message: errorsMember.first.Message, Count: errorsMember.count}
+		if response != nil {
+			graphQLErr.IncidentID = response.Headers.Get("X-Request-Id")
+		}
+		return nil, graphQLErr
+	}
+	dataMember, ok := raw["data"]
+	if !ok {
+		return nil, unexpected("has no data")
+	}
+	// A pointer, so that a JSON null leaves it nil: IBM's "data": null is no answer either.
+	var data *controlPlaneUpgradesData
+	if err := json.Unmarshal(dataMember, &data); err != nil {
+		return nil, unexpected("has data of another shape (" + err.Error() + ")")
+	}
+	switch {
+	case data == nil:
+		return nil, unexpected("has no data")
+	case data.Node == nil:
+		return nil, fmt.Errorf("%w %s with X-Auth-Resource-Group %s: the cluster does not exist, or it is in another "+
+			"resource group", ErrUpgradePathClusterNotFound, clusterID, resourceGroupID)
+	case data.Node.ControlPlane == nil:
+		return nil, unexpected("names a node without controlPlane (not a Kubernetes cluster, or controlPlane is null)")
+	case data.Node.ControlPlane.PossibleUpgrades == nil:
+		return nil, unexpected("has controlPlane.possibleUpgrades null or missing")
+	}
+	entries := *data.Node.ControlPlane.PossibleUpgrades
+	upgrades := &ControlPlaneUpgrades{Versions: make([]ControlPlaneUpgradeVersion, 0, len(entries))}
+	for i, entry := range entries {
+		version, problem := controlPlaneUpgradeVersionFrom(entry)
+		if problem != "" {
+			return nil, unexpected(fmt.Sprintf("has possibleUpgrades[%d] %s", i, problem))
+		}
+		upgrades.Versions = append(upgrades.Versions, version)
+	}
+	return upgrades, nil
+}
+
+// controlPlaneUpgradeVersionFrom maps one possibleUpgrades entry, or returns what is wrong with it ("" when nothing
+// is).
+//
+// Parameters:
+//   - entry is the entry as IBM sent it; nil for a null entry.
+func controlPlaneUpgradeVersionFrom(entry *controlPlaneUpgradeVersionBody) (ControlPlaneUpgradeVersion, string) {
+	if entry == nil {
+		return ControlPlaneUpgradeVersion{}, "null"
+	}
+	numbers := []struct {
+		name  string
+		value *int
+		min   int
+	}{
+		{name: "major", value: entry.Major, min: 1},
+		{name: "minor", value: entry.Minor},
+		{name: "patch", value: entry.Patch},
+		{name: "build", value: entry.Build},
+	}
+	for _, number := range numbers {
+		switch {
+		case number.value == nil:
+			return ControlPlaneUpgradeVersion{}, "without " + number.name
+		case *number.value < number.min || *number.value > maxControlPlaneUpgradeNumber:
+			return ControlPlaneUpgradeVersion{}, fmt.Sprintf("with %s %d (want %d to %d)", number.name, *number.value, number.min,
+				maxControlPlaneUpgradeNumber)
+		}
+	}
+	version := ControlPlaneUpgradeVersion{Major: *entry.Major, Minor: *entry.Minor, Patch: *entry.Patch, Build: *entry.Build}
+	if entry.Flavor != nil {
+		version.Flavor = strings.TrimSpace(*entry.Flavor)
+	}
+	return version, ""
+}
+
+// classifyGraphQL classifies a *GraphQLError by its code. The codes are the ones GraphQL servers commonly send in
+// extensions.code (the Apollo Server set); which codes IBM's GraphQL API sends is not yet verified against IBM Cloud
+// (no GraphQL error was observed). Default: these codes mean what they mean elsewhere. Fallback: any other code, and an
+// error without one, is ClassUnknown, which callers treat like ClassTransient and report.
+//
+// Parameters:
+//   - graphQLErr is the answer.
+func classifyGraphQL(graphQLErr *GraphQLError) ErrorClass {
+	switch graphQLErr.Code {
+	case "UNAUTHENTICATED":
+		return ClassUnauthorized
+	case "FORBIDDEN":
+		return ClassPermissionDenied
+	case "NOT_FOUND":
+		return ClassNotFound
+	case "BAD_USER_INPUT", "GRAPHQL_VALIDATION_FAILED", "GRAPHQL_PARSE_FAILED":
+		return ClassBadRequest
+	case "INTERNAL_SERVER_ERROR":
+		return ClassTransient
+	default:
+		return ClassUnknown
+	}
+}

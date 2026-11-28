@@ -40,7 +40,10 @@ import (
 
 // The control plane version tests run the rows of DecideControlPlaneAction on scrubbed captures from IBM Cloud: an IKS
 // control plane on 1.36.5_1537 and a ROKS control plane on 4.21.35_1537_openshift, with IBM's offered versions of
-// 2026-11-16.
+// 2026-11-16. IBM's upgrade path of each control plane (controlPlaneUpgrades) is built from the schema IBM's GraphQL
+// API was read with on 2026-11-28, with the minor IBM offered next on 2026-11-16 (1.37.1, 4.22.16): no upgrade path
+// that lists a version was observed yet, only the empty one of a control plane on the newest version (kubernetesservice
+// testdata graphql-possibleUpgrades-none.json).
 
 // controlPlaneNow is the clock of the control plane version tests.
 var controlPlaneNow = time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
@@ -82,6 +85,7 @@ func controlPlaneOffered(t *testing.T) *kubernetesservice.Versions {
 type controlPlaneFixtures struct {
 	iksCluster, roksCluster kubernetesservice.Cluster
 	offered                 *kubernetesservice.Versions
+	iksPath, roksPath       *kubernetesservice.ControlPlaneUpgrades
 	iksWorkers, roksWorkers []kubernetesservice.Worker
 }
 
@@ -94,6 +98,9 @@ func loadControlPlaneFixtures(t *testing.T) controlPlaneFixtures {
 		iksCluster:  loadCluster(t, "iks-getCluster-normal.json"),
 		roksCluster: loadCluster(t, "roks-getCluster-normal.json"),
 		offered:     controlPlaneOffered(t),
+		iksPath:     controlPlaneUpgrades(kubernetesservice.ControlPlaneUpgradeVersion{Major: 1, Minor: 37, Patch: 1, Build: 1517}),
+		roksPath: controlPlaneUpgrades(kubernetesservice.ControlPlaneUpgradeVersion{Major: 4, Minor: 22, Patch: 16, Build: 1540,
+			Flavor: "openshift"}),
 		iksWorkers:  loadWorkers(t, "iks-getWorkers-normal.json"),
 		roksWorkers: loadWorkers(t, "roks-getWorkers-normal.json"),
 	}
@@ -102,17 +109,17 @@ func loadControlPlaneFixtures(t *testing.T) controlPlaneFixtures {
 // iks returns the input of an IKS control plane whose spec asks for desired, with fresh copies of the captures, so
 // that a test case may change them.
 func (f controlPlaneFixtures) iks(desired string) ControlPlaneVersionInput {
-	return f.input(controlplanev1.DistributionKubernetes, desired, f.iksCluster, f.iksWorkers)
+	return f.input(controlplanev1.DistributionKubernetes, desired, f.iksCluster, f.iksWorkers, f.iksPath)
 }
 
 // roks is iks for the ROKS captures.
 func (f controlPlaneFixtures) roks(desired string) ControlPlaneVersionInput {
-	return f.input(controlplanev1.DistributionOpenShift, desired, f.roksCluster, f.roksWorkers)
+	return f.input(controlplanev1.DistributionOpenShift, desired, f.roksCluster, f.roksWorkers, f.roksPath)
 }
 
-// input builds an input from copies of a cluster, the offered versions and the workers.
+// input builds an input from copies of a cluster, the offered versions, the workers and the upgrade path.
 func (f controlPlaneFixtures) input(d controlplanev1.Distribution, desired string, c kubernetesservice.Cluster,
-	workers []kubernetesservice.Worker,
+	workers []kubernetesservice.Worker, path *kubernetesservice.ControlPlaneUpgrades,
 ) ControlPlaneVersionInput {
 	return ControlPlaneVersionInput{
 		Distribution:   d,
@@ -120,10 +127,36 @@ func (f controlPlaneFixtures) input(d controlplanev1.Distribution, desired strin
 		Cluster:        &c,
 		Offered: &kubernetesservice.Versions{Kubernetes: slices.Clone(f.offered.Kubernetes),
 			OpenShift: slices.Clone(f.offered.OpenShift)},
+		UpgradePath:   controlPlaneUpgrades(path.Versions...),
 		Workers:       slices.Clone(workers),
 		WorkersListed: true,
 		Now:           controlPlaneNow,
 	}
+}
+
+// roksOn422 returns the ROKS input moved to the fork after OpenShift 4.22: the control plane on 4.22.16_1540_openshift,
+// its workers on that minor, and IBM's upgrade path listing both 5.0 and 4.23 (in that order, so that the decision is
+// shown not to depend on IBM's order).
+//
+// Parameters:
+//   - fx: the loaded fixtures.
+//   - desired: spec.version.
+func roksOn422(fx controlPlaneFixtures, desired string) ControlPlaneVersionInput {
+	in := fx.roks(desired)
+	in.Cluster.ControlPlaneKubeVersion, in.Cluster.TargetVersion = "4.22.16_1540_openshift", "4.22.16_1540_openshift"
+	for i := range in.Workers {
+		in.Workers[i].KubeVersionActual, in.Workers[i].KubeVersionTarget = "4.22.17_1545_openshift", "4.22.17_1545_openshift"
+	}
+	in.UpgradePath = controlPlaneUpgrades(
+		kubernetesservice.ControlPlaneUpgradeVersion{Major: 5, Minor: 0, Patch: 2, Build: 1560, Flavor: "openshift"},
+		kubernetesservice.ControlPlaneUpgradeVersion{Major: 4, Minor: 23, Patch: 3, Build: 1560, Flavor: "openshift"})
+	return in
+}
+
+// controlPlaneUpgrades returns an upgrade path that lists versions, a fresh copy for each input, so that a test case
+// may change it. No versions gives IBM's empty list (a control plane with nothing to move to), never nil.
+func controlPlaneUpgrades(versions ...kubernetesservice.ControlPlaneUpgradeVersion) *kubernetesservice.ControlPlaneUpgrades {
+	return &kubernetesservice.ControlPlaneUpgrades{Versions: append([]kubernetesservice.ControlPlaneUpgradeVersion{}, versions...)}
 }
 
 // withCARotation returns in with the cluster's caCertRotationStatus set to status and its two dates (raw IBM values).
@@ -171,12 +204,12 @@ const controlPlaneGeneration = 3
 // of 1.37 sent 15 minutes before controlPlaneNow (attempt 1, so the retry is 45 minutes after controlPlaneNow).
 const controlPlaneDenied = "IBM Cloud Kubernetes Service refused the control plane update to 1.37 with HTTP 403: the credentials of " +
 	"the CAPIBM controller identity need the Administrator platform role and the Manager service role of Kubernetes " +
-	"Service on the cluster's resource group. CAPIBM requests one minor at a time, so this is not IBM's refusal to skip " +
-	"versions; CAPIBM requests the update again at 2026-11-20T12:45:00Z"
+	"Service on the cluster's resource group. CAPIBM requests only a version IBM's upgrade path lists for the cluster, so " +
+	"this is not IBM's refusal to skip versions; CAPIBM requests the update again at 2026-11-20T12:45:00Z"
 
-// controlPlaneListDenied is the message controlPlaneInputFailure writes for a 403 with IBM code E3c1a to the
-// ListVersions call of an IKS control plane whose spec asks for 1.37.
-const controlPlaneListDenied = "IBM Cloud Kubernetes Service refused listing the versions IBM Cloud offers in region us-south " +
+// controlPlaneWorkersDenied is the message controlPlaneInputFailure writes for a 403 with IBM code E3c1a to the
+// ListWorkers call of an IKS control plane whose spec asks for 1.37.
+const controlPlaneWorkersDenied = "IBM Cloud Kubernetes Service refused listing the workers of IBM cluster iksclusterid00000001 " +
 	"with HTTP 403 (IBM code E3c1a), so the control plane update to 1.37 waits: the credentials of the CAPIBM controller identity " +
 	"need the Administrator platform role and the Manager service role of Kubernetes Service on the cluster's resource " +
 	"group; CAPIBM tries again at the next poll of the control plane"
@@ -241,12 +274,30 @@ func TestDecideControlPlaneAction(t *testing.T) {
 				in.Cluster.State = "critical"
 				return in
 			}},
-		{name: "unsupported minor is named", status: metav1.ConditionTrue,
+		{name: "unsupported minor is named with the minors IBM lists", status: metav1.ConditionTrue,
 			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateReason,
-			message: []string{"IBM no longer supports 1.36: upgrade one minor at a time, starting with spec.version 1.37"},
+			message: []string{"IBM no longer supports 1.36: raise spec.version to 1.37, which IBM's upgrade path for this cluster lists"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.36")
+				in.Cluster.State, in.Available = "unsupported", []string{"1.37"}
+				return in
+			}},
+		{name: "unsupported minor while IBM lists nothing yet", status: metav1.ConditionTrue,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateReason,
+			message: []string{"IBM no longer supports 1.36: raise spec.version once IBM's upgrade path for this cluster lists a newer " +
+				"version (status.controlPlaneVersion.available)"},
+			absent: []string{"1.37"},
 			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.36")
 				in.Cluster.State = "unsupported"
+				return in
+			}},
+		{name: "unsupported OpenShift 4.22 names both minors of the fork", status: metav1.ConditionTrue,
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateReason,
+			message: []string{"IBM no longer supports 4.22: raise spec.version to one of 4.23, 5.0, which IBM's upgrade path"},
+			in: func() ControlPlaneVersionInput {
+				in := roksOn422(fx, "4.22")
+				in.Cluster.State, in.Available = "unsupported", []string{"4.23", "5.0"}
 				return in
 			}},
 		{name: "end of support within 45 days is mentioned", status: metav1.ConditionTrue,
@@ -255,6 +306,15 @@ func TestDecideControlPlaneAction(t *testing.T) {
 			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.36")
 				in.Cluster.VersionEOS = "2027-01-03T23:59:59+0000" // 44 days after controlPlaneNow
+				in.Available = []string{"1.37"}
+				return in
+			}},
+		{name: "end of support while IBM lists nothing names no minor", status: metav1.ConditionTrue,
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateReason,
+			message: []string{"IBM ends support for 1.36 on 2027-01-03, so plan the update to a version IBM's upgrade path for this cluster lists"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.36")
+				in.Cluster.VersionEOS = "2027-01-03T23:59:59+0000"
 				return in
 			}},
 		{name: "end of support further away is not mentioned", status: metav1.ConditionTrue,
@@ -369,8 +429,11 @@ func TestDecideControlPlaneAction(t *testing.T) {
 				in.Cluster.TargetVersion = "1.36.6_1540"
 				return in
 			}},
-		{name: "pending with a skip in the spec", rolling: true, pending: true,
-			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason,
+		// Whether IBM lists spec.version is IBM's upgrade path's to say, which row 1 does not read: the update waits for
+		// IBM's, and rows 7 and 8 decide once it is done.
+		{name: "pending with a version IBM may not list in the spec waits for IBM first", rolling: true, pending: true,
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			message: []string{"; the update to 1.38 waits until IBM finishes it"},
 			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.38")
 				in.Cluster.State = "updating"
@@ -726,29 +789,115 @@ func TestDecideControlPlaneAction(t *testing.T) {
 				return in
 			}},
 
-		// Rows 6 and 7: the spec asks for what IBM cannot do.
+		// Row 6: the spec asks for what IBM cannot do.
 		{name: "downgrade", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateDowngradeNotAllowedReason,
 			message: []string{"spec.version 1.35 is below the control plane's minor 1.36 (IBM version 1.36.5_1537)", "set spec.version to 1.36"},
 			in:      func() ControlPlaneVersionInput { return fx.iks("1.35") }},
-		{name: "version skip", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason,
-			message: []string{"spec.version 1.38 is more than one minor above the control plane's minor 1.36", "set spec.version to 1.37 first"},
-			in:      func() ControlPlaneVersionInput { return fx.iks("1.38") }},
-		{name: "another major is a skip", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason,
-			in: func() ControlPlaneVersionInput { return fx.iks("2.0") }},
 
-		// Row 8: not offered.
-		{name: "minor not offered", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionNotAvailableReason,
-			message: []string{"IBM Cloud does not offer Kubernetes 1.37 (offered: 1.34, 1.35, 1.36)"},
+		// Row 7: IBM's upgrade path lists a minor on the way to spec.version, not spec.version.
+		{name: "version skip", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason,
+			message: []string{"IBM's upgrade path for IBM cluster iksclusterid00000001 lists 1.37 above the control plane's minor 1.36, " +
+				"not spec.version 1.38: IBM updates a control plane only to a version it lists, so set spec.version to 1.37 first and " +
+				"raise it again once the control plane runs it"},
+			in: func() ControlPlaneVersionInput { return fx.iks("1.38") }},
+		{name: "another major IBM does not list is a skip", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason,
+			message: []string{"not spec.version 2.0", "set spec.version to 1.37 first"},
+			in:      func() ControlPlaneVersionInput { return fx.iks("2.0") }},
+		{name: "OpenShift 4.22 forks: a minor beyond both names both", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason,
+			message: []string{"lists 4.23, 5.0 above the control plane's minor 4.22, not spec.version 5.1", "set spec.version to one of 4.23, 5.0 first"},
+			in:      func() ControlPlaneVersionInput { return roksOn422(fx, "5.1") }},
+
+		// Row 8: IBM's upgrade path lists nothing on the way to spec.version.
+		{name: "a control plane on the newest version lists nothing (the live answer)",
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionNotAvailableReason,
+			message: []string{"IBM's upgrade path for IBM cluster iksclusterid00000001 does not list Kubernetes 1.37 for its control plane, " +
+				"which runs 1.36.5_1537 (IBM lists: none); CAPIBM requests only a version IBM lists, and " +
+				"status.controlPlaneVersion.available shows them"},
 			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.37")
-				in.Offered.Kubernetes = in.Offered.Kubernetes[:3]
+				in.UpgradePath = controlPlaneUpgrades()
 				return in
 			}},
-		{name: "ROKS not offered names the OpenShift minors", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionNotAvailableReason,
-			message: []string{"IBM Cloud does not offer Red Hat OpenShift 4.22 (offered: none)"},
+		{name: "a control plane patch IBM lists is no minor update",
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionNotAvailableReason,
+			message: []string{"(IBM lists: none)"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.UpgradePath = controlPlaneUpgrades(kubernetesservice.ControlPlaneUpgradeVersion{Major: 1, Minor: 36, Patch: 6, Build: 1550})
+				return in
+			}},
+		{name: "ROKS: a listed minor above spec.version is not on the way to it",
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionNotAvailableReason,
+			message: []string{"does not list Red Hat OpenShift 4.22 for its control plane, which runs 4.21.35_1537_openshift (IBM lists: 4.23)"},
 			in: func() ControlPlaneVersionInput {
 				in := fx.roks("4.22")
-				in.Offered.OpenShift = nil
+				in.UpgradePath = controlPlaneUpgrades(kubernetesservice.ControlPlaneUpgradeVersion{Major: 4, Minor: 23, Patch: 1, Build: 1540})
+				return in
+			}},
+		{name: "the offered versions of new clusters do not count", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionNotAvailableReason,
+			in: func() ControlPlaneVersionInput {
+				// IBM offers 1.37 for new clusters (/versions), but its upgrade path for this control plane lists
+				// nothing.
+				in := fx.iks("1.37")
+				in.UpgradePath = controlPlaneUpgrades()
+				return in
+			}},
+
+		// The fork after OpenShift 4.22: both listed minors are requested, the new major in the same minor-only form.
+		{name: "OpenShift 4.22 to the listed 4.23", request: true, rolling: true, attempts: 1,
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			message: []string{"CAPIBM requests the control plane update from 4.22.16_1540_openshift to 4.23"},
+			in:      func() ControlPlaneVersionInput { return roksOn422(fx, "4.23") }},
+		{name: "OpenShift 4.22 to the listed 5.0", request: true, rolling: true, attempts: 1,
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			message: []string{"CAPIBM requests the control plane update from 4.22.16_1540_openshift to 5.0"},
+			in:      func() ControlPlaneVersionInput { return roksOn422(fx, "5.0") }},
+		{name: "OpenShift 4.22 to 5.0 while a worker runs 4.21 blocks (across a major the control plane's minor is the lowest)",
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByWorkerSkewReason,
+			// CAPIBM's own default across a major, named as such and with the minor it checks, never as IBM's refusal or
+			// as a count of minors across two majors.
+			message: []string{"CAPIBM requests the control plane update to 5.0, a new major, only once every worker runs at least " +
+				"4.22, the control plane's minor (IBM documents no worker rule across a major, and CAPIBM never forces an update), " +
+				"and an older minor runs on worker w-421; the update waits until CAPIBM has replaced them with workers of " +
+				"the control plane's minor"},
+			absent: []string{"IBM refuses", "minor(s) below"},
+			in: func() ControlPlaneVersionInput {
+				in := roksOn422(fx, "5.0")
+				in.Workers = append(in.Workers, controlPlaneWorker("w-421", "4.21.40_1540_openshift"))
+				return in
+			}},
+		{name: "OpenShift 4.22 to 4.23 while a worker runs 4.21 is allowed (IBM's one-minor rule within a major)",
+			request: true, rolling: true, attempts: 1,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			in: func() ControlPlaneVersionInput {
+				in := roksOn422(fx, "4.23")
+				in.Workers = append(in.Workers, controlPlaneWorker("w-422", "4.22.17_1545_openshift"))
+				return in
+			}},
+
+		// The path numbering row: which numbers IBM sends for an OpenShift control plane is not yet verified against
+		// IBM Cloud, so a path numbered for the other product is reported, never read as "nothing listed".
+		{name: "an OpenShift control plane whose path lists Kubernetes numbers is not decided on",
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
+			message: []string{"CAPIBM cannot read IBM's upgrade path for IBM cluster roksclusterid0000002: it lists " +
+				"1.35.2_1520 (openshift), and CAPIBM reads the path of a Red Hat OpenShift control plane only as OpenShift " +
+				"versions (not 1.x), so the control plane update to 4.23 waits (CAPIBM requests only a version that path lists); " +
+				"CAPIBM reads the path again within the hour"},
+			absent: []string{"VersionNotAvailable", "IBM lists: none"},
+			in: func() ControlPlaneVersionInput {
+				in := roksOn422(fx, "4.23")
+				in.UpgradePath = controlPlaneUpgrades(
+					kubernetesservice.ControlPlaneUpgradeVersion{Major: 1, Minor: 35, Patch: 2, Build: 1520, Flavor: "openshift"})
+				return in
+			}},
+		{name: "a Kubernetes control plane whose path lists OpenShift numbers is not decided on",
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
+			message: []string{"it lists 4.23.3_1560, and CAPIBM reads the path of a Kubernetes control plane only as Kubernetes " +
+				"1.x versions, so the control plane update to 1.37 waits"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.UpgradePath = controlPlaneUpgrades(kubernetesservice.ControlPlaneUpgradeVersion{Major: 1, Minor: 37, Patch: 1, Build: 1517},
+					kubernetesservice.ControlPlaneUpgradeVersion{Major: 4, Minor: 23, Patch: 3, Build: 1560})
 				return in
 			}},
 
@@ -926,25 +1075,25 @@ func TestDecideControlPlaneAction(t *testing.T) {
 				in.CurrentUpToDate, in.Generation = controlPlaneCurrent(refused.Reason, refused.Message, controlPlaneGeneration), controlPlaneGeneration
 				return in
 			}},
-		// A 403 to the ListVersions call of this step has the reason PermissionDenied too, but it is no record of IBM's
+		// A 403 to the ListWorkers call of this step has the reason PermissionDenied too, but it is no record of IBM's
 		// refusal of UpdateControlPlaneVersion: once the listing works again, rows 10 and 11 report the request on
 		// record.
-		{name: "a ListVersions 403 is not kept as a refusal after the grace", request: true, rolling: true, attempts: 2,
+		{name: "a ListWorkers 403 is not kept as a refusal after the grace", request: true, rolling: true, attempts: 2,
 			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
 			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.37")
 				in.VersionUpdateRequest = controlPlaneRequested("1.37", 15*time.Minute, 1)
-				in.CurrentUpToDate, in.Generation = controlPlaneCurrent(controlPlanePermissionDeniedReason, controlPlaneListDenied, controlPlaneGeneration), controlPlaneGeneration
+				in.CurrentUpToDate, in.Generation = controlPlaneCurrent(controlPlanePermissionDeniedReason, controlPlaneWorkersDenied, controlPlaneGeneration), controlPlaneGeneration
 				return in
 			}},
-		{name: "a ListVersions 403 is not kept as a refusal within the grace", rolling: true,
+		{name: "a ListWorkers 403 is not kept as a refusal within the grace", rolling: true,
 			recheckAt: controlPlaneNow.Add(4 * time.Minute),
 			reason:    controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
 			message:   []string{"CAPIBM requested the control plane update to 1.37 at 2026-11-20T11:59:00Z; waiting for IBM to show it"},
 			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.37")
 				in.VersionUpdateRequest = controlPlaneRequested("1.37", time.Minute, 1)
-				in.CurrentUpToDate, in.Generation = controlPlaneCurrent(controlPlanePermissionDeniedReason, controlPlaneListDenied, controlPlaneGeneration), controlPlaneGeneration
+				in.CurrentUpToDate, in.Generation = controlPlaneCurrent(controlPlanePermissionDeniedReason, controlPlaneWorkersDenied, controlPlaneGeneration), controlPlaneGeneration
 				return in
 			}},
 		{name: "version skip refusal is kept until the spec changes",
@@ -954,7 +1103,8 @@ func TestDecideControlPlaneAction(t *testing.T) {
 				in := fx.iks("1.37")
 				in.VersionUpdateRequest = controlPlaneRequested("1.37", 48*time.Hour, 1)
 				in.CurrentUpToDate = controlPlaneCurrent(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason,
-					"IBM refused the control plane update to 1.37 as a version skip; set spec.version to the control plane's next minor",
+					"IBM refused the control plane update to 1.37 as a version skip; set spec.version to a version "+
+						"status.controlPlaneVersion.available lists",
 					controlPlaneGeneration)
 				in.Generation = controlPlaneGeneration
 				return in
@@ -966,7 +1116,8 @@ func TestDecideControlPlaneAction(t *testing.T) {
 				in := fx.iks("1.37")
 				in.VersionUpdateRequest = controlPlaneRequested("1.37", 15*time.Minute, 1)
 				in.CurrentUpToDate = controlPlaneCurrent(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason,
-					"spec.version 1.38 is more than one minor above the control plane's minor 1.36", controlPlaneGeneration-1)
+					"IBM's upgrade path for IBM cluster iksclusterid00000001 lists 1.37 above the control plane's minor 1.36, not "+
+						"spec.version 1.38", controlPlaneGeneration-1)
 				in.Generation = controlPlaneGeneration
 				return in
 			}},
@@ -1146,7 +1297,7 @@ func TestDecideControlPlaneAction(t *testing.T) {
 			in := tc.in()
 			got, err := DecideControlPlaneAction(in)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(got.NeedsOfferedVersions).To(BeFalse())
+			g.Expect(got.NeedsUpgradePath).To(BeFalse())
 			g.Expect(got.NeedsWorkers).To(BeFalse())
 			wantStatus := tc.status
 			if wantStatus == "" {
@@ -1291,54 +1442,80 @@ func TestDecideControlPlaneActionSkewNamesThePools(t *testing.T) {
 	}
 }
 
-// TestDecideControlPlaneActionAsksForInputs shows that the decision asks for the offered versions only at row 8 and for
-// the worker listing only right before a request, so that a reconcile that requests nothing makes no IBM call beyond
-// GetCluster.
+// TestDecideControlPlaneActionAsksForInputs shows that the decision asks for IBM's upgrade path only at rows 7 and 8,
+// after the rows that hold a request on record, and for the worker listing only right before a request, so that a
+// reconcile that requests nothing makes no IBM call beyond GetCluster (the status report reads the path through the
+// cache).
 func TestDecideControlPlaneActionAsksForInputs(t *testing.T) {
 	fx := loadControlPlaneFixtures(t)
 	noWorkers := func(in *ControlPlaneVersionInput) { in.Workers, in.WorkersListed = nil, false }
+	noPath := func(in *ControlPlaneVersionInput) {
+		noWorkers(in)
+		in.UpgradePath = nil
+	}
 	testCases := []struct {
 		name   string
 		mutate func(in *ControlPlaneVersionInput)
-		// want is the input asked for: "offered", "workers", or "" for none.
+		// want is the input asked for: "path", "workers", or "" for none.
 		want string
 		// reason is the VersionUpToDate reason when nothing is asked for.
 		reason string
 	}{
-		{name: "next minor without the offered versions asks for them, not for workers", want: "offered",
-			mutate: func(in *ControlPlaneVersionInput) { in.Offered, in.Workers, in.WorkersListed = nil, nil, false }},
-		{name: "next minor without the worker listing", mutate: noWorkers, want: "workers"},
-		{name: "not offered never asks for workers",
+		{name: "a raise without the upgrade path asks for it, not for workers", want: "path", mutate: noPath},
+		{name: "a raise to a minor IBM does not list asks for the path", want: "path",
+			mutate: func(in *ControlPlaneVersionInput) {
+				noPath(in)
+				in.DesiredVersion = "1.38"
+			}},
+		{name: "a raise without the worker listing", mutate: noWorkers, want: "workers"},
+		{name: "a minor the path does not list never asks for workers",
 			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionNotAvailableReason,
 			mutate: func(in *ControlPlaneVersionInput) {
 				noWorkers(in)
-				in.Offered.Kubernetes = in.Offered.Kubernetes[:3]
+				in.UpgradePath = controlPlaneUpgrades()
 			}},
-		{name: "pending grace never asks for workers",
+		{name: "pending grace asks for nothing",
 			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
 			mutate: func(in *ControlPlaneVersionInput) {
-				noWorkers(in)
+				noPath(in)
 				in.VersionUpdateRequest = controlPlaneRequested("1.37", time.Minute, 1)
 			}},
-		{name: "a failed update never asks for workers",
+		{name: "a failed update asks for nothing",
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason,
+			mutate: func(in *ControlPlaneVersionInput) {
+				noPath(in)
+				in.VersionUpdateRequest = controlPlaneAccepted("1.37", 20*time.Hour, 20*time.Hour, 6)
+			}},
+		{name: "a failed update is reported whatever the path lists now",
 			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeFailedReason,
 			mutate: func(in *ControlPlaneVersionInput) {
 				noWorkers(in)
+				in.UpgradePath = controlPlaneUpgrades()
 				in.VersionUpdateRequest = controlPlaneAccepted("1.37", 20*time.Hour, 20*time.Hour, 6)
 			}},
-		{name: "a canceled update held until its resend time never asks for workers",
+		{name: "a canceled update held until its resend time asks for nothing",
 			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradeCanceledReason,
 			mutate: func(in *ControlPlaneVersionInput) {
-				noWorkers(in)
+				noPath(in)
 				in.Cluster.State = "update_canceled"
 				in.VersionUpdateRequest = controlPlaneRequested("1.37", 20*time.Minute, 1)
 			}},
-		{name: "kept refusal never asks for workers", reason: controlPlanePermissionDeniedReason,
+		{name: "kept refusal asks for nothing", reason: controlPlanePermissionDeniedReason,
 			mutate: func(in *ControlPlaneVersionInput) {
-				noWorkers(in)
+				noPath(in)
 				in.VersionUpdateRequest = controlPlaneRequested("1.37", 15*time.Minute, 1)
 				in.CurrentUpToDate, in.Generation = controlPlaneCurrent(controlPlanePermissionDeniedReason, controlPlaneDenied, controlPlaneGeneration), controlPlaneGeneration
 			}},
+		{name: "a kept Held answer asks for nothing", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
+			mutate: func(in *ControlPlaneVersionInput) {
+				noPath(in)
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", 30*time.Second, 1)
+				in.CurrentUpToDate, in.Generation = controlPlaneHeld(*in, kubernetesservice.ClassCARotationInProgress, controlPlaneGeneration), controlPlaneGeneration
+			}},
+		{name: "a retry asks for the path again", mutate: func(in *ControlPlaneVersionInput) {
+			noPath(in)
+			in.VersionUpdateRequest = controlPlaneRequested("1.37", time.Hour, 1)
+		}, want: "path"},
 		{name: "a retry asks for workers", mutate: func(in *ControlPlaneVersionInput) {
 			noWorkers(in)
 			in.VersionUpdateRequest = controlPlaneRequested("1.37", time.Hour, 1)
@@ -1347,15 +1524,24 @@ func TestDecideControlPlaneActionAsksForInputs(t *testing.T) {
 			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason},
 		{name: "up to date needs neither", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateReason,
 			mutate: func(in *ControlPlaneVersionInput) {
-				in.DesiredVersion, in.Offered, in.WorkersListed = "1.36", nil, false
+				noPath(in)
+				in.DesiredVersion = "1.36"
 			}},
-		{name: "a skip needs neither", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason,
+		{name: "a downgrade needs neither", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateDowngradeNotAllowedReason,
 			mutate: func(in *ControlPlaneVersionInput) {
-				in.DesiredVersion, in.Offered, in.WorkersListed = "1.38", nil, false
+				noPath(in)
+				in.DesiredVersion = "1.35"
 			}},
 		{name: "a blocked state needs neither", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByClusterStateReason,
 			mutate: func(in *ControlPlaneVersionInput) {
-				in.Cluster.State, in.Offered, in.WorkersListed = "critical", nil, false
+				noPath(in)
+				in.Cluster.State = "critical"
+			}},
+		{name: "IBM's update in progress needs neither",
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			mutate: func(in *ControlPlaneVersionInput) {
+				noPath(in)
+				in.Cluster.TargetVersion = "1.36.6_1540"
 			}},
 	}
 	for _, tc := range testCases {
@@ -1366,12 +1552,12 @@ func TestDecideControlPlaneActionAsksForInputs(t *testing.T) {
 			got, err := DecideControlPlaneAction(in)
 			g.Expect(err).NotTo(HaveOccurred())
 			switch tc.want {
-			case "offered":
-				g.Expect(got).To(Equal(ControlPlaneAction{NeedsOfferedVersions: true}), "no other field is set")
+			case "path":
+				g.Expect(got).To(Equal(ControlPlaneAction{NeedsUpgradePath: true}), "no other field is set")
 			case "workers":
 				g.Expect(got).To(Equal(ControlPlaneAction{NeedsWorkers: true}), "no other field is set")
 			default:
-				g.Expect(got.NeedsOfferedVersions).To(BeFalse())
+				g.Expect(got.NeedsUpgradePath).To(BeFalse())
 				g.Expect(got.NeedsWorkers).To(BeFalse())
 				g.Expect(got.UpToDate.Reason).To(Equal(tc.reason))
 			}
@@ -1492,7 +1678,7 @@ func TestDecideControlPlaneActionUnparsableControlPlane(t *testing.T) {
 				in.CurrentUpToDate, in.Generation = controlPlaneCurrent(controlPlanePermissionDeniedReason, controlPlaneDenied, controlPlaneGeneration), controlPlaneGeneration
 			}},
 		{name: "without the inputs that cost a call", controlPlane: "1.x", quoted: `"1.x"`,
-			mutate: func(in *ControlPlaneVersionInput) { in.Offered, in.Workers, in.WorkersListed = nil, nil, false }},
+			mutate: func(in *ControlPlaneVersionInput) { in.UpgradePath, in.Workers, in.WorkersListed = nil, nil, false }},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1536,7 +1722,7 @@ func TestControlPlaneCallDefinitive(t *testing.T) {
 }
 
 // TestControlPlaneInputFailure checks the pure part of the report of a failed input call: after a raise of
-// spec.version, a definitive failure of the ListVersions or ListWorkers call of the control plane version step is
+// spec.version, a definitive failure of the ListWorkers call of the control plane version step is
 // VersionUpToDate=False with PermissionDenied (403: the call, the Kubernetes Service roles and the identity, like
 // the UpdateControlPlaneVersion 403) or IBMAPIError (other definitive answers), with IBM's code only; every other
 // answer, a spec on the control plane's minor, and IBM's version-skip refusal of the request on record (which the
@@ -1545,15 +1731,14 @@ func TestControlPlaneCallDefinitive(t *testing.T) {
 func TestControlPlaneInputFailure(t *testing.T) {
 	fx := loadControlPlaneFixtures(t)
 	const (
-		identity     = "the CAPIBM controller identity"
-		versionsCall = "listing the versions IBM Cloud offers in region us-south"
-		workersCall  = "listing the workers of IBM cluster iksclusterid00000001"
-		retry        = "CAPIBM tries again at the next poll of the control plane"
-		roles        = "need the Administrator platform role and the Manager service role of Kubernetes Service on the cluster's resource group"
-		versionSkip  = controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason
+		identity    = "the CAPIBM controller identity"
+		workersCall = "listing the workers of IBM cluster iksclusterid00000001"
+		retry       = "CAPIBM tries again at the next poll of the control plane"
+		roles       = "need the Administrator platform role and the Manager service role of Kubernetes Service on the cluster's resource group"
+		versionSkip = controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason
 		// skipRefused is the message VersionUpdateCallOutcome writes for IBM's version-skip refusal of 1.37.
-		skipRefused = "IBM refused the control plane update to 1.37 as a version skip; set spec.version to the control plane's " +
-			"next minor; CAPIBM requests no update until the spec changes"
+		skipRefused = "IBM refused the control plane update to 1.37 as a version skip; set spec.version to a version " +
+			"status.controlPlaneVersion.available lists; CAPIBM requests no update until the spec changes"
 	)
 	answer := func(op kubernetesservice.Operation, status int, code string) error {
 		return &kubernetesservice.APIError{Operation: op, StatusCode: status, Code: code, IncidentID: "inc-0001",
@@ -1580,9 +1765,9 @@ func TestControlPlaneInputFailure(t *testing.T) {
 		wantReason  string
 		wantMessage string
 	}{
-		{name: "403 to ListVersions is PermissionDenied", in: iks, op: kubernetesservice.OpListVersions, call: versionsCall,
-			err: answer(kubernetesservice.OpListVersions, http.StatusForbidden, "E3c1a"), wantReason: controlPlanePermissionDeniedReason,
-			wantMessage: controlPlaneListDenied},
+		{name: "403 with a code to ListWorkers is PermissionDenied", in: iks, op: kubernetesservice.OpListWorkers, call: workersCall,
+			err: answer(kubernetesservice.OpListWorkers, http.StatusForbidden, "E3c1a"), wantReason: controlPlanePermissionDeniedReason,
+			wantMessage: controlPlaneWorkersDenied},
 		{name: "403 without a code to ListWorkers is PermissionDenied", in: iks, op: kubernetesservice.OpListWorkers,
 			call: workersCall, err: answer(kubernetesservice.OpListWorkers, http.StatusForbidden, ""), wantReason: controlPlanePermissionDeniedReason,
 			wantMessage: "IBM Cloud Kubernetes Service refused " + workersCall + " with HTTP 403, so the control plane update to 1.37 waits: " +
@@ -1597,42 +1782,42 @@ func TestControlPlaneInputFailure(t *testing.T) {
 			wantReason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
 			wantMessage: "IBM Cloud Kubernetes Service refused " + workersCall + " with HTTP 404 (IBM code G0004), so the control plane " +
 				"update to 1.37 waits; " + retry + ", and the controller log has IBM's description"},
-		{name: "400 to ListVersions is IBMAPIError", in: iks, op: kubernetesservice.OpListVersions, call: versionsCall,
-			err:        answer(kubernetesservice.OpListVersions, http.StatusBadRequest, "E0001"),
+		{name: "400 to ListWorkers is IBMAPIError", in: iks, op: kubernetesservice.OpListWorkers, call: workersCall,
+			err:        answer(kubernetesservice.OpListWorkers, http.StatusBadRequest, "E0001"),
 			wantReason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
-			wantMessage: "IBM Cloud Kubernetes Service refused " + versionsCall + " with HTTP 400 (IBM code E0001), so the control plane " +
+			wantMessage: "IBM Cloud Kubernetes Service refused " + workersCall + " with HTTP 400 (IBM code E0001), so the control plane " +
 				"update to 1.37 waits; " + retry + ", and the controller log has IBM's description"},
 		{name: "a request kubernetesservice refused to send is IBMAPIError", in: iks, op: kubernetesservice.OpListWorkers,
 			call: workersCall, err: fmt.Errorf("%w: ListWorkers: the cluster ID is empty", kubernetesservice.ErrInvalidRequest),
 			wantReason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
 			wantMessage: "CAPIBM could not complete " + workersCall + ", so the control plane update to 1.37 waits; " + retry +
 				", and the controller log names the cause"},
-		{name: "a 401 is retried with a rebuilt authenticator", in: iks, op: kubernetesservice.OpListVersions, call: versionsCall,
-			err: answer(kubernetesservice.OpListVersions, http.StatusUnauthorized, "")},
-		{name: "credentials IAM rejected are retried with a rebuilt authenticator", in: iks, op: kubernetesservice.OpListVersions,
-			call: versionsCall, err: kubernetesservice.ErrCredentialsRejected},
+		{name: "a 401 is retried with a rebuilt authenticator", in: iks, op: kubernetesservice.OpListWorkers, call: workersCall,
+			err: answer(kubernetesservice.OpListWorkers, http.StatusUnauthorized, "")},
+		{name: "credentials IAM rejected are retried with a rebuilt authenticator", in: iks, op: kubernetesservice.OpListWorkers,
+			call: workersCall, err: kubernetesservice.ErrCredentialsRejected},
 		{name: "a 429 is retried after Retry-After", in: iks, op: kubernetesservice.OpListWorkers, call: workersCall,
 			err: answer(kubernetesservice.OpListWorkers, http.StatusTooManyRequests, "")},
 		{name: "a 5xx is retried with backoff", in: iks, op: kubernetesservice.OpListWorkers, call: workersCall,
 			err: answer(kubernetesservice.OpListWorkers, http.StatusServiceUnavailable, "")},
-		{name: "a network error is retried with backoff", in: iks, op: kubernetesservice.OpListVersions, call: versionsCall,
+		{name: "a network error is retried with backoff", in: iks, op: kubernetesservice.OpListWorkers, call: workersCall,
 			err: errors.New("connection reset by peer")},
 		{name: "an unclassified answer is retried with backoff", in: iks, op: kubernetesservice.OpListWorkers, call: workersCall,
 			err: answer(kubernetesservice.OpListWorkers, http.StatusConflict, "")},
 		{name: "a spec on the control plane's minor keeps its condition", in: func() ControlPlaneVersionInput { return fx.iks("1.36") },
-			op: kubernetesservice.OpListVersions, call: versionsCall, err: answer(kubernetesservice.OpListVersions, http.StatusForbidden, "E3c1a")},
-		{name: "a control plane version that does not parse is the decision's report", op: kubernetesservice.OpListVersions, call: versionsCall,
-			err: answer(kubernetesservice.OpListVersions, http.StatusForbidden, "E3c1a"),
+			op: kubernetesservice.OpListWorkers, call: workersCall, err: answer(kubernetesservice.OpListWorkers, http.StatusForbidden, "E3c1a")},
+		{name: "a control plane version that does not parse is the decision's report", op: kubernetesservice.OpListWorkers, call: workersCall,
+			err: answer(kubernetesservice.OpListWorkers, http.StatusForbidden, "E3c1a"),
 			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.37")
 				in.Cluster.ControlPlaneKubeVersion = "garbage"
 				return in
 			}},
-		{name: "an input the decision rejects", op: kubernetesservice.OpListVersions, call: versionsCall,
-			err: answer(kubernetesservice.OpListVersions, http.StatusForbidden, "E3c1a"),
+		{name: "an input the decision rejects", op: kubernetesservice.OpListWorkers, call: workersCall,
+			err: answer(kubernetesservice.OpListWorkers, http.StatusForbidden, "E3c1a"),
 			in:  func() ControlPlaneVersionInput { return fx.iks("1.37.1") }},
 		{name: "IBM's version-skip refusal of the request on record stays until the spec changes",
-			op: kubernetesservice.OpListVersions, call: versionsCall, err: answer(kubernetesservice.OpListVersions, http.StatusForbidden, "E3c1a"),
+			op: kubernetesservice.OpListWorkers, call: workersCall, err: answer(kubernetesservice.OpListWorkers, http.StatusForbidden, "E3c1a"),
 			in: func() ControlPlaneVersionInput {
 				return withRecord(iks(), "1.37", versionSkip, skipRefused, controlPlaneGeneration)
 			}},
@@ -1642,27 +1827,27 @@ func TestControlPlaneInputFailure(t *testing.T) {
 				return withRecord(fx.roks("4.22"), "4.22_openshift", versionSkip,
 					"IBM refused the control plane update to 4.22_openshift as a version skip", controlPlaneGeneration)
 			}},
-		{name: "a version-skip refusal of an earlier generation is replaced", op: kubernetesservice.OpListVersions,
-			call: versionsCall, err: answer(kubernetesservice.OpListVersions, http.StatusForbidden, "E3c1a"),
+		{name: "a version-skip refusal of an earlier generation is replaced", op: kubernetesservice.OpListWorkers,
+			call: workersCall, err: answer(kubernetesservice.OpListWorkers, http.StatusForbidden, "E3c1a"),
 			in: func() ControlPlaneVersionInput {
 				return withRecord(iks(), "1.37", versionSkip, skipRefused, controlPlaneGeneration-1)
 			},
-			wantReason: controlPlanePermissionDeniedReason, wantMessage: controlPlaneListDenied},
+			wantReason: controlPlanePermissionDeniedReason, wantMessage: controlPlaneWorkersDenied},
 		{name: "row 7's own version skip without a request for the desired minor is replaced",
-			op: kubernetesservice.OpListVersions, call: versionsCall, err: answer(kubernetesservice.OpListVersions, http.StatusForbidden, "E3c1a"),
+			op: kubernetesservice.OpListWorkers, call: workersCall, err: answer(kubernetesservice.OpListWorkers, http.StatusForbidden, "E3c1a"),
 			in: func() ControlPlaneVersionInput {
 				// The control plane moved from 1.35 to 1.36 outside CAPIBM within this generation; the request on
 				// record is older.
-				return withRecord(iks(), "1.36", versionSkip, "spec.version 1.37 is more than one minor above "+
-					"the control plane's minor 1.35", controlPlaneGeneration)
+				return withRecord(iks(), "1.36", versionSkip, "IBM's upgrade path for IBM cluster iksclusterid00000001 "+
+					"lists 1.36 above the control plane's minor 1.35, not spec.version 1.37", controlPlaneGeneration)
 			},
-			wantReason: controlPlanePermissionDeniedReason, wantMessage: controlPlaneListDenied},
-		{name: "a kept PermissionDenied of UpdateControlPlaneVersion is replaced", op: kubernetesservice.OpListVersions,
-			call: versionsCall, err: answer(kubernetesservice.OpListVersions, http.StatusForbidden, "E3c1a"),
+			wantReason: controlPlanePermissionDeniedReason, wantMessage: controlPlaneWorkersDenied},
+		{name: "a kept PermissionDenied of UpdateControlPlaneVersion is replaced", op: kubernetesservice.OpListWorkers,
+			call: workersCall, err: answer(kubernetesservice.OpListWorkers, http.StatusForbidden, "E3c1a"),
 			in: func() ControlPlaneVersionInput {
 				return withRecord(iks(), "1.37", controlPlanePermissionDeniedReason, controlPlaneDenied, controlPlaneGeneration)
 			},
-			wantReason: controlPlanePermissionDeniedReason, wantMessage: controlPlaneListDenied},
+			wantReason: controlPlanePermissionDeniedReason, wantMessage: controlPlaneWorkersDenied},
 	}
 	identityDetail := regexp.MustCompile(`iam-Service[I]d-|IB[M]id-|KubeCert[#]|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+|([0-9a-f]{2}:){7,}`)
 	for _, tc := range testCases {
@@ -1694,6 +1879,141 @@ func TestControlPlaneInputFailure(t *testing.T) {
 	})
 }
 
+// TestControlPlaneUpgradePathFailure checks the report of a failed read of IBM's upgrade path after a raise of
+// spec.version:
+// every failure is reported, the ones the step retries with backoff included, because CAPIBM requests no version the
+// path did not list; the message names IBM's status or code only and says when CAPIBM asks again.
+func TestControlPlaneUpgradePathFailure(t *testing.T) {
+	fx := loadControlPlaneFixtures(t)
+	const (
+		identity = "the CAPIBM controller identity"
+		prefix   = "CAPIBM cannot read IBM's upgrade path for IBM cluster iksclusterid00000001: "
+		waits    = ", so the control plane update to 1.37 waits (CAPIBM requests only a version that path lists)"
+		log      = ", and the controller log has IBM's answer"
+		roles    = "need the Administrator platform role and the Manager service role of Kubernetes Service on the cluster's resource group"
+	)
+	apiErr := func(status int, code string) error {
+		return &kubernetesservice.APIError{Operation: kubernetesservice.OpListControlPlaneUpgrades, StatusCode: status, Code: code,
+			IncidentID: "inc-0001", Description: "IBM's own words, which stay in the controller log"}
+	}
+	graphQLErr := func(code string) error {
+		return &kubernetesservice.GraphQLError{Operation: kubernetesservice.OpListControlPlaneUpgrades, StatusCode: http.StatusOK,
+			Code: code, Message: "IBM's own words, which stay in the controller log", Count: 1, IncidentID: "inc-0001"}
+	}
+	iks := func() ControlPlaneVersionInput { return fx.iks("1.37") }
+	testCases := []struct {
+		name string
+		in   func() ControlPlaneVersionInput
+		err  error
+		// wantReason is the condition's reason; "" when no condition is written.
+		wantReason  string
+		wantMessage string
+	}{
+		{name: "403 is PermissionDenied", in: iks, err: apiErr(http.StatusForbidden, "E3c1a"), wantReason: controlPlanePermissionDeniedReason,
+			wantMessage: prefix + "IBM answered HTTP 403 (IBM code E3c1a)" + waits + ": the credentials of " + identity + " " + roles +
+				"; CAPIBM asks again at the next poll of the control plane"},
+		{name: "GraphQL FORBIDDEN is PermissionDenied", in: iks, err: graphQLErr("FORBIDDEN"), wantReason: controlPlanePermissionDeniedReason,
+			wantMessage: prefix + "IBM answered with GraphQL errors (code FORBIDDEN)" + waits + ": the credentials of " + identity +
+				" " + roles + "; CAPIBM asks again at the next poll of the control plane"},
+		{name: "a 5xx is reported and retried with backoff", in: iks, err: apiErr(http.StatusServiceUnavailable, ""),
+			wantReason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
+			wantMessage: prefix + "IBM answered HTTP 503" + waits + "; CAPIBM asks again with backoff" + log},
+		{name: "a 429 is reported and asked again after Retry-After", in: iks, err: apiErr(http.StatusTooManyRequests, ""),
+			wantReason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
+			wantMessage: prefix + "IBM answered HTTP 429" + waits + "; CAPIBM asks again once IBM's Retry-After has passed" + log},
+		{name: "a 401 is reported and asked again with renewed credentials", in: iks, err: apiErr(http.StatusUnauthorized, ""),
+			wantReason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
+			wantMessage: prefix + "IBM answered HTTP 401" + waits + "; CAPIBM renews the credentials and asks again at the next " +
+				"poll of the control plane" + log},
+		{name: "IAM's refusal of the credentials", in: iks, err: kubernetesservice.ErrCredentialsRejected,
+			wantReason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
+			wantMessage: prefix + "the IAM token service rejected the credentials before the request was sent" + waits +
+				"; CAPIBM renews the credentials and asks again at the next poll of the control plane" + log},
+		{name: "a 400 is asked again at the next poll", in: iks, err: apiErr(http.StatusBadRequest, "E0001"),
+			wantReason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
+			wantMessage: prefix + "IBM answered HTTP 400 (IBM code E0001)" + waits + "; CAPIBM asks again at the next poll of the control plane" + log},
+		{name: "a GraphQL validation error (a changed schema)", in: iks, err: graphQLErr("GRAPHQL_VALIDATION_FAILED"),
+			wantReason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
+			wantMessage: prefix + "IBM answered with GraphQL errors (code GRAPHQL_VALIDATION_FAILED)" + waits +
+				"; CAPIBM asks again at the next poll of the control plane" + log},
+		{name: "GraphQL errors without a code", in: iks, err: graphQLErr(""),
+			wantReason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
+			wantMessage: prefix + "IBM answered with GraphQL errors" + waits + "; CAPIBM asks again with backoff" + log},
+		{name: "IBM's answer without the cluster", in: iks,
+			err:        fmt.Errorf("%w iksclusterid00000001", kubernetesservice.ErrUpgradePathClusterNotFound),
+			wantReason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
+			wantMessage: prefix + "IBM returned no cluster for its ID and resource group (spec.resourceGroup.id of the " +
+				"IBMCloudManagedCluster)" + waits + "; CAPIBM asks again at the next poll of the control plane" + log},
+		{name: "a request CAPIBM refused to send", in: iks,
+			err:         fmt.Errorf("%w: ListControlPlaneUpgrades: the resource group ID is empty", kubernetesservice.ErrInvalidRequest),
+			wantReason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
+			wantMessage: prefix + "CAPIBM could not build the request" + waits + "; CAPIBM asks again at the next poll of the control plane" + log},
+		{name: "no usable answer (a network error or an answer CAPIBM cannot read)", in: iks, err: errors.New("connection reset by peer"),
+			wantReason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
+			wantMessage: prefix + "IBM gave no usable answer (a timeout, a connection error, or an answer CAPIBM cannot read)" +
+				waits + "; CAPIBM asks again with backoff" + log},
+		{name: "a spec on the control plane's minor keeps its condition", in: func() ControlPlaneVersionInput { return fx.iks("1.36") },
+			err: apiErr(http.StatusServiceUnavailable, "")},
+		{name: "a control plane version that does not parse is the decision's report", err: apiErr(http.StatusServiceUnavailable, ""),
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.ControlPlaneKubeVersion = "garbage"
+				return in
+			}},
+		{name: "IBM's version-skip refusal of the request on record stays", err: apiErr(http.StatusServiceUnavailable, ""),
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.VersionUpdateRequest = controlPlaneRequested("1.37", 15*time.Minute, 1)
+				in.CurrentUpToDate, in.Generation = controlPlaneCurrent(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason,
+					"IBM refused the control plane update to 1.37 as a version skip", controlPlaneGeneration), controlPlaneGeneration
+				return in
+			}},
+		{name: "ROKS names the OpenShift minor and the new major", err: apiErr(http.StatusServiceUnavailable, ""),
+			in:         func() ControlPlaneVersionInput { return roksOn422(fx, "5.0") },
+			wantReason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
+			wantMessage: "CAPIBM cannot read IBM's upgrade path for IBM cluster roksclusterid0000002: IBM answered HTTP 503, so " +
+				"the control plane update to 5.0 waits (CAPIBM requests only a version that path lists); CAPIBM asks again with " +
+				"backoff" + log},
+		{
+			// The GraphQL API's host comes from the service URL; that IBM serves it on its private hosts is not yet
+			// verified, so the condition names where CAPIBM asked.
+			name: "the URL of the request is named", in: iks,
+			err: &kubernetesservice.UpgradePathError{URL: "https://private.eu-de.containers.cloud.ibm.com/unsafe/graphql",
+				Err: apiErr(http.StatusNotFound, "")},
+			wantReason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
+			wantMessage: "CAPIBM cannot read IBM's upgrade path for IBM cluster iksclusterid00000001 at " +
+				"https://private.eu-de.containers.cloud.ibm.com/unsafe/graphql: IBM answered HTTP 404" + waits +
+				"; CAPIBM asks again at the next poll of the control plane" + log},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			class := kubernetesservice.Classify(kubernetesservice.OpListControlPlaneUpgrades, tc.err)
+			got, ok := controlPlaneUpgradePathFailure(tc.in(), class, tc.err, identity)
+			if tc.wantReason == "" {
+				g.Expect(ok).To(BeFalse())
+				g.Expect(got).To(Equal(metav1.Condition{}))
+				return
+			}
+			g.Expect(ok).To(BeTrue())
+			g.Expect(got).To(Equal(controlPlaneCondition(tc.wantReason, tc.wantMessage)))
+			g.Expect(got.Message).NotTo(ContainSubstring("inc-0001"), "the incident ID goes to the controller log only")
+			g.Expect(got.Message).NotTo(ContainSubstring("IBM's own words"), "IBM's text goes to the controller log only")
+			g.Expect(got.Message).NotTo(HavePrefix(versionUpdateDeniedPrefix("1.37")), "never taken for IBM's refusal of UpdateControlPlaneVersion")
+		})
+	}
+
+	t.Run("a new incident ID gives the same condition", func(t *testing.T) {
+		g := NewWithT(t)
+		first := apiErr(http.StatusServiceUnavailable, "")
+		second := apiErr(http.StatusServiceUnavailable, "")
+		second.(*kubernetesservice.APIError).IncidentID = "inc-0002"
+		a, _ := controlPlaneUpgradePathFailure(iks(), kubernetesservice.ClassTransient, first, identity)
+		b, _ := controlPlaneUpgradePathFailure(iks(), kubernetesservice.ClassTransient, second, identity)
+		g.Expect(b).To(Equal(a))
+	})
+}
+
 // TestVersionUpdateDeniedPrefix pins the record of an UpdateControlPlaneVersion 403 that the refusal row reads: the
 // start of the message VersionUpdateCallOutcome writes, which the PermissionDenied of a failed input call never starts
 // with.
@@ -1706,7 +2026,7 @@ func TestVersionUpdateDeniedPrefix(t *testing.T) {
 		g.Expect(outcome.Message).To(HavePrefix(versionUpdateDeniedPrefix(version)))
 	}
 	g.Expect(versionUpdateDeniedPrefix("1.37")).To(Equal("IBM Cloud Kubernetes Service refused the control plane update to 1.37 with HTTP 403"))
-	g.Expect(controlPlaneListDenied).NotTo(HavePrefix(versionUpdateDeniedPrefix("1.37")))
+	g.Expect(controlPlaneWorkersDenied).NotTo(HavePrefix(versionUpdateDeniedPrefix("1.37")))
 	g.Expect(controlPlaneDenied).NotTo(HavePrefix(versionUpdateDeniedPrefix("1.3")), "the version is followed by the status")
 }
 
@@ -1810,7 +2130,7 @@ func TestVersionUpdateCallOutcome(t *testing.T) {
 		g.Expect(got.Accepted).To(BeFalse())
 		g.Expect(got.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason))
 		g.Expect(got.Message).To(Equal("IBM refused the control plane update to 4.22_openshift as a version skip (IBM code E3c1a); " +
-			"set spec.version to the control plane's next minor; CAPIBM requests no update until the spec changes"))
+			"set spec.version to a version status.controlPlaneVersion.available lists; CAPIBM requests no update until the spec changes"))
 	})
 
 	t.Run("403 names the retry of the first attempt", func(t *testing.T) {
@@ -1819,8 +2139,9 @@ func TestVersionUpdateCallOutcome(t *testing.T) {
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(got.Message).To(Equal("IBM Cloud Kubernetes Service refused the control plane update to 1.37 with HTTP 403 (IBM code " +
 			"E3c1a): the credentials of the CAPIBM controller identity need the Administrator platform role and the Manager " +
-			"service role of Kubernetes Service on the cluster's resource group. CAPIBM requests one minor at a time, so this " +
-			"is not IBM's refusal to skip versions; CAPIBM requests the update again at 2026-11-20T12:45:00Z"))
+			"service role of Kubernetes Service on the cluster's resource group. CAPIBM requests only a version IBM's upgrade " +
+			"path lists for the cluster, so this is not IBM's refusal to skip versions; CAPIBM requests the update again at " +
+			"2026-11-20T12:45:00Z"))
 	})
 
 	t.Run("a new incident ID gives the same message", func(t *testing.T) {
@@ -1910,6 +2231,79 @@ func TestVersionUpdateRefusalIsKept(t *testing.T) {
 	})
 }
 
+// TestControlPlaneVersionSkipRowIsNotKeptAsIBMsRefusal follows row 7 written while a request for spec.version is on
+// record:
+// CAPIBM requested 5.0 for an OpenShift 4.22 control plane, IBM never took it, and the next read of IBM's upgrade path
+// lists 4.23 only. Row 7's VersionSkipNotAllowed must not be read back as IBM's version-skip refusal (which the refusal
+// row keeps until the spec changes): the path is read again on the next reconcile, and once IBM lists 5.0 again the
+// update is requested. IBM's own refusal, by contrast, is kept.
+func TestControlPlaneVersionSkipRowIsNotKeptAsIBMsRefusal(t *testing.T) {
+	fx := loadControlPlaneFixtures(t)
+	// onRecord is the 4.22 fork with spec 5.0, a request for 5.0 sent 30 minutes ago that IBM never took, and path.
+	onRecord := func(path *kubernetesservice.ControlPlaneUpgrades) ControlPlaneVersionInput {
+		in := roksOn422(fx, "5.0")
+		in.Generation = controlPlaneGeneration
+		in.VersionUpdateRequest = controlPlaneRequested("5.0_openshift", 30*time.Minute, 1)
+		in.UpgradePath = path
+		return in
+	}
+	only423 := controlPlaneUpgrades(kubernetesservice.ControlPlaneUpgradeVersion{Major: 4, Minor: 23, Patch: 3, Build: 1560})
+	both := controlPlaneUpgrades(kubernetesservice.ControlPlaneUpgradeVersion{Major: 5, Minor: 0, Patch: 2, Build: 1560},
+		kubernetesservice.ControlPlaneUpgradeVersion{Major: 4, Minor: 23, Patch: 3, Build: 1560})
+
+	g := NewWithT(t)
+	first, err := DecideControlPlaneAction(onRecord(only423))
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(first.UpToDate.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason))
+	g.Expect(first.UpToDate.Message).To(ContainSubstring("set spec.version to 4.23 first"))
+	g.Expect(first.RequestUpdate).To(BeFalse())
+
+	t.Run("row 7's condition is not held: the path is asked for again", func(t *testing.T) {
+		g := NewWithT(t)
+		next := onRecord(nil)
+		next.CurrentUpToDate = controlPlaneCurrent(first.UpToDate.Reason, first.UpToDate.Message, controlPlaneGeneration)
+		got, err := DecideControlPlaneAction(next)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(got.NeedsUpgradePath).To(BeTrue())
+	})
+
+	t.Run("once IBM lists spec.version again, the update is requested", func(t *testing.T) {
+		g := NewWithT(t)
+		next := onRecord(both)
+		next.CurrentUpToDate = controlPlaneCurrent(first.UpToDate.Reason, first.UpToDate.Message, controlPlaneGeneration)
+		got, err := DecideControlPlaneAction(next)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(got.RequestUpdate).To(BeTrue())
+		g.Expect(got.UpdateVersion).To(Equal("5.0_openshift"))
+		g.Expect(got.VersionUpdateRequest.Attempts).To(Equal(int32(2)))
+	})
+
+	t.Run("IBM's own version-skip refusal is kept until the spec changes, without a read of the path", func(t *testing.T) {
+		g := NewWithT(t)
+		next := onRecord(nil)
+		refused := versionUpdateOutcome(kubernetesservice.ClassVersionSkipNotAllowed, nil, next.VersionUpdateRequest,
+			"the CAPIBM controller identity")
+		g.Expect(refused.Message).To(HavePrefix(versionUpdateSkipPrefix("5.0_openshift")))
+		next.CurrentUpToDate = controlPlaneCurrent(refused.Reason, refused.Message, controlPlaneGeneration)
+		got, err := DecideControlPlaneAction(next)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(got.NeedsUpgradePath).To(BeFalse())
+		g.Expect(got.RequestUpdate).To(BeFalse())
+		g.Expect(got.UpToDate).To(Equal(controlPlaneCondition(refused.Reason, refused.Message)))
+		g.Expect(next.keptVersionSkip(controlPlaneVersionsOf(g, next))).To(BeTrue())
+
+		next.CurrentUpToDate = controlPlaneCurrent(first.UpToDate.Reason, first.UpToDate.Message, controlPlaneGeneration)
+		g.Expect(next.keptVersionSkip(controlPlaneVersionsOf(g, next))).To(BeFalse(), "row 7's condition is no kept refusal")
+	})
+}
+
+// controlPlaneVersionsOf returns the parsed versions of in.
+func controlPlaneVersionsOf(g Gomega, in ControlPlaneVersionInput) controlPlaneVersions {
+	v, err := in.parse()
+	g.Expect(err).NotTo(HaveOccurred())
+	return v
+}
+
 // TestControlPlaneMessagesNeverCarryThePendingMarker checks over every decision of a sweep of inputs that no condition
 // of DecideControlPlaneAction carries IBM's " (pending)" marker, whatever IBM reports.
 func TestControlPlaneMessagesNeverCarryThePendingMarker(t *testing.T) {
@@ -1933,15 +2327,19 @@ func TestControlPlaneMessagesNeverCarryThePendingMarker(t *testing.T) {
 	}
 }
 
-// controlPlaneNewerNote is availableNote's text for 1.37 and 1.38.
-const controlPlaneNewerNote = "; update available: IBM offers 1.37, 1.38; raise spec.version to update"
+// controlPlaneNewerNote is availableNote's text for 1.37.
+const controlPlaneNewerNote = "; update available: IBM's upgrade path for this cluster lists 1.37; raise spec.version to update"
 
-// TestDecideControlPlaneActionAvailableNote checks that the newer minors IBM offers
-// (ControlPlaneVersionInput.Available) are named only in a True VersionUpToDate, after the end-of-support notes, and
-// never turn it False or ask for a call.
+// controlPlanePatchNote is the note of a control plane patch IBM's upgrade path lists
+// (ControlPlaneVersionInput.AvailablePatch).
+const controlPlanePatchNote = "; IBM lists control plane patch 1.36.6_1550 for this cluster, which IBM applies itself"
+
+// TestDecideControlPlaneActionAvailableNote checks that the newer minors and the control plane patch IBM's upgrade path
+// lists (ControlPlaneVersionInput.Available and AvailablePatch) are named only in a True VersionUpToDate, after the
+// end-of-support notes, and never turn it False or ask for a call.
 func TestDecideControlPlaneActionAvailableNote(t *testing.T) {
 	fx := loadControlPlaneFixtures(t)
-	available := []string{"1.37", "1.38"}
+	available := []string{"1.37"}
 	testCases := []struct {
 		name string
 		in   func() ControlPlaneVersionInput
@@ -1955,7 +2353,38 @@ func TestDecideControlPlaneActionAvailableNote(t *testing.T) {
 			wantMessage: "the control plane runs 1.36.5_1537, minor 1.36 as spec.version asks; IBM applies control plane patches " +
 				"itself" + controlPlaneNewerNote,
 			in: func() ControlPlaneVersionInput { in := fx.iks("1.36"); in.Available = available; return in }},
-		{name: "without newer minors the True message has no note", wantStatus: metav1.ConditionTrue,
+		{name: "the True message names the control plane patch before the minors", wantStatus: metav1.ConditionTrue,
+			wantNote: controlPlanePatchNote + controlPlaneNewerNote,
+			wantMessage: "the control plane runs 1.36.5_1537, minor 1.36 as spec.version asks; IBM applies control plane patches " +
+				"itself" + controlPlanePatchNote + controlPlaneNewerNote,
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.36")
+				in.Available, in.AvailablePatch = available, "1.36.6_1550"
+				return in
+			}},
+		{name: "a control plane patch alone", wantStatus: metav1.ConditionTrue, wantNote: controlPlanePatchNote,
+			in: func() ControlPlaneVersionInput { in := fx.iks("1.36"); in.AvailablePatch = "1.36.6_1550"; return in }},
+		{name: "a path CAPIBM cannot read is named after the kept minors", wantStatus: metav1.ConditionTrue,
+			wantNote: ", so status.controlPlaneVersion.available and status.controlPlaneVersion.availablePatch keep their last values",
+			wantMessage: "the control plane runs 1.36.5_1537, minor 1.36 as spec.version asks; IBM applies control plane patches " +
+				"itself" + controlPlaneNewerNote + "; CAPIBM cannot read IBM's upgrade path for IBM cluster iksclusterid00000001: IBM " +
+				"answered HTTP 404, so status.controlPlaneVersion.available and status.controlPlaneVersion.availablePatch keep their last values",
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.36")
+				in.Available = available
+				in.UpgradePathProblem = "CAPIBM cannot read IBM's upgrade path for IBM cluster iksclusterid00000001: IBM answered HTTP 404"
+				return in
+			}},
+		{name: "a path CAPIBM cannot read never turns the condition False", wantStatus: metav1.ConditionTrue,
+			wantMessage: "the control plane runs 1.36.5_1537, minor 1.36 as spec.version asks; IBM applies control plane patches " +
+				"itself; CAPIBM cannot read IBM's upgrade path for IBM cluster iksclusterid00000001: IBM answered HTTP 404, " +
+				"so status.controlPlaneVersion.available and status.controlPlaneVersion.availablePatch keep their last values",
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.36")
+				in.UpgradePathProblem = "CAPIBM cannot read IBM's upgrade path for IBM cluster iksclusterid00000001: IBM answered HTTP 404"
+				return in
+			}},
+		{name: "without newer versions the True message has no note", wantStatus: metav1.ConditionTrue,
 			wantMessage: "the control plane runs 1.36.5_1537, minor 1.36 as spec.version asks; IBM applies control plane patches itself",
 			in:          func() ControlPlaneVersionInput { in := fx.iks("1.36"); in.Available = []string{}; return in }},
 		{name: "the note follows the end-of-support note", wantStatus: metav1.ConditionTrue, wantNote: controlPlaneNewerNote,
@@ -1968,8 +2397,8 @@ func TestDecideControlPlaneActionAvailableNote(t *testing.T) {
 			}},
 		{name: "the note follows the unsupported note", wantStatus: metav1.ConditionTrue, wantNote: controlPlaneNewerNote,
 			wantMessage: "the control plane runs 1.36.5_1537, minor 1.36 as spec.version asks; IBM applies control plane patches " +
-				"itself; IBM no longer supports 1.36: upgrade one minor at a time, starting with spec.version 1.37" +
-				controlPlaneNewerNote,
+				"itself; IBM no longer supports 1.36: raise spec.version to 1.37, which IBM's upgrade path for this " +
+				"cluster lists" + controlPlaneNewerNote,
 			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.36")
 				in.Cluster.State, in.Available = "unsupported", available
@@ -1982,14 +2411,21 @@ func TestDecideControlPlaneActionAvailableNote(t *testing.T) {
 				return in
 			}},
 		{name: "ROKS names the OpenShift minors", wantStatus: metav1.ConditionTrue,
-			wantNote: "; update available: IBM offers 4.22; raise spec.version to update",
+			wantNote: "; update available: IBM's upgrade path for this cluster lists 4.22; raise spec.version to update",
 			wantMessage: "the control plane runs 4.21.35_1537_openshift, minor 4.21 as spec.version asks; IBM applies control plane " +
-				"patches itself; update available: IBM offers 4.22; raise spec.version to update",
+				"patches itself; update available: IBM's upgrade path for this cluster lists 4.22; raise spec.version to update",
 			in: func() ControlPlaneVersionInput { in := fx.roks("4.21"); in.Available = []string{"4.22"}; return in }},
+		{name: "OpenShift 4.22 names both minors of the fork", wantStatus: metav1.ConditionTrue,
+			wantNote: "; update available: IBM's upgrade path for this cluster lists 4.23, 5.0; raise spec.version to update",
+			in: func() ControlPlaneVersionInput {
+				in := roksOn422(fx, "4.22")
+				in.Available = []string{"4.23", "5.0"}
+				return in
+			}},
 		{name: "a raise is not up to date and names no note", wantStatus: metav1.ConditionFalse,
 			in: func() ControlPlaneVersionInput {
 				in := fx.iks("1.37")
-				in.VersionUpdateRequest, in.Available = controlPlaneRequested("1.37", time.Minute, 1), available
+				in.VersionUpdateRequest, in.Available, in.AvailablePatch = controlPlaneRequested("1.37", time.Minute, 1), available, "1.36.6_1550"
 				return in
 			}},
 		{name: "a version skip names no note", wantStatus: metav1.ConditionFalse,
@@ -2000,7 +2436,7 @@ func TestDecideControlPlaneActionAvailableNote(t *testing.T) {
 			g := NewWithT(t)
 			got, err := DecideControlPlaneAction(tc.in())
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(got.NeedsOfferedVersions || got.NeedsWorkers || got.RequestUpdate).To(BeFalse(), "the note asks for nothing")
+			g.Expect(got.NeedsUpgradePath || got.NeedsWorkers || got.RequestUpdate).To(BeFalse(), "the note asks for nothing")
 			g.Expect(got.UpToDate.Status).To(Equal(tc.wantStatus), got.UpToDate.Message)
 			if tc.wantMessage != "" {
 				g.Expect(got.UpToDate.Message).To(Equal(tc.wantMessage))
@@ -2009,20 +2445,20 @@ func TestDecideControlPlaneActionAvailableNote(t *testing.T) {
 				g.Expect(got.UpToDate.Message).To(HaveSuffix(tc.wantNote))
 			} else {
 				g.Expect(got.UpToDate.Message).NotTo(ContainSubstring("update available"))
+				g.Expect(got.UpToDate.Message).NotTo(ContainSubstring("lists control plane patch"))
 			}
 		})
 	}
 }
 
-func TestNewerOfferedMinors(t *testing.T) {
-	fx := loadControlPlaneFixtures(t)
-	release := func(major, minor, patch int) kubernetesservice.ReleaseVersion {
-		return kubernetesservice.ReleaseVersion{Major: major, Minor: minor, Patch: patch}
+func TestUpgradeMinors(t *testing.T) {
+	version := func(major, minor, patch, build int) kubernetesservice.ControlPlaneUpgradeVersion {
+		return kubernetesservice.ControlPlaneUpgradeVersion{Major: major, Minor: minor, Patch: patch, Build: build}
 	}
-	var many []kubernetesservice.ReleaseVersion
+	var many []kubernetesservice.ControlPlaneUpgradeVersion
 	var firstSixteen []string
 	for minor := 56; minor >= 37; minor-- {
-		many = append(many, release(1, minor, 0))
+		many = append(many, version(1, minor, 0, 1500))
 	}
 	for minor := 37; minor < 37+maxAvailableVersions; minor++ {
 		firstSixteen = append(firstSixteen, fmt.Sprintf("1.%d", minor))
@@ -2031,39 +2467,35 @@ func TestNewerOfferedMinors(t *testing.T) {
 		name         string
 		d            controlplanev1.Distribution
 		controlPlane ibmversion.Minor
-		offered      *kubernetesservice.Versions
+		path         *kubernetesservice.ControlPlaneUpgrades
 		want         []string
 	}{
-		{name: "IKS on the live capture lists 1.37", d: controlplanev1.DistributionKubernetes, controlPlane: ibmversion.Minor{Major: 1, Minor: 36},
-			offered: fx.offered, want: []string{"1.37"}},
-		{name: "ROKS on the live capture lists 4.22", d: controlplanev1.DistributionOpenShift, controlPlane: ibmversion.Minor{Major: 4, Minor: 21},
-			offered: fx.offered, want: []string{"4.22"}},
-		{name: "an older control plane lists every newer minor of its distribution", d: controlplanev1.DistributionOpenShift,
-			controlPlane: ibmversion.Minor{Major: 4, Minor: 18}, offered: fx.offered, want: []string{"4.19", "4.20", "4.21", "4.22"}},
-		{name: "the other distribution's minors never count", d: controlplanev1.DistributionKubernetes,
-			controlPlane: ibmversion.Minor{Major: 1, Minor: 36}, offered: &kubernetesservice.Versions{OpenShift: []kubernetesservice.ReleaseVersion{
-				release(4, 22, 16)}}},
-		{name: "minors are sorted and listed once", d: controlplanev1.DistributionKubernetes, controlPlane: ibmversion.Minor{Major: 1, Minor: 35},
-			offered: &kubernetesservice.Versions{Kubernetes: []kubernetesservice.ReleaseVersion{release(1, 38, 0), release(1, 36, 5),
-				release(1, 37, 1), release(1, 37, 2), release(1, 35, 9)}}, want: []string{"1.36", "1.37", "1.38"}},
-		{name: "a control plane on the newest minor lists nothing", d: controlplanev1.DistributionKubernetes,
-			controlPlane: ibmversion.Minor{Major: 1, Minor: 37}, offered: fx.offered},
-		{name: "a control plane above every offered minor lists nothing", d: controlplanev1.DistributionKubernetes,
-			controlPlane: ibmversion.Minor{Major: 1, Minor: 40}, offered: fx.offered},
-		{name: "a new major counts as newer", d: controlplanev1.DistributionOpenShift, controlPlane: ibmversion.Minor{Major: 4, Minor: 22},
-			offered: &kubernetesservice.Versions{OpenShift: []kubernetesservice.ReleaseVersion{release(5, 0, 1), release(4, 23, 0),
-				release(4, 22, 16)}}, want: []string{"4.23", "5.0"}},
+		{name: "IKS lists the next minor", d: controlplanev1.DistributionKubernetes, controlPlane: ibmversion.Minor{Major: 1, Minor: 36},
+			path: controlPlaneUpgrades(version(1, 37, 1, 1517)), want: []string{"1.37"}},
+		{name: "the live answer of a control plane on the newest version lists nothing", d: controlplanev1.DistributionKubernetes,
+			controlPlane: ibmversion.Minor{Major: 1, Minor: 37}, path: controlPlaneUpgrades()},
+		{name: "OpenShift 4.22 forks into 4.23 and 5.0, sorted whatever IBM's order", d: controlplanev1.DistributionOpenShift,
+			controlPlane: ibmversion.Minor{Major: 4, Minor: 22}, path: controlPlaneUpgrades(version(5, 0, 2, 1560), version(4, 23, 3, 1560)),
+			want: []string{"4.23", "5.0"}},
+		{name: "a patch of the control plane's minor is no minor", d: controlplanev1.DistributionKubernetes,
+			controlPlane: ibmversion.Minor{Major: 1, Minor: 36}, path: controlPlaneUpgrades(version(1, 36, 6, 1550), version(1, 37, 1, 1517)),
+			want: []string{"1.37"}},
+		{name: "a minor below the control plane's is left out", d: controlplanev1.DistributionKubernetes,
+			controlPlane: ibmversion.Minor{Major: 1, Minor: 36}, path: controlPlaneUpgrades(version(1, 35, 9, 1548))},
+		{name: "several patches of a minor list it once", d: controlplanev1.DistributionKubernetes,
+			controlPlane: ibmversion.Minor{Major: 1, Minor: 36}, path: controlPlaneUpgrades(version(1, 37, 1, 1517), version(1, 37, 2, 1530)),
+			want: []string{"1.37"}},
 		{name: "no answer lists nothing", d: controlplanev1.DistributionKubernetes, controlPlane: ibmversion.Minor{Major: 1, Minor: 36}},
 		{name: "the list stops at the API bound with the nearest minors", d: controlplanev1.DistributionKubernetes,
-			controlPlane: ibmversion.Minor{Major: 1, Minor: 36}, offered: &kubernetesservice.Versions{Kubernetes: many}, want: firstSixteen},
+			controlPlane: ibmversion.Minor{Major: 1, Minor: 36}, path: controlPlaneUpgrades(many...), want: firstSixteen},
 		{name: "a minor longer than the API bound is left out", d: controlplanev1.DistributionKubernetes,
-			controlPlane: ibmversion.Minor{Major: 1, Minor: 36}, offered: &kubernetesservice.Versions{Kubernetes: []kubernetesservice.ReleaseVersion{
-				release(1, 123456789, 0), release(1, 37, 1)}}, want: []string{"1.37"}},
+			controlPlane: ibmversion.Minor{Major: 1, Minor: 36}, path: controlPlaneUpgrades(version(1, 123456789, 0, 1), version(1, 37, 1, 1517)),
+			want: []string{"1.37"}},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-			got := newerOfferedMinors(tc.d, tc.controlPlane, tc.offered)
+			got := upgradeMinors(tc.d, tc.controlPlane, tc.path)
 			g.Expect(got).To(Equal(tc.want))
 			g.Expect(len(got)).To(BeNumerically("<=", maxAvailableVersions))
 			for _, name := range got {
@@ -2071,6 +2503,53 @@ func TestNewerOfferedMinors(t *testing.T) {
 				_, err := ibmversion.ParseMinor(name)
 				g.Expect(err).NotTo(HaveOccurred(), "every entry is MAJOR.MINOR like spec.version")
 			}
+		})
+	}
+}
+
+func TestUpgradePatch(t *testing.T) {
+	version := func(major, minor, patch, build int) kubernetesservice.ControlPlaneUpgradeVersion {
+		return kubernetesservice.ControlPlaneUpgradeVersion{Major: major, Minor: minor, Patch: patch, Build: build}
+	}
+	parse := func(s string) ibmversion.Version {
+		v, err := ibmversion.Parse(s)
+		if err != nil {
+			t.Fatalf("parsing %q: %v", s, err)
+		}
+		return v.WithoutPending()
+	}
+	testCases := []struct {
+		name         string
+		d            controlplanev1.Distribution
+		controlPlane string
+		path         *kubernetesservice.ControlPlaneUpgrades
+		want         string
+	}{
+		{name: "a newer fix pack of the control plane's minor", d: controlplanev1.DistributionKubernetes, controlPlane: "1.36.5_1537",
+			path: controlPlaneUpgrades(version(1, 36, 6, 1550), version(1, 37, 1, 1517)), want: "1.36.6_1550"},
+		{name: "a newer build of the same patch", d: controlplanev1.DistributionKubernetes, controlPlane: "1.36.5_1537",
+			path: controlPlaneUpgrades(version(1, 36, 5, 1540)), want: "1.36.5_1540"},
+		{name: "the newest of several", d: controlplanev1.DistributionKubernetes, controlPlane: "1.36.5_1537",
+			path: controlPlaneUpgrades(version(1, 36, 6, 1550), version(1, 36, 7, 1560), version(1, 36, 6, 1555)), want: "1.36.7_1560"},
+		{name: "OpenShift carries the suffix", d: controlplanev1.DistributionOpenShift, controlPlane: "4.22.16_1540_openshift",
+			path: controlPlaneUpgrades(version(4, 22, 17, 1545), version(5, 0, 2, 1560)), want: "4.22.17_1545_openshift"},
+		{name: "the fix pack the control plane runs is no patch", d: controlplanev1.DistributionKubernetes, controlPlane: "1.36.5_1537",
+			path: controlPlaneUpgrades(version(1, 36, 5, 1537))},
+		{name: "an older fix pack is no patch", d: controlplanev1.DistributionKubernetes, controlPlane: "1.36.5_1537",
+			path: controlPlaneUpgrades(version(1, 36, 4, 1530))},
+		{name: "another minor is no patch", d: controlplanev1.DistributionKubernetes, controlPlane: "1.36.5_1537",
+			path: controlPlaneUpgrades(version(1, 37, 1, 1517))},
+		{name: "a minor-only control plane version names no fix pack", d: controlplanev1.DistributionKubernetes, controlPlane: "1.36",
+			path: controlPlaneUpgrades(version(1, 36, 6, 1550))},
+		{name: "the live empty answer", d: controlplanev1.DistributionKubernetes, controlPlane: "1.37.1_1517", path: controlPlaneUpgrades()},
+		{name: "no answer", d: controlplanev1.DistributionKubernetes, controlPlane: "1.36.5_1537"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			got := upgradePatch(tc.d, parse(tc.controlPlane), tc.path)
+			g.Expect(got).To(Equal(tc.want))
+			g.Expect(len(got)).To(BeNumerically("<=", maxAvailablePatchLength))
 		})
 	}
 }
@@ -2100,6 +2579,34 @@ func TestKeptNewerMinors(t *testing.T) {
 	}
 }
 
+func TestKeptPatch(t *testing.T) {
+	controlPlane := func(s string) ibmversion.Version {
+		v, err := ibmversion.Parse(s)
+		if err != nil {
+			t.Fatalf("parsing %q: %v", s, err)
+		}
+		return v.WithoutPending()
+	}
+	testCases := []struct {
+		name, kept, controlPlane, want string
+	}{
+		{name: "a patch the control plane has not reached is kept", kept: "1.36.6_1550", controlPlane: "1.36.5_1537", want: "1.36.6_1550"},
+		{name: "a patch IBM applied since is dropped", kept: "1.36.6_1550", controlPlane: "1.36.6_1550"},
+		{name: "a control plane past the patch drops it", kept: "1.36.6_1550", controlPlane: "1.36.7_1560"},
+		{name: "a control plane on another minor drops it", kept: "1.36.6_1550", controlPlane: "1.37.1_1517"},
+		{name: "OpenShift is kept with its suffix", kept: "4.22.17_1545_openshift", controlPlane: "4.22.16_1540_openshift",
+			want: "4.22.17_1545_openshift"},
+		{name: "a value that does not parse is dropped", kept: "garbage", controlPlane: "1.36.5_1537"},
+		{name: "a value with the pending marker is dropped", kept: "1.36.6_1550 (pending)", controlPlane: "1.36.5_1537"},
+		{name: "nothing kept keeps nothing", controlPlane: "1.36.5_1537"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			NewWithT(t).Expect(keptPatch(tc.kept, controlPlane(tc.controlPlane))).To(Equal(tc.want))
+		})
+	}
+}
+
 func TestAvailableNote(t *testing.T) {
 	testCases := []struct {
 		name      string
@@ -2108,8 +2615,9 @@ func TestAvailableNote(t *testing.T) {
 	}{
 		{name: "none", want: ""},
 		{name: "empty", available: []string{}, want: ""},
-		{name: "one", available: []string{"4.22"}, want: "; update available: IBM offers 4.22; raise spec.version to update"},
-		{name: "two", available: []string{"1.37", "1.38"}, want: controlPlaneNewerNote},
+		{name: "one", available: []string{"1.37"}, want: controlPlaneNewerNote},
+		{name: "two", available: []string{"4.23", "5.0"},
+			want: "; update available: IBM's upgrade path for this cluster lists 4.23, 5.0; raise spec.version to update"},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2117,4 +2625,116 @@ func TestAvailableNote(t *testing.T) {
 			g.Expect(availableNote(tc.available)).To(Equal(tc.want))
 		})
 	}
+}
+
+func TestPatchNote(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect(patchNote("")).To(BeEmpty())
+	g.Expect(patchNote("1.36.6_1550")).To(Equal(controlPlanePatchNote))
+}
+
+func TestOneOf(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect(oneOf([]string{"1.37"})).To(Equal("1.37"))
+	g.Expect(oneOf([]string{"4.23", "5.0"})).To(Equal("one of 4.23, 5.0"))
+	g.Expect(minorNames(nil)).To(Equal("none"))
+	g.Expect(minorNames([]ibmversion.Minor{{Major: 4, Minor: 23}, {Major: 5, Minor: 0}})).To(Equal("4.23, 5.0"))
+}
+
+func TestLowestWorkerMinor(t *testing.T) {
+	testCases := []struct {
+		name         string
+		d            controlplanev1.Distribution
+		controlPlane string
+		target       ibmversion.Minor
+		want         ibmversion.Minor
+	}{
+		{name: "IKS within a major: two minors", d: controlplanev1.DistributionKubernetes, controlPlane: "1.36.5_1537",
+			target: ibmversion.Minor{Major: 1, Minor: 37}, want: ibmversion.Minor{Major: 1, Minor: 35}},
+		{name: "ROKS within a major: one minor", d: controlplanev1.DistributionOpenShift, controlPlane: "4.22.16_1540_openshift",
+			target: ibmversion.Minor{Major: 4, Minor: 23}, want: ibmversion.Minor{Major: 4, Minor: 22}},
+		{name: "across a major: the control plane's own minor", d: controlplanev1.DistributionOpenShift, controlPlane: "4.22.16_1540_openshift",
+			target: ibmversion.Minor{Major: 5, Minor: 0}, want: ibmversion.Minor{Major: 4, Minor: 22}},
+		{name: "a control plane version that does not parse counts within the target's major", d: controlplanev1.DistributionOpenShift,
+			controlPlane: "garbage", target: ibmversion.Minor{Major: 5, Minor: 0}, want: ibmversion.Minor{Major: 5, Minor: -1}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := ControlPlaneVersionInput{Distribution: tc.d, Cluster: &kubernetesservice.Cluster{ControlPlaneKubeVersion: tc.controlPlane}}
+			NewWithT(t).Expect(in.lowestWorkerMinor(tc.target)).To(Equal(tc.want))
+		})
+	}
+}
+
+func TestLowestWorkerMinorUnder(t *testing.T) {
+	minor := func(major, minor int) ibmversion.Minor { return ibmversion.Minor{Major: major, Minor: minor} }
+	testCases := []struct {
+		name                 string
+		d                    controlplanev1.Distribution
+		controlPlane, target ibmversion.Minor
+		want                 ibmversion.Minor
+	}{
+		{name: "IKS: two minors below the target", d: controlplanev1.DistributionKubernetes, controlPlane: minor(1, 36),
+			target: minor(1, 37), want: minor(1, 35)},
+		{name: "ROKS: one minor below the target", d: controlplanev1.DistributionOpenShift, controlPlane: minor(4, 22),
+			target: minor(4, 23), want: minor(4, 22)},
+		{name: "across a major: the control plane's minor", d: controlplanev1.DistributionOpenShift, controlPlane: minor(4, 22),
+			target: minor(5, 0), want: minor(4, 22)},
+		{name: "an unknown distribution gets the stricter one minor", controlPlane: minor(1, 36), target: minor(1, 37),
+			want: minor(1, 36)},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			NewWithT(t).Expect(lowestWorkerMinorUnder(tc.d, tc.controlPlane, tc.target)).To(Equal(tc.want))
+		})
+	}
+}
+
+func TestUpgradePathNumbering(t *testing.T) {
+	version := func(major, minor int, flavor string) kubernetesservice.ControlPlaneUpgradeVersion {
+		return kubernetesservice.ControlPlaneUpgradeVersion{Major: major, Minor: minor, Patch: 1, Build: 1500, Flavor: flavor}
+	}
+	testCases := []struct {
+		name string
+		d    controlplanev1.Distribution
+		path *kubernetesservice.ControlPlaneUpgrades
+		want string
+	}{
+		{name: "no path", d: controlplanev1.DistributionOpenShift, want: ""},
+		{name: "IBM's empty list", d: controlplanev1.DistributionOpenShift, path: controlPlaneUpgrades(), want: ""},
+		{name: "IKS 1.x", d: controlplanev1.DistributionKubernetes, path: controlPlaneUpgrades(version(1, 37, "")), want: ""},
+		{name: "OpenShift 4.23 and 5.0", d: controlplanev1.DistributionOpenShift,
+			path: controlPlaneUpgrades(version(5, 0, "openshift"), version(4, 23, "")), want: ""},
+		{name: "OpenShift with a Kubernetes number", d: controlplanev1.DistributionOpenShift,
+			path: controlPlaneUpgrades(version(4, 23, ""), version(1, 36, "openshift")),
+			want: "lists 1.36.1_1500 (openshift), and CAPIBM reads the path of a Red Hat OpenShift control plane only as " +
+				"OpenShift versions (not 1.x)"},
+		{name: "Kubernetes with an OpenShift number", d: controlplanev1.DistributionKubernetes,
+			path: controlPlaneUpgrades(version(4, 23, "")),
+			want: "lists 4.23.1_1500, and CAPIBM reads the path of a Kubernetes control plane only as Kubernetes 1.x versions"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			NewWithT(t).Expect(upgradePathNumbering(tc.d, tc.path)).To(Equal(tc.want))
+		})
+	}
+}
+
+func TestUpgradePathUnreadable(t *testing.T) {
+	notFound := &kubernetesservice.APIError{Operation: kubernetesservice.OpListControlPlaneUpgrades, StatusCode: http.StatusNotFound,
+		IncidentID: "inc-1"}
+	g := NewWithT(t)
+	g.Expect(upgradePathUnreadable("c1", notFound)).To(Equal("CAPIBM cannot read IBM's upgrade path for IBM cluster c1: "+
+		"IBM answered HTTP 404"), "no incident ID: the same failure gives the same text")
+	g.Expect(upgradePathUnreadable("c1", &kubernetesservice.UpgradePathError{URL: "https://containers.cloud.ibm.com/unsafe/graphql",
+		Err: notFound})).To(Equal("CAPIBM cannot read IBM's upgrade path for IBM cluster c1 at " +
+		"https://containers.cloud.ibm.com/unsafe/graphql: IBM answered HTTP 404"))
+}
+
+func TestUpgradePathNote(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect(upgradePathNote("")).To(BeEmpty())
+	g.Expect(upgradePathNote("CAPIBM cannot read IBM's upgrade path for IBM cluster c1: IBM answered HTTP 404")).To(Equal(
+		"; CAPIBM cannot read IBM's upgrade path for IBM cluster c1: IBM answered HTTP 404, so " +
+			"status.controlPlaneVersion.available and status.controlPlaneVersion.availablePatch keep their last values"))
 }

@@ -26,9 +26,13 @@ limitations under the License.
 //     guards (below) run with the gate off too: a deletionTimestamp cannot be taken back, so a deletion admitted while
 //     the gate is off is carried out once the gate is on again, and an InfraCluster, which has no finalizer, goes at
 //     once.
-//   - The control plane minor step. spec.version may rise by one minor at a time and never go below the control plane's
-//     minor. The observed minor is in status.controlPlaneVersion.current, written in IBM's version grammar
-//     (pkg/util/ibmversion), which a CEL rule on spec can neither see nor parse.
+//   - The control plane minor step. spec.version may rise only to a minor that IBM's upgrade path lists for the cluster
+//     (status.controlPlaneVersion.available, which the controller writes from IBM), never go below the control plane's
+//     minor, and, while a control plane update to a newer minor is in progress (status.controlPlaneVersion.target, or
+//     status.versionUpdateRequest with VersionUpToDate UpgradePending), not move to another minor above the control
+//     plane's.
+//     The observed minor is in status.controlPlaneVersion.current, written in IBM's version grammar
+//     (pkg/util/ibmversion), and no status field can be seen by a CEL rule on spec.
 //   - The IBM cluster name when spec.ibmCloudClusterName is omitted. The name is then the Cluster's metadata.name,
 //     which a control plane created from a template does not know yet (only the Cluster's spec.controlPlaneRef
 //     tells), so CEL cannot check it. IBM refuses createCluster for a name that breaks its rule (pkg/util/ibmclustername),
