@@ -537,12 +537,8 @@ type setWorkerPoolOperatingSystemBody struct {
 // reports IBM's text, so an answer of another shape still reaches the operator.
 //
 // The request carries X-Auth-Resource-Group, and an empty resourceGroupID is refused without a request
-// (requireResourceGroup). Not yet verified against IBM Cloud whether this operation needs the header: default, sent,
-// because createCA, the other cluster-scoped POST without an SDK method, answered 404 A0006 without it for an existing
-// cluster outside the account's default resource group (observed on IBM Cloud 2026-11-27), and IBM's recovery text for
-// A0006 tells CLI users to target the cluster's resource group; fallback, should IBM not need it, the header changes
-// nothing: the raw API probes of 2026-11-16 to 2026-11-26 sent it on every request, including requests of operations
-// that also work without it (createWorkerPool, replaceWorker, getKubeconfig), and IBM accepted them all.
+// (requireResourceGroup): IBM needs the header on every request that names a cluster, Confirmed by the IKS API team
+// (2026-11-28).
 func (s *Service) SetWorkerPoolOperatingSystem(ctx context.Context, clusterID, resourceGroupID, poolID, operatingSystem string) error {
 	switch {
 	case clusterID == "":

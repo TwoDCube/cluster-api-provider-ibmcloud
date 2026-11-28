@@ -1091,8 +1091,8 @@ func TestSetOutboundTrafficProtection(t *testing.T) {
 }
 
 // TestSetWorkerPoolOperatingSystem covers the COMPAT call of IBM's setWorkerPoolOperatingSystem: the path, the body
-// {cluster, workerPool, operatingSystem}, the X-Auth-Resource-Group header of the cluster's resource group (sent because
-// createCA, the other cluster-scoped POST without an SDK method, answered 404 A0006 without it on 2026-11-27), IBM's 202,
+// {cluster, workerPool, operatingSystem}, the X-Auth-Resource-Group header of the cluster's resource group (IBM needs it on
+// every request that names a cluster, Confirmed by the IKS API team (2026-11-28)), IBM's 202,
 // the refusals without a request and the classification of IBM's error answers. No answer of this operation has been
 // captured; the error bodies are synthesized in IBM's ErrorResponse shape, Ef9cc's as captured on updateMaster.
 func TestSetWorkerPoolOperatingSystem(t *testing.T) {
@@ -1113,7 +1113,7 @@ func TestSetWorkerPoolOperatingSystem(t *testing.T) {
 		g.Expect(request.Header.Get("Accept")).To(Equal("application/json"))
 		g.Expect(request.Header.Values("User-Agent")).To(Equal([]string{testUserAgent}))
 		g.Expect(request.Header.Values("X-Auth-Resource-Group")).To(Equal([]string{testResourceGroupID}),
-			"the cluster's resource group, which createCA needed to find a cluster outside the account's default group")
+			"IBM needs the resource group on every request that names a cluster, Confirmed by the IKS API team (2026-11-28)")
 		g.Expect(string(request.Body)).To(MatchJSON(`{"cluster": "` + testIKSClusterID + `", "workerPool": "` + testIKSClusterID +
 			`-00000a1", "operatingSystem": "UBUNTU_24_64"}`))
 		g.Expect(limiter.count()).To(Equal(1))

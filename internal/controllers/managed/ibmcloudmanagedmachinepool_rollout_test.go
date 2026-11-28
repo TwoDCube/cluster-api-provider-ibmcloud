@@ -207,12 +207,12 @@ func newRoIBM(f *machinePoolFixture, behind ...string) *roIBM {
 			}
 		}
 	})
-	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID).DoAndReturn(func(context.Context, string) ([]kubernetesservice.WorkerPool, error) {
+	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID, testResourceGroupID).DoAndReturn(func(context.Context, string, string) ([]kubernetesservice.WorkerPool, error) {
 		ibm.mu.Lock()
 		defer ibm.mu.Unlock()
 		return append([]kubernetesservice.WorkerPool(nil), ibm.pools...), nil
 	}).AnyTimes()
-	f.ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID).DoAndReturn(func(context.Context, string) ([]kubernetesservice.Worker, error) {
+	f.ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID, testResourceGroupID).DoAndReturn(func(context.Context, string, string) ([]kubernetesservice.Worker, error) {
 		ibm.mu.Lock()
 		defer ibm.mu.Unlock()
 		return append([]kubernetesservice.Worker(nil), ibm.workers...), nil
@@ -358,7 +358,7 @@ func testRolloutOnePerSettledCluster(t *testing.T) {
 	r := f.reconciler()
 	f.addSparePool(t)
 	ibm := newRoIBM(f, "w0", "w1", "w2", "w3", "o0", "o1")
-	f.ibm.EXPECT().ReplaceWorker(gomock.Any(), mpTestClusterID, "w0", true).DoAndReturn(func(context.Context, string, string, bool) error {
+	f.ibm.EXPECT().ReplaceWorker(gomock.Any(), mpTestClusterID, testResourceGroupID, "w0", true).DoAndReturn(func(context.Context, string, string, string, bool) error {
 		persisted := f.stored().Status.Disruption
 		g.Expect(persisted.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM), "persisted before the call")
 		g.Expect(persisted.IBMRequestTime.IsZero()).To(BeFalse())
@@ -409,9 +409,9 @@ func testRolloutBelowClusterMinimum(t *testing.T) {
 	r := f.reconciler()
 	worker := roWorker("w0", mpTestPoolID, "us-south-1")
 	worker.KubeVersionActual = "1.35.9_1530"
-	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID).Return([]kubernetesservice.WorkerPool{{ID: mpTestPoolID, Name: "workers",
+	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID, testResourceGroupID).Return([]kubernetesservice.WorkerPool{{ID: mpTestPoolID, Name: "workers",
 		Flavor: mpTestFlavor, SizePerZone: 1, Zones: []kubernetesservice.WorkerPoolZone{{ID: "us-south-1", WorkerCount: 1, AutobalanceEnabled: true}}}}, nil)
-	f.ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID).Return([]kubernetesservice.Worker{worker}, nil)
+	f.ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID, testResourceGroupID).Return([]kubernetesservice.Worker{worker}, nil)
 	f.reconcileNamed(r, "workers")
 	upToDate := f.upToDate("workers")
 	g.Expect(upToDate.Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateDrainingNodeReason))
@@ -523,7 +523,7 @@ func testRolloutDrainBlocked(t *testing.T) {
 	g.Expect(f.stored().Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach))
 	g.Expect(f.drainEvents()).To(ContainElement(HavePrefix("Warning DrainTimeoutExceeded the drain time limit of 300s")))
 
-	f.ibm.EXPECT().ReplaceWorker(gomock.Any(), mpTestClusterID, "w0", true).Return(nil).Times(1)
+	f.ibm.EXPECT().ReplaceWorker(gomock.Any(), mpTestClusterID, testResourceGroupID, "w0", true).Return(nil).Times(1)
 	for _, step := range []time.Duration{20 * time.Second, 0, time.Minute} {
 		f.clock.Step(step)
 		f.reconcileNamed(r, "workers")
@@ -739,7 +739,7 @@ func testRolloutReplaceForbidden(t *testing.T) {
 	workload := f.rollingPool(t)
 	r := f.reconciler()
 	newRoIBM(f, "w0", "w1", "w2", "w3")
-	f.ibm.EXPECT().ReplaceWorker(gomock.Any(), mpTestClusterID, "w0", true).Return(&kubernetesservice.APIError{
+	f.ibm.EXPECT().ReplaceWorker(gomock.Any(), mpTestClusterID, testResourceGroupID, "w0", true).Return(&kubernetesservice.APIError{
 		Operation: kubernetesservice.OpReplaceWorker, StatusCode: http.StatusForbidden, Code: "E3e8a", IncidentID: "incident-a"}).Times(1)
 
 	// Drain, volume detach, then the call (as in testRolloutOnePerSettledCluster).
@@ -826,10 +826,10 @@ func TestIBMCloudManagedMachinePoolRolloutEnvtest(t *testing.T) {
 		envtestRunningPod(t, namespace, "web-"+id, node)
 	}
 	ibm := ksmock.NewMockKubernetesService(gomock.NewController(t))
-	ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID).Return([]kubernetesservice.WorkerPool{{ID: mpTestPoolID, Name: "workers",
+	ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID, testResourceGroupID).Return([]kubernetesservice.WorkerPool{{ID: mpTestPoolID, Name: "workers",
 		Flavor: mpTestFlavor, SizePerZone: 2, Zones: []kubernetesservice.WorkerPoolZone{{ID: "us-south-1", WorkerCount: 2, AutobalanceEnabled: true},
 			{ID: "us-south-2", WorkerCount: 2, AutobalanceEnabled: true}}}}, nil).AnyTimes()
-	ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID).DoAndReturn(func(context.Context, string) ([]kubernetesservice.Worker, error) {
+	ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID, testResourceGroupID).DoAndReturn(func(context.Context, string, string) ([]kubernetesservice.Worker, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		return append([]kubernetesservice.Worker(nil), workers...), nil
@@ -846,7 +846,7 @@ func TestIBMCloudManagedMachinePoolRolloutEnvtest(t *testing.T) {
 		g.Expect(reader.List(ctx, pods, client.InNamespace(namespace), client.MatchingFields{"spec.nodeName": node})).To(Succeed())
 		return pods.Items
 	}
-	ibm.EXPECT().ReplaceWorker(gomock.Any(), mpTestClusterID, "ro-w0", true).DoAndReturn(func(context.Context, string, string, bool) error {
+	ibm.EXPECT().ReplaceWorker(gomock.Any(), mpTestClusterID, testResourceGroupID, "ro-w0", true).DoAndReturn(func(context.Context, string, string, string, bool) error {
 		g.Expect(stored().Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM), "persisted before the call")
 		g.Expect(podsOn("10.0.8.1")).To(BeEmpty(), "the victim's pod is gone before the IBM call")
 		return nil
@@ -974,7 +974,7 @@ func testRolloutOperatingSystemChange(t *testing.T) {
 	ibm.mu.Lock()
 	ibm.pools[0].OperatingSystem = "UBUNTU_24_64"
 	ibm.mu.Unlock()
-	f.ibm.EXPECT().ReplaceWorker(gomock.Any(), mpTestClusterID, "w0", true).Return(nil).Times(1)
+	f.ibm.EXPECT().ReplaceWorker(gomock.Any(), mpTestClusterID, testResourceGroupID, "w0", true).Return(nil).Times(1)
 	phases := make([]infrav1.WorkerDisruptionPhase, 0, 3)
 	for _, step := range []time.Duration{30 * time.Second, 20 * time.Second, 20 * time.Second} {
 		f.clock.Step(step)
@@ -1074,7 +1074,7 @@ func testRolloutOperatingSystemChangeUnderManual(t *testing.T) {
 	workers = f.stored()
 	workers.Spec.Rollout.After = metav1.NewTime(f.clock.Now())
 	g.Expect(f.mgmt.Update(context.Background(), workers)).To(Succeed())
-	f.ibm.EXPECT().ReplaceWorker(gomock.Any(), mpTestClusterID, "w0", true).Return(nil).Times(1)
+	f.ibm.EXPECT().ReplaceWorker(gomock.Any(), mpTestClusterID, testResourceGroupID, "w0", true).Return(nil).Times(1)
 	for _, step := range []time.Duration{30 * time.Second, 20 * time.Second, 20 * time.Second} {
 		f.clock.Step(step)
 		f.reconcileNamed(r, "workers")
