@@ -1771,10 +1771,12 @@ func VersionUpdateBlockedStates() []string {
 const IBMReplaceDrainForcesAfter = 60 * time.Second
 
 // ReplaceWithUpdateLandsOnControlPlaneMinor records what IBM installs on a worker that replaceWorker replaces with
-// update=true: a version of the control plane's minor, whatever minor the worker ran. Every replace that CAPIBM sends
-// with update=true (a worker due under the Automatic policy, spec.rollout.after, a change of the pool's operating
-// system, a CA rotation of an Automatic pool) therefore brings a worker below the control plane's minor onto it, and a
-// rollout of a lagging pool converges after one replace per worker (WorkerUpdateDecision.MovesToControlPlaneMinor).
+// update=true: a version of the control plane's minor, whatever minor the worker ran. CAPIBM sends every replace with
+// update=true (a worker due under the Automatic policy, for its minor, a fix pack, a change of the pool's operating
+// system or a CA rotation, and a worker due for spec.rollout.after, the only trigger under the Manual policy), so every
+// replace brings a worker below the control plane's minor onto it, and a rollout of a lagging pool converges after one
+// replace per worker (WorkerUpdateDecision.MovesToControlPlaneMinor). No replace of CAPIBM's keeps a worker's version:
+// under Manual, CAPIBM replaces no worker on its own, so nothing needs to.
 // Confirmed by the IKS API team (2026-11-27): "Update=true ALWAYS lands on the same minor as the control-plane".
 // Not yet verified against IBM Cloud: which fix pack of that minor it installs; default: the newest worker fix pack of
 // the control plane's minor (IBM's CLI reference of `ibmcloud ks worker replace --update`: the same major and minor
@@ -1783,34 +1785,19 @@ const IBMReplaceDrainForcesAfter = 60 * time.Second
 // next listing and reports a fix pack IBM still offers as PatchAvailable.
 const ReplaceWithUpdateLandsOnControlPlaneMinor = true
 
-// ReplaceWithoutUpdateKeepsMinor gates update=false on the one replace that must not change a worker's version: a
-// worker of a pool whose policy is not Automatic that only a CA rotation makes due (WorkerUpdateDecision.WithoutUpdate),
-// so that a rotation, which asks for new certificates, never upgrades a Manual pool. Observed on IBM Cloud 2026-11-27
-// (eu-de, IKS 1.36 workers under a 1.37 control plane): replaceWorker with update=false on a worker that ran
-// 1.36.5_1540 under a 1.37.1_1517 control plane was accepted (204); IBM deleted the worker and created its replacement
-// with kubeVersion desired = actual = 1.36.5_1540 (target 1.37.1_1521), listed with that desired version about a minute
-// after the call, and its Node ran kubelet v1.36.5; the replacement was a new worker with a new Node, as a replace with
-// update=true gives, so the CA rotation's cutoff counts it as replaced. Not yet verified against IBM Cloud: which fix
-// pack of the worker's minor update=false installs once IBM offers a newer one (1.36.5_1540 was then both the replaced
-// worker's and IBM's newest 1.36 worker fix pack; IBM's CLI documentation calls the replace without --update a patch
-// refresh, the newest patch of the worker's own minor), and the same on OpenShift; default: true, IBM chooses the fix
-// pack within the worker's minor; fallback: false, and every replace sends update=true, so that a CA rotation of a
-// Manual pool also takes the control plane's minor and IBM's newest fix pack (the book then says so).
-const ReplaceWithoutUpdateKeepsMinor = true
-
 // ResizeAddsWorkersOnControlPlaneMinor records which version IBM gives a worker that resizeWorkerPool adds while the
 // pool's workers run a minor below the control plane's: the control plane's minor. A pool that the Manual policy keeps
-// on its minor therefore becomes mixed when it grows (a larger MachinePool, or the temporary worker the
-// WaitingForCapacity message asks for): the Manual policy holds the workers the pool has, not the ones IBM adds. CAPIBM
-// reports such a pool (WorkersUpToDate MinorUpdateAvailable says that it runs several minors, and why) and never
-// "fixes" it: it neither replaces the new workers back nor holds the growth. It is also why a surge (SurgeSupported) is
-// never a replace that keeps a worker's version. Observed on IBM Cloud 2026-11-27 (eu-de, IKS 1.36 workers under a 1.37
-// control plane):
-// resizeWorkerPool from 2 to 3 workers created the new worker with kubeVersion desired = target = 1.37.1_1521 in its
-// first listing, 2 seconds after IBM's 202, and it deployed with actual 1.37.1_1521 and a v1.37.1 kubelet, while the
-// two older workers kept 1.36.5_1540; IBM's pool has no version field. Not yet verified against IBM Cloud: the same on
-// OpenShift and for a pool two minors behind; default: true; fallback: false only drops the explanation from the
-// message (no decision reads it).
+// on its minor therefore becomes mixed when it grows (a larger MachinePool): the Manual policy holds the workers the
+// pool has, not the ones IBM adds. No replace needs a growth (ClusterMinimumHoldsReplace), so CAPIBM never asks for
+// one. CAPIBM reports such a pool (WorkersUpToDate MinorUpdateAvailable says that it runs several minors, and why) and
+// never "fixes" it: it neither replaces the new workers back nor holds the growth. It is also why a surge
+// (SurgeSupported) lands where a replace with update=true does, on the control plane's minor. Observed on IBM Cloud
+// 2026-11-27 (eu-de, IKS 1.36 workers under a 1.37 control plane): resizeWorkerPool from 2 to 3 workers created the new
+// worker with kubeVersion desired = target = 1.37.1_1521 in its first listing, 2 seconds after IBM's 202, and it
+// deployed with actual 1.37.1_1521 and a v1.37.1 kubelet, while the two older workers kept 1.36.5_1540; IBM's pool has
+// no version field.
+// Not yet verified against IBM Cloud: the same on OpenShift and for a pool two minors behind; default: true; fallback:
+// false only drops the explanation from the message (no decision reads it).
 const ResizeAddsWorkersOnControlPlaneMinor = true
 
 // SurgeSupported gates a later spec.rollout.maxSurgePerZone, which is not implemented yet: a surge grows the pool by
@@ -1821,11 +1808,10 @@ const ResizeAddsWorkersOnControlPlaneMinor = true
 // minutes for the new workers, drain and remove the two old ones by name, resize back), left exactly the two new
 // workers and changed nothing afterwards. Observed on IBM Cloud 2026-11-27 (eu-de, IKS 1.36 workers under a 1.37
 // control plane): a growth creates its workers on the control plane's minor (ResizeAddsWorkersOnControlPlaneMinor), so
-// a surge is an update to the control plane's minor, never a replace that keeps a worker's version: once surge exists,
-// it may serve only replaces that take the update, and the replaces of a pool whose policy is not Automatic for a CA
-// rotation alone (WorkerUpdateDecision.WithoutUpdate) stay in-place replaceWorker calls with update=false. Not yet
-// verified against IBM Cloud: whether a growth creates its workers on a newer fix pack than the old workers run (none
-// was offered during the test); default false; fallback: keep surge off.
+// a surge is an update to the control plane's minor, as every replace of CAPIBM's is (update=true), and may serve any
+// of them; under the Manual policy only the owner's spec.rollout.after would start one.
+// Not yet verified against IBM Cloud: whether a growth creates its workers on a newer fix pack than the old workers run
+// (none was offered during the test); default false; fallback: keep surge off.
 const SurgeSupported = false
 
 // Operating system changes.

@@ -41,21 +41,22 @@ import (
 )
 
 // This file is the worker rollout of an IBMCloudManagedMachinePool: under the Automatic policy workers follow the
-// control plane minor and take IBM's newer fix packs, under Manual (the default) both are only reported
-// (MinorUpdateAvailable, PatchUpdateAvailable) until spec.rollout.after recycles the workers (CAPI MachineDeployment
-// semantics); whatever the policy, workers move to the pool's operating system after a change of it
-// (machinepool_os.go) and are replaced for a CA rotation the control plane drives. IBM's only way to update a VPC
-// worker is to replace it (IBM deletes the old worker before it creates the new one, as observed on IBM Cloud), so each
-// due worker is one Replace removal of the state machine that DecideDisruptionStep drives: the gates, the drain of its
-// Node, the pre-call gate, ReplaceWorker (update=true, or update=false for a CA rotation's replace on a pool that is not
-// Automatic: WorkerUpdateDecision.WithoutUpdate), the wait for IBM's removal and for the replacement, one worker per
-// Cluster at a time. Workers IBM adds to a lagging pool (a scale-up) come on the control plane's minor
-// (ResizeAddsWorkersOnControlPlaneMinor); the rollout reports such a mixed pool and changes nothing about it.
-// ClassifyWorkerUpdate and PickReplacement decide which worker is due and which goes next; the shared removal runner
-// (removal_runner.go) carries out the steps every removal shares. This file only gathers the inputs those pure
-// functions read and reports the rollout on WorkersUpToDate. A worker's Node is found by its provider ID through
-// ClusterCache's NodeProviderIDIndex, and only when the decision needs one: the Node's creation time for
-// spec.rollout.after, its Ready time for minReadySeconds.
+// control plane minor, take IBM's newer fix packs, move to the pool's operating system after a change of it
+// (machinepool_os.go) and are replaced for a CA rotation the control plane drives; under Manual (the default) CAPIBM
+// replaces no worker on its own, and all four are only reported (MinorUpdateAvailable, PatchUpdateAvailable,
+// OperatingSystemUpdateAvailable, CARotationWaitingForRollout) until spec.rollout.after recycles the workers (CAPI
+// MachineDeployment semantics), which the owner sets. IBM's only way to update a VPC worker is to replace it (IBM
+// deletes the old worker before it creates the new one, as observed on IBM Cloud), so each due worker is one Replace
+// removal of the state machine that DecideDisruptionStep drives: the gates, the drain of its Node, the pre-call gate,
+// ReplaceWorker with update=true (whatever made the worker due), the wait for IBM's removal and for the replacement,
+// one worker per Cluster at a time. IBM's cluster minimum holds no replace (ClusterMinimumHoldsReplace): a replace
+// keeps the pool's size, so the cluster may run below the minimum until the replacement is up. Workers IBM adds to a
+// lagging pool (a scale-up) come on the control plane's minor (ResizeAddsWorkersOnControlPlaneMinor); the rollout
+// reports such a mixed pool and changes nothing about it. ClassifyWorkerUpdate and PickReplacement decide which worker
+// is due and which goes next; the shared removal runner (removal_runner.go) carries out the steps every removal shares.
+// This file only gathers the inputs those pure functions read and reports the rollout on WorkersUpToDate. A worker's
+// Node is found by its provider ID through ClusterCache's NodeProviderIDIndex, and only when the decision needs one:
+// the Node's creation time for spec.rollout.after, its Ready time for minReadySeconds.
 
 const (
 	// EventWorkerReplaceRequested is the Normal event emitted when IBM accepted the replace of a worker.
@@ -459,8 +460,10 @@ func VersionUpdateHoldsWorkers(cp *controlplanev1.IBMCloudManagedControlPlane, n
 // plane's record of the rotation (status.certificateAuthority.rotation) serves (requestedAfter), the record describes
 // a rotation in flight (a startTime and no completionTime) with a replaceWorkersCreatedBefore, and the step IBM last
 // reported is ready_for_rotation. Every worker of the Cluster's IBMCloudManagedMachinePools whose Node was created
-// before the cutoff is then replaced (WorkerUpdateCARotationRequested). It is pure and reads only the control plane, so
-// the pool makes no GetCluster call for it.
+// before the cutoff is then to be replaced (WorkerUpdateCARotationRequested): by CAPIBM in a pool whose policy is
+// Automatic, by the owner's spec.rollout.after in a Manual pool, which reports the workers until then
+// (CARotationWaitingForRollout); every pool counts them in status.caRotation. It is pure and reads only the control
+// plane, so the pool makes no GetCluster call for it.
 //
 // A removed rotateAfter stops new replacements at once. A changed rotateAfter stops them until the control plane has
 // decided for it (it reconciles on the spec change), because the record still names the old one. A step IBM has left
@@ -488,7 +491,9 @@ func CARotationCutoff(cp *controlplanev1.IBMCloudManagedControlPlane, now time.T
 // replace's refusal record (refusalRecord.message): no other step of the rollout writes it. The reason alone is no
 // record, because the Gated step reports ExternallyAutoscaled for an autoscaled pool too; only this message tells
 // IBM's refusal apart. It is fixed per reason, so that the hold writes the same condition on every reconcile and status
-// does not churn, and it carries no IBM text.
+// does not churn, and it carries no IBM text. IBM does not apply its cluster minimum to a replace
+// (ClusterMinimumHoldsReplace), so an E1437 here is unexpected: the message says so and names what to do should it
+// stay.
 //
 // Parameters:
 //   - reason is the refusal's reason: WaitingForClusterMinimum (E1437) or ExternallyAutoscaled.
@@ -497,9 +502,10 @@ func replaceRefusalMessage(reason DisruptionReason) string {
 		return "IBM refused the replace because its cluster autoscaler owns this pool; the drained Node stays cordoned; " +
 			"disable the autoscaler of the pool to let CAPIBM replace its workers"
 	}
-	return fmt.Sprintf("IBM refused the replace because the cluster would fall below its minimum workers (%s); the drained "+
-		"Node stays cordoned, and the replace is requested again at most once every %d minutes while CAPIBM's own guards allow it",
-		ClusterMinimumErrorCode, int(DisruptionSettleDelay.Minutes()))
+	return fmt.Sprintf("IBM refused the replace because the cluster would fall below its minimum workers (%s), which IBM "+
+		"does not apply to a replace (it keeps the pool's size); the drained Node stays cordoned, and the replace is "+
+		"requested again at most once every %d minutes while CAPIBM's own guards allow it; should IBM keep refusing it, "+
+		"add ready workers to the cluster or open an IBM support case", ClusterMinimumErrorCode, int(DisruptionSettleDelay.Minutes()))
 }
 
 // workerRollout is one reconcile of the worker rollout of a pool: what was observed, the worker being replaced (in
@@ -533,13 +539,12 @@ type workerRollout struct {
 	victim string
 	// victimClass is why the victim is replaced (WorkerUpdateDecision.DueBecause), or its class when it is no longer due.
 	victimClass WorkerUpdateClass
-	// victimWithoutUpdate is the victim's WorkerUpdateDecision.WithoutUpdate in this reconcile: its ReplaceWorker sends
-	// update=false. It is decided afresh on every reconcile from the same triggers that keep the replace going, so the
-	// call carries the answer of the reconcile that sends it; while the workload cluster is not connected, without
-	// spec.rollout.after (disconnectedWithoutUpdate).
-	victimWithoutUpdate bool
 	// triggerActive is DisruptionObservation.TriggerActive: the victim is listed and still due.
 	triggerActive bool
+	// needsNodeDate is true while the workload cluster is not connected and only spec.rollout.after keeps the victim due
+	// (classifyVictim): only the creation time of its Node, which is read there, says whether it does, so the replace
+	// makes no IBM call (holdForNodeDate) until the workload cluster is connected.
+	needsNodeDate bool
 	// resumed is true when the replace resumes from the victim's drain-owner marker because status.disruption was lost.
 	resumed bool
 	// replacement is IBM's progress with the victim's replace.
@@ -734,7 +739,8 @@ func (ro *workerRollout) rolloutAfterPassed() bool {
 }
 
 // datesNeeded reports whether this reconcile's decision needs the creation times of the pool's Nodes: spec.rollout.after
-// has passed, or a CA rotation waits for the workers (caCutoff).
+// has passed, or a CA rotation waits for the workers (caCutoff; whatever the policy, since status.caRotation counts the
+// pool's workers older than the cutoff, a Manual pool's too).
 func (ro *workerRollout) datesNeeded() bool {
 	return ro.rolloutAfterPassed() || !ro.caCutoff.IsZero()
 }
@@ -806,7 +812,6 @@ func (ro *workerRollout) chooseVictim(in scaleDownInput, created map[string]time
 		ro.victim, ro.resumed = in.marked[0], true
 	case ro.summary.HasNext:
 		ro.victim, ro.victimClass, ro.triggerActive = ro.summary.Next.Worker.ID, ro.summary.Next.Decision.DueBecause, true
-		ro.victimWithoutUpdate = ro.summary.Next.Decision.WithoutUpdate
 		return
 	default:
 		return
@@ -823,9 +828,16 @@ func (ro *workerRollout) chooseVictim(in scaleDownInput, created map[string]time
 // operating system (status.operatingSystemObservedTime) when the victim was picked for that reason, so the victim keeps
 // that classification for as long as a trigger stays (earliestTrigger): spec.rollout.after set and passed, the CA
 // rotation's cutoff in force, or the operating system replaced (OperatingSystemRollout.Replace). A rollout.after removed
-// meanwhile, a CA rotation that moved on or whose rotateAfter was removed, a policy set back to Manual, or a
-// spec.operatingSystem removed still ends the trigger. That made-up Node time keeps the replace going, but it does not
-// decide the update flag (disconnectedWithoutUpdate).
+// meanwhile, a CA rotation that moved on or whose rotateAfter was removed, or a spec.operatingSystem removed still ends
+// the trigger, and so does a policy set back to Manual, which ends every trigger but spec.rollout.after.
+//
+// That made-up Node time is older than any spec.rollout.after that has passed, whether or not the real Node is, and
+// CAPIBM never clears the field: a pool that rolled once keeps a passed one that asks for no worker any more, so
+// spec.rollout.after alone would keep every disconnected victim due. A victim that only spec.rollout.after keeps due
+// (DueBecause RolloutRequested; under Manual that is every due victim, also the victim of a CA rotation's or an
+// operating system's replace that CAPIBM started under Automatic before the policy was set back to Manual) therefore
+// stays due but makes no IBM call until the workload cluster dates its Node (needsNodeDate, holdForNodeDate). The
+// made-up time changes nothing else: every replace sends update=true.
 //
 // Parameters:
 //   - created are the creation times of the workers' Nodes.
@@ -836,9 +848,9 @@ func (ro *workerRollout) classifyVictim(created map[string]time.Time) {
 	}
 	in := ro.rolloutInput(created)
 	nodeCreated := created[ro.victim]
-	disconnected := ro.workload.client == nil
-	if trigger := earliestTrigger(in); disconnected && !trigger.IsZero() {
-		nodeCreated = trigger.Add(-time.Nanosecond)
+	madeUp := false
+	if trigger := earliestTrigger(in); ro.workload.client == nil && !trigger.IsZero() {
+		nodeCreated, madeUp = trigger.Add(-time.Nanosecond), true
 	}
 	decision, err := ClassifyWorkerUpdate(w, in.ControlPlaneMinor, ro.summary.OperatingSystem, in.Policy, in.RolloutAfter,
 		in.CARotationCutoff, nodeCreated, in.Now)
@@ -846,39 +858,29 @@ func (ro *workerRollout) classifyVictim(created map[string]time.Time) {
 		// The policy and the clock were validated by SummarizeRollout; an error here leaves the trigger inactive.
 		return
 	}
-	ro.victimClass, ro.triggerActive, ro.victimWithoutUpdate = decision.DueBecause, decision.Due, decision.WithoutUpdate
+	ro.victimClass, ro.triggerActive = decision.DueBecause, decision.Due
 	if !decision.Due {
 		ro.victimClass = decision.Class
 	}
-	if disconnected && decision.Due {
-		ro.victimWithoutUpdate = disconnectedWithoutUpdate(w, in, ro.summary.OperatingSystem, nodeCreated)
-	}
+	// The victim stays due, so the replace is not given up (abort needs the workload cluster anyway), and a call IBM may
+	// have taken is still followed; only a new IBM call waits.
+	ro.needsNodeDate = madeUp && decision.DueBecause == WorkerUpdateRolloutRequested
 }
 
-// disconnectedWithoutUpdate is the victim's WithoutUpdate while the workload cluster is not connected. classifyVictim
-// then dates the victim's Node just before the earliest time trigger in force, which keeps the replace going but also
-// makes the Node look older than a spec.rollout.after that has passed, whether or not the real Node is. CAPIBM never
-// clears spec.rollout.after, and it is how a Manual pool takes a minor, so a passed one that asks for no worker any
-// more is the normal state of such a pool: the made-up time must not decide the update flag. The flag is therefore
-// decided without spec.rollout.after: a CA rotation's replace on a pool that is not Automatic keeps the worker's minor
-// (update=false), and every other replace keeps update=true. The cost lies on the side that can be undone: should the
-// passed spec.rollout.after really ask for the victim too, its replacement keeps the minor, and a later
-// spec.rollout.after takes it (the MinorUpdateAvailable message says so), while an update=true that IBM has carried out
-// cannot be taken back. A change of the operating system still takes the update, because the made-up time keeps the
-// victim due for it and IBM moves the operating system only with update=true.
-//
-// Parameters:
-//   - w is the victim as IBM lists it.
-//   - in is the rollout input of this reconcile.
-//   - operatingSystem is the pool's OperatingSystemRollout of this reconcile.
-//   - nodeCreated is the made-up creation time of the victim's Node.
-func disconnectedWithoutUpdate(w kubernetesservice.Worker, in RolloutInput, operatingSystem OperatingSystemRollout,
-	nodeCreated time.Time) bool {
-	decision, err := ClassifyWorkerUpdate(w, in.ControlPlaneMinor, operatingSystem, in.Policy, time.Time{}, in.CARotationCutoff,
-		nodeCreated, in.Now)
-	// classifyVictim passed the same policy and clock to ClassifyWorkerUpdate already, so err is nil; should it not be,
-	// the replace takes the update, as every replace that no CA rotation alone asks for does.
-	return err == nil && decision.WithoutUpdate
+// holdForNodeDate is the decision that replaces the IBM call (StepCallIBM, the first call or one repeated after
+// DisruptionSettleDelay) of a replace that only spec.rollout.after keeps due while the workload cluster is not connected
+// (needsNodeDate). It holds in phase WaitingForIBM with the Nodes as they are (WaitingForWorkloadCluster), rechecked at
+// guardedPoll; once the workload cluster is connected the victim's Node is dated, and the replace goes on while a
+// trigger keeps the victim due, or is given up (its Node not older than spec.rollout.after, and nothing else asking for
+// it under the pool's policy). This costs a replace that the owner did ask for little: it
+// could not complete without the workload cluster anyway, because its replacement's Node is only seen there (the
+// replace waits in WaitingForReplacement until then). It is deterministic, so a repeated reconcile writes no status.
+func (ro *workerRollout) holdForNodeDate() DisruptionDecision {
+	return DisruptionDecision{Step: StepHold, Phase: infrav1.WorkerDisruptionPhaseWaitingForIBM,
+		Reason: ReasonWaitingForWorkloadCluster, Message: fmt.Sprintf("the workload cluster is not connected, and only "+
+			"spec.rollout.after (%s) can make this worker due, which the creation time of its Node decides: no IBM call is "+
+			"made until CAPIBM reads it there, then the replace goes on or is given up; the drained Nodes stay cordoned",
+			rfc3339(ro.s.Pool.Spec.Rollout.After.Time))}
 }
 
 // observeReplace computes IBM's progress with the victim's replace (ReplaceProgress) from this reconcile's listing, the
@@ -923,10 +925,8 @@ func (ro *workerRollout) recordRecheck(soakEnds time.Time) {
 }
 
 // newRunner builds the replace's runner (removal_runner.go): the victim and its Node, ReplaceWorker with update=true
-// (IBM's newest fix pack of the control plane's minor), or update=false when the victim's decision says so
-// (victimWithoutUpdate:
-// a CA rotation's replace on a pool that is not Automatic, which keeps the worker's minor), reports on WorkersUpToDate
-// in the rollout's words (reportUpToDate), IBM's refusal recorded there with
+// (IBM's newest fix pack of the control plane's minor, ReplaceWithUpdateLandsOnControlPlaneMinor) whatever made the
+// victim due, reports on WorkersUpToDate in the rollout's words (reportUpToDate), IBM's refusal recorded there with
 // replaceRefusalMessage, which only a refusal writes (lastCallRefused tells it apart from the pre-call gate's holds
 // that way), and the cluster state the control plane observed. IBM's answers that the common error handling
 // classifies (a 403 for a missing Kubernetes Service role, a 401, a 400) are reported on WorkersUpToDate too, with the
@@ -943,14 +943,13 @@ func (ro *workerRollout) newRunner() (*removalRunner, error) {
 		call: removalCall{op: kubernetesservice.OpReplaceWorker,
 			action: fmt.Sprintf("replacing worker %s of IBM cluster %s", victim, clusterID),
 			send: func(ctx context.Context) error {
-				// update=true lands on the control plane's minor (ReplaceWithUpdateLandsOnControlPlaneMinor);
-				// update=false keeps the worker's minor (ReplaceWithoutUpdateKeepsMinor), for the replace that must not
-				// upgrade it. Read at the call, so that it is this reconcile's decision.
-				update := !ro.victimWithoutUpdate
-				err := kubernetes.ReplaceWorker(ctx, clusterID, victim, update)
+				// update=true always: the worker comes back on IBM's newest fix pack of the control plane minor. No
+				// replace of CAPIBM's keeps a worker's version: under Automatic the pool takes IBM's updates anyway,
+				// and under Manual only the owner's spec.rollout.after makes a worker due, which asks for the update.
+				err := kubernetes.ReplaceWorker(ctx, clusterID, victim, true)
 				if err == nil {
 					s.params.Recorder.Eventf(s.Pool, corev1.EventTypeNormal, EventWorkerReplaceRequested,
-						"asked IBM to replace worker %s of pool %s with update=%t (%s)", victim, s.Pool.Spec.PoolName, update, ro.victimClass)
+						"asked IBM to replace worker %s of pool %s with update=true (%s)", victim, s.Pool.Spec.PoolName, ro.victimClass)
 				}
 				return err
 			}},
@@ -1225,7 +1224,8 @@ func (ro *workerRollout) observation(ctx context.Context) (DisruptionObservation
 // held until the cluster came back, since its replacement's Node can only be seen there; and a replace given up
 // meanwhile could not revert its cordon. So it holds in WaitingForWorkloadCluster before the call, with both
 // annotations set, as at the Gated step. A drain or detach time limit that ran out still counts: Cluster API does the
-// same, and a human set that limit deliberately.
+// same, and a human set that limit deliberately. The call then goes out only when a trigger other than
+// spec.rollout.after keeps the victim due (holdForNodeDate).
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -1241,12 +1241,12 @@ func (ro *workerRollout) drainProgress(ctx context.Context, o DisruptionObservat
 	return progress, nil
 }
 
-// check is CheckDisruption for one replace (removedReady = 1: a replace takes one ready worker away). The capacity
-// message names the MachinePool size that allows a rolling replacement ("scale MachinePool <name> to <n+1>", reason
-// WaitingForCapacity). skipSettleDelay selects the pre-call gate. Both get the controller's first-seen times, so that
-// a worker IBM has left transitional for longer than WorkerStuckAfter is reported as WorkerOperationStuck while it
-// still holds the rollout (CheckDisruption rule 1), and the settle delay reads this object's lastDisruptionTime as
-// this reconcile set it.
+// check is CheckDisruption for one replace (removedReady = 1: a replace takes one ready worker away for a while, so
+// rules 1 and 2 apply). IBM's cluster minimum does not hold a replace (ClusterMinimumHoldsReplace): a 1-worker IKS or
+// a 2-worker ROKS cluster replaces its workers with a gap and needs no temporary extra worker. skipSettleDelay selects
+// the pre-call gate. Both get the controller's first-seen times, so that a worker IBM has left transitional for longer
+// than WorkerStuckAfter is reported as WorkerOperationStuck while it still holds the rollout (CheckDisruption rule 1),
+// and the settle delay reads this object's lastDisruptionTime as this reconcile set it.
 func (ro *workerRollout) check(skipSettleDelay bool) (DisruptionCheckResult, error) {
 	pools := slices.Clone(ro.s.clusterPools)
 	for i := range pools {
@@ -1263,9 +1263,6 @@ func (ro *workerRollout) check(skipSettleDelay bool) (DisruptionCheckResult, err
 		Pools:             pools,
 		RemovedReady:      1,
 		SkipSettleDelay:   skipSettleDelay,
-		MachinePoolName:   ro.s.MachinePool.Name,
-		Replicas:          ptr.Deref(ro.s.MachinePool.Spec.Replicas, 1),
-		ZoneCount:         max(len(ro.s.Pool.Spec.Zones), 1),
 	})
 }
 
@@ -1341,8 +1338,14 @@ func (ro *workerRollout) apply(ctx context.Context, d DisruptionDecision) Outcom
 		runner.record(d.Phase)
 		return runner.wait(d, IntervalGuarded)
 	case StepCallIBM:
-		// ReplaceWorker (update=true, or update=false as newRunner says); IBM's E1437 holds as WaitingForClusterMinimum
-		// with the Node cordoned, and the call is repeated at most once per DisruptionSettleDelay (DisruptionCallOutcome).
+		if ro.needsNodeDate {
+			// Only spec.rollout.after keeps the victim due, and only the workload cluster can date its Node.
+			hold := ro.holdForNodeDate()
+			runner.record(hold.Phase)
+			return runner.wait(hold, IntervalGuarded)
+		}
+		// ReplaceWorker(update=true); IBM's E1437 holds as WaitingForClusterMinimum with the Node cordoned, and the call
+		// is repeated at most once per DisruptionSettleDelay (DisruptionCallOutcome).
 		ro.calledIBM = true
 		return runner.callIBM(ctx, d)
 	case StepWaitForIBM:
@@ -1482,21 +1485,34 @@ func (ro *workerRollout) operatingSystemNote() string {
 }
 
 // operatingSystemNeedsNodes reports whether this reconcile's decision about the workers' operating systems needs the
-// Nodes' creation times: workers run another operating system than the pool's, and CAPIBM replaces them for it.
+// Nodes' creation times: workers run another operating system than the pool's, and CAPIBM replaces them for it, which
+// it does only under the Automatic policy. Under Manual CAPIBM only reports such workers, which needs no Node, so a
+// workload cluster that is not connected does not hold the report; the Nodes this reconcile lists anyway still tell a
+// replacement IBM did not give the pool's operating system (OperatingSystemRollout.NotApplied).
 func (ro *workerRollout) operatingSystemNeedsNodes() bool {
-	return ro.summary.OperatingSystem.Replace && ro.summary.OtherOperatingSystem > 0
+	return ro.automatic() && ro.summary.OperatingSystem.Replace && ro.summary.OtherOperatingSystem > 0
+}
+
+// automatic reports whether the pool's spec.workerUpdates.policy is Automatic, the only policy under which CAPIBM
+// replaces workers on its own; any other value, the omitted field too, is Manual.
+func (ro *workerRollout) automatic() bool {
+	return ro.s.Pool.Spec.WorkerUpdates.Policy == infrav1.WorkerUpdatePolicyAutomatic
 }
 
 // reportIdle reports WorkersUpToDate while no worker is due and none is replaced, in this order:
 //   - WaitingForWorkloadCluster while the workload cluster is not connected and a decision needs the Nodes' creation
 //     times (a CA rotation waits for the workers, spec.rollout.after has passed, or workers run another operating system
 //     that CAPIBM replaces), instead of a state it does not know;
+//   - CARotationWaitingForRollout under the Manual policy while the control plane's CA rotation waits for workers of the
+//     pool that only the owner's spec.rollout.after replaces (caRotationWaiting): IBM rotates only once they are
+//     replaced, so this goes before every other report;
 //   - RollingOut while a change of the pool's operating system that CAPIBM requested is not yet in IBM's pool listing,
 //     was not taken by IBM yet, or waits for the cluster state (operatingSystemPending);
 //   - OperatingSystemNotApplied while a worker that joined after IBM's pool showed its operating system runs another
 //     one (OperatingSystemRollout.NotApplied): CAPIBM replaces no worker for its operating system then;
 //   - OperatingSystemUpdateAvailable while workers run another operating system than the pool's that
-//     spec.operatingSystem does not name (omitted, or not yet shown by IBM's pool);
+//     spec.operatingSystem does not name (omitted, or not yet shown by IBM's pool), or, under the Manual policy, the one
+//     it names (operatingSystemUpdateAvailable);
 //   - RollingOut while the only workers on another operating system have not joined yet, so their turn is not decided;
 //   - MinorUpdateAvailable under the Manual policy while workers run a minor below the control plane's (a newer fix
 //     pack of other workers is named in the same message), and the pool is mixed when others run the control plane's
@@ -1504,18 +1520,24 @@ func (ro *workerRollout) operatingSystemNeedsNodes() bool {
 //   - PatchUpdateAvailable under the Manual policy while IBM offers workers a newer fix pack and none is a minor behind;
 //   - else UpToDate.
 //
-// Under Automatic no worker a minor behind or with a newer fix pack is ever idle (each is due), so the two update
-// reasons only report what the Manual policy holds.
+// Under Automatic no worker a minor behind, with a newer fix pack, on another operating system that CAPIBM replaces or
+// older than a CA rotation's cutoff is ever idle (each is due), so these reasons only report what the Manual policy
+// holds.
 func (ro *workerRollout) reportIdle() {
 	poolName := ro.s.Pool.Spec.PoolName
 	after := ro.s.Pool.Spec.Rollout.After
 	plan, other := ro.summary.OperatingSystem, ro.summary.OtherOperatingSystem
 	switch {
-	case !ro.countsKnown && !ro.caCutoff.IsZero():
+	case !ro.countsKnown && !ro.caCutoff.IsZero() && ro.automatic():
 		ro.setUpToDate(metav1.ConditionFalse, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateWaitingForWorkloadClusterReason,
 			fmt.Sprintf("the control plane rotates the cluster's CA; CAPIBM replaces every worker of pool %s whose Node was "+
 				"created before %s, and it reads the Nodes through the workload cluster, which is not connected", poolName,
 				rfc3339(ro.caCutoff)))
+	case !ro.countsKnown && !ro.caCutoff.IsZero():
+		ro.setUpToDate(metav1.ConditionFalse, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateWaitingForWorkloadClusterReason,
+			fmt.Sprintf("the control plane rotates the cluster's CA, which IBM finishes only once every worker of pool %s whose "+
+				"Node was created before %s is replaced (under the Manual policy, by spec.rollout.after); CAPIBM counts them "+
+				"through the workload cluster, which is not connected", poolName, rfc3339(ro.caCutoff)))
 	case !ro.countsKnown && ro.rolloutAfterPassed():
 		ro.setUpToDate(metav1.ConditionFalse, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateWaitingForWorkloadClusterReason,
 			fmt.Sprintf("spec.rollout.after %s has passed; CAPIBM replaces every worker of pool %s whose Node is older, and "+
@@ -1525,6 +1547,9 @@ func (ro *workerRollout) reportIdle() {
 			fmt.Sprintf("%s of pool %s %s another operating system than the pool's %s; CAPIBM replaces those whose Node joined "+
 				"before IBM's pool showed it, and it reads the Nodes through the workload cluster, which is not connected",
 				countWorkers(other), poolName, verbFor(other, "runs", "run"), plan.Pool))
+	case ro.caRotationWaiting():
+		ro.setUpToDate(metav1.ConditionFalse, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason,
+			ro.caRotationWaitingMessage())
 	case ro.operatingSystemPending != "":
 		ro.setUpToDate(metav1.ConditionFalse, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason, ro.operatingSystemPending)
 	case len(plan.NotApplied) > 0:
@@ -1535,7 +1560,7 @@ func (ro *workerRollout) reportIdle() {
 				"workers at IBM (`ibmcloud ks worker-pool get`, `ibmcloud ks worker get`), then replace them, for example with "+
 				"spec.rollout.after", listWorkers(plan.NotApplied), poolName, plan.Pool, rfc3339(plan.Since),
 				verbFor(len(plan.NotApplied), "runs", "run"), countWorkers(other)+" "+verbFor(other, "runs", "run"), plan.Pool))
-	case other > 0 && !plan.Replace:
+	case other > 0 && (!plan.Replace || !ro.automatic()):
 		ro.setUpToDate(metav1.ConditionFalse, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemUpdateAvailableReason,
 			ro.operatingSystemUpdateAvailable(other))
 	case other > 0:
@@ -1558,19 +1583,78 @@ func (ro *workerRollout) reportIdle() {
 	}
 }
 
+// caRotationWaiting reports whether the control plane's CA rotation waits for workers of this pool that CAPIBM does not
+// replace on its own: the pool is not Automatic, the summary counts workers whose Node was created before the
+// rotation's cutoff (RolloutSummary.CARotationWorkers, which needs the Nodes: countsKnown), and the pool's
+// spec.rollout.after does not replace them now (caRotationReplacementOf: unset, before the cutoff, or ahead). It is
+// read only while no worker is due.
+func (ro *workerRollout) caRotationWaiting() bool {
+	if ro.caCutoff.IsZero() || !ro.countsKnown || ro.automatic() || len(ro.summary.CARotationWorkers) == 0 {
+		return false
+	}
+	switch caRotationReplacementOf(ro.s.Pool.Spec.WorkerUpdates.Policy, ro.s.Pool.Spec.Rollout.After.Time, ro.caCutoff,
+		ro.s.params.Clock.Now()) {
+	case caWaitsForRollout, caRolloutScheduled:
+		return true
+	default:
+		return false
+	}
+}
+
+// caRotationWaitingMessage is the CARotationWaitingForRollout message: how many workers of the pool, and which, were
+// created before the CA rotation's cutoff, that IBM finishes the rotation only once they are replaced, that CAPIBM
+// replaces no worker of a Manual pool on its own, and what replaces them: a spec.rollout.after ahead at its time;
+// otherwise the owner sets spec.rollout.after to a time after the cutoff (a passed one before the cutoff is named, since
+// it replaces only workers whose Node is older), which replaces them with IBM's update, or the Automatic policy. It is
+// deterministic, so a repeated reconcile writes no status.
+func (ro *workerRollout) caRotationWaitingMessage() string {
+	workers, cutoff := ro.summary.CARotationWorkers, rfc3339(ro.caCutoff)
+	message := fmt.Sprintf("%d of %d workers of pool %s (%s) %s created before %s, the cutoff of the control plane's CA "+
+		"rotation, which IBM finishes only once they are replaced; under the Manual policy CAPIBM replaces none of them on its "+
+		"own", len(workers), ro.summary.Workers, ro.s.Pool.Spec.PoolName, listWorkers(workers), verbFor(len(workers), "was", "were"),
+		cutoff)
+	after := ro.s.Pool.Spec.Rollout.After.Time
+	switch {
+	case after.After(ro.s.params.Clock.Now()) && !after.Before(ro.caCutoff):
+		return message + fmt.Sprintf(": spec.rollout.after replaces them at %s, one at a time and drained, with IBM's update "+
+			"(onto the control plane's minor and IBM's newest fix pack of it)", rfc3339(after))
+	case !after.IsZero():
+		message += fmt.Sprintf(", and spec.rollout.after %s lies before the cutoff", rfc3339(after))
+	}
+	return message + fmt.Sprintf(": set spec.rollout.after to a time after %s to replace them, one at a time and drained, "+
+		"with IBM's update (onto the control plane's minor and IBM's newest fix pack of it), or set spec.workerUpdates.policy: "+
+		"Automatic", cutoff)
+}
+
 // operatingSystemUpdateAvailable is the OperatingSystemUpdateAvailable message: other workers of the pool run another
-// operating system than IBM's pool, and spec.operatingSystem does not name the pool's, so CAPIBM does not replace them
-// for it; it names the fix.
+// operating system than IBM's pool, and CAPIBM does not replace them for it, because spec.operatingSystem does not name
+// the pool's, or because the pool keeps the Manual policy, under which only the owner's spec.rollout.after replaces
+// workers; it names the fix. Under Manual it names the time spec.rollout.after must be later than (the change's
+// status.operatingSystemObservedTime: a worker whose Node joined since has had the pool's operating system to get), and
+// a spec.rollout.after ahead.
 //
 // Parameters:
 //   - other is the number of those workers.
 func (ro *workerRollout) operatingSystemUpdateAvailable(other int) string {
-	poolOS, desired := ro.summary.OperatingSystem.Pool, ro.s.Pool.Spec.OperatingSystem
+	plan, desired := ro.summary.OperatingSystem, ro.s.Pool.Spec.OperatingSystem
 	head := fmt.Sprintf("%d of %d workers run another operating system than IBM's pool %s (%s)", other, ro.summary.Workers,
-		ro.s.Pool.Spec.PoolName, poolOS)
-	if desired == "" {
+		ro.s.Pool.Spec.PoolName, plan.Pool)
+	switch {
+	case desired == "":
 		return fmt.Sprintf("%s, and spec.operatingSystem is omitted (no opinion), so CAPIBM does not replace them for it; set "+
-			"spec.operatingSystem: %s to have CAPIBM replace them, one at a time and drained", head, poolOS)
+			"spec.operatingSystem: %s to have CAPIBM replace them, one at a time and drained", head, plan.Pool)
+	case plan.Replace:
+		// spec.operatingSystem names the pool's, and the pool is Manual.
+		after := ro.s.Pool.Spec.Rollout.After.Time
+		if after.After(ro.s.params.Clock.Now()) {
+			return fmt.Sprintf("%s, which spec.operatingSystem names; under the Manual policy CAPIBM replaces none of them on "+
+				"its own: spec.rollout.after replaces every worker whose Node is older at %s, with IBM's update (which also "+
+				"brings them onto the control plane's minor and IBM's newest fix pack of it)", head, rfc3339(after))
+		}
+		return fmt.Sprintf("%s, which spec.operatingSystem names; under the Manual policy CAPIBM replaces none of them on "+
+			"its own: set spec.rollout.after to a time after %s to replace them, one at a time and drained, with IBM's "+
+			"update (which also brings them onto the control plane's minor and IBM's newest fix pack of it), or set "+
+			"spec.workerUpdates.policy: Automatic", head, rfc3339(plan.Since))
 	}
 	return fmt.Sprintf("%s, which is not spec.operatingSystem %s; CAPIBM replaces workers for their operating system once "+
 		"IBM's pool shows %s", head, desired, desired)
@@ -1804,7 +1888,8 @@ func (ro *workerRollout) betweenWorkers(d DisruptionDecision) DisruptionDecision
 // CA rotation's cutoff, and the time IBM's pool was first seen on its operating system (OperatingSystemSince, which
 // makes a worker on another operating system due only while ClassifyWorkerUpdate's OperatingSystemRollout replaces
 // it). A Node created before it is due by every trigger in force, which is what a victim picked while the workload
-// cluster was connected was. It returns the zero time when none is set. in is the rollout input.
+// cluster was connected was; for spec.rollout.after, which stays passed after its rollout, that is not proof enough to
+// call IBM (classifyVictim, needsNodeDate). It returns the zero time when none is set. in is the rollout input.
 func earliestTrigger(in RolloutInput) time.Time {
 	earliest := in.CARotationCutoff
 	if after := in.RolloutAfter; !after.IsZero() && !after.After(in.Now) && (earliest.IsZero() || after.Before(earliest)) {
