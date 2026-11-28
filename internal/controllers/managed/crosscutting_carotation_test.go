@@ -17,9 +17,11 @@ limitations under the License.
 package managed
 
 import (
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,7 +29,9 @@ import (
 	"sigs.k8s.io/cluster-api/util/conditions"
 
 	controlplanev1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/controlplane/v1alpha1"
+	infrav1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/v1alpha1"
 	managedscope "sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/scope/managed"
+	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
 
 	. "github.com/onsi/gomega"
 )
@@ -173,4 +177,96 @@ func TestCARotationFlowWithAQueuedMasterPatch(t *testing.T) {
 	}
 	g.Expect(f.ibm.callsOf("UpdateMaster")).To(BeEmpty(), "the patch is IBM's own")
 	g.Expect(f.events).NotTo(ContainElement(ContainSubstring("WaitingForControlPlaneUpgrade")))
+}
+
+// TestCARotationFlowAfterRefusedRequests drives a CA rotation in which IBM refuses CAPIBM's first createCA with the live
+// 404 A0006 of 2026-11-27 and its first rotateCACert with a 404 G0004, through the three managed controllers, while
+// GetCluster finds the cluster all along. Each refusal reaches CertificateAuthorityUpToDate with IBM's status, code and
+// description at once and stays there, word for word, until the request goes out again when its hold ends (ten minutes
+// for createCA, five for rotateCACert); the condition never claims that IBM may show the step yet. The second requests
+// are taken, the workers are replaced once, and the rotation completes: two createCA, two rotateCACert, one event each.
+// The pool follows the Automatic policy, so that CAPIBM replacing its workers for the rotation does not depend on how
+// the Manual policy treats a CA rotation: IBM's refusals, not the policy, are what this flow checks.
+func TestCARotationFlowAfterRefusedRequests(t *testing.T) {
+	g := NewWithT(t)
+	f := newManagedFlow(t, flowOptions{namespace: "ca-refused", replicas: 2})
+	f.declare(f.poolManifest(flowDefaultPool, "default", infrav1.PoolCreationWithCluster, infrav1.WorkerUpdatePolicyAutomatic))
+	f.reapply()
+	f.drive("the pool is ready", 20, f.clusterReady)
+	g.Expect(f.pool(flowDefaultPool).Spec.WorkerUpdates.Policy).To(Equal(infrav1.WorkerUpdatePolicyAutomatic))
+	for range 5 {
+		f.round() // the request must come later than the cluster's creation plus the clock skew (CARotationStartSkew)
+	}
+	f.ibm.refuseNextCA(kubernetesservice.OpCreateCA, caTestA0006(kubernetesservice.OpCreateCA))
+	f.ibm.refuseNextCA(kubernetesservice.OpRotateCACertificate, ibmError(kubernetesservice.OpRotateCACertificate, http.StatusNotFound, "G0004"))
+
+	cp := f.controlPlaneManifest("1.36")
+	cp.Spec.CertificateAuthority.RotateAfter = metav1.NewTime(f.clock.Now())
+	f.declare(cp)
+	f.reapply()
+
+	// requestTimes holds when each CA request went out, by operation; refusals the condition each refusal left.
+	requestTimes := map[string][]time.Time{}
+	refusals := map[string]string{}
+	caCondition := func() *metav1.Condition {
+		return conditions.Get(f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition)
+	}
+	f.afterReconcile = func() {
+		f.expectOnlyTokenHolderCordons()
+		for _, op := range []string{"CreateCA", "RotateCACertificate"} {
+			if sent := len(f.ibm.callsOf(op)); sent > len(requestTimes[op]) {
+				requestTimes[op] = append(requestTimes[op], f.clock.Now())
+				if sent == 1 {
+					refusals[op] = caCondition().Message
+				}
+			}
+			if len(requestTimes[op]) == 1 {
+				// Between the refused request and the next one, the condition is IBM's refusal, word for word.
+				current := caCondition()
+				g.Expect(current.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForIBMReason),
+					"%s refused at %s, now %s", op, requestTimes[op][0], f.clock.Now())
+				g.Expect(current.Message).To(Equal(refusals[op]))
+				g.Expect(conditions.IsTrue(f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition)).To(
+					BeTrue(), "GetCluster finds the cluster")
+			}
+		}
+	}
+	f.drive("the CA rotation is complete after the refusals", 150, func() bool {
+		return conditions.GetReason(f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition) ==
+			controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotationCompleteReason
+	})
+	f.afterReconcile = nil
+
+	g.Expect(refusals["CreateCA"]).To(HavePrefix("IBM Cloud answered CAPIBM's request asking for a new CA of IBM cluster " +
+		flowClusterID + " with HTTP 404 (IBM code A0006, \"The specified cluster could not be found. If applicable, make sure that " +
+		"you target the correct resource group or region.\"), although GetCluster found the cluster in resource group"))
+	g.Expect(refusals["RotateCACertificate"]).To(HavePrefix("IBM Cloud answered CAPIBM's request asking to rotate IBM cluster " +
+		flowClusterID + " to its new CA with HTTP 404 (IBM code G0004), although GetCluster found the cluster"))
+	for op, message := range refusals {
+		g.Expect(message).NotTo(ContainSubstring("does not show"), op)
+		g.Expect(message).NotTo(ContainSubstring("incident"), op)
+	}
+
+	// Each request went out twice: again when its hold ended, in the first round after it (the rounds are a minute).
+	g.Expect(requestTimes["CreateCA"]).To(HaveLen(2))
+	g.Expect(requestTimes["CreateCA"][1].Sub(requestTimes["CreateCA"][0])).To(And(
+		BeNumerically(">=", 10*time.Minute), BeNumerically("<", 10*time.Minute+flowRoundStep)), "caCreateGrace")
+	g.Expect(requestTimes["RotateCACertificate"]).To(HaveLen(2))
+	g.Expect(requestTimes["RotateCACertificate"][1].Sub(requestTimes["RotateCACertificate"][0])).To(And(
+		BeNumerically(">=", caRotateRetryForTest), BeNumerically("<", caRotateRetryForTest+flowRoundStep)), "caRotateRetry")
+	g.Expect(f.controlPlane().Status.CertificateAuthority.Rotation.CreateAttempts).To(Equal(int32(2)))
+	g.Expect(f.ibm.callsOf("ReplaceWorker")).To(HaveLen(2), "both workers once")
+
+	count := func(reason string) int {
+		n := 0
+		for _, event := range f.events {
+			if strings.Contains(event, " "+reason+" ") {
+				n++
+			}
+		}
+		return n
+	}
+	g.Expect(count("CARotationCreateRequested")).To(Equal(1), "IBM took one createCA")
+	g.Expect(count("CARotationRotateRequested")).To(Equal(1), "IBM took one rotateCACert")
+	g.Expect(count("CARotationCompleted")).To(Equal(1))
 }
