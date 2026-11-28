@@ -454,11 +454,12 @@ type outboundTrafficProtectionRequest struct {
 // /network/v2/outbound-traffic-protection {cluster, operation}, 202), although IBM's published spec defines it. Delete
 // when the SDK has that method; callers do not change.
 //
-// The request carries X-Auth-Resource-Group when resourceGroupID is set, as every request observed on IBM Cloud did
-// (see outboundTrafficProtectionPath) and as IBM's own Go client bluemix-go sends its target resource group, although
-// IBM's published spec lists no such header for this operation. The answer holds no credential, so the request goes
-// through BaseService.Request like every SDK call. IBM answers 202 with no body CAPIBM needs; any 2xx counts as
-// accepted.
+// The request carries the cluster's resource group as X-Auth-Resource-Group, and an empty resourceGroupID is refused
+// without a request (requireResourceGroup): IBM needs the header on every request that names a cluster, Confirmed by
+// the IKS API team (2026-11-28), although IBM's published spec lists no such header for this operation; every request
+// observed on IBM Cloud carried it (see outboundTrafficProtectionPath), as IBM's own Go client bluemix-go sends its
+// target resource group. The answer holds no credential, so the request goes through BaseService.Request like every
+// SDK call. IBM answers 202 with no body CAPIBM needs; any 2xx counts as accepted.
 func (s *Service) SetOutboundTrafficProtection(ctx context.Context, clusterID, resourceGroupID, protection string) error {
 	var operation string
 	switch protection {
@@ -474,6 +475,9 @@ func (s *Service) SetOutboundTrafficProtection(ctx context.Context, clusterID, r
 		return invalidRequest(OpSetOutboundTrafficProtection, fmt.Sprintf("the protection %q is neither %q nor %q; pass the "+
 			"value the cluster must have", protection, OutboundTrafficProtectionEnabled, OutboundTrafficProtectionDisabled))
 	}
+	if err := requireResourceGroup(OpSetOutboundTrafficProtection, resourceGroupID); err != nil {
+		return err
+	}
 	ctx, tracker := trackCall(ctx)
 	builder := core.NewRequestBuilder(core.POST).WithContext(ctx)
 	builder.EnableGzipCompression = s.sdk.GetEnableGzipCompression()
@@ -482,9 +486,7 @@ func (s *Service) SetOutboundTrafficProtection(ctx context.Context, clusterID, r
 	}
 	builder.AddHeader("Accept", "application/json")
 	builder.AddHeader("Content-Type", "application/json")
-	if resourceGroupID != "" {
-		builder.AddHeader("X-Auth-Resource-Group", resourceGroupID)
-	}
+	builder.AddHeader("X-Auth-Resource-Group", resourceGroupID)
 	if _, err := builder.SetBodyContentJSON(outboundTrafficProtectionRequest{Cluster: clusterID, Operation: operation}); err != nil {
 		return fmt.Errorf("kubernetesservice: %s: encoding the body: %w", OpSetOutboundTrafficProtection, err)
 	}

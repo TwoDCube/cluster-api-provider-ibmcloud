@@ -1008,12 +1008,15 @@ func TestSetOutboundTrafficProtection(t *testing.T) {
 		})
 	}
 
-	t.Run("no resource group sends no header", func(t *testing.T) {
+	t.Run("an empty resource group is refused before sending", func(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, reply(http.StatusAccepted, nil))
-		service, _ := newTestService(t, fake)
-		g.Expect(service.SetOutboundTrafficProtection(context.Background(), testIKSClusterID, "", OutboundTrafficProtectionDisabled)).To(Succeed())
-		g.Expect(fake.last(t).Header.Values("X-Auth-Resource-Group")).To(BeEmpty())
+		service, limiter := newTestService(t, fake)
+		err := service.SetOutboundTrafficProtection(context.Background(), testIKSClusterID, "", OutboundTrafficProtectionDisabled)
+		g.Expect(err).To(MatchError(ErrInvalidRequest))
+		g.Expect(err.Error()).To(HaveSuffix(string(OpSetOutboundTrafficProtection) + ": " + resourceGroupRefusal))
+		g.Expect(fake.received()).To(BeEmpty())
+		g.Expect(limiter.count()).To(BeZero())
 	})
 
 	t.Run("a 2xx with a body is accepted too", func(t *testing.T) {

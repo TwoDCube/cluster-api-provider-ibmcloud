@@ -784,7 +784,8 @@ func AdminKubeconfigEndpoint(m controlplanev1.ManagementEndpoint) kubernetesserv
 // group or region.") for an existing cluster, to CAPIBM's createCA twice and to the same request sent by hand, and
 // caCertRotationStatus stays unchanged; the requests of 2026-11-26 above, which IBM accepted, all carried the header.
 // The same cluster answered CAPIBM's getCluster by ID, getKubeconfig, getCACert and createWorkerPool without the header,
-// so the need is per operation, not a rule of the whole API; why createCA differs is a question for the IKS API team.
+// but that does not make the header optional for them: Confirmed by the IKS API team (2026-11-28), IBM needs it on every
+// request that names a cluster, and CAPIBM sends it on all of them (kubernetesservice.KubernetesService).
 
 // CARotationStatusCreateInProgress is caCertRotationStatus.status while IBM runs `ca create`: it creates the new CA,
 // issues the master's certificates with it and refreshes the API server.

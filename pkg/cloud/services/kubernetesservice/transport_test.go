@@ -86,7 +86,7 @@ func limiterCalls(t *testing.T) []limiterCall {
 			name:   "UpdateMaster",
 			answer: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) },
 			call: func(ctx context.Context, s *Service) error {
-				return s.UpdateMaster(ctx, testIKSClusterID, "1.37")
+				return s.UpdateMaster(ctx, testIKSClusterID, testResourceGroupID, "1.37")
 			},
 		},
 		{

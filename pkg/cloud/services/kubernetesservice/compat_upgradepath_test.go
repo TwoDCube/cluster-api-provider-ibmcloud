@@ -333,8 +333,7 @@ func TestListMasterUpgradesRefusedBeforeSending(t *testing.T) {
 		{name: "empty cluster ID", resourceGroupID: testResourceGroupID,
 			message: "ListMasterUpgrades: the cluster ID is empty; pass status.clusterID of the IBMCloudManagedControlPlane"},
 		{name: "empty resource group", clusterID: testIKSClusterID,
-			message: "ListMasterUpgrades: the resource group ID is empty; pass spec.resourceGroup.id of the " +
-				"IBMCloudManagedCluster, which CAPIBM sends as X-Auth-Resource-Group so that IBM finds the cluster"},
+			message: "ListMasterUpgrades: " + resourceGroupRefusal},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {

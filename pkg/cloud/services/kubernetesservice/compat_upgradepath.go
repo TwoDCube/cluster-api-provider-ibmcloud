@@ -254,12 +254,13 @@ type masterUpgradeVersionBody struct {
 // never an empty list, because an empty list means "IBM lists no update", and CAPIBM must never take an answer it does
 // not understand for that (nor for a list it may request from).
 func (s *Service) ListMasterUpgrades(ctx context.Context, clusterID, resourceGroupID string) (*MasterUpgrades, error) {
-	switch {
-	case clusterID == "":
+	if clusterID == "" {
 		return nil, invalidRequest(OpListMasterUpgrades, "the cluster ID is empty; pass status.clusterID of the IBMCloudManagedControlPlane")
-	case resourceGroupID == "":
-		return nil, invalidRequest(OpListMasterUpgrades, "the resource group ID is empty; pass spec.resourceGroup.id of the "+
-			"IBMCloudManagedCluster, which CAPIBM sends as X-Auth-Resource-Group so that IBM finds the cluster")
+	}
+	// The query names the cluster, so IBM needs its resource group as on every such request, Confirmed by the IKS API
+	// team (2026-11-28).
+	if err := requireResourceGroup(OpListMasterUpgrades, resourceGroupID); err != nil {
+		return nil, err
 	}
 	endpoint, err := graphQLURL(s.sdk.Service.GetServiceURL())
 	if err != nil {

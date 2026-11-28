@@ -332,8 +332,8 @@ func (s *ControlPlaneScope) masterUpgradePath(ctx context.Context, in MasterVers
 // listMasterUpgrades reads IBM's upgrade path of the cluster through the VersionsCache, keyed by identity, region,
 // cluster and the version the master runs, so that a master whose version moved is asked again at once. The request
 // carries the cluster's resource group (spec.resourceGroup.id of the IBMCloudManagedCluster) as X-Auth-Resource-Group,
-// as every request IBM answered for it on IBM Cloud did. It returns the path, or the failed read (callErr), or err when
-// the IBM clients cannot be built.
+// as IBM needs on every request that names a cluster, Confirmed by the IKS API team (2026-11-28). It returns the path,
+// or the failed read (callErr), or err when the IBM clients cannot be built.
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -372,7 +372,7 @@ func (s *ControlPlaneScope) masterWorkers(ctx context.Context, in MasterVersionI
 		return nil, nil, masterVersionStep{outcome: Transient(err)}, false
 	}
 	clusterID := in.Cluster.ID
-	workers, err := clients.kubernetes.ListWorkers(ctx, clusterID)
+	workers, err := clients.kubernetes.ListWorkers(ctx, clusterID, s.InfraCluster.Spec.ResourceGroup.ID)
 	if err != nil {
 		return nil, nil, masterVersionStep{outcome: s.masterInputFailed(ctx, in, &controlPlaneCallError{identity: clients.identity,
 			op: kubernetesservice.OpListWorkers, action: "listing the workers of IBM cluster " + clusterID, err: err})}, false
@@ -445,7 +445,7 @@ func (s *ControlPlaneScope) requestMasterUpdate(ctx context.Context, in MasterVe
 	}
 	ctrl.LoggerFrom(ctx).Info("Requesting the master minor update", "version", action.UpdateVersion,
 		"attempt", action.MasterUpdate.Attempts)
-	callErr := clients.kubernetes.UpdateMaster(ctx, in.Cluster.ID, action.UpdateVersion)
+	callErr := clients.kubernetes.UpdateMaster(ctx, in.Cluster.ID, s.InfraCluster.Spec.ResourceGroup.ID, action.UpdateVersion)
 	result, err := MasterUpdateCallOutcome(callErr, action.MasterUpdate, clients.identity.Description)
 	if err != nil {
 		return masterVersionStep{outcome: Transient(err)}

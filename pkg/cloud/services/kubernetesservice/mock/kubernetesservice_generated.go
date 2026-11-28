@@ -333,15 +333,15 @@ func (mr *MockKubernetesServiceMockRecorder) SetWorkerPoolOperatingSystem(ctx, c
 }
 
 // UpdateMaster mocks base method.
-func (m *MockKubernetesService) UpdateMaster(ctx context.Context, clusterID, version string) error {
+func (m *MockKubernetesService) UpdateMaster(ctx context.Context, clusterID, resourceGroupID, version string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "UpdateMaster", ctx, clusterID, version)
+	ret := m.ctrl.Call(m, "UpdateMaster", ctx, clusterID, resourceGroupID, version)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // UpdateMaster indicates an expected call of UpdateMaster.
-func (mr *MockKubernetesServiceMockRecorder) UpdateMaster(ctx, clusterID, version any) *gomock.Call {
+func (mr *MockKubernetesServiceMockRecorder) UpdateMaster(ctx, clusterID, resourceGroupID, version any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateMaster", reflect.TypeOf((*MockKubernetesService)(nil).UpdateMaster), ctx, clusterID, version)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateMaster", reflect.TypeOf((*MockKubernetesService)(nil).UpdateMaster), ctx, clusterID, resourceGroupID, version)
 }

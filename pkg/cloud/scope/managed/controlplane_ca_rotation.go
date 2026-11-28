@@ -1426,7 +1426,7 @@ func (s *ControlPlaneScope) caRotationPools(ctx context.Context, c *kubernetesse
 	if err != nil {
 		return CARotationPools{}, &caPoolsFailure{err: err}
 	}
-	ibmPools, err := clients.kubernetes.ListWorkerPools(ctx, c.ID)
+	ibmPools, err := clients.kubernetes.ListWorkerPools(ctx, c.ID, s.InfraCluster.Spec.ResourceGroup.ID)
 	if err != nil {
 		return CARotationPools{}, &caPoolsFailure{call: &controlPlaneCallError{identity: clients.identity,
 			op: kubernetesservice.OpListWorkerPools, action: fmt.Sprintf("listing the worker pools of IBM cluster %s for the "+

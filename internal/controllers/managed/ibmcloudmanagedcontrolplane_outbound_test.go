@@ -433,12 +433,12 @@ func TestControlPlaneEnvtestOutboundTrafficProtection(t *testing.T) {
 		g.Expect(testEnv.Update(ctx, cp)).To(Succeed())
 
 		kube := ksmock.NewMockKubernetesService(gomock.NewController(t))
-		kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").DoAndReturn(
+		kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).DoAndReturn(
 			func(context.Context, string, string) (*kubernetesservice.Cluster, error) {
 				ibm.gets.Add(1)
 				return ibm.cluster(), nil
 			}).AnyTimes()
-		kube.EXPECT().ListMasterUpgrades(gomock.Any(), gomock.Any(), gomock.Any()).Return(masterTestUpgrades(), nil).AnyTimes()
+		kube.EXPECT().ListMasterUpgrades(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(masterTestUpgrades(), nil).AnyTimes()
 		kube.EXPECT().SetOutboundTrafficProtection(gomock.Any(), cpIKSClusterID, testResourceGroupID, gomock.Any()).DoAndReturn(
 			func(_ context.Context, _, _, protection string) error { return ibm.change(protection) }).AnyTimes()
 		prober := &kubeconfigProber{t: t}

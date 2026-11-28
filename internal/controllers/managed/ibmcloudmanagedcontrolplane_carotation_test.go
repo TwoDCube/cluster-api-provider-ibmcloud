@@ -114,7 +114,7 @@ func caIBMPools(extra ...kubernetesservice.WorkerPool) []kubernetesservice.Worke
 
 // expectPools expects one ListWorkerPools of the bound cluster, answered with pools.
 func (f *cpFixture) expectPools(pools []kubernetesservice.WorkerPool) *gomock.Call {
-	return f.kube.EXPECT().ListWorkerPools(gomock.Any(), cpIKSClusterID).Return(pools, nil)
+	return f.kube.EXPECT().ListWorkerPools(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(pools, nil)
 }
 
 // setPoolCARotation writes the test pool's status.caRotation, as the pool controller does.
@@ -238,8 +238,8 @@ func TestControlPlaneCARotation(t *testing.T) {
 		for _, after := range []time.Duration{3 * time.Minute, time.Hour} {
 			f.clock.SetTime(completed.Add(after))
 			f.expectObserve(caStep("rotation_complete", rotate, completed))
-			f.kube.EXPECT().ListWorkers(gomock.Any(), cpIKSClusterID).Return(masterTestWorkers("1.36.5_1540"), nil).MaxTimes(1)
-			f.kube.EXPECT().UpdateMaster(gomock.Any(), cpIKSClusterID, "1.37").Return(nil).MaxTimes(1)
+			f.kube.EXPECT().ListWorkers(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(masterTestWorkers("1.36.5_1540"), nil).MaxTimes(1)
+			f.kube.EXPECT().UpdateMaster(gomock.Any(), cpIKSClusterID, testResourceGroupID, "1.37").Return(nil).MaxTimes(1)
 			_, err = f.reconcile()
 			g.Expect(err).NotTo(HaveOccurred())
 		}
@@ -700,7 +700,7 @@ func TestControlPlaneCARotationCallFailures(t *testing.T) {
 		f, start, cutoff := caReadyFixture(t)
 		f.setPoolCARotation(cutoff, 0)
 		gomock.InOrder(f.expectObserve(caStep("ready_for_rotation", start, cutoff)),
-			f.kube.EXPECT().ListWorkerPools(gomock.Any(), cpIKSClusterID).Return(nil,
+			f.kube.EXPECT().ListWorkerPools(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil,
 				ibmError(kubernetesservice.OpListWorkerPools, http.StatusForbidden, "E0033"))) // no rotate
 		result, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
@@ -720,7 +720,7 @@ func TestControlPlaneCARotationCallFailures(t *testing.T) {
 		f, start, cutoff := caReadyFixture(t)
 		f.setPoolCARotation(cutoff, 0)
 		gomock.InOrder(f.expectObserve(caStep("ready_for_rotation", start, cutoff)),
-			f.kube.EXPECT().ListWorkerPools(gomock.Any(), cpIKSClusterID).Return(nil,
+			f.kube.EXPECT().ListWorkerPools(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil,
 				ibmError(kubernetesservice.OpListWorkerPools, http.StatusInternalServerError, ""))) // no rotate
 		_, err := f.reconcile()
 		g.Expect(err).To(HaveOccurred(), "a 5xx goes to controller-runtime's backoff")
@@ -752,7 +752,7 @@ func TestControlPlaneCARotationWaitsForTheMasterStep(t *testing.T) {
 			cp.Spec.Version = "1.37" // a raise of spec.version together with the rotateAfter of the fixture
 			g.Expect(f.client.Update(ctx, cp)).To(Succeed())
 			f.clock.SetTime(caTestRotateAfter.Add(time.Minute))
-			gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().ListWorkers(gomock.Any(), cpIKSClusterID).Return(nil, tc.err))
+			gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().ListWorkers(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil, tc.err))
 			result, err := f.reconcile() // no CreateCA: gomock fails the test on one
 			if tc.wantErr {
 				g.Expect(err).To(HaveOccurred())

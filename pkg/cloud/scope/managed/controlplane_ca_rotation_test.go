@@ -1700,7 +1700,7 @@ func TestCARotationPoolsFailures(t *testing.T) {
 			g := NewWithT(t)
 			kube := ksmock.NewMockKubernetesService(gomock.NewController(t))
 			if tc.ibmErr != nil {
-				kube.EXPECT().ListWorkerPools(gomock.Any(), "iksclusterid00000001").Return(nil, tc.ibmErr)
+				kube.EXPECT().ListWorkerPools(gomock.Any(), "iksclusterid00000001", "rg-1").Return(nil, tc.ibmErr)
 			}
 			current := tc.current
 			scope, builder := caScope(t, kube, tc.record, &current, tc.listFails)
