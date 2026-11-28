@@ -104,8 +104,16 @@ type RolloutInput struct {
 	// (CARotationCutoff); the zero time means none.
 	CARotationCutoff time.Time
 
+	// CARotationListing is IBM's listing of the cluster's workers at the start of that CA rotation
+	// (CARotationListingOf); the zero value when the control plane recorded none.
+	CARotationListing CARotationListing
+
 	// NodeCreated maps a worker ID to the creationTimestamp of its Node. A worker without an entry has no Node.
 	NodeCreated map[string]time.Time
+
+	// NodesListed is true when NodeCreated holds the Node of every worker of the pool that has one (the workload cluster
+	// was read), as for ReplacementCandidates.NodesListed.
+	NodesListed bool
 
 	// Now is the controller's clock reading. Required.
 	Now time.Time
@@ -121,10 +129,21 @@ type RolloutSummary struct {
 	// Due counts the workers of the pool that are due (ClassifyWorkerUpdate) and that IBM is not removing.
 	Due int
 
-	// CARotationWorkers are the IDs of the pool's workers, IBM is not removing, whose Node was created before
-	// CARotationCutoff, whatever else makes them due: the workers IBM still wants replaced before it rotates the CA.
-	// Empty without a cutoff. Sorted.
+	// CARotationWorkers are the IDs of the pool's workers, IBM is not removing, that IBM created before CARotationCutoff
+	// (CreatedBeforeCARotationCutoff: by their Node, or by CARotationListing, which also holds the workers that never
+	// joined the cluster as a Node), whatever else makes them due: the workers IBM still wants replaced before it rotates
+	// the CA. Empty without a cutoff. Sorted.
 	CARotationWorkers []string
+
+	// ReplacedWithoutNode are the IDs of the CARotationWorkers that are due and have no Node
+	// (WorkerUpdateDecision.WithoutNode): workers that never joined the cluster, which IBM's rotate counts and this
+	// rollout replaces. They hold no capacity, so the replace of another worker of the pool waits for none of them
+	// (ReplaceProgressInput.ReplacedWithoutNode); otherwise two of them in one pool would hold each other's replace for
+	// good. A worker without a Node that is due for another reason only (a fix pack, a minor, an operating system) is not
+	// among them: nothing but the CA rotation's listing proves that IBM did not create it a moment ago as a replacement
+	// that is still to join, so it holds the pool's other replaces as before (DisruptionGates.OthersAvailable). In the
+	// order of the listing of workers; empty without a cutoff.
+	ReplacedWithoutNode []string
 
 	// MinorBehind counts the workers of the pool, IBM is not removing, that run a minor below the control plane's
 	// (UpdateAvailability MinorBehind), due or not.
@@ -181,9 +200,10 @@ func SummarizeRollout(in RolloutInput) (RolloutSummary, error) {
 	}
 	operatingSystem := PlanOperatingSystemRollout(OperatingSystemRolloutInput{Workers: in.Workers, PoolID: in.PoolID,
 		Desired: in.DesiredOperatingSystem, Pool: in.PoolOperatingSystem, Since: in.OperatingSystemSince, NodeCreated: in.NodeCreated})
-	pick, found, err := PickReplacement(ReplacementCandidates{Workers: in.Workers, PoolID: in.PoolID, ControlPlaneMinor: in.ControlPlaneMinor,
+	candidates := ReplacementCandidates{Workers: in.Workers, PoolID: in.PoolID, ControlPlaneMinor: in.ControlPlaneMinor,
 		OperatingSystem: operatingSystem, Policy: in.Policy, RolloutAfter: in.RolloutAfter, CARotationCutoff: in.CARotationCutoff,
-		NodeCreated: in.NodeCreated, Now: in.Now})
+		CARotationListing: in.CARotationListing, NodeCreated: in.NodeCreated, NodesListed: in.NodesListed, Now: in.Now}
+	pick, found, err := PickReplacement(candidates)
 	if err != nil {
 		return RolloutSummary{}, err
 	}
@@ -195,16 +215,18 @@ func SummarizeRollout(in RolloutInput) (RolloutSummary, error) {
 			continue
 		}
 		listed++
-		decision, err := ClassifyWorkerUpdate(w, in.ControlPlaneMinor, operatingSystem, in.Policy, in.RolloutAfter, in.CARotationCutoff,
-			in.NodeCreated[w.ID], in.Now)
+		decision, err := classifyWorker(candidates.classification(w))
 		if err != nil {
 			return RolloutSummary{}, err
 		}
 		if decision.Due {
 			summary.Due++
 		}
-		if created := in.NodeCreated[w.ID]; !in.CARotationCutoff.IsZero() && !created.IsZero() && created.Before(in.CARotationCutoff) {
+		if CreatedBeforeCARotationCutoff(w, in.CARotationCutoff, in.CARotationListing, in.NodeCreated[w.ID], in.NodesListed) {
 			summary.CARotationWorkers = append(summary.CARotationWorkers, w.ID)
+			if decision.Due && decision.WithoutNode {
+				summary.ReplacedWithoutNode = append(summary.ReplacedWithoutNode, w.ID)
+			}
 		}
 		if WorkerRunsOtherOperatingSystem(w, in.PoolOperatingSystem) {
 			summary.OtherOperatingSystem++
@@ -294,6 +316,14 @@ type ReplaceProgressInput struct {
 	// been Ready before the next worker is touched. Must not be negative.
 	MinReadySeconds int32
 
+	// ReplacedWithoutNode are workers of the pool that never joined the cluster and that the rollout replaces for the
+	// control plane's CA rotation (RolloutSummary.ReplacedWithoutNode). The replace waits for none of them, neither to
+	// start (Waiting before the replace, DisruptionGates.OthersAvailable) nor to complete (ReplacementReady): they hold
+	// no capacity, and each is replaced in its turn, so waiting for one would hold the rollout, and with it IBM's rotate,
+	// for as long as it stays broken. They still count toward the size of their zone and pool (ReplacementCreated),
+	// because IBM counts them in the pool's size. Optional.
+	ReplacedWithoutNode []string
+
 	// Now is the controller's clock reading. Required.
 	Now time.Time
 }
@@ -308,8 +338,9 @@ type ReplaceProgressResult struct {
 	ReadyAt time.Time
 
 	// Waiting are the workers of the pool, sorted, that keep ReplacementReady false: not deployed and normal (in the
-	// victim's zone), or without a Node that has been Ready for minReadySeconds. The condition message names them. Before
-	// the replace starts they are the workers that keep it from starting (DisruptionGates.OthersAvailable).
+	// victim's zone), or without a Node that has been Ready for minReadySeconds, except the workers of
+	// ReplaceProgressInput.ReplacedWithoutNode. The condition message names them. Before the replace starts they are the
+	// workers that keep it from starting (DisruptionGates.OthersAvailable).
 	Waiting []string
 }
 
@@ -321,7 +352,7 @@ type ReplaceProgressResult struct {
 // SizePerZone workers of the pool other than the victim that IBM does not list as deleted, and ready once, in
 // addition, each of them is deployed and normal and every worker of the pool has a Node that has been Ready for
 // MinReadySeconds: the next worker starts only after that. When IBM no longer lists the victim, its zone is not known
-// and the whole pool must be back at its size.
+// and the whole pool must be back at its size. A worker of ReplacedWithoutNode is waited for by neither check.
 //
 // Parameters:
 //   - in: the observation; see ReplaceProgressInput.
@@ -349,13 +380,18 @@ func ReplaceProgress(in ReplaceProgressInput) (ReplaceProgressResult, error) {
 			continue
 		}
 		inPool++
+		// A worker that never joined and that the rollout replaces anyway is waited for by no replace (it holds no
+		// capacity), but it fills its place in the zone.
+		replacedAnyway := slices.Contains(in.ReplacedWithoutNode, w.ID)
 		if listed && w.Zone == victim.Zone {
 			inZone++
-			if !IsWorkerReady(w) {
+			if !IsWorkerReady(w) && !replacedAnyway {
 				result.Waiting = append(result.Waiting, w.ID)
 			}
 		}
-		result.addNodeWait(w.ID, in)
+		if !replacedAnyway {
+			result.addNodeWait(w.ID, in)
+		}
 	}
 	if listed {
 		result.Progress.ReplacementCreated = int64(inZone) >= in.SizePerZone
@@ -417,11 +453,13 @@ func workerByID(workers []kubernetesservice.Worker, id string) (kubernetesservic
 // wants the workers replaced only at ready_for_rotation, where it reports the control plane deployed.
 //
 // While the control plane's CA rotation waits for the workers (CARotationCutoff), only an update IBM applies right now
-// (IsVersionUpdateRunning) holds them. An update IBM only shows queued (a newer targetVersion, which also makes the
-// control plane's RollingOut True) does not: IBM holds control plane updates until the CA rotation has completed, and
-// the rotation waits for these very workers, so holding them would hold both for good. The replaced workers then come
-// back on the control plane's current version, and a control plane patch IBM applies after the rotation is followed
-// like any other.
+// (IsVersionUpdateRunning) that is not a patch holds them. An update IBM only shows queued (a newer targetVersion,
+// which also makes the control plane's RollingOut True) does not: IBM refuses minor updates until the CA rotation has
+// completed, and the rotation waits for these very workers, so holding them would hold both for good. Nor does a patch
+// IBM applies on its own (IsControlPlanePatchUpdate), running or queued: IBM applies patches during a CA rotation
+// (Confirmed by the IKS API team, 2026-11-28), a replacement lands on the control plane's minor whatever its patch, and
+// nothing of the rotation waits for one. The replaced workers then come back on the control plane's minor, and a patch
+// IBM applies after the rotation is followed like any other.
 //
 // Parameters:
 //   - cp is the Cluster's IBMCloudManagedControlPlane.
@@ -434,7 +472,7 @@ func VersionUpdateHoldsWorkers(cp *controlplanev1.IBMCloudManagedControlPlane, n
 	}
 	observed := &kubernetesservice.Cluster{State: status.State, ControlPlaneState: status.ControlPlaneState,
 		ControlPlaneKubeVersion: status.ControlPlaneVersion.Current, TargetVersion: status.ControlPlaneVersion.Target}
-	if _, waits := CARotationCutoff(cp, now); waits && !IsVersionUpdateRunning(observed) {
+	if _, waits := CARotationCutoff(cp, now); waits && (!IsVersionUpdateRunning(observed) || IsControlPlanePatchUpdate(observed)) {
 		return false, ""
 	}
 	if IsVersionUpdatePending(observed) {
@@ -459,8 +497,10 @@ func VersionUpdateHoldsWorkers(cp *controlplanev1.IBMCloudManagedControlPlane, n
 // workers to be replaced: spec.certificateAuthority.rotateAfter is set, has passed and is the request the control
 // plane's record of the rotation (status.certificateAuthority.rotation) serves (requestedAfter), the record describes
 // a rotation in flight (a startTime and no completionTime) with a replaceWorkersCreatedBefore, and the step IBM last
-// reported is ready_for_rotation. Every worker of the Cluster's IBMCloudManagedMachinePools whose Node was created
-// before the cutoff is then to be replaced (WorkerUpdateCARotationRequested): by CAPIBM in a pool whose policy is
+// reported is ready_for_rotation. Every worker of the Cluster's IBMCloudManagedMachinePools that IBM created before the
+// cutoff (CreatedBeforeCARotationCutoff: by its Node, or by IBM's listing of the cluster's workers at the rotation's
+// start, CARotationListingOf, which also holds the workers that never joined the cluster as a Node) is then to be
+// replaced (WorkerUpdateCARotationRequested): by CAPIBM in a pool whose policy is
 // Automatic, by the owner's spec.rollout.after in a Manual pool, which reports the workers until then
 // (CARotationWaitingForRollout); every pool counts them in status.caRotation. It is pure and reads only the control
 // plane, so the pool makes no GetCluster call for it.
@@ -485,6 +525,29 @@ func CARotationCutoff(cp *controlplanev1.IBMCloudManagedControlPlane, now time.T
 		return time.Time{}, false
 	}
 	return record.ReplaceWorkersCreatedBefore.Time, true
+}
+
+// CARotationListingOf returns IBM's listing of the cluster's workers that the control plane recorded for its CA
+// rotation (status.certificateAuthority.rotation.workers) while that rotation waits for the workers (CARotationCutoff),
+// the zero value otherwise or while it recorded none. It is pure and reads only the control plane, so the pool makes
+// no call for it. A listing taken while IBM ran the create step (step create_in_progress) is DuringCreate, and its
+// ListTime is the record's listTime.
+//
+// Parameters:
+//   - cp is the Cluster's IBMCloudManagedControlPlane.
+//   - now is the controller's clock reading.
+func CARotationListingOf(cp *controlplanev1.IBMCloudManagedControlPlane, now time.Time) CARotationListing {
+	if _, waits := CARotationCutoff(cp, now); !waits {
+		return CARotationListing{}
+	}
+	recorded := cp.Status.CertificateAuthority.Rotation.Workers
+	if recorded.ListTime.IsZero() {
+		return CARotationListing{}
+	}
+	ids := slices.Clone(recorded.IDs)
+	slices.Sort(ids)
+	return CARotationListing{DuringCreate: recorded.Step == CARotationStatusCreateInProgress, ListTime: recorded.ListTime.Time,
+		WorkerIDs: ids}
 }
 
 // replaceRefusalMessage is the WorkersUpToDate message while IBM's synchronous refusal of ReplaceWorker holds, and the
@@ -527,6 +590,9 @@ type workerRollout struct {
 	// caCutoff is the cutoff of the CA rotation the control plane drives while IBM waits for the workers
 	// (CARotationCutoff); the zero time while there is none.
 	caCutoff time.Time
+	// caListing is IBM's listing of the cluster's workers at the start of that rotation (CARotationListingOf); the zero
+	// value while there is none.
+	caListing CARotationListing
 	// countsKnown is false while the workload cluster is not connected and a decision needs the Nodes' creation times:
 	// spec.rollout.after has passed, a CA rotation waits for the workers, or workers run another operating system than
 	// the pool's while CAPIBM replaces them for it. The summary then does not know which workers are due.
@@ -575,6 +641,7 @@ type workerRollout struct {
 func (s *MachinePoolScope) newWorkerRollout(ctx context.Context, in scaleDownInput, triggerGone bool) (*workerRollout, error) {
 	ro := &workerRollout{s: s, clients: in.clients, pool: in.pool, workers: in.workers, workload: in.workload, marked: in.marked}
 	ro.caCutoff, _ = CARotationCutoff(s.ControlPlane, s.params.Clock.Now())
+	ro.caListing = CARotationListingOf(s.ControlPlane, s.params.Clock.Now())
 	var err error
 	if ro.account, err = AccountIDFromCRN(s.ControlPlane.Status.ClusterCRN); err != nil {
 		return nil, fmt.Errorf("finding the Nodes of pool %s: %w", s.Pool.Spec.PoolName, err)
@@ -747,11 +814,12 @@ func (ro *workerRollout) datesNeeded() bool {
 
 // recordCARotation writes status.caRotation, the pool's part of a CA rotation the control plane drives: while there is
 // a cutoff and the summary knows the Nodes' creation times, the cutoff and the number of the pool's workers still to
-// replace for it, which is every worker whose Node is older (RolloutSummary.CARotationWorkers) plus a replace of this
-// pool in flight whose victim is no longer listed among them (IBM removes it, and its replacement has no Node yet), so
-// that the control plane does not ask IBM to rotate while a replace runs. Without a cutoff the field is removed. While
-// the counts are not known (the workload cluster is not connected) the field is left as it is: the control plane then
-// waits on the last count, which only a newer Node, never an older one, could have changed.
+// replace for it, which is every worker IBM created before it (RolloutSummary.CARotationWorkers: by its Node or by
+// IBM's listing at the rotation's start, so also the workers that never joined, which IBM's rotate counts) plus a
+// replace of this pool in flight whose victim is no longer listed among them (IBM removes it, and its replacement has
+// no Node yet), so that the control plane does not ask IBM to rotate while a replace runs. Without a cutoff the field
+// is removed. While the counts are not known (the workload cluster is not connected) the field is left as it is: the
+// control plane then waits on the last count, which only a newer Node, never an older one, could have changed.
 func (ro *workerRollout) recordCARotation() {
 	status := &ro.s.Pool.Status
 	switch {
@@ -790,7 +858,7 @@ func (ro *workerRollout) rolloutInput(created map[string]time.Time) RolloutInput
 		Zones: len(scaleDownZones(ro.pool, ro.s.Pool)), ControlPlaneMinor: ro.s.controlPlaneMinor(), PoolOperatingSystem: ro.pool.OperatingSystem,
 		DesiredOperatingSystem: ro.s.Pool.Spec.OperatingSystem, OperatingSystemSince: ro.s.Pool.Status.OperatingSystemObservedTime.Time,
 		Policy: ro.s.Pool.Spec.WorkerUpdates.Policy, RolloutAfter: ro.s.Pool.Spec.Rollout.After.Time, CARotationCutoff: ro.caCutoff,
-		NodeCreated: created, Now: ro.s.params.Clock.Now()}
+		CARotationListing: ro.caListing, NodeCreated: created, NodesListed: ro.workload.client != nil, Now: ro.s.params.Clock.Now()}
 }
 
 // chooseVictim picks the worker the rollout works on: the replace in flight (status.disruption), a replace whose status
@@ -837,7 +905,9 @@ func (ro *workerRollout) chooseVictim(in scaleDownInput, created map[string]time
 // (DueBecause RolloutRequested; under Manual that is every due victim, also the victim of a CA rotation's or an
 // operating system's replace that CAPIBM started under Automatic before the policy was set back to Manual) therefore
 // stays due but makes no IBM call until the workload cluster dates its Node (needsNodeDate, holdForNodeDate). The
-// made-up time changes nothing else: every replace sends update=true.
+// made-up time changes nothing else: every replace sends update=true. A victim that IBM's listing at the start of the CA
+// rotation places before the cutoff (CARotationListing, CreatedBeforeCARotationCutoff) stays due for the rotation by
+// that listing, also when it has no Node.
 //
 // Parameters:
 //   - created are the creation times of the workers' Nodes.
@@ -852,8 +922,9 @@ func (ro *workerRollout) classifyVictim(created map[string]time.Time) {
 	if trigger := earliestTrigger(in); ro.workload.client == nil && !trigger.IsZero() {
 		nodeCreated, madeUp = trigger.Add(-time.Nanosecond), true
 	}
-	decision, err := ClassifyWorkerUpdate(w, in.ControlPlaneMinor, ro.summary.OperatingSystem, in.Policy, in.RolloutAfter,
-		in.CARotationCutoff, nodeCreated, in.Now)
+	decision, err := classifyWorker(workerClassification{worker: w, controlPlaneMinor: in.ControlPlaneMinor,
+		operatingSystem: ro.summary.OperatingSystem, policy: in.Policy, rolloutAfter: in.RolloutAfter, caCutoff: in.CARotationCutoff,
+		caListing: in.CARotationListing, nodeCreated: nodeCreated, nodesListed: in.NodesListed, now: in.Now})
 	if err != nil {
 		// The policy and the clock were validated by SummarizeRollout; an error here leaves the trigger inactive.
 		return
@@ -898,10 +969,11 @@ func (ro *workerRollout) observeReplace(nodes map[string]*corev1.Node) error {
 	clusterID := ro.s.ControlPlane.Status.ClusterID
 	progress, err := ReplaceProgress(ReplaceProgressInput{Workers: ro.workers, PoolID: ro.pool.ID, Victim: ro.victim,
 		SizePerZone: ro.pool.SizePerZone, Zones: len(scaleDownZones(ro.pool, ro.s.Pool)),
-		StillPublished:  slices.Contains(ro.s.Pool.Spec.ProviderIDList, ProviderID(ro.account, clusterID, ro.victim)),
-		NodeReadySince:  readySince,
-		MinReadySeconds: ptr.Deref(ro.s.MachinePool.Spec.Template.Spec.MinReadySeconds, 0),
-		Now:             ro.s.params.Clock.Now()})
+		StillPublished:      slices.Contains(ro.s.Pool.Spec.ProviderIDList, ProviderID(ro.account, clusterID, ro.victim)),
+		NodeReadySince:      readySince,
+		MinReadySeconds:     ptr.Deref(ro.s.MachinePool.Spec.Template.Spec.MinReadySeconds, 0),
+		ReplacedWithoutNode: ro.summary.ReplacedWithoutNode,
+		Now:                 ro.s.params.Clock.Now()})
 	if err != nil {
 		return fmt.Errorf("observing the replace of worker %s of pool %s: %w", ro.victim, ro.s.Pool.Spec.PoolName, err)
 	}
@@ -1530,13 +1602,13 @@ func (ro *workerRollout) reportIdle() {
 	switch {
 	case !ro.countsKnown && !ro.caCutoff.IsZero() && ro.automatic():
 		ro.setUpToDate(metav1.ConditionFalse, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateWaitingForWorkloadClusterReason,
-			fmt.Sprintf("the control plane rotates the cluster's CA; CAPIBM replaces every worker of pool %s whose Node was "+
+			fmt.Sprintf("the control plane rotates the cluster's CA; CAPIBM replaces every worker of pool %s that IBM "+
 				"created before %s, and it reads the Nodes through the workload cluster, which is not connected", poolName,
 				rfc3339(ro.caCutoff)))
 	case !ro.countsKnown && !ro.caCutoff.IsZero():
 		ro.setUpToDate(metav1.ConditionFalse, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateWaitingForWorkloadClusterReason,
-			fmt.Sprintf("the control plane rotates the cluster's CA, which IBM finishes only once every worker of pool %s whose "+
-				"Node was created before %s is replaced (under the Manual policy, by spec.rollout.after); CAPIBM counts them "+
+			fmt.Sprintf("the control plane rotates the cluster's CA, which IBM finishes only once every worker of pool %s that "+
+				"IBM created before %s is replaced (under the Manual policy, by spec.rollout.after); CAPIBM counts them "+
 				"through the workload cluster, which is not connected", poolName, rfc3339(ro.caCutoff)))
 	case !ro.countsKnown && ro.rolloutAfterPassed():
 		ro.setUpToDate(metav1.ConditionFalse, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateWaitingForWorkloadClusterReason,
@@ -1584,15 +1656,15 @@ func (ro *workerRollout) reportIdle() {
 }
 
 // caRotationWaiting reports whether the control plane's CA rotation waits for workers of this pool that CAPIBM does not
-// replace on its own: the pool is not Automatic, the summary counts workers whose Node was created before the
-// rotation's cutoff (RolloutSummary.CARotationWorkers, which needs the Nodes: countsKnown), and the pool's
-// spec.rollout.after does not replace them now (caRotationReplacementOf: unset, before the cutoff, or ahead). It is
-// read only while no worker is due.
+// replace on its own: the pool is not Automatic, the summary counts workers IBM created before the rotation's cutoff
+// (RolloutSummary.CARotationWorkers, which needs the Nodes: countsKnown), and the pool's spec.rollout.after does not
+// replace them now (caRotationReplacementOf against the rotation's rollout time, caRotationRolloutFrom: unset, before
+// that time, or ahead). It is read only while no worker is due.
 func (ro *workerRollout) caRotationWaiting() bool {
 	if ro.caCutoff.IsZero() || !ro.countsKnown || ro.automatic() || len(ro.summary.CARotationWorkers) == 0 {
 		return false
 	}
-	switch caRotationReplacementOf(ro.s.Pool.Spec.WorkerUpdates.Policy, ro.s.Pool.Spec.Rollout.After.Time, ro.caCutoff,
+	switch caRotationReplacementOf(ro.s.Pool.Spec.WorkerUpdates.Policy, ro.s.Pool.Spec.Rollout.After.Time, ro.caRolloutFrom(),
 		ro.s.params.Clock.Now()) {
 	case caWaitsForRollout, caRolloutScheduled:
 		return true
@@ -1601,29 +1673,39 @@ func (ro *workerRollout) caRotationWaiting() bool {
 	}
 }
 
+// caRolloutFrom is the CA rotation's rollout time (caRotationRolloutFrom): the earliest spec.rollout.after that
+// replaces every worker of the pool the rotation counts, the cutoff or the later time of IBM's listing of the workers.
+func (ro *workerRollout) caRolloutFrom() time.Time {
+	return caRotationRolloutFrom(ro.caCutoff, ro.caListing.ListTime)
+}
+
 // caRotationWaitingMessage is the CARotationWaitingForRollout message: how many workers of the pool, and which, were
 // created before the CA rotation's cutoff, that IBM finishes the rotation only once they are replaced, that CAPIBM
 // replaces no worker of a Manual pool on its own, and what replaces them: a spec.rollout.after ahead at its time;
-// otherwise the owner sets spec.rollout.after to a time after the cutoff (a passed one before the cutoff is named, since
-// it replaces only workers whose Node is older), which replaces them with IBM's update, or the Automatic policy. It is
-// deterministic, so a repeated reconcile writes no status.
+// otherwise the owner sets spec.rollout.after to a time after the rotation's rollout time (caRolloutFrom: the cutoff,
+// or the later time of IBM's listing; a passed one before it is named, since it does not replace them all), which
+// replaces them with IBM's update, or the Automatic policy. It is deterministic, so a repeated reconcile writes no
+// status.
 func (ro *workerRollout) caRotationWaitingMessage() string {
-	workers, cutoff := ro.summary.CARotationWorkers, rfc3339(ro.caCutoff)
+	workers, cutoff, from := ro.summary.CARotationWorkers, rfc3339(ro.caCutoff), ro.caRolloutFrom()
 	message := fmt.Sprintf("%d of %d workers of pool %s (%s) %s created before %s, the cutoff of the control plane's CA "+
 		"rotation, which IBM finishes only once they are replaced; under the Manual policy CAPIBM replaces none of them on its "+
 		"own", len(workers), ro.summary.Workers, ro.s.Pool.Spec.PoolName, listWorkers(workers), verbFor(len(workers), "was", "were"),
 		cutoff)
 	after := ro.s.Pool.Spec.Rollout.After.Time
 	switch {
-	case after.After(ro.s.params.Clock.Now()) && !after.Before(ro.caCutoff):
+	case after.After(ro.s.params.Clock.Now()) && !after.Before(from):
 		return message + fmt.Sprintf(": spec.rollout.after replaces them at %s, one at a time and drained, with IBM's update "+
 			"(onto the control plane's minor and IBM's newest fix pack of it)", rfc3339(after))
+	case !after.IsZero() && from.After(ro.caCutoff):
+		message += fmt.Sprintf(", and spec.rollout.after %s lies before %s, when CAPIBM listed the cluster's workers for the "+
+			"rotation", rfc3339(after), rfc3339(from))
 	case !after.IsZero():
 		message += fmt.Sprintf(", and spec.rollout.after %s lies before the cutoff", rfc3339(after))
 	}
 	return message + fmt.Sprintf(": set spec.rollout.after to a time after %s to replace them, one at a time and drained, "+
 		"with IBM's update (onto the control plane's minor and IBM's newest fix pack of it), or set spec.workerUpdates.policy: "+
-		"Automatic", cutoff)
+		"Automatic", caRolloutFromText(ro.caCutoff, from))
 }
 
 // operatingSystemUpdateAvailable is the OperatingSystemUpdateAvailable message: other workers of the pool run another
