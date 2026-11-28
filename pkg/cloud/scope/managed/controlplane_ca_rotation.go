@@ -44,12 +44,15 @@ import (
 
 // This file is the CA rotation step of the control plane flow. The owner asks for a rotation declaratively, with
 // spec.certificateAuthority.rotateAfter, and CAPIBM carries out all of it: it asks IBM for a new CA (createCA), waits
-// through IBM's create step (30 to 50 minutes, masterState "updating"), lets every IBMCloudManagedMachinePool of the
-// Cluster replace its workers through the drained replacement path (the pool rollout's CA cutoff, one disruption per
-// Cluster), asks IBM to rotate to the new CA (rotateCACert) once every pool reports its workers replaced, and waits for
-// rotation_complete. The kubeconfig step refreshes the kubeconfig at every step on its own (the ca-rotation-marker
-// annotation), and the control plane version step holds control plane updates while IBM rotates
-// (DecideControlPlaneAction row 4).
+// through IBM's create step (30 to 50 minutes, masterState "updating"), during which it lists the cluster's workers once
+// (IBM reports no creation date for a worker, and the listing tells the pools which workers IBM had created by the
+// cutoff, the create's trigger), lets every IBMCloudManagedMachinePool of the Cluster replace the workers IBM created
+// before the cutoff, also those that never joined as a Node, through the drained replacement path (the pool rollout's
+// CA cutoff, one disruption per Cluster), asks IBM to rotate to the new CA (rotateCACert) once every pool reports its
+// workers replaced, and waits for rotation_complete. The kubeconfig step refreshes the kubeconfig at every step on its
+// own (the ca-rotation-marker annotation), and the version step holds control plane minor updates while IBM
+// rotates (DecideControlPlaneAction row 4), because IBM refuses them then; IBM's own patches, which IBM applies during
+// a rotation, hold no step of it.
 //
 // The decision is the pure DecideCARotation; the scope only gathers its inputs, makes the IBM calls it names and writes
 // its answer into status.certificateAuthority.rotation and the CertificateAuthorityUpToDate condition. A request is
@@ -115,14 +118,26 @@ type CARotationInput struct {
 	// Required.
 	Cluster *kubernetesservice.Cluster
 
-	// VersionUpdateRequest names a control plane update in flight, "" when none: IBM shows one
-	// (IsVersionUpdatePending), or CAPIBM requested one that IBM does not show yet (RollingOut True). A rotation does
-	// not start while it is set.
+	// VersionUpdateRequest names a control plane update in flight that is not a patch IBM applies on its own, "" when
+	// none: IBM shows one (IsVersionUpdatePending, not IsControlPlanePatchUpdate), or CAPIBM requested one that IBM
+	// does not show yet (RollingOut True). A rotation does not start while it is set, because IBM refuses minor updates
+	// during a CA rotation; a patch holds nothing, because IBM applies patches during one.
 	VersionUpdateRequest string
+
+	// UpdateIsMinor is true when the update VersionUpdateRequest names is known to be a control plane minor update:
+	// CAPIBM's own request (CAPIBM requests only minors), or IBM names a target on another minor. It is false for an
+	// update CAPIBM cannot classify (IBM shows no target, or one CAPIBM cannot read): the rotation waits for it all the
+	// same (fail safe), and the message says that CAPIBM cannot tell a patch from a minor instead of naming IBM's
+	// refusal.
+	UpdateIsMinor bool
 
 	// Pools are the cluster's pools, read only while IBM reports ready_for_rotation for a rotation CAPIBM drives; when
 	// they are needed and not listed, the decision is NeedsPools.
 	Pools CARotationPools
+
+	// Workers is IBM's listing of the cluster's workers, read only once per rotation CAPIBM drives, when the record has
+	// none for it (CARotationWorkerListing); when it is needed and not listed, the decision is NeedsWorkers.
+	Workers CARotationClusterWorkers
 
 	// Current is the CertificateAuthorityUpToDate condition the object carries now (a copy; nil when none). It is the
 	// record of IBM's refusal of the last request (RotationRefused), and tells whether the unmanaged-pools Warning was
@@ -147,6 +162,56 @@ type CARotationPools struct {
 	Managed []CARotationPool
 }
 
+// CARotationClusterWorkers is IBM's listing of the cluster's workers that DecideCARotation records for a rotation it
+// drives (status.certificateAuthority.rotation.workers).
+type CARotationClusterWorkers struct {
+	// Listed is true when IBM holds this reconcile's listing.
+	Listed bool
+	// IBM are every worker of the cluster, from one ListWorkers call (deleted ones included, which are not recorded).
+	IBM []kubernetesservice.Worker
+}
+
+// caRotationWorkerListing returns the record of IBM's listing of the cluster's workers for a rotation: when it was
+// taken, IBM's step then, and the IDs of the workers IBM did not report deleted, sorted and without duplicates. IBM's
+// API reports no creation date for a worker, and IBM's rotate waits for every worker it lists that it created before
+// the cutoff, also one that never joined the cluster as a Node (CARotationReplaceWorkersCutoff); the listing is how the
+// pools tell those workers (CARotationCutoff). A listing of more than CARotationMaxListedWorkers workers is recorded
+// without IDs (the API holds no more), and the pools then tell the workers by their Nodes alone. It is pure.
+//
+// Parameters:
+//   - workers: every worker of the cluster, as ListWorkers returned them.
+//   - step: IBM's CA rotation status when the workers were listed: create_in_progress or ready_for_rotation.
+//   - now: when they were listed.
+func caRotationWorkerListing(workers []kubernetesservice.Worker, step string, now time.Time) controlplanev1.CertificateAuthorityRotationWorkers {
+	listing := controlplanev1.CertificateAuthorityRotationWorkers{ListTime: metav1.NewTime(now), Step: step,
+		IDs: caRotationWorkerIDs(workers)}
+	if len(listing.IDs) > CARotationMaxListedWorkers {
+		listing.IDs = nil
+	}
+	return listing
+}
+
+// caRotationWorkerIDs returns the IDs of the workers IBM did not report deleted, sorted and without duplicates; nil
+// for none. workers are every worker of the cluster, as ListWorkers returned them.
+func caRotationWorkerIDs(workers []kubernetesservice.Worker) []string {
+	var ids []string
+	for _, w := range workers {
+		if w.ID != "" && w.ActualState != WorkerStateDeleted {
+			ids = append(ids, w.ID)
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
+// caRotationListingFor reports whether the record holds a listing of the cluster's workers for the rotation it
+// describes: one CAPIBM took while IBM ran this rotation's create step or waited for its workers. decideCreating and
+// decideReady drop a listing of an earlier rotation when they see a new start, so a listing on record always belongs
+// to the record's start. record is the record.
+func caRotationListingFor(record controlplanev1.CertificateAuthorityRotation) bool {
+	return !record.Workers.ListTime.IsZero()
+}
+
 // CARotationPool is what DecideCARotation reads of one IBMCloudManagedMachinePool.
 type CARotationPool struct {
 	// Name is the object's name, for messages.
@@ -164,27 +229,48 @@ type CARotationPool struct {
 }
 
 // caRotationReplacement is how the workers of one IBMCloudManagedMachinePool that a CA rotation needs replaced (those
-// whose Node was created before the rotation's cutoff) are replaced. caRotationReplacementOf decides it from the pool's
-// spec alone, so that the pool (WorkersUpToDate) and the control plane (CertificateAuthorityUpToDate) tell the owner
-// the same. Manual stays manual: CAPIBM replaces the workers of a pool on its own only under the Automatic policy, and
-// under Manual only the owner's spec.rollout.after replaces them (a RolloutRequested replace, with update=true), so
-// that a rotation upgrades no worker the owner did not ask to be replaced.
+// IBM created before the rotation's cutoff, by their Node or by IBM's listing of the workers) are replaced.
+// caRotationReplacementOf decides it from the pool's spec and the rotation's rollout time alone, so that the pool
+// (WorkersUpToDate) and the control plane (CertificateAuthorityUpToDate) tell the owner the same. Manual stays manual:
+// CAPIBM replaces the workers of a pool on its own only under the Automatic policy, and under Manual only the owner's
+// spec.rollout.after replaces them (a RolloutRequested replace, with update=true), so that a rotation upgrades no
+// worker the owner did not ask to be replaced.
 type caRotationReplacement int
 
 const (
 	// caReplacedByCAPIBM is a pool whose policy is Automatic: CAPIBM replaces the workers itself
 	// (CARotationRequested).
 	caReplacedByCAPIBM caRotationReplacement = iota
-	// caReplacedByRollout is a Manual pool whose spec.rollout.after has passed and lies at or after the cutoff: it
-	// replaces every such worker now, because each Node created before the cutoff is older than it.
+	// caReplacedByRollout is a Manual pool whose spec.rollout.after has passed and lies at or after the rotation's
+	// rollout time (caRotationRolloutFrom): it replaces every such worker now, because each Node created before the
+	// cutoff is older than it, and IBM's listing of the workers places every other one before it.
 	caReplacedByRollout
-	// caRolloutScheduled is a Manual pool whose spec.rollout.after lies ahead, at or after the cutoff: it replaces the
-	// workers once it has passed.
+	// caRolloutScheduled is a Manual pool whose spec.rollout.after lies ahead, at or after the rollout time: it replaces
+	// the workers once it has passed.
 	caRolloutScheduled
-	// caWaitsForRollout is a Manual pool whose spec.rollout.after is unset or before the cutoff: CAPIBM replaces none of
-	// the workers until the owner sets it to a time at or after the cutoff.
+	// caWaitsForRollout is a Manual pool whose spec.rollout.after is unset or before the rollout time: CAPIBM replaces
+	// none of the workers until the owner sets it to a time at or after it.
 	caWaitsForRollout
 )
+
+// caRotationRolloutFrom returns the earliest spec.rollout.after that replaces every worker of a Manual pool that a CA
+// rotation needs replaced: the cutoff, or the time the control plane listed the cluster's workers for the rotation when
+// that is later. A worker whose Node is older than the cutoff is older than any rollout.after at or after it; a worker
+// that the rotation counts by the listing (one that never joined, or one IBM was creating at the cutoff) is known to
+// have been created only before the listing's time, which is taken after the cutoff, so only a rollout.after at or
+// after that time replaces it (CARotationListing.CreatedBefore), and a rollout.after between the two replaces no worker
+// IBM created after it. It is pure; the pool's and the control plane's messages name it, so both tell the owner the
+// same time.
+//
+// Parameters:
+//   - cutoff: the rotation's replaceWorkersCreatedBefore.
+//   - listTime: status.certificateAuthority.rotation.workers.listTime; the zero time when no listing is recorded.
+func caRotationRolloutFrom(cutoff, listTime time.Time) time.Time {
+	if listTime.After(cutoff) {
+		return listTime
+	}
+	return cutoff
+}
 
 // caRotationReplacementOf decides how the workers of one pool that a CA rotation needs replaced are replaced. It is
 // pure.
@@ -192,15 +278,16 @@ const (
 // Parameters:
 //   - policy: the pool's spec.workerUpdates.policy; anything but Automatic is Manual, as for ClassifyWorkerUpdate.
 //   - rolloutAfter: the pool's spec.rollout.after; the zero time means unset.
-//   - cutoff: the rotation's replaceWorkersCreatedBefore.
+//   - from: the rotation's rollout time, caRotationRolloutFrom (the cutoff, or the later time of IBM's listing).
 //   - now: the caller's clock reading.
-func caRotationReplacementOf(policy infrav1.WorkerUpdatePolicy, rolloutAfter, cutoff, now time.Time) caRotationReplacement {
+func caRotationReplacementOf(policy infrav1.WorkerUpdatePolicy, rolloutAfter, from, now time.Time) caRotationReplacement {
 	switch {
 	case policy == infrav1.WorkerUpdatePolicyAutomatic:
 		return caReplacedByCAPIBM
-	case rolloutAfter.IsZero() || rolloutAfter.Before(cutoff):
-		// A Node created before the cutoff but not before rollout.after is not older than rollout.after: such a
-		// rollout.after does not replace every worker the rotation waits for.
+	case rolloutAfter.IsZero() || rolloutAfter.Before(from):
+		// A Node created before the cutoff but not before rollout.after is not older than rollout.after, and a worker of
+		// IBM's listing is not known to be older than a rollout.after before the listing's time: such a rollout.after does
+		// not replace every worker the rotation waits for.
 		return caWaitsForRollout
 	case rolloutAfter.After(now):
 		return caRolloutScheduled
@@ -211,12 +298,21 @@ func caRotationReplacementOf(policy infrav1.WorkerUpdatePolicy, rolloutAfter, cu
 
 // CARotationAction is DecideCARotation's answer.
 type CARotationAction struct {
-	// NeedsPools is true when IBM waits for the workers to be replaced and Pools is not listed: the caller lists the
-	// IBMCloudManagedMachinePools of the Cluster and IBM's pools (one ListWorkerPools call), sets Pools and decides
-	// again. Record and Condition then say as much as is known without the pools (the step, the start and the cutoff
+	// NeedsPools is true when IBM waits for the workers to be replaced, the listing of the cluster's workers is on
+	// record (a NeedsWorkers decision comes first and does not ask for the pools), and Pools is not listed: the caller
+	// lists the IBMCloudManagedMachinePools of the Cluster and IBM's pools (one ListWorkerPools call), sets Pools and
+	// decides again. Record and Condition then say as much as is known without the pools (the step, the start and the cutoff
 	// the pools read; ReplacingWorkers), and Poll is the steady poll: the caller writes them when a listing fails, so
 	// that the pools get the cutoff and the condition does not keep describing the create step. Nothing is sent.
 	NeedsPools bool
+
+	// NeedsWorkers is true when the record holds no listing of the cluster's workers for a rotation CAPIBM drives
+	// (create_in_progress or ready_for_rotation) and Workers is not listed: the caller lists them (one ListWorkers call),
+	// sets Workers and decides again. Record and Condition then say as much as is known without the listing, and the
+	// caller writes them when the listing fails, so that the step and the start are on record; the record then carries no
+	// cutoff (decideReady), so the pools replace nothing for the rotation until the listing is on record. The next poll
+	// lists again. Nothing is sent.
+	NeedsWorkers bool
 
 	// CreateCA is true when the caller asks IBM for a new CA: first a direct status patch of Record (which carries the
 	// request), then CreateCA, then CARotationCallOutcome on the answer.
@@ -283,9 +379,14 @@ type CARotationAction struct {
 //     answer to it is the current condition: a busy answer, a 404, a 401, a 429 or another 4xx without a row of its
 //     own, CARotationCallOutcome, with IBM's status, code and description), unless IBM refused it with a refusal's hour
 //     that a change of the spec has ended (refusalReleased), which asks again at once; a cluster or control plane IBM
-//     takes no CA request in (CARotationRequestAllowed) is WaitingForIBM; a control plane update in flight goes first
-//     (WaitingForVersionUpdate; IBM holds control plane updates during a rotation, DecideControlPlaneAction row 4);
-//     otherwise CreateCA, recording the request.
+//     takes no CA request in (CARotationRequestAllowed: warning and critical are not among them, and neither is a patch
+//     IBM applies) is WaitingForIBM; a control plane update in flight that is not a patch goes first
+//     (WaitingForVersionUpdate: IBM refuses minor updates during a rotation, DecideControlPlaneAction row 4, while it
+//     applies patches during one, so a patch holds nothing; an update CAPIBM cannot classify holds the start too, fail
+//     safe, and its message says so, UpdateIsMinor); otherwise CreateCA, recording the request. A minor that
+//     spec.version asks for and that the version step does not request yet, because IBM applies a patch first
+//     (DecideControlPlaneAction row 1), is not in flight: the rotation starts, and the minor follows once the rotation
+//     has completed (row 4 there).
 //   - Rows 5 to 7 drive only a rotation that serves the request (drives): one CAPIBM already drives, or one that began
 //     while R was not satisfied yet. A rotation that began after R was already satisfied (by the cluster's creation, or
 //     by the completed rotation on record), for example one started with the CLI, is not CAPIBM's: True
@@ -293,16 +394,23 @@ type CARotationAction struct {
 //     time to set R to so that CAPIBM drives it. Without this, a template that carries R would make CAPIBM replace every
 //     worker and remove the old CA whenever someone runs IBM's create step by hand.
 //   - Row 5. create_in_progress: the record's startTime is IBM's trigger date; CreatingCertificateAuthority, polled
-//     every minute (IntervalCARotation).
+//     every minute (IntervalCARotation). The first time CAPIBM sees the step, it lists the cluster's workers
+//     (NeedsWorkers) and records the listing (CARotationClusterWorkers), after the cutoff (seconds after it when CAPIBM
+//     sent the createCA): IBM reports no creation date for a worker, and the listing tells the pools which workers IBM
+//     had created when the rotation began.
 //   - Row 6. ready_for_rotation: the record's startTime is IBM's trigger date and replaceWorkersCreatedBefore the
-//     cutoff (CARotationReplaceWorkersCutoff), which the pools read. With the pools listed (NeedsPools before), a
-//     managed pool is done when its status.caRotation reports 0 workers for exactly that cutoff. While one is not:
+//     cutoff (CARotationReplaceWorkersCutoff, the same trigger date), which the pools read together with IBM's listing
+//     of the cluster's workers. A rotation whose create step CAPIBM did not see is listed now (NeedsWorkers, step
+//     ready_for_rotation), and until that listing is on record the record carries no cutoff, so that no pool counts for
+//     the cutoff without the listing (decideReady). With the pools listed (NeedsPools after that), a managed pool is
+//     done when its status.caRotation reports 0 workers for exactly that cutoff. While one is not:
 //     ReplacingWorkers, counting what is left per pool, naming the Manual pools that wait for their owner's
 //     spec.rollout.after (CAPIBM replaces the workers of a pool on its own only under the Automatic policy:
-//     caRotationReplacementOf) and saying to set it to a time after the cutoff, and naming a control plane update IBM
-//     shows:
-//     the pools wait for one IBM applies now, not for one it only shows queued, which IBM holds until the rotation has
-//     completed (VersionUpdateHoldsWorkers). When every pool left is such a Manual pool, nothing moves until the owner
+//     caRotationReplacementOf) and saying to set it to a time after the rotation's rollout time (caRotationRolloutFrom:
+//     the cutoff, or the later time of the listing), and naming a control plane update IBM shows that is not a patch:
+//     the pools wait for one IBM applies now, not for one it only shows queued, which IBM does not apply before the
+//     rotation has completed, and not for a patch, which IBM applies during the rotation (VersionUpdateHoldsWorkers).
+//     When every pool left is such a Manual pool, nothing moves until the owner
 //     acts: WaitingForWorkerRollout. Once every pool is done: IBM's refusal is kept as in row 4; a rotateCACert sent
 //     less than caRotateRetry ago waits (IBM may answer Effc1 or another refusal without a refusal's hour, whose
 //     condition stays until then, or show rotating at the next look), unless a change of the spec has ended IBM's
@@ -563,10 +671,16 @@ func (in CARotationInput) decideStart(record controlplanev1.CertificateAuthority
 				"cluster state that allows control plane updates", capitalize(why), state))}
 	}
 	if in.VersionUpdateRequest != "" {
+		// IBM's refusal is the reason only for an update known to be a minor; one CAPIBM cannot classify holds the start
+		// because it might be one (fail safe), and the message says so instead of quoting a refusal that may not apply.
+		hold := "CAPIBM cannot tell whether it is a patch, which IBM applies during a CA rotation, or a minor update, " +
+			"which IBM refuses during one, so CAPIBM starts the rotation once it has finished"
+		if in.UpdateIsMinor {
+			hold = caMinorUpdateRefusal + ", so the update goes first and CAPIBM starts the rotation once it has finished"
+		}
 		return CARotationAction{Record: record, Poll: IntervalSteadyState, Condition: caCondition(metav1.ConditionFalse,
 			controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForVersionUpdateReason,
-			fmt.Sprintf("%s; %s, and IBM holds control plane updates during a CA rotation, so CAPIBM starts the rotation once the "+
-				"control plane update has finished", capitalize(why), in.VersionUpdateRequest))}
+			fmt.Sprintf("%s; %s, and %s", capitalize(why), in.VersionUpdateRequest, hold))}
 	}
 	record.CreateRequestTime = metav1.NewTime(in.Now)
 	record.CreateAttempts++
@@ -589,16 +703,51 @@ func (in CARotationInput) decideCreating(record controlplanev1.CertificateAuthor
 	if !record.StartTime.Time.Equal(started) {
 		// A create step CAPIBM has not seen before: nothing of an earlier rotation applies to it.
 		record.ReplaceWorkersCreatedBefore, record.RotateRequestTime = metav1.Time{}, metav1.Time{}
+		record.Workers = controlplanev1.CertificateAuthorityRotationWorkers{}
 	}
 	record.StartTime, record.CompletionTime = metav1.NewTime(started), metav1.Time{}
+	record, needsWorkers := in.withWorkerListing(record, CARotationStatusCreateInProgress)
 	message := fmt.Sprintf("IBM is creating a new CA for cluster %s since %s (CA rotation status %s, 30 to 50 minutes); then "+
 		"%s and CAPIBM rotates to the new CA%s", c.ID, bindingTime(started), CARotationStatusCreateInProgress,
 		caWorkersReplacedBy, in.earlyStartNote(started))
-	return CARotationAction{Record: record, Poll: IntervalCARotation, Condition: caCondition(metav1.ConditionFalse,
+	return CARotationAction{NeedsWorkers: needsWorkers, Record: record, Poll: IntervalCARotation, Condition: caCondition(metav1.ConditionFalse,
 		controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCreatingCertificateAuthorityReason, message)}
 }
 
+// withWorkerListing returns record with IBM's listing of the cluster's workers for the rotation it describes, and
+// whether the caller has to list them first (NeedsWorkers): a record that holds a listing for this rotation keeps it
+// (caRotationListingFor; it is taken once per rotation), one without a listing gets this reconcile's (Workers), taken at
+// step. IBM reports no creation date for a worker, and IBM's rotate waits for every worker it lists that it created
+// before the cutoff, also one that never joined the cluster as a Node: the listing is how the pools tell those workers
+// (CARotationCutoff). Taken in create_in_progress it is taken after the cutoff (the trigger date; seconds after it when
+// CAPIBM sent the createCA, later when CAPIBM first saw the step later), so every worker in it counts as created before
+// the cutoff (CARotationListing.DuringCreate says what that costs); taken in ready_for_rotation, because CAPIBM did not see the create step, only
+// a worker in it that never joined does (the others count by their Nodes).
+//
+// Parameters:
+//   - record: the record so far, for the rotation IBM runs.
+//   - step: IBM's status, create_in_progress or ready_for_rotation.
+func (in CARotationInput) withWorkerListing(record controlplanev1.CertificateAuthorityRotation,
+	step string) (controlplanev1.CertificateAuthorityRotation, bool) {
+	switch {
+	case caRotationListingFor(record):
+		return record, false
+	case !in.Workers.Listed:
+		return record, true
+	}
+	record.Workers = caRotationWorkerListing(in.Workers.IBM, step, in.Now)
+	return record, false
+}
+
 // decideReady decides row 6: IBM created the new CA and waits for the workers to be replaced and for the rotate.
+//
+// The cutoff goes on record only together with IBM's listing of the cluster's workers: a pool reads both
+// (CARotationCutoff, CARotationListingOf), and a pool that counted for the cutoff without the listing would leave out
+// its workers that never joined, which IBM's rotate counts (Confirmed by the IKS API team, 2026-11-28); the rotate
+// would then trust that count. So while the listing of a rotation whose create step CAPIBM did not see is still to be
+// taken (NeedsWorkers), the record carries no cutoff and the pools replace nothing for the rotation, also while that
+// listing fails; once it is taken, the record carries both, and every pool report for that cutoff was computed with
+// the listing.
 //
 // Parameters:
 //   - record: the record so far.
@@ -612,11 +761,28 @@ func (in CARotationInput) decideReady(record controlplanev1.CertificateAuthority
 	if err != nil {
 		return in.unknown(err.Error() + "; CAPIBM replaces no worker and sends no CA request until IBM reports dates it can read")
 	}
-	record.StartTime, record.ReplaceWorkersCreatedBefore, record.CompletionTime = metav1.NewTime(started), metav1.NewTime(cutoff), metav1.Time{}
-	replacing := fmt.Sprintf("IBM created a new CA for cluster %s (CA rotation status %s) and rotates to it once every worker whose "+
-		"Node was created before %s is replaced: CAPIBM replaces those of pools whose spec.workerUpdates.policy is Automatic, "+
+	if !record.StartTime.Time.Equal(started) {
+		// CAPIBM did not see this rotation's create step: a listing on record belongs to an earlier rotation.
+		record.Workers = controlplanev1.CertificateAuthorityRotationWorkers{}
+	}
+	record.StartTime, record.CompletionTime = metav1.NewTime(started), metav1.Time{}
+	record, needsWorkers := in.withWorkerListing(record, CARotationStatusReadyForRotation)
+	replacing := fmt.Sprintf("IBM created a new CA for cluster %s (CA rotation status %s) and rotates to it once every worker IBM "+
+		"created before %s, also one that never joined as a Node, is replaced: CAPIBM replaces those of pools whose "+
+		"spec.workerUpdates.policy is Automatic, "+
 		"one at a time and drained, and those of Manual pools once the pool's spec.rollout.after asks for them, then asks IBM "+
 		"to rotate", c.ID, CARotationStatusReadyForRotation, bindingTime(cutoff))
+	if needsWorkers {
+		// No cutoff without the listing (see above); a cutoff on record without one is dropped, so that no pool counts
+		// for it any longer.
+		record.ReplaceWorkersCreatedBefore = metav1.Time{}
+		return CARotationAction{NeedsWorkers: true, Record: record, Poll: IntervalSteadyState, Condition: caCondition(metav1.ConditionFalse,
+			controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateReplacingWorkersReason,
+			replacing+"; CAPIBM did not see the rotation's create step, so it lists the cluster's workers for the rotation "+
+				"first, and the pools replace workers for it once that listing is on record"+in.earlyStartNote(started)+
+				in.versionUpdateNote())}
+	}
+	record.ReplaceWorkersCreatedBefore = metav1.NewTime(cutoff)
 	if !in.Pools.Listed {
 		return CARotationAction{NeedsPools: true, Record: record, Poll: IntervalSteadyState, Condition: caCondition(metav1.ConditionFalse,
 			controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateReplacingWorkersReason,
@@ -625,7 +791,8 @@ func (in CARotationInput) decideReady(record controlplanev1.CertificateAuthority
 	action := CARotationAction{Record: record, Unmanaged: in.unmanagedPools()}
 	action.WarnUnmanaged = len(action.Unmanaged) > 0 && (in.Current == nil || !strings.Contains(in.Current.Message, caUnmanagedNote))
 	note := in.earlyStartNote(started) + unmanagedNote(action.Unmanaged)
-	if left := in.workersLeft(cutoff); len(left.pools) > 0 {
+	from := caRotationRolloutFrom(cutoff, record.Workers.ListTime.Time)
+	if left := in.workersLeft(cutoff, from); len(left.pools) > 0 {
 		action.Poll = IntervalSteadyState
 		reason := controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateReplacingWorkersReason
 		if len(left.waiting) == len(left.pools) {
@@ -633,7 +800,7 @@ func (in CARotationInput) decideReady(record controlplanev1.CertificateAuthority
 			reason = controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForWorkerRolloutReason
 		}
 		action.Condition = caCondition(metav1.ConditionFalse, reason, fmt.Sprintf("%s; left: %s%s%s%s", replacing,
-			strings.Join(left.pools, ", "), waitingForRolloutNote(left.waiting, cutoff), in.versionUpdateNote(), note))
+			strings.Join(left.pools, ", "), waitingForRolloutNote(left.waiting, cutoff, from), in.versionUpdateNote(), note))
 		return action
 	}
 	rotating := controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotatingCertificateAuthorityReason
@@ -677,17 +844,22 @@ func (in CARotationInput) decideReady(record controlplanev1.CertificateAuthority
 
 // versionUpdateNote is the part of a ReplacingWorkers message that names a control plane update IBM shows while the
 // pools replace workers for the rotation, and whether the pools wait for it: they do while IBM applies it
-// (IsVersionUpdateRunning), not while IBM only shows it queued, because IBM holds control plane updates until the
-// rotation has completed, which waits for these workers (VersionUpdateHoldsWorkers); "" without a control plane update
-// in flight.
+// (IsVersionUpdateRunning), not while IBM only shows it queued, because IBM refuses minor updates until the rotation
+// has completed, which waits for these workers (VersionUpdateHoldsWorkers); "" without such an update in flight. A
+// patch IBM applies on its own is never named (VersionUpdateRequest is "" for it): IBM applies patches during a CA
+// rotation, and the pools do not wait for one. A queued minor update (UpdateIsMinor) is one IBM does not apply before
+// the rotation has completed (caMinorUpdateRefusal); a queued update CAPIBM cannot classify is only named as queued.
 func (in CARotationInput) versionUpdateNote() string {
 	switch {
 	case in.VersionUpdateRequest == "":
 		return ""
 	case IsVersionUpdateRunning(in.Cluster):
 		return "; " + in.VersionUpdateRequest + ", and the pools replace workers once IBM has finished it"
+	case in.UpdateIsMinor:
+		return "; " + in.VersionUpdateRequest + ": " + caMinorUpdateRefusal + ", so IBM applies it only after the rotation, and the " +
+			"pools do not wait for it"
 	default:
-		return "; " + in.VersionUpdateRequest + ", which IBM holds until the CA rotation has completed, so the pools do not wait for it"
+		return "; " + in.VersionUpdateRequest + ", which IBM shows queued and does not apply yet, so the pools do not wait for it"
 	}
 }
 
@@ -878,15 +1050,16 @@ type caWorkersLeft struct {
 }
 
 // workersLeft returns, per IBMCloudManagedMachinePool with an IBM pool, what it still has to replace for cutoff, and
-// how it is replaced (caRotationReplacementOf): CAPIBM replaces the workers of an Automatic pool and of a Manual pool
-// whose spec.rollout.after asks for them, a Manual pool whose spec.rollout.after lies ahead replaces them from then on,
-// and any other Manual pool waits for its owner. Both lists are empty when every pool reported 0 for exactly that
-// cutoff. A pool that has not reported for this cutoff yet is "not counted yet". A pool IBM no longer lists has no
-// workers to replace.
+// how it is replaced (caRotationReplacementOf, against the rotation's rollout time from): CAPIBM replaces the workers
+// of an Automatic pool and of a Manual pool whose spec.rollout.after asks for them, a Manual pool whose
+// spec.rollout.after lies ahead replaces them from then on, and any other Manual pool waits for its owner. Both lists
+// are empty when every pool reported 0 for exactly that cutoff. A pool that has not reported for this cutoff yet is
+// "not counted yet". A pool IBM no longer lists has no workers to replace.
 //
 // Parameters:
 //   - cutoff: the record's replaceWorkersCreatedBefore.
-func (in CARotationInput) workersLeft(cutoff time.Time) caWorkersLeft {
+//   - from: the rotation's rollout time (caRotationRolloutFrom).
+func (in CARotationInput) workersLeft(cutoff, from time.Time) caWorkersLeft {
 	ibmPools := map[string]bool{}
 	for _, pool := range in.Pools.IBM {
 		ibmPools[pool.ID] = true
@@ -905,7 +1078,7 @@ func (in CARotationInput) workersLeft(cutoff time.Time) caWorkersLeft {
 			continue
 		}
 		entry := fmt.Sprintf("%s: %d %s", pool.Name, *report.WorkersToReplace, plural(int(*report.WorkersToReplace), "worker"))
-		switch caRotationReplacementOf(pool.Policy, pool.RolloutAfter, cutoff, in.Now) {
+		switch caRotationReplacementOf(pool.Policy, pool.RolloutAfter, from, in.Now) {
 		case caWaitsForRollout:
 			entry += ", waiting for its spec.rollout.after (Manual policy)"
 			left.waiting = append(left.waiting, pool.Name)
@@ -923,19 +1096,37 @@ func (in CARotationInput) workersLeft(cutoff time.Time) caWorkersLeft {
 // waitingForRolloutNote is the part of a ReplacingWorkers or WaitingForWorkerRollout message that tells the owner how
 // the Manual pools that wait for them get their workers replaced; "" when no pool waits. CAPIBM never replaces the
 // workers of a Manual pool on its own, for a CA rotation neither: the owner's spec.rollout.after, set to a time after
-// the cutoff, replaces every worker whose Node is older (one at a time, drained, with IBM's update), and the Automatic
-// policy would let CAPIBM replace them (and take IBM's updates from then on).
+// the rotation's rollout time (caRotationRolloutFrom), replaces every worker the rotation counts (one at a time,
+// drained, with IBM's update), and the Automatic policy would let CAPIBM replace them (and take IBM's updates from then
+// on).
 //
 // Parameters:
 //   - waiting: caWorkersLeft.waiting.
 //   - cutoff: the record's replaceWorkersCreatedBefore.
-func waitingForRolloutNote(waiting []string, cutoff time.Time) string {
+//   - from: the rotation's rollout time.
+func waitingForRolloutNote(waiting []string, cutoff, from time.Time) string {
 	if len(waiting) == 0 {
 		return ""
 	}
 	return fmt.Sprintf("; CAPIBM replaces no worker of a Manual pool on its own: set spec.rollout.after of %s to a time "+
 		"after %s, which replaces the workers one at a time and drained (with IBM's update, onto the control plane's minor), or "+
-		"set spec.workerUpdates.policy: Automatic", strings.Join(waiting, ", "), bindingTime(cutoff))
+		"set spec.workerUpdates.policy: Automatic", strings.Join(waiting, ", "), caRolloutFromText(cutoff, from))
+}
+
+// caRolloutFromText names the rotation's rollout time (caRotationRolloutFrom) in the messages that ask the owner of a
+// Manual pool for a spec.rollout.after: the cutoff, or, when IBM's listing of the workers was taken later, the
+// listing's time with the cutoff beside it, so that the time to copy is the one that replaces every worker the rotation
+// counts. It is pure and deterministic.
+//
+// Parameters:
+//   - cutoff: the rotation's replaceWorkersCreatedBefore.
+//   - from: caRotationRolloutFrom of the cutoff and the listing's time.
+func caRolloutFromText(cutoff, from time.Time) string {
+	if !from.After(cutoff) {
+		return bindingTime(cutoff)
+	}
+	return fmt.Sprintf("%s (when CAPIBM listed the cluster's workers for the rotation; the cutoff is %s)", bindingTime(from),
+		bindingTime(cutoff))
 }
 
 // unmanagedPools names each IBM pool of the cluster that no IBMCloudManagedMachinePool manages and that has workers,
@@ -1319,11 +1510,12 @@ func (s *ControlPlaneScope) reconcileCARotation(ctx context.Context, c *kubernet
 	s.caStep = s.caRotation(ctx, c)
 }
 
-// caRotation decides the CA rotation, lists the pools when the decision asks for them, writes the decision, and sends
-// the request it names. When a listing fails, it still writes what the decision knows without the pools (the record
-// with the cutoff, which the pools read, and ReplacingWorkers), so that the pools go on replacing workers and the
-// condition does not keep describing IBM's create step; a definitive answer of IBM to the listing is named in the
-// message.
+// caRotation decides the CA rotation, lists the cluster's workers and the pools when the decision asks for them,
+// writes the decision, and sends the request it names. When a listing fails, it still writes what the decision knows
+// without it (the record with the step and the start, with the cutoff, which the pools read, only once the workers
+// are listed, and the condition of the step), so that the pools go on replacing workers when only the pools' listing
+// failed and the condition does not keep describing an earlier step; a definitive answer of IBM to the listing is named
+// in the message, and the next poll lists again.
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -1334,10 +1526,20 @@ func (s *ControlPlaneScope) caRotation(ctx context.Context, c *kubernetesservice
 	if err != nil {
 		return caRotationStep{outcome: Transient(fmt.Errorf("deciding the CA rotation: %w", err))}
 	}
+	if action.NeedsWorkers {
+		workers, failure := s.caRotationWorkers(ctx, c)
+		if failure != nil {
+			return s.caRotationListingFailed(ctx, action, failure, "list the cluster's workers for the rotation")
+		}
+		in.Workers = workers
+		if action, err = DecideCARotation(in); err != nil {
+			return caRotationStep{outcome: Transient(fmt.Errorf("deciding the CA rotation with the workers: %w", err))}
+		}
+	}
 	if action.NeedsPools {
 		pools, failure := s.caRotationPools(ctx, c)
 		if failure != nil {
-			return s.caRotationPoolsFailed(ctx, action, failure)
+			return s.caRotationListingFailed(ctx, action, failure, "count the workers left")
 		}
 		in.Pools = pools
 		if action, err = DecideCARotation(in); err != nil {
@@ -1371,45 +1573,58 @@ func (s *ControlPlaneScope) caRotation(ctx context.Context, c *kubernetesservice
 //   - c is this reconcile's GetCluster answer.
 func (s *ControlPlaneScope) caRotationInput(c *kubernetesservice.Cluster) CARotationInput {
 	cp := s.ControlPlane
+	update, minor := versionUpdateInFlight(cp, c)
 	return CARotationInput{
 		RotateAfter:          cp.Spec.CertificateAuthority.RotateAfter.Time,
 		Record:               cp.Status.CertificateAuthority.Rotation,
 		Cluster:              c,
-		VersionUpdateRequest: versionUpdateInFlight(cp, c),
+		VersionUpdateRequest: update,
+		UpdateIsMinor:        minor,
 		Current:              controlPlaneConditionCopy(cp, controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition),
 		Generation:           cp.Generation,
 		Now:                  s.now().Time,
 	}
 }
 
-// versionUpdateInFlight names a control plane update in flight for the WaitingForVersionUpdate message, "" when none:
-// IBM shows one (IsVersionUpdatePending: a requested minor or a patch IBM applies on its own), or the control plane's
-// RollingOut is True, which it is from CAPIBM's own UpdateControlPlaneVersion request until IBM shows the update or
-// VersionUpdatePendingGrace has passed (DecideControlPlaneAction row 10). A request IBM refused or that failed sets
-// RollingOut False and holds nothing.
+// versionUpdateInFlight names a control plane update in flight for the WaitingForVersionUpdate message, "" when none,
+// and reports whether it is known to be a minor update (CARotationInput.UpdateIsMinor): IBM shows one
+// (IsVersionUpdatePending:
+// a minor when IBM names a target on another minor, IsControlPlaneMinorUpdate; an update IBM shows without a target, or
+// with one CAPIBM cannot read, is not known to be one), or the control plane's RollingOut is True, which it is from
+// CAPIBM's own UpdateControlPlaneVersion request until IBM shows the update or VersionUpdatePendingGrace has passed
+// (DecideControlPlaneAction row 10), and CAPIBM requests only minors. A request IBM refused or that failed sets
+// RollingOut False and holds nothing. A patch IBM applies on its own (IsControlPlanePatchUpdate) is none, although
+// DecideControlPlaneAction row 1 sets RollingOut True for it as well: IBM applies patches during a CA rotation and
+// refuses only minor updates (Confirmed by the IKS API team, 2026-11-28), so nothing of the rotation waits for a patch.
+// That holds also while spec.version asks for a newer minor that the version step does not request yet because of that
+// patch: the minor is not in flight, so the rotation starts first and the minor follows once it has completed (a minor
+// CAPIBM has already requested still goes first, as D-dca-9 decided).
 //
 // Parameters:
 //   - cp is the control plane after this reconcile's control plane version step.
 //   - c is this reconcile's GetCluster answer.
-func versionUpdateInFlight(cp *controlplanev1.IBMCloudManagedControlPlane, c *kubernetesservice.Cluster) string {
+func versionUpdateInFlight(cp *controlplanev1.IBMCloudManagedControlPlane, c *kubernetesservice.Cluster) (string, bool) {
 	switch {
+	case IsVersionUpdatePending(c) && IsControlPlanePatchUpdate(c):
+		return "", false
 	case IsVersionUpdatePending(c):
 		target := c.TargetVersion
 		if target == "" || target == c.ControlPlaneKubeVersion {
-			return fmt.Sprintf("IBM is updating the control plane of cluster %s (masterState %s)", c.ID, cpToken(c.ControlPlaneState))
+			return fmt.Sprintf("IBM is updating the control plane of cluster %s (masterState %s)", c.ID, cpToken(c.ControlPlaneState)),
+				IsControlPlaneMinorUpdate(c)
 		}
-		return fmt.Sprintf("IBM is updating the control plane of cluster %s to %s", c.ID, target)
+		return fmt.Sprintf("IBM is updating the control plane of cluster %s to %s", c.ID, target), IsControlPlaneMinorUpdate(c)
 	case conditions.IsTrue(cp, controlplanev1.IBMCloudManagedControlPlaneRollingOutCondition):
-		return fmt.Sprintf("CAPIBM requested a control plane update of cluster %s that IBM does not show yet", c.ID)
+		return fmt.Sprintf("CAPIBM requested a control plane update of cluster %s that IBM does not show yet", c.ID), true
 	default:
-		return ""
+		return "", false
 	}
 }
 
-// caPoolsFailure is a failed listing of caRotationPools: the call of IBM's that failed, or an error of CAPIBM's own
-// (the IBMCloudManagedMachinePool list, the IBM client).
-type caPoolsFailure struct {
-	// call is IBM's failed ListWorkerPools; nil for an error of CAPIBM's own.
+// caListingFailure is a failed listing of caRotationWorkers or caRotationPools: the call of IBM's that failed, or an
+// error of CAPIBM's own (the IBMCloudManagedMachinePool list, the IBM client).
+type caListingFailure struct {
+	// call is IBM's failed ListWorkers or ListWorkerPools; nil for an error of CAPIBM's own.
 	call *controlPlaneCallError
 	// err is CAPIBM's own error; nil when call is set.
 	err error
@@ -1417,25 +1632,25 @@ type caPoolsFailure struct {
 
 // caRotationPools lists what DecideCARotation reads while IBM waits for the workers to be replaced: the
 // IBMCloudManagedMachinePools of the Cluster (from the cache, by the cluster-name label) and IBM's pools (one
-// ListWorkerPools call). It returns the failure when a listing failed (caRotationPoolsFailed handles it).
+// ListWorkerPools call). It returns the failure when a listing failed (caRotationListingFailed handles it).
 //
 // Parameters:
 //   - ctx is the reconcile context.
 //   - c is this reconcile's GetCluster answer.
-func (s *ControlPlaneScope) caRotationPools(ctx context.Context, c *kubernetesservice.Cluster) (CARotationPools, *caPoolsFailure) {
+func (s *ControlPlaneScope) caRotationPools(ctx context.Context, c *kubernetesservice.Cluster) (CARotationPools, *caListingFailure) {
 	managed := &infrav1.IBMCloudManagedMachinePoolList{}
 	if err := s.params.Client.List(ctx, managed, client.InNamespace(s.Cluster.Namespace),
 		client.MatchingLabels{clusterv1.ClusterNameLabel: s.Cluster.Name}); err != nil {
-		return CARotationPools{}, &caPoolsFailure{err: fmt.Errorf("listing the IBMCloudManagedMachinePools of Cluster %s for the "+
+		return CARotationPools{}, &caListingFailure{err: fmt.Errorf("listing the IBMCloudManagedMachinePools of Cluster %s for the "+
 			"CA rotation: %w", s.Cluster.Name, err)}
 	}
 	clients, err := s.ibm(ctx)
 	if err != nil {
-		return CARotationPools{}, &caPoolsFailure{err: err}
+		return CARotationPools{}, &caListingFailure{err: err}
 	}
 	ibmPools, err := clients.kubernetes.ListWorkerPools(ctx, c.ID, s.InfraCluster.Spec.ResourceGroup.ID)
 	if err != nil {
-		return CARotationPools{}, &caPoolsFailure{call: &controlPlaneCallError{identity: clients.identity,
+		return CARotationPools{}, &caListingFailure{call: &controlPlaneCallError{identity: clients.identity,
 			op: kubernetesservice.OpListWorkerPools, action: fmt.Sprintf("listing the worker pools of IBM cluster %s for the "+
 				"CA rotation", c.ID), err: err}}
 	}
@@ -1448,29 +1663,59 @@ func (s *ControlPlaneScope) caRotationPools(ctx context.Context, c *kubernetesse
 	return pools, nil
 }
 
-// caRotationPoolsFailed writes what a NeedsPools decision knows without the pools and returns how to go on after a
-// failed listing. The record is always written (the pools read its cutoff). The condition is the decision's
-// ReplacingWorkers: with a definitive answer of IBM (403, 400, 404), which a retry does not fix, the message names it
-// (for a 403, the roles the identity needs); with any other failure (401, 429, 5xx, a lost answer, CAPIBM's own) it is
-// written only when the condition still describes an earlier step, so that a passing failure does not replace a
-// ready_for_rotation report (an Effc1 answer, the workers left) for one poll. The outcome is caCallFailed's for IBM's
-// answer (a 401 rebuilds the authenticator, a 429 waits for Retry-After, a definitive answer waits for the steady
-// poll, anything else goes to controller-runtime's backoff) and Transient for an error of CAPIBM's own.
+// caRotationWorkers lists the cluster's workers for the record of a rotation CAPIBM drives (one ListWorkers call,
+// NeedsWorkers). It returns the failure when the listing failed (caRotationListingFailed handles it).
+//
+// Parameters:
+//   - ctx is the reconcile context.
+//   - c is this reconcile's GetCluster answer.
+func (s *ControlPlaneScope) caRotationWorkers(ctx context.Context, c *kubernetesservice.Cluster) (CARotationClusterWorkers, *caListingFailure) {
+	clients, err := s.ibm(ctx)
+	if err != nil {
+		return CARotationClusterWorkers{}, &caListingFailure{err: err}
+	}
+	workers, err := clients.kubernetes.ListWorkers(ctx, c.ID)
+	if err != nil {
+		return CARotationClusterWorkers{}, &caListingFailure{call: &controlPlaneCallError{identity: clients.identity,
+			op: kubernetesservice.OpListWorkers, action: fmt.Sprintf("listing the workers of IBM cluster %s for the CA rotation",
+				c.ID), err: err}}
+	}
+	if live := len(caRotationWorkerIDs(workers)); live > CARotationMaxListedWorkers {
+		ctrl.LoggerFrom(ctx).Info("IBM listed more workers than the CA rotation record holds; the pools tell the workers IBM "+
+			"created before the rotation's cutoff by their Nodes alone", "cluster", c.ID, "workers", live,
+			"recorded", CARotationMaxListedWorkers)
+	}
+	return CARotationClusterWorkers{Listed: true, IBM: workers}, nil
+}
+
+// caRotationListingFailed writes what a NeedsWorkers or NeedsPools decision knows without its listing and returns how
+// to go on after the listing failed. The record is always written (the pools read its step, and its cutoff, which a
+// NeedsWorkers decision does not carry yet, decideReady). The condition
+// is the decision's (CreatingCertificateAuthority or ReplacingWorkers): with a definitive answer of IBM (403, 400, 404),
+// which a retry does not fix, the message names it (for a 403, the roles the identity needs); with any other failure
+// (401, 429, 5xx, a lost answer, CAPIBM's own) it is written only when the condition still describes an earlier step,
+// so that a passing failure does not replace the report of this step (an Effc1 answer, the workers left) for one
+// poll. The outcome is caCallFailed's for IBM's answer (a 401 rebuilds the authenticator, a 429 waits for Retry-After,
+// a definitive answer waits for the steady poll, anything else goes to controller-runtime's backoff) and Transient for
+// an error of CAPIBM's own.
 //
 // Parameters:
 //   - ctx carries the reconcile's logger.
-//   - action is the NeedsPools decision.
+//   - action is the NeedsWorkers or NeedsPools decision.
 //   - failure is the failed listing.
-func (s *ControlPlaneScope) caRotationPoolsFailed(ctx context.Context, action CARotationAction, failure *caPoolsFailure) caRotationStep {
+//   - what says what CAPIBM cannot do without the listing, for the message ("count the workers left").
+func (s *ControlPlaneScope) caRotationListingFailed(ctx context.Context, action CARotationAction, failure *caListingFailure,
+	what string) caRotationStep {
 	cp := s.ControlPlane
-	readyBefore := cp.Status.CertificateAuthority.Rotation.Step == CARotationStatusReadyForRotation &&
-		cp.Status.CertificateAuthority.Rotation.ReplaceWorkersCreatedBefore.Equal(&action.Record.ReplaceWorkersCreatedBefore)
+	recorded := cp.Status.CertificateAuthority.Rotation
+	sameStep := recorded.Step == action.Record.Step && recorded.StartTime.Equal(&action.Record.StartTime) &&
+		recorded.ReplaceWorkersCreatedBefore.Equal(&action.Record.ReplaceWorkersCreatedBefore)
 	condition := action.Condition
 	definitive := failure.call != nil && controlPlaneCallDefinitive(kubernetesservice.Classify(failure.call.op, failure.call.err))
 	if definitive {
-		condition.Message += "; CAPIBM cannot count the workers left: " + s.caListingRefusal(failure.call)
+		condition.Message += "; CAPIBM cannot " + what + ": " + s.caListingRefusal(failure.call)
 	}
-	if definitive || !readyBefore {
+	if definitive || !sameStep {
 		s.applyCARotation(action.Record, condition)
 	} else {
 		cp.Status.CertificateAuthority.Rotation = action.Record
@@ -1599,7 +1844,7 @@ func caWaitOutcome(action CARotationAction) Outcome {
 // again at the next poll; anything else (5xx, a lost answer, a 4xx without a row) goes to controller-runtime's backoff.
 // The record holds the next request for its grace or retry whatever the class, so none of them resends a CA request
 // early. It writes no condition: its callers do (sendCARequest the refusal CARotationCallOutcome names, or keeps the
-// decision's; caRotationPoolsFailed the listing's).
+// decision's; caRotationListingFailed the listing's).
 //
 // Parameters:
 //   - ctx carries the reconcile's logger.

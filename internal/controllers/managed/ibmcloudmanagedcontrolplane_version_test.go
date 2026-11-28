@@ -318,8 +318,8 @@ func TestControlPlaneVersionUpdateRequest(t *testing.T) {
 	}{
 		{name: "409_E27fd_during_a_CA_rotation_is_BlockedByCARotation_and_its_record_goes_once_IBM_shows_the_hold", code: "E27fd", status: http.StatusConflict,
 			wantReason: "BlockedByCARotation", during: "iks-getCluster-ca-create_in_progress-control_plane_updating.json",
-			wantMessage: "IBM refused the control plane update to 1.37 because a CA rotation of the cluster is in progress (IBM code E27fd); " +
-				"IBM holds control plane updates until the rotation completes, and CAPIBM requests the update again then"},
+			wantMessage: "IBM refused the control plane update to 1.37 because a CA rotation of the cluster is in progress (IBM code E27fd): " +
+				"IBM refuses control plane minor updates during a CA rotation (it applies patches meanwhile), and CAPIBM requests the update again once the rotation completes"},
 		{name: "400_Ef9cc_while_the_control_plane_refreshes_is_BlockedByClusterState_and_its_record_goes_once_IBM_shows_the_hold", code: "Ef9cc", status: http.StatusBadRequest,
 			wantReason: "BlockedByClusterState", during: "iks-getCluster-ca-rotating-control_plane_updating.json",
 			wantMessage: "IBM refused the control plane update to 1.37 because the control plane is not in the deployed state (IBM code Ef9cc), " +
@@ -1128,8 +1128,8 @@ func TestControlPlaneVersionGuards(t *testing.T) {
 				c.CARotationStatus, c.CARotationTriggerDate = "create_in_progress", "2026-11-16T03:00:00+0000"
 			},
 			wantStatus: metav1.ConditionFalse, wantReason: "BlockedByCARotation", wantRequeue: time.Minute,
-			wantMessage: "IBM is creating a new CA for cluster iksclusterid00000001 (CA rotation status create_in_progress); IBM " +
-				"holds control plane updates during a CA rotation, so the update to 1.37 waits until the rotation completes",
+			wantMessage: "IBM is creating a new CA for cluster iksclusterid00000001 (CA rotation status create_in_progress); " +
+				"IBM refuses control plane minor updates during a CA rotation (it applies patches meanwhile), so the update to 1.37 waits until the rotation completes",
 			wantAvailable: []string{"1.37"}},
 		{name: "IBM waiting for the workers and the rotate blocks the request and polls at the steady interval", desired: "1.37",
 			cluster: func(c *kubernetesservice.Cluster) {
@@ -1140,17 +1140,16 @@ func TestControlPlaneVersionGuards(t *testing.T) {
 			wantMessage: "IBM created a new CA for cluster iksclusterid00000001 and waits for its rotation (CA rotation status " +
 				"ready_for_rotation): set spec.certificateAuthority.rotateAfter to 2026-11-16T02:00:00Z, when its create step began, to let " +
 				"CAPIBM finish it: the workers are replaced (by CAPIBM in pools whose spec.workerUpdates.policy is Automatic, by " +
-				"the pool's spec.rollout.after in Manual pools), and CAPIBM rotates to the new CA; IBM holds control plane updates until " +
-				"the rotation completes, so " +
-				"the update to 1.37 waits",
+				"the pool's spec.rollout.after in Manual pools), and CAPIBM rotates to the new CA; " +
+				"IBM refuses control plane minor updates during a CA rotation (it applies patches meanwhile), so the update to 1.37 waits until the rotation completes",
 			wantAvailable: []string{"1.37"}},
 		{name: "IBM rotating blocks the request and polls every minute", desired: "1.37",
 			cluster: func(c *kubernetesservice.Cluster) {
 				c.CARotationStatus, c.CARotationTriggerDate = "rotating", "2026-11-16T03:00:00+0000"
 			},
 			wantStatus: metav1.ConditionFalse, wantReason: "BlockedByCARotation", wantRequeue: time.Minute,
-			wantMessage: "IBM is rotating cluster iksclusterid00000001 to its new CA (CA rotation status rotating); the control plane " +
-				"update to 1.37 waits until the rotation completes",
+			wantMessage: "IBM is rotating cluster iksclusterid00000001 to its new CA (CA rotation status rotating); " +
+				"IBM refuses control plane minor updates during a CA rotation (it applies patches meanwhile), so the update to 1.37 waits until the rotation completes",
 			wantAvailable: []string{"1.37"}},
 		// IBM refreshes the control plane during the steps it works on (live captures of 2026-11-26, masterState
 		// updating): the control plane stays available, and row 4 names the CA rotation.
@@ -1159,8 +1158,8 @@ func TestControlPlaneVersionGuards(t *testing.T) {
 				withLiveControlPlane(t, c, "iks-getCluster-ca-rotating-control_plane_updating.json")
 			},
 			wantStatus: metav1.ConditionFalse, wantReason: "BlockedByCARotation", wantRequeue: time.Minute,
-			wantMessage: "IBM is rotating cluster iksclusterid00000001 to its new CA (CA rotation status rotating); the control plane " +
-				"update to 1.37 waits until the rotation completes",
+			wantMessage: "IBM is rotating cluster iksclusterid00000001 to its new CA (CA rotation status rotating); " +
+				"IBM refuses control plane minor updates during a CA rotation (it applies patches meanwhile), so the update to 1.37 waits until the rotation completes",
 			wantAvailable: []string{"1.37"}},
 		// A control plane IBM refreshes outside a CA rotation takes no update (IBM answered 400 Ef9cc to one,
 		// 2026-11-26): outside a CA step masterState updating counts as an update IBM runs (IsVersionUpdatePending), so
@@ -1186,7 +1185,8 @@ func TestControlPlaneVersionGuards(t *testing.T) {
 			cluster:    func(c *kubernetesservice.Cluster) { c.CARotationStatus = "rotation_paused" },
 			wantStatus: metav1.ConditionFalse, wantReason: "BlockedByCARotation", wantRequeue: 5 * time.Minute,
 			wantMessage: `IBM reports CA rotation status "rotation_paused" for cluster iksclusterid00000001, which CAPIBM does ` +
-				"not know; the control plane update to 1.37 waits until IBM reports rotation_complete or another known status",
+				"not know; CAPIBM holds the update to 1.37 as it does during a rotation, in which IBM refuses control plane minor " +
+				"updates, and the update waits until IBM reports rotation_complete or another known status",
 			wantAvailable: []string{"1.37"}},
 		{name: "a completed CA rotation does not block the request", desired: "1.37",
 			cluster: func(c *kubernetesservice.Cluster) {
@@ -1203,9 +1203,16 @@ func TestControlPlaneVersionGuards(t *testing.T) {
 			},
 			wantStatus: metav1.ConditionTrue, wantReason: "UpToDate", wantRequeue: 5 * time.Minute, wantAvailable: []string{"1.37"}},
 		{name: "a deny-listed state blocks the request", desired: "1.37",
-			cluster:    func(c *kubernetesservice.Cluster) { c.State = "critical" },
+			cluster:    func(c *kubernetesservice.Cluster) { c.State = "unavailable" },
 			wantStatus: metav1.ConditionFalse, wantReason: "BlockedByClusterState", wantRequeue: 5 * time.Minute,
-			wantMessage: "IBM cluster state critical does not allow a control plane update; the update to 1.37 waits", wantAvailable: []string{"1.37"}},
+			wantMessage: "IBM cluster state unavailable does not allow a control plane update; the update to 1.37 waits", wantAvailable: []string{"1.37"}},
+		// H9, Confirmed by the IKS API team (2026-11-28): warning and critical do not prohibit state transitions.
+		{name: "critical is not blocked", desired: "1.37",
+			cluster: func(c *kubernetesservice.Cluster) { c.State = "critical" },
+			expect: func(f *cpFixture) {
+				gomock.InOrder(f.expectUpgrades(), f.expectWorkers(nil), f.expectUpdateControlPlaneVersion("1.37", nil))
+			},
+			wantStatus: metav1.ConditionFalse, wantReason: "UpgradePending", wantRequeue: 2 * time.Minute, wantAvailable: []string{"1.37"}},
 		{name: "update_canceled is not blocked", desired: "1.37",
 			cluster: func(c *kubernetesservice.Cluster) { c.State = "update_canceled" },
 			expect: func(f *cpFixture) {

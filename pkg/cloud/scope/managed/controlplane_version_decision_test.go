@@ -706,7 +706,7 @@ func TestDecideControlPlaneAction(t *testing.T) {
 			}},
 		{name: "CA rotation: IBM rotates", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
 			message: []string{"IBM is rotating cluster", "to its new CA (CA rotation status rotating)",
-				"the control plane update to 1.37 waits until the rotation completes"},
+				"IBM refuses control plane minor updates during a CA rotation (it applies patches meanwhile), so the update to 1.37 waits until the rotation completes"},
 			in: func() ControlPlaneVersionInput {
 				return withCARotation(fx.iks("1.37"), "rotating", "2026-11-21T10:00:00+0000", "")
 			}},
@@ -733,10 +733,33 @@ func TestDecideControlPlaneAction(t *testing.T) {
 			in: func() ControlPlaneVersionInput {
 				return withCARotation(fx.roks("4.22"), "rotation_complete", "2026-11-01T10:00:00+0000", "2026-11-01T10:09:00+0000")
 			}},
+		// H9, Confirmed by the IKS API team (2026-11-28): warning and critical do not prohibit state transitions, so neither
+		// holds a requested control plane update.
+		{name: "a critical cluster gets the update", request: true, rolling: true, attempts: 1,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.State = "critical"
+				return in
+			}},
+		{name: "a cluster in warning gets the update", request: true, rolling: true, attempts: 1,
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.State = "warning"
+				return in
+			}},
+		{name: "an unavailable cluster holds the update", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByClusterStateReason,
+			message: []string{"IBM cluster state unavailable does not allow a control plane update; the update to 1.37 waits"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.iks("1.37")
+				in.Cluster.State = "unavailable"
+				return in
+			}},
 		// IBM refreshes the control plane during a CA step (live capture of 2026-11-26, masterState updating): row 4
 		// names the CA rotation, ahead of row 5's control plane state.
 		{name: "a control plane IBM refreshes for a CA rotation is held as a CA rotation", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
-			message: []string{"IBM is rotating cluster", "(CA rotation status rotating)", "the control plane update to 1.37 waits"},
+			message: []string{"IBM is rotating cluster", "(CA rotation status rotating)", "so the update to 1.37 waits"},
 			in: func() ControlPlaneVersionInput {
 				return withLiveControlPlane(t, fx.iks("1.37"), "iks-getCluster-ca-rotating-control_plane_updating.json")
 			}},
@@ -1279,7 +1302,7 @@ func TestDecideControlPlaneAction(t *testing.T) {
 		// state has passed is a first attempt, without the grace and failure rows of a request IBM took.
 		{name: "row 4 drops the record of a Held answer", clear: true,
 			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
-			message: []string{"IBM is rotating cluster", "the control plane update to 1.37 waits until the rotation completes"},
+			message: []string{"IBM is rotating cluster", "IBM refuses control plane minor updates during a CA rotation (it applies patches meanwhile), so the update to 1.37 waits until the rotation completes"},
 			in: func() ControlPlaneVersionInput {
 				in := withLiveControlPlane(t, fx.iks("1.37"), "iks-getCluster-ca-rotating-control_plane_updating.json")
 				in.VersionUpdateRequest = controlPlaneRequested("1.37", 20*time.Second, 1)
@@ -1631,7 +1654,7 @@ func TestDecideControlPlaneActionAsksForInputs(t *testing.T) {
 		{name: "a blocked state needs neither", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByClusterStateReason,
 			mutate: func(in *ControlPlaneVersionInput) {
 				noPath(in)
-				in.Cluster.State = "critical"
+				in.Cluster.State = "unavailable"
 			}},
 		{name: "IBM's update in progress needs neither",
 			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
@@ -2181,7 +2204,7 @@ func TestVersionUpdateCallOutcome(t *testing.T) {
 			err:     liveAPIError(t, "error-E27fd-updateMaster-ca-rotation.json", kubernetesservice.OpUpdateControlPlaneVersion, http.StatusConflict),
 			handled: true, held: true, reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
 			message: []string{"IBM refused the control plane update to 1.37 because a CA rotation of the cluster is in progress (IBM code E27fd)",
-				"CAPIBM requests the update again then"}},
+				"IBM refuses control plane minor updates during a CA rotation (it applies patches meanwhile), and CAPIBM requests the update again once the rotation completes"}},
 		{name: "400 Ef9cc while the control plane refreshes is held as BlockedByClusterState", class: kubernetesservice.ClassControlPlaneNotDeployed,
 			err:     liveAPIError(t, "error-Ef9cc-updateMaster-control-plane-not-deployed.json", kubernetesservice.OpUpdateControlPlaneVersion, http.StatusBadRequest),
 			handled: true, held: true, reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByClusterStateReason,

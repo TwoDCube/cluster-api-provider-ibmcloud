@@ -854,17 +854,26 @@ func ParseCARotationDate(field, value string) (time.Time, error) {
 	return parsed.UTC(), nil
 }
 
-// CARotationReplaceWorkersCutoff returns the time before which a worker's Node must have been created for the worker
-// to be replaced in a CA rotation, from the cluster IBM reports in ready_for_rotation: the end of IBM's create step,
-// actionCompletedDate. Observed on IBM Cloud 2026-11-26 (IKS 1.36 in eu-de): the new CA appeared about 20 minutes into
-// the create step, without a change of the status, so a worker created during the step may still carry certificates of
-// the old CA; every worker created after the end of the step was created under the new CA; and IBM refused the rotate
-// with 400 Effc1 until every worker that existed at the end of the step had been replaced (0 of 2 and 1 of 2 were
-// refused, 2 of 2 accepted). The completed date can be read again from IBM after clusterctl move, and every
-// replacement CAPIBM makes is requested after it.
-// Not yet verified against IBM Cloud: which date IBM's Effc1 check compares a worker's creation with. Default: the
-// create's actionCompletedDate (above). Fallback: its actionTriggerDate, which replaces fewer workers only when one was
-// created during the step; switching is one line here plus its test.
+// CARotationReplaceWorkersCutoff returns the cutoff of the worker replacement of a CA rotation, from the cluster IBM
+// reports in ready_for_rotation: the start of IBM's create step, actionTriggerDate. Every worker of the cluster that IBM
+// created before it is to be replaced before IBM takes the rotate.
+// Confirmed by the IKS API team (2026-11-28): IBM's Effc1 check compares the workers with the create trigger (this
+// date), and it counts every worker IBM lists, also one that never joined the cluster as a Node. This reverses the
+// earlier default, the end of the create step (actionCompletedDate), which replaced every worker created during the
+// 30 to 50 minutes of the step once more than IBM needs.
+// Observed on IBM Cloud 2026-11-26 (IKS 1.36 in eu-de): IBM refused the rotate with 400 Effc1 until every worker that
+// existed when the create step began had been replaced (0 of 2 and 1 of 2 were refused, 2 of 2 accepted). IBM reports
+// no creation date for a worker (CARotationMaxListedWorkers says how CAPIBM tells which workers IBM created before the
+// cutoff). The trigger date can be read again from IBM after clusterctl move, and every replacement CAPIBM makes is
+// requested after it.
+// Not yet verified against IBM Cloud: that a worker IBM creates during the create step, after the trigger, keeps working
+// once the rotate has removed the old CA. IBM showed the new CA, cross-signed by the old one, only about 20 minutes into
+// the step (CARotationStatusCreateInProgress), so such a worker may have joined with the old CA's bundle; the earlier
+// completion-date default replaced it for that reason. Default: IBM's check is IBM's statement of which workers the
+// rotate needs replaced, so a worker it does not count is left as it is (the IKS API team's answer names the date the
+// check compares with, not this). Fallback: a worker that fails after the rotate is replaced by its pool's
+// spec.rollout.after (any policy), and should IBM say that such workers need replacing, the cutoff returns to
+// actionCompletedDate.
 //
 // Parameters:
 //   - c: the cluster as GetCluster returned it; its status must be ready_for_rotation.
@@ -879,8 +888,23 @@ func CARotationReplaceWorkersCutoff(c *kubernetesservice.Cluster) (time.Time, er
 		return time.Time{}, fmt.Errorf("the worker cutoff of a CA rotation exists only in %s, not in %q",
 			CARotationStatusReadyForRotation, status)
 	}
-	return ParseCARotationDate("actionCompletedDate", c.CARotationCompletedDate)
+	return ParseCARotationDate("actionTriggerDate", c.CARotationTriggerDate)
 }
+
+// CARotationMaxListedWorkers is how many worker IDs status.certificateAuthority.rotation.workers holds (the API's
+// MaxItems). IBM reports no creation date for a worker. Observed on IBM Cloud 2026-11-16 to 2026-11-26 (eu-de, IKS 1.36
+// and ROKS 4.21; every getWorkers answer captured then, kubernetesservice's testdata/*-getWorkers-*.json): a worker
+// carries its ID, lifecycle (states, operating systems, messages and their dates), health, kubeVersion, flavor,
+// location, pool and network interfaces, and IBM's published API specification (GetVPCWorkerResponse, captured
+// 2026-11-17) has no other field. So the control plane lists the cluster's workers once at the start of a CA rotation
+// it drives, while IBM runs the create step, and the pools count a worker in that listing as created before the cutoff
+// (CARotationCutoff): it tells the workers IBM's rotate waits for that have no Node, or whose Node joined after the
+// cutoff (a worker IBM was creating when the rotation began), from the ones IBM created after the listing. IBM
+// documents at most 500 worker nodes per cluster (https://cloud.ibm.com/docs/containers?topic=containers-limitations,
+// last updated 2026-11-11), so 1000 leaves room should IBM raise that limit. Not yet verified against IBM Cloud: a
+// cluster with more workers; default: a longer listing is recorded without IDs, and the pools then tell the workers by
+// their Nodes alone (the rule before the listing); fallback: a larger MaxItems.
+const CARotationMaxListedWorkers = 1000
 
 // CARotationStartSkew is how much earlier than spec.certificateAuthority.rotateAfter IBM's actionTriggerDate of a
 // create may be for the rotation to still count as one that began at or after it: IBM's clock and the controller's may
@@ -891,45 +915,119 @@ func CARotationReplaceWorkersCutoff(c *kubernetesservice.Cluster) (time.Time, er
 const CARotationStartSkew = 2 * time.Minute
 
 // CARotationRequestAllowed reports whether CAPIBM sends a CA rotation request (createCA or rotateCACert) for the cluster
-// as IBM reports it: masterState "deployed" (controlPlaneStateDeployed) and a cluster state in which CAPIBM would also
-// send a control plane update (not in VersionUpdateBlockedStates). Otherwise it returns false and the state that holds
-// the request.
+// as IBM reports it: the control plane deployed (masterState "deployed", controlPlaneStateDeployed), or updating for a
+// patch IBM applies on its own (IsControlPlanePatchUpdate), and a cluster state in which CAPIBM would also send a
+// control plane update (not in VersionUpdateBlockedStates), the state "updating" of such a patch included. Otherwise it
+// returns false and the state that holds the request.
 // Observed on IBM Cloud 2026-11-26 (IKS 1.36 and ROKS 4.22 in eu-de): IBM took both requests with state normal and
-// masterState deployed, and refreshes the control plane in both steps. Not yet verified against IBM Cloud: whether IBM
-// takes them in the other states CAPIBM allows (for example warning, which IBM reports for clusters with few workers
-// per zone); default: the control plane update's rule, because both steps refresh the control plane; fallback: only
-// state normal. IBM's refusal in such a state is classified by its status (RotationRefused or a retry), so the default
-// fails safe.
+// masterState deployed, and refreshes the control plane in both steps.
+// Confirmed by the IKS API team (2026-11-28): the cluster states warning and critical do not prohibit state transitions,
+// so a cluster in either takes createCA and rotateCACert (warning, which IBM reports for clusters with few workers per
+// zone, and critical are therefore allowed); and IBM applies control plane patches while a CA rotation is in progress,
+// so a patch does not hold a CA request. Not yet verified against IBM Cloud: whether IBM takes a CA request while it
+// applies a patch, and in scaled_down (VersionUpdateBlockedStates allows it, as before: a request IBM refuses there is
+// classified by its answer); default: send it; fallback: IBM's busy answer (409, or 400 Ef9cc while it updates the
+// control plane) is WaitingForIBM and the request is sent again when its hold ends (CARotationCallOutcome), never
+// terminal, and a refusal a retry does not fix is RotationRefused for an hour, so the default fails safe.
 //
 // Parameters:
 //   - c: the cluster as GetCluster returned it; nil is not allowed.
 func CARotationRequestAllowed(c *kubernetesservice.Cluster) (bool, string) {
-	switch {
-	case c == nil:
+	if c == nil {
 		return false, "no IBM cluster"
-	case c.ControlPlaneState != controlPlaneStateDeployed:
+	}
+	patch := IsControlPlanePatchUpdate(c)
+	switch {
+	case c.ControlPlaneState != controlPlaneStateDeployed && (c.ControlPlaneState != controlPlaneStateRefreshing || !patch):
 		return false, "masterState " + cpToken(c.ControlPlaneState)
-	case slices.Contains(VersionUpdateBlockedStates(), c.State):
+	case slices.Contains(VersionUpdateBlockedStates(), c.State) && (c.State != clusterStateUpdating || !patch):
 		return false, "state " + c.State
 	default:
 		return true, ""
 	}
 }
 
+// IsControlPlanePatchUpdate reports whether the control plane update IBM shows for the cluster is a patch: IBM names a
+// target version (the <desired> of masterKubeVersion's "<actual> --> <desired> (pending)", else targetVersion) that is
+// newer than the version the control plane runs and on its minor. CAPIBM requests only minors, so such an update is
+// one IBM applies on its own.
+// Confirmed by the IKS API team (2026-11-28): IBM applies control plane patches while a CA rotation is in progress and
+// denies minor updates then. So a patch holds no step of a CA rotation: not its start (CARotationRequestAllowed and
+// DecideCARotation's WaitingForVersionUpdate), not its requests, and not the worker replacements it waits for
+// (VersionUpdateHoldsWorkers). Not yet verified against IBM Cloud: how IBM shows a patch of its own (see
+// IsVersionUpdatePending); default: a newer targetVersion on the same minor, or the arrow form; fallback: an update
+// that names no target, or one that does not parse, is not a patch, so it holds as a minor update would (fail safe).
+// nil is no patch.
+//
+// Parameters:
+//   - c: the cluster as GetCluster returned it, or as the control plane's status recorded it.
+func IsControlPlanePatchUpdate(c *kubernetesservice.Cluster) bool {
+	current, target, named := controlPlaneUpdateTarget(c)
+	if !named || target.MinorVersion() != current.MinorVersion() {
+		return false
+	}
+	newer, err := target.CompareFixPack(current)
+	return err == nil && newer > 0
+}
+
+// IsControlPlaneMinorUpdate reports whether the control plane update IBM shows for the cluster is a minor update: IBM
+// names a target version (as for IsControlPlanePatchUpdate) on another minor than the one the control plane runs.
+// Confirmed by the IKS API team (2026-11-28): IBM denies control plane minor updates while a CA rotation is in progress,
+// so such an update holds the start of a CA rotation with IBM's refusal as the reason (DecideCARotation's
+// WaitingForVersionUpdate). Not yet verified against IBM Cloud: how IBM shows an update of its own (see
+// IsVersionUpdatePending); default: the target of the arrow form, else targetVersion; fallback: an update that names no
+// target, or one that does not parse, is neither a minor nor a patch, holds the start all the same (fail safe), and the
+// message says that CAPIBM cannot tell which it is. nil is no minor update.
+//
+// Parameters:
+//   - c: the cluster as GetCluster returned it, or as the control plane's status recorded it.
+func IsControlPlaneMinorUpdate(c *kubernetesservice.Cluster) bool {
+	current, target, named := controlPlaneUpdateTarget(c)
+	return named && target.MinorVersion() != current.MinorVersion()
+}
+
+// controlPlaneUpdateTarget returns the version the control plane runs and the target IBM names for an update of it, both
+// without the " (pending)" marker, and true when IBM names a target CAPIBM can read: the <desired> of masterKubeVersion's
+// "<actual> --> <desired> (pending)", else targetVersion. It returns false for nil, for a masterKubeVersion that does
+// not parse, and for an update without a readable target. Not yet verified against IBM Cloud: how IBM shows an update
+// of its own (see IsVersionUpdatePending); default: those two forms, in that order; fallback: no target, which the
+// callers treat as an update they cannot classify (fail safe).
+//
+// Parameters:
+//   - c: the cluster as GetCluster returned it, or as the control plane's status recorded it.
+func controlPlaneUpdateTarget(c *kubernetesservice.Cluster) (ibmversion.Version, ibmversion.Version, bool) {
+	if c == nil {
+		return ibmversion.Version{}, ibmversion.Version{}, false
+	}
+	current, err := ibmversion.Parse(c.ControlPlaneKubeVersion)
+	if err != nil {
+		return ibmversion.Version{}, ibmversion.Version{}, false
+	}
+	target, named := current.PendingTarget()
+	if !named {
+		if c.TargetVersion == "" {
+			return ibmversion.Version{}, ibmversion.Version{}, false
+		}
+		if target, err = ibmversion.Parse(c.TargetVersion); err != nil {
+			return ibmversion.Version{}, ibmversion.Version{}, false
+		}
+	}
+	return current.WithoutPending(), target.WithoutPending(), true
+}
+
 // IsVersionUpdateRunning reports whether IBM is applying a control plane update or refresh right now: the cluster state
 // or masterState is "updating" (clusterStateUpdating), as opposed to an update IBM only shows queued (a " (pending)"
 // marker or a newer targetVersion with the control plane deployed, which IsVersionUpdatePending also counts). It is
-// read only while a CA rotation waits in ready_for_rotation for the workers, where a queued update must not hold the
-// workers: IBM holds control plane updates during a CA rotation (CARotationBlocksVersionUpdate: documented, and
-// updateMaster answered 409 E27fd in all three steps, observed on IBM Cloud 2026-11-26), and the rotation waits for
-// those very workers, so the update would wait for the workers and the workers for the update
-// (VersionUpdateHoldsWorkers).
-// Not yet verified against IBM Cloud: whether IBM queues, or even applies, a control plane patch of its own while a CA
-// rotation waits in ready_for_rotation (the live rotations of 2026-11-26 showed targetVersion equal to the control
-// plane's version in every step). Default: IBM holds it like a requested update, so a queued patch does not hold the CA
-// replacements. Fallback: none needed in code; should IBM apply the patch anyway, it reports the cluster state or
-// masterState "updating", which this function reports, and the replacements wait until the update has finished. nil is
-// not running.
+// read only while a CA rotation waits in ready_for_rotation for the workers, where neither a queued update nor a patch
+// may hold the workers: IBM refuses control plane minor updates during a CA rotation (CARotationBlocksVersionUpdate)
+// and applies patches meanwhile, and the rotation waits for those very workers, so a queued update would wait for
+// the workers and the workers for the update (VersionUpdateHoldsWorkers). A patch IBM applies
+// (IsControlPlanePatchUpdate) keeps the workers on their minor, so the replacements go on during it.
+// Confirmed by the IKS API team (2026-11-28): IBM applies control plane patches while a CA rotation is in progress and
+// denies minor updates. Observed on IBM Cloud 2026-11-26: updateMaster answered 409 E27fd in all three steps of a CA
+// rotation, and the live rotations showed targetVersion equal to the control plane's version in every step. So an
+// update that runs during ready_for_rotation and is not a patch is one IBM shows without a target (a refresh); the
+// replacements wait until it has finished. nil is not running.
 //
 // Parameters:
 //   - c: the cluster as GetCluster returned it, or as the control plane's status recorded it.
@@ -1077,6 +1175,9 @@ func IsCARotationInProgress(status string) bool {
 // Observed on IBM Cloud 2026-11-26 (IKS 1.36 and ROKS 4.22 in eu-de): updateMaster answered 409 E27fd ("The cluster
 // master cannot be updated while a CA rotation is in progress.") in all three steps (400 Ef9cc while the control plane
 // refreshed), and its answer before the first rotation again after rotation_complete.
+// Confirmed by the IKS API team (2026-11-28): IBM denies control plane minor updates while a CA rotation is in progress
+// and applies its own patches then. CAPIBM requests only minors, so what this holds is exactly what IBM refuses, and
+// the hold names that refusal (BlockedByCARotation); nothing of CAPIBM's waits for a patch (IsControlPlanePatchUpdate).
 //
 // Parameters:
 //   - status: caCertRotationStatus.status of the cluster (kubernetesservice.Cluster.CARotationStatus).
@@ -1820,16 +1921,16 @@ func OutboundTrafficProtectionLostAnswerBackoff(attempts int32) time.Duration {
 
 // OutboundTrafficProtectionChangeBlocker returns why CAPIBM sends no outbound traffic protection change for the cluster
 // now, as the end of a sentence ("CAPIBM changes the protection once ..."), or "" when it may: IBM reports the control
-// plane deployed (lifecycle.masterState "deployed"), the cluster state normal or warning, no control plane update
-// pending or running (IsVersionUpdatePending) and no step of a CA rotation running (IsCARotationInProgress).
+// plane deployed (lifecycle.masterState "deployed"), the cluster state normal, warning or critical, no control plane
+// update pending or running (IsVersionUpdatePending) and no step of a CA rotation running (IsCARotationInProgress).
 // Observed on IBM Cloud (the harness requests above): IBM accepted the change with masterState deployed in the cluster
-// states deployed (7 requests) and normal (6 requests). Not yet verified against IBM Cloud: the state warning, which
-// IBM documents as worker availability (or a failed control plane operation), not the control plane (default: allowed,
-// so that a cluster with one failed worker can still change its protection; fallback: hold it like the other states);
-// and a change during a control plane update or a step of a CA rotation (default: held, because IBM refreshes the
-// control plane then and a held change only waits; fallback: allow it). The create states deployed and pending are held
-// too: the create request carries the value, so a change is needed only when the spec changed during the create, and it
-// waits for normal.
+// states deployed (7 requests) and normal (6 requests). Confirmed by the IKS API team (2026-11-28): the cluster states
+// warning and critical do not prohibit state transitions, so a cluster in either (IBM documents them as the
+// availability of the workers or the control plane) can still change its protection.
+// Not yet verified against IBM Cloud: a change during a control plane update or a step of a CA rotation (default: held,
+// because IBM refreshes the control plane then and a held change only waits; fallback: allow it). The create states
+// deployed and pending are held too: the create request carries the value, so a change is needed only when the spec
+// changed during the create, and it waits for normal.
 //
 // Parameters:
 //   - c: the cluster as GetCluster returned it; nil gives a reason.
@@ -1839,8 +1940,8 @@ func OutboundTrafficProtectionChangeBlocker(c *kubernetesservice.Cluster) string
 		return "CAPIBM has read the IBM cluster"
 	case c.ControlPlaneState != controlPlaneStateDeployed:
 		return fmt.Sprintf("IBM reports the control plane deployed (masterState is %s)", cpToken(c.ControlPlaneState))
-	case c.State != ibmStateNormal && c.State != ibmStateWarning:
-		return fmt.Sprintf("IBM reports the cluster normal or warning (state is %s)", cpToken(c.State))
+	case c.State != ibmStateNormal && c.State != ibmStateWarning && c.State != ibmStateCritical:
+		return fmt.Sprintf("IBM reports the cluster normal, warning or critical (state is %s)", cpToken(c.State))
 	case IsCARotationInProgress(c.CARotationStatus):
 		return fmt.Sprintf("IBM has finished the step of the CA rotation it works on (%s)", strings.TrimSpace(c.CARotationStatus))
 	case IsVersionUpdatePending(c):
@@ -1854,11 +1955,14 @@ func OutboundTrafficProtectionChangeBlocker(c *kubernetesservice.Cluster) string
 // unsupported and update_canceled are not in it: in both IBM says the control plane must be updated (update_canceled is
 // reported first, see IsVersionUpdateCanceled), and the failure states of IsVersionUpdateFailed are decided before it.
 // Confirmed by the IKS API team (2026-11-23): updateMaster may also be sent in scaled_down, which is therefore not in
-// it. Not yet verified against IBM Cloud: the other states, taken from IBM's documentation
-// (https://cloud.ibm.com/docs/containers?topic=containers-cluster-states-reference); fallback: adjust the list.
+// it. Confirmed by the IKS API team (2026-11-28): the cluster states warning and critical do not prohibit state
+// transitions, so neither is in it (critical was, after IBM's documentation, until then); warning and critical tell
+// the health of the workers and the control plane, not a step of IBM's. Not yet verified against IBM Cloud: the other
+// states, taken from IBM's documentation (https://cloud.ibm.com/docs/containers?topic=containers-cluster-states-reference);
+// fallback: adjust the list.
 func VersionUpdateBlockedStates() []string {
-	return []string{"requested", "deploying", clusterStateUpdating, clusterStateUnavailable, "critical", "deleting",
-		"deleted", "aborted", "delete_failed", "deploy_failed", "create_failed"}
+	return []string{"requested", "deploying", clusterStateUpdating, clusterStateUnavailable, "deleting", "deleted",
+		"aborted", "delete_failed", "deploy_failed", "create_failed"}
 }
 
 // Worker rollouts.

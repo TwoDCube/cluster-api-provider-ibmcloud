@@ -203,7 +203,7 @@ func TestDecideOutboundTrafficProtection(t *testing.T) {
 				"spec.outboundTrafficProtection asks for Disabled; CAPIBM changes it once IBM reports the control plane deployed (masterState is updating)"}},
 		{name: "row 6: the cluster is still being created", in: OutboundTrafficProtectionInput{Desired: disabled,
 			Cluster: otpWith("enabled", func(c *kubernetesservice.Cluster) { c.State = "pending" })},
-			wantStatus: metav1.ConditionFalse, wantReason: waiting, wantMessage: []string{"normal or warning (state is pending)"}},
+			wantStatus: metav1.ConditionFalse, wantReason: waiting, wantMessage: []string{"normal, warning or critical (state is pending)"}},
 		{name: "row 6: a CA rotation step runs", in: OutboundTrafficProtectionInput{Desired: disabled,
 			Cluster: otpWith("enabled", func(c *kubernetesservice.Cluster) { c.CARotationStatus = CARotationStatusRotating })},
 			wantStatus: metav1.ConditionFalse, wantReason: waiting, wantMessage: []string{"step of the CA rotation it works on (rotating)"}},
@@ -230,7 +230,7 @@ func TestDecideOutboundTrafficProtection(t *testing.T) {
 			CARotationRequested: controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCreatingCertificateAuthorityReason},
 			wantStatus: metav1.ConditionFalse, wantReason: waiting, wantMessage: []string{"the CA rotation it works on (create_in_progress)"}},
 		{name: "row 6: an expired request stays on record while the change is blocked", in: OutboundTrafficProtectionInput{Desired: disabled,
-			Cluster: otpWith("enabled", func(c *kubernetesservice.Cluster) { c.State = "critical" }),
+			Cluster: otpWith("enabled", func(c *kubernetesservice.Cluster) { c.State = "unavailable" }),
 			Change:  otpRecord(disabled, -time.Hour, 2, true)},
 			wantStatus: metav1.ConditionFalse, wantReason: waiting, wantChange: otpRecord(disabled, -time.Hour, 2, true)},
 		// Row 7.
@@ -315,8 +315,11 @@ func TestOutboundTrafficProtectionAssumptions(t *testing.T) {
 		{name: "control plane state not reported", cluster: otpWith("enabled", func(c *kubernetesservice.Cluster) { c.ControlPlaneState = "" }),
 			want: "IBM reports the control plane deployed (masterState is not reported)"},
 		{name: "deployed during the create", cluster: otpWith("enabled", func(c *kubernetesservice.Cluster) { c.State = "deployed" }),
-			want: "IBM reports the cluster normal or warning (state is deployed)"},
-		{name: "critical", cluster: otpWith("enabled", func(c *kubernetesservice.Cluster) { c.State = "critical" }), want: "IBM reports the cluster normal or warning (state is critical)"},
+			want: "IBM reports the cluster normal, warning or critical (state is deployed)"},
+		{name: "unavailable", cluster: otpWith("enabled", func(c *kubernetesservice.Cluster) { c.State = "unavailable" }),
+			want: "IBM reports the cluster normal, warning or critical (state is unavailable)"},
+		// Confirmed by the IKS API team (2026-11-28): warning and critical do not prohibit state transitions.
+		{name: "critical", cluster: otpWith("enabled", func(c *kubernetesservice.Cluster) { c.State = "critical" }), want: ""},
 		{name: "create_in_progress", cluster: otpWith("enabled", func(c *kubernetesservice.Cluster) { c.CARotationStatus = CARotationStatusCreateInProgress }),
 			want: "IBM has finished the step of the CA rotation it works on (create_in_progress)"},
 		{name: "pending marker", cluster: otpWith("enabled", func(c *kubernetesservice.Cluster) {

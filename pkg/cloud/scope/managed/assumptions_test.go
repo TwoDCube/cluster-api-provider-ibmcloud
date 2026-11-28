@@ -1506,12 +1506,13 @@ func TestVersionUpdateDecisionPoints(t *testing.T) {
 	g.Expect(VersionUpdatePendingGrace).To(Equal(5 * time.Minute))
 	g.Expect(VersionUpdateResendAfter).To(Equal(time.Hour))
 	blocked := VersionUpdateBlockedStates()
-	g.Expect(blocked).To(ConsistOf("requested", "deploying", "updating", "unavailable", "critical", "deleting", "deleted",
+	g.Expect(blocked).To(ConsistOf("requested", "deploying", "updating", "unavailable", "deleting", "deleted",
 		"aborted", "delete_failed", "deploy_failed", "create_failed"))
-	// IBM accepts an update in these states (scaled_down: confirmed by the IKS API team), so they never block; the
-	// failed and canceled states are decided before the blocked ones.
+	// IBM accepts an update in these states (scaled_down: confirmed by the IKS API team, 2026-11-23; warning and
+	// critical: confirmed by the IKS API team, 2026-11-28, they do not prohibit state transitions), so they never block;
+	// the failed and canceled states are decided before the blocked ones.
 	g.Expect(blocked).NotTo(ContainElements("unsupported", "update_canceled", "scaled_down", "update_failed", "normal",
-		"warning", "pending", "deployed"))
+		"warning", "critical", "pending", "deployed"))
 }
 
 // TestIsVersionUpdateFailed pins the broad detection of a failed control plane update: the state IBM reports it as is
