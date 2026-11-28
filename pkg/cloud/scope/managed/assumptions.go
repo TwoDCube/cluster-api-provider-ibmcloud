@@ -1012,9 +1012,10 @@ func IsControlPlaneUpdatingInService(c *kubernetesservice.Cluster) bool {
 // 33 to 50 minutes, IBM refreshed the control plane meanwhile (IsControlPlaneRefreshingForCA), and for about a minute
 // of the create's refresh some API server replicas rejected the new admin certificate. It is false for:
 //   - ready_for_rotation: IBM has finished and waits for the workers to be replaced and for the rotate request, which
-//     takes as long as the drained replacements when CAPIBM drives the rotation, and days if need be otherwise; a
-//     one-minute poll would last as long, so the steady poll notices the next step (CARotationBlocksVersionUpdate still
-//     holds control plane updates);
+//     takes as long as the drained replacements when CAPIBM replaces the workers (pools whose policy is Automatic), and
+//     days if need be otherwise (Manual pools wait for their owner's spec.rollout.after, and a rotation CAPIBM does
+//     not drive for its owner); a one-minute poll would last as long, so the steady poll notices the next step
+//     (CARotationBlocksVersionUpdate still holds control plane updates);
 //   - rotation_complete and "": nothing runs; a cluster that rotated once stays at rotation_complete for good;
 //   - an unknown value: CAPIBM cannot tell whether IBM works on it, and a one-minute poll could last for good; it
 //     holds control plane updates (CARotationBlocksVersionUpdate), and the 401 and TLS rules of the kubeconfig step

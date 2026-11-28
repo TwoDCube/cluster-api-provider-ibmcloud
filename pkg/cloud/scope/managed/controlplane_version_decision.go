@@ -1178,10 +1178,11 @@ func controlPlaneProduct(d controlplanev1.Distribution) string {
 }
 
 // caRotationBlockMessage returns the BlockedByCARotation message of row 4 for the step of the CA rotation IBM reports:
-// what IBM works on, or, for ready_for_rotation, what finishes the rotation (caRotationNextStep: CAPIBM replaces every
-// worker and rotates while spec.certificateAuthority.rotateAfter asks for this rotation; otherwise that field is what
-// lets CAPIBM finish it), because IBM holds control plane updates until the rotation completes. CAPIBM drives the
-// rotation to its end before it requests the update; the owner never runs a CLI step.
+// what IBM works on, or, for ready_for_rotation, what finishes the rotation (caRotationNextStep: the workers are
+// replaced, by CAPIBM in Automatic pools and by spec.rollout.after in Manual ones, and CAPIBM rotates while
+// spec.certificateAuthority.rotateAfter asks for this rotation; otherwise that field is what lets CAPIBM finish it),
+// because IBM holds control plane updates until the rotation completes. CAPIBM drives the rotation to its end before it
+// requests the update; the owner never runs a CLI step.
 //
 // Parameters:
 //   - c: the cluster; CARotationBlocksVersionUpdate is true for its status.

@@ -608,8 +608,8 @@ func TestDecideControlPlaneAction(t *testing.T) {
 			}},
 		{name: "CA rotation: a rotation CAPIBM drives waits for the workers", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
 			message: []string{"IBM created a new CA for cluster", "(CA rotation status ready_for_rotation)",
-				"CAPIBM replaces every worker of the Cluster's IBMCloudManagedMachinePools and then rotates to the new CA " +
-					"(spec.certificateAuthority.rotateAfter; CertificateAuthorityUpToDate shows the progress)",
+				caWorkersReplacedBy + ", and then CAPIBM rotates to the new CA (spec.certificateAuthority.rotateAfter; " +
+					"CertificateAuthorityUpToDate shows the progress)",
 				"so the update to 1.37 waits"},
 			in: func() ControlPlaneVersionInput {
 				in := withCARotation(fx.iks("1.37"), "ready_for_rotation", "2026-11-20T10:00:00+0000", "2026-11-20T10:06:00+0000")
@@ -618,8 +618,8 @@ func TestDecideControlPlaneAction(t *testing.T) {
 			}},
 		{name: "CA rotation: ROKS rotation started outside CAPIBM names the field that lets CAPIBM finish it", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByCARotationReason,
 			message: []string{"(CA rotation status ready_for_rotation)",
-				"set spec.certificateAuthority.rotateAfter to 2026-11-20T10:00:00Z, when its create step began, to let CAPIBM replace every worker " +
-					"and rotate to the new CA", "so the update to 4.22 waits"},
+				"set spec.certificateAuthority.rotateAfter to 2026-11-20T10:00:00Z, when its create step began, to let CAPIBM finish " +
+					"it: " + caWorkersReplacedBy + ", and CAPIBM rotates to the new CA", "so the update to 4.22 waits"},
 			in: func() ControlPlaneVersionInput {
 				return withCARotation(fx.roks("4.22"), "ready_for_rotation", "2026-11-20T10:00:00+0000", "2026-11-20T10:06:00+0000")
 			}},
