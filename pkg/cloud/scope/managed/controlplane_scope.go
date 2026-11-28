@@ -97,6 +97,11 @@ type ControlPlaneScope struct {
 	kubeconfigSecret       *corev1.Secret
 	kubeconfigSecretLoaded bool
 
+	// notFoundChecked records that this deletion reconcile checked the stored kubeconfig of a known IBM cluster that IBM
+	// answers with 404, before CAPIBM's own DELETE (keepWhileKubeconfigAuthenticates); a deletion reconcile without that
+	// check ends the series of checks (endNotFoundSeriesUnlessChecked).
+	notFoundChecked bool
+
 	// kubeconfigRequeue is managedkubeconfig.Decide's RequeueAfter of this reconcile (KubeconfigRequeueAfter).
 	kubeconfigRequeue time.Duration
 

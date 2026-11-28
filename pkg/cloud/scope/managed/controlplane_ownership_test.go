@@ -37,6 +37,7 @@ import (
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 
 	controlplanev1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/controlplane/v1alpha1"
+	infrav1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/v1alpha1"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/credentials"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
 	ksmock "sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice/mock"
@@ -93,6 +94,9 @@ func newOwnershipFixture(t *testing.T, distribution controlplanev1.Distribution,
 		Spec: controlplanev1.IBMCloudManagedControlPlaneSpec{Distribution: distribution}}
 	scope, err := NewControlPlaneScope(params, cluster, cp, cpNoPersist)
 	g.Expect(err).NotTo(HaveOccurred())
+	// The proof runs after decideBinding loaded the IBMCloudManagedCluster, whose resource group goes with getCACert.
+	scope.InfraCluster = &infrav1.IBMCloudManagedCluster{Spec: infrav1.IBMCloudManagedClusterSpec{
+		ResourceGroup: infrav1.ResourceGroupReference{ID: testResourceGroupID}}}
 	identity := credentials.Identity{Key: credentials.ControllerKey(), Description: credentials.ControllerDescription}
 	return &ownershipFixture{scope: scope, clients: &controlPlaneClients{identity: identity, kubernetes: kube}, kube: kube, prober: prober}
 }
@@ -150,7 +154,7 @@ func TestProveOwnership(t *testing.T) {
 			name: "an admin certificate of another identity proves ownership by the access review", distribution: controlplanev1.DistributionKubernetes,
 			value: movedKubeconfig(t, cert),
 			expect: func(f *ownershipFixture) {
-				f.kube.EXPECT().GetCACertificate(gomock.Any(), "iksclusterid00000001").Return(caAnswer, nil)
+				f.kube.EXPECT().GetCACertificate(gomock.Any(), "iksclusterid00000001", testResourceGroupID).Return(caAnswer, nil)
 			},
 			answer: func(kubeconfig []byte) (workloadprobe.Result, error) {
 				// The kubeconfig is rebuilt with the candidate's control plane URL and the getCACert CA, never the
@@ -166,7 +170,7 @@ func TestProveOwnership(t *testing.T) {
 		{
 			name: "access review denied is not proof", distribution: controlplanev1.DistributionKubernetes, value: movedKubeconfig(t, cert),
 			expect: func(f *ownershipFixture) {
-				f.kube.EXPECT().GetCACertificate(gomock.Any(), "iksclusterid00000001").Return(caAnswer, nil)
+				f.kube.EXPECT().GetCACertificate(gomock.Any(), "iksclusterid00000001", testResourceGroupID).Return(caAnswer, nil)
 			},
 			answer: func([]byte) (workloadprobe.Result, error) {
 				denied := admin
@@ -179,7 +183,7 @@ func TestProveOwnership(t *testing.T) {
 		{
 			name: "an expired credential is not proof", distribution: controlplanev1.DistributionKubernetes, value: movedKubeconfig(t, cert),
 			expect: func(f *ownershipFixture) {
-				f.kube.EXPECT().GetCACertificate(gomock.Any(), "iksclusterid00000001").Return(caAnswer, nil)
+				f.kube.EXPECT().GetCACertificate(gomock.Any(), "iksclusterid00000001", testResourceGroupID).Return(caAnswer, nil)
 			},
 			answer: func([]byte) (workloadprobe.Result, error) {
 				return workloadprobe.Result{}, &workloadprobe.ProbeError{Reason: workloadprobe.FailureUnauthorized, Step: "SelfSubjectReview",
@@ -190,7 +194,7 @@ func TestProveOwnership(t *testing.T) {
 		{
 			name: "IKS cluster CA fails TLS, the system roots pass", distribution: controlplanev1.DistributionKubernetes, value: movedKubeconfig(t, cert),
 			expect: func(f *ownershipFixture) {
-				f.kube.EXPECT().GetCACertificate(gomock.Any(), "iksclusterid00000001").Return(caAnswer, nil)
+				f.kube.EXPECT().GetCACertificate(gomock.Any(), "iksclusterid00000001", testResourceGroupID).Return(caAnswer, nil)
 			},
 			answer: func(kubeconfig []byte) (workloadprobe.Result, error) {
 				if info, err := managedkubeconfig.Inspect(kubeconfig); err == nil && info.Trust == managedkubeconfig.ClusterCA {
@@ -208,7 +212,7 @@ func TestProveOwnership(t *testing.T) {
 		{
 			name: "no trust mode verifies", distribution: controlplanev1.DistributionOpenShift, value: movedKubeconfig(t, cert),
 			expect: func(f *ownershipFixture) {
-				f.kube.EXPECT().GetCACertificate(gomock.Any(), "iksclusterid00000001").Return(caAnswer, nil)
+				f.kube.EXPECT().GetCACertificate(gomock.Any(), "iksclusterid00000001", testResourceGroupID).Return(caAnswer, nil)
 			},
 			answer:    func([]byte) (workloadprobe.Result, error) { return workloadprobe.Result{}, tlsFailure },
 			wantProof: OwnershipProofFailed, wantProbes: 2,
@@ -232,7 +236,7 @@ func TestProveOwnership(t *testing.T) {
 		{
 			name: "getCACert fails", distribution: controlplanev1.DistributionKubernetes, value: movedKubeconfig(t, cert),
 			expect: func(f *ownershipFixture) {
-				f.kube.EXPECT().GetCACertificate(gomock.Any(), "iksclusterid00000001").
+				f.kube.EXPECT().GetCACertificate(gomock.Any(), "iksclusterid00000001", testResourceGroupID).
 					Return(nil, &kubernetesservice.APIError{Operation: kubernetesservice.OpGetCACertificate, StatusCode: http.StatusBadGateway})
 			},
 			wantErr: "fetching the CA of IBM cluster iksclusterid00000001 for the ownership proof",
@@ -270,21 +274,25 @@ func TestIBMClusterNotVisibleMessage(t *testing.T) {
 		account string
 		want    string
 	}{
-		{name: "names the identity by its description and the recorded account", account: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
-			want: "The credentials of the CAPIBM controller identity cannot see IBM cluster iksclusterid00000001 in account " +
-				"a1b2c3d4e5f60718293a4b5c6d7e8f90, but its kubeconfig Secret still authenticates against it; check the account and " +
-				"IAM scope of those credentials. CAPIBM keeps the finalizer ibmcloudmanagedcontrolplane.controlplane.cluster.x-k8s.io " +
-				"and never deletes a cluster it cannot see; remove the finalizer by hand to orphan the IBM cluster"},
+		{name: "names the identity by its description, the resource group and the recorded account",
+			account: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+			want: "The credentials of the CAPIBM controller identity cannot see IBM cluster iksclusterid00000001 in resource group " +
+				testResourceGroupID + " of account a1b2c3d4e5f60718293a4b5c6d7e8f90, but its kubeconfig Secret still authenticates " +
+				"against it; check that the cluster is in that resource group (spec.resourceGroup.id of the IBMCloudManagedCluster), " +
+				"and the account and IAM scope of those credentials. CAPIBM keeps the finalizer " +
+				"ibmcloudmanagedcontrolplane.controlplane.cluster.x-k8s.io and never deletes a cluster it cannot see; remove the " +
+				"finalizer by hand to orphan the IBM cluster"},
 		{name: "without a recorded account", want: "The credentials of the CAPIBM controller identity cannot see IBM cluster " +
-			"iksclusterid00000001 in its IBM Cloud account, but its kubeconfig Secret still authenticates against it; check the " +
-			"account and IAM scope of those credentials. CAPIBM keeps the finalizer " +
+			"iksclusterid00000001 in resource group " + testResourceGroupID + " of its IBM Cloud account, but its kubeconfig " +
+			"Secret still authenticates against it; check that the cluster is in that resource group (spec.resourceGroup.id of " +
+			"the IBMCloudManagedCluster), and the account and IAM scope of those credentials. CAPIBM keeps the finalizer " +
 			"ibmcloudmanagedcontrolplane.controlplane.cluster.x-k8s.io and never deletes a cluster it cannot see; remove the " +
 			"finalizer by hand to orphan the IBM cluster"},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-			got := IBMClusterNotVisibleMessage(credentials.ControllerDescription, "iksclusterid00000001", tc.account)
+			got := IBMClusterNotVisibleMessage(credentials.ControllerDescription, "iksclusterid00000001", testResourceGroupID, tc.account)
 			g.Expect(got).To(Equal(tc.want))
 			g.Expect(got).NotTo(MatchRegexp(`(?i)ibmid-|iam-serviceid-|@|KubeCert`), "no IAM ID, e-mail or certificate subject")
 		})
@@ -293,15 +301,16 @@ func TestIBMClusterNotVisibleMessage(t *testing.T) {
 
 func TestIBMClusterNotCheckedMessage(t *testing.T) {
 	g := NewWithT(t)
-	got := IBMClusterNotCheckedMessage(credentials.ControllerDescription, "iksclusterid00000001", "a1b2c3d4e5f60718293a4b5c6d7e8f90",
-		"SelfSubjectReview failed (Unreachable)")
-	g.Expect(got).To(Equal("The credentials of the CAPIBM controller identity cannot see IBM cluster iksclusterid00000001 in account " +
-		"a1b2c3d4e5f60718293a4b5c6d7e8f90; its kubeconfig Secret authenticated against it before but cannot be checked now " +
-		"(SelfSubjectReview failed (Unreachable)); check the account and IAM scope of those credentials. CAPIBM keeps the " +
-		"finalizer ibmcloudmanagedcontrolplane.controlplane.cluster.x-k8s.io and never deletes a cluster it cannot see; remove " +
-		"the finalizer by hand to orphan the IBM cluster"))
+	got := IBMClusterNotCheckedMessage(credentials.ControllerDescription, "iksclusterid00000001", testResourceGroupID,
+		"a1b2c3d4e5f60718293a4b5c6d7e8f90", "SelfSubjectReview failed (Unreachable)")
+	g.Expect(got).To(Equal("The credentials of the CAPIBM controller identity cannot see IBM cluster iksclusterid00000001 in resource " +
+		"group " + testResourceGroupID + " of account a1b2c3d4e5f60718293a4b5c6d7e8f90; its kubeconfig Secret authenticated " +
+		"against it before but cannot be checked now (SelfSubjectReview failed (Unreachable)); check that the cluster is in " +
+		"that resource group (spec.resourceGroup.id of the IBMCloudManagedCluster), and the account and IAM scope of those " +
+		"credentials. CAPIBM keeps the finalizer ibmcloudmanagedcontrolplane.controlplane.cluster.x-k8s.io and never deletes a " +
+		"cluster it cannot see; remove the finalizer by hand to orphan the IBM cluster"))
 	g.Expect(got).NotTo(MatchRegexp(`(?i)ibmid-|iam-serviceid-|@|KubeCert`), "a credential message names no IAM ID, e-mail address or certificate subject")
-	g.Expect(IBMClusterNotCheckedMessage(credentials.ControllerDescription, "c1", "", "x")).To(ContainSubstring(" in its IBM Cloud account;"))
+	g.Expect(IBMClusterNotCheckedMessage(credentials.ControllerDescription, "c1", "rg", "", "x")).To(ContainSubstring(" in resource group rg of its IBM Cloud account;"))
 }
 
 func TestDecideNotFoundProbe(t *testing.T) {
@@ -323,8 +332,10 @@ func TestDecideNotFoundProbe(t *testing.T) {
 			withinGrace: true, want: NotFoundProbeRecheck},
 		{name: "unreachable after the grace period without an earlier authentication", failure: workloadprobe.FailureUnreachable,
 			want: NotFoundProbeGone},
-		{name: "unreachable after IBMClusterNotVisible keeps the finalizer past the grace period", failure: workloadprobe.FailureUnreachable,
-			seen: true, want: NotFoundProbeStillNotVisible},
+		{name: "unreachable after the kubeconfig authenticated in the run keeps the finalizer past the grace period",
+			failure: workloadprobe.FailureUnreachable, seen: true, want: NotFoundProbeStillNotVisible},
+		{name: "a 5xx or 429 after the kubeconfig authenticated in the run keeps the finalizer past the grace period",
+			failure: workloadprobe.FailureOther, seen: true, want: NotFoundProbeStillNotVisible},
 		{name: "unreachable after CAPIBM's own DELETE is the expected sign of a removed control plane", failure: workloadprobe.FailureUnreachable,
 			deleteRequested: true, seen: true, withinGrace: true, want: NotFoundProbeGone},
 	}
@@ -333,6 +344,114 @@ func TestDecideNotFoundProbe(t *testing.T) {
 			NewWithT(t).Expect(DecideNotFoundProbe(tc.failure, tc.deleteRequested, tc.seen, tc.withinGrace)).To(Equal(tc.want))
 		})
 	}
+}
+
+// TestControlPlaneNotFoundAnnotations pins the keys of the delete flow's record of a run of 404 answers: they persist on
+// IBMCloudManagedControlPlanes across controller versions, and the book names them.
+func TestControlPlaneNotFoundAnnotations(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect(ControlPlaneIBMClusterNotFoundSinceAnnotation).To(Equal(
+		"ibmcloudmanaged.controlplane.cluster.x-k8s.io/ibm-cluster-not-found-since"))
+	g.Expect(ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation).To(Equal(
+		"ibmcloudmanaged.controlplane.cluster.x-k8s.io/ibm-cluster-not-found-kubeconfig-authenticated-at"))
+}
+
+// TestEndNotFoundSeriesUnlessChecked pins what a deletion reconcile leaves of the record of a run of 404 answers: a
+// reconcile that checked the stored kubeconfig keeps the start of its series of checks, and any other one removes it
+// and only it, so that the next check starts the grace period again while the authenticated record and every other
+// annotation stay.
+func TestEndNotFoundSeriesUnlessChecked(t *testing.T) {
+	record := func() map[string]string {
+		return map[string]string{
+			ControlPlaneIBMClusterNotFoundSinceAnnotation:         "2026-11-16T03:05:30Z",
+			ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation: "2026-11-16T03:05:30Z",
+			"example.com/other": "kept",
+		}
+	}
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]string
+		checked     bool
+		want        map[string]string
+	}{
+		{name: "a reconcile that checked keeps the series", annotations: record(), checked: true, want: record()},
+		{name: "a reconcile without a check ends the series", annotations: record(), want: map[string]string{
+			ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation: "2026-11-16T03:05:30Z",
+			"example.com/other": "kept",
+		}},
+		{name: "no annotations at all", annotations: nil, want: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cp := &controlplanev1.IBMCloudManagedControlPlane{ObjectMeta: metav1.ObjectMeta{Annotations: tc.annotations}}
+			s := &ControlPlaneScope{ControlPlane: cp, notFoundChecked: tc.checked}
+			s.endNotFoundSeriesUnlessChecked()
+			NewWithT(t).Expect(cp.Annotations).To(Equal(tc.want))
+		})
+	}
+}
+
+// TestPausedAfter pins how a pause is told from the Paused condition alone: only a change of that condition after the
+// start of the series counts, and a change in the same second does not (both times are kept to the second).
+func TestPausedAfter(t *testing.T) {
+	start := time.Date(2026, 11, 16, 3, 5, 30, 0, time.UTC)
+	paused := func(status metav1.ConditionStatus, at time.Time) *controlplanev1.IBMCloudManagedControlPlane {
+		return &controlplanev1.IBMCloudManagedControlPlane{Status: controlplanev1.IBMCloudManagedControlPlaneStatus{
+			Conditions: []metav1.Condition{{Type: clusterv1.PausedCondition, Status: status, Reason: clusterv1.NotPausedReason,
+				LastTransitionTime: metav1.NewTime(at)}}}}
+	}
+	for _, tc := range []struct {
+		name string
+		cp   *controlplanev1.IBMCloudManagedControlPlane
+		want bool
+	}{
+		{name: "no Paused condition (a scope test object) is not a pause", cp: &controlplanev1.IBMCloudManagedControlPlane{}},
+		{name: "not paused since before the series", cp: paused(metav1.ConditionFalse, start.Add(-time.Hour))},
+		{name: "the condition changed in the second the series began", cp: paused(metav1.ConditionFalse, start)},
+		{name: "unpaused one second after the series began", cp: paused(metav1.ConditionFalse, start.Add(time.Second)), want: true},
+		{name: "unpaused 34 minutes after the series began", cp: paused(metav1.ConditionFalse, start.Add(34*time.Minute)), want: true},
+		{name: "another condition's change is not a pause", cp: &controlplanev1.IBMCloudManagedControlPlane{
+			Status: controlplanev1.IBMCloudManagedControlPlaneStatus{Conditions: []metav1.Condition{{
+				Type: controlplanev1.IBMCloudManagedControlPlaneDeletingCondition, Status: metav1.ConditionTrue,
+				Reason:             controlplanev1.IBMCloudManagedControlPlaneDeletingPermissionDeniedReason,
+				LastTransitionTime: metav1.NewTime(start.Add(time.Hour)),
+			}}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			NewWithT(t).Expect(pausedAfter(tc.cp, start)).To(Equal(tc.want))
+		})
+	}
+}
+
+// TestCPNotFoundSinceStartsAgainAfterAPause pins that the first check after a pause starts a new series of checks, so
+// that the time of the pause, in which no reconcile ran CAPIBM code, never counts towards DeleteLookupGracePeriod, that
+// the authenticated record survives the pause, and that the next check keeps the new start.
+func TestCPNotFoundSinceStartsAgainAfterAPause(t *testing.T) {
+	g := NewWithT(t)
+	deleted := time.Date(2026, 11, 16, 3, 4, 30, 0, time.UTC)
+	unpaused := time.Date(2026, 11, 16, 3, 40, 30, 0, time.UTC)
+	cp := &controlplanev1.IBMCloudManagedControlPlane{
+		ObjectMeta: metav1.ObjectMeta{
+			DeletionTimestamp: &metav1.Time{Time: deleted},
+			Annotations: map[string]string{
+				ControlPlaneIBMClusterNotFoundSinceAnnotation:         "2026-11-16T03:05:30Z",
+				ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation: "2026-11-16T03:05:31Z",
+			},
+		},
+		Status: controlplanev1.IBMCloudManagedControlPlaneStatus{Conditions: []metav1.Condition{{
+			Type: clusterv1.PausedCondition, Status: metav1.ConditionFalse, Reason: clusterv1.NotPausedReason,
+			LastTransitionTime: metav1.NewTime(unpaused),
+		}}},
+	}
+	s := &ControlPlaneScope{ControlPlane: cp}
+
+	g.Expect(s.cpNotFoundSince(unpaused)).To(Equal(unpaused), "the first check after the unpause starts a new series")
+	g.Expect(cp.Annotations).To(HaveKeyWithValue(ControlPlaneIBMClusterNotFoundSinceAnnotation, "2026-11-16T03:40:30Z"))
+	g.Expect(cp.Annotations).To(HaveKeyWithValue(ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation, "2026-11-16T03:05:31Z"),
+		"a pause never erases that the kubeconfig authenticated")
+
+	next := unpaused.Add(time.Minute)
+	g.Expect(s.cpNotFoundSince(next)).To(Equal(unpaused), "the next check keeps the new series")
+	g.Expect(cp.Annotations).To(HaveKeyWithValue(ControlPlaneIBMClusterNotFoundSinceAnnotation, "2026-11-16T03:40:30Z"))
 }
 
 func TestRecordedAccount(t *testing.T) {
@@ -417,7 +536,7 @@ func TestProveOwnershipThroughTheManagementEndpoint(t *testing.T) {
 		g := NewWithT(t)
 		f := newOwnershipFixture(t, controlplanev1.DistributionOpenShift, movedKubeconfig(t, cert))
 		f.scope.ControlPlane.Spec.Endpoints.Management = controlplanev1.ManagementEndpointPrivate
-		f.kube.EXPECT().GetCACertificate(gomock.Any(), "iksclusterid00000001").Return(&kubernetesservice.CACertificate{PEM: cert.caPEM}, nil)
+		f.kube.EXPECT().GetCACertificate(gomock.Any(), "iksclusterid00000001", testResourceGroupID).Return(&kubernetesservice.CACertificate{PEM: cert.caPEM}, nil)
 		f.prober.answer = func(kubeconfig []byte) (workloadprobe.Result, error) {
 			info, err := managedkubeconfig.Inspect(kubeconfig)
 			if err != nil || info.Server != privateURL || info.Trust != managedkubeconfig.ClusterCA {

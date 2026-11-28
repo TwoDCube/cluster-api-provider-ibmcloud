@@ -69,6 +69,10 @@ const cpDeleteMaxNamedWorkers = 5
 // plane is left (nothing to delete, or IBM reports the cluster gone after CAPIBM's DELETE), or the cluster cannot be
 // one of this control plane's. The finalizer stays while the IBM cluster may exist and CAPIBM cannot delete it.
 func (s *ControlPlaneScope) ReconcileDelete(ctx context.Context) (Outcome, bool) {
+	// Of the reconciles of a run of 404 answers, only consecutive checks of the stored kubeconfig make up the grace
+	// period: every return below that did not check ends the series. A pause never reaches this method and ends it in
+	// cpNotFoundSince; time without any reconcile is seen by nothing and counts (DecideNotFoundProbe).
+	defer s.endNotFoundSeriesUnlessChecked()
 	cp := s.ControlPlane
 	s.setAvailable(controlplanev1.IBMCloudManagedControlPlaneAvailableDeletingReason, "The control plane is being deleted")
 	if NoIBMClusterCanExist(cp) {
@@ -131,6 +135,9 @@ func (s *ControlPlaneScope) deleteWithoutInfraCluster() (Outcome, bool) {
 }
 
 // actOnDeleteBinding carries out a delete-mode binding decision.
+// A decision that names no ID IBM answered with 404 (BindingDecision.NotFoundID is set for rows 3 and 4 only) ends a run
+// of 404 answers whose stored kubeconfig was checked: its record goes (forgetClusterNotFound), so that a later 404
+// starts a new run with its own grace period.
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -139,6 +146,9 @@ func (s *ControlPlaneScope) deleteWithoutInfraCluster() (Outcome, bool) {
 //   - name is the effective IBM cluster name.
 func (s *ControlPlaneScope) actOnDeleteBinding(ctx context.Context, clients *controlPlaneClients, decision BindingDecision,
 	name string) (Outcome, bool) {
+	if decision.NotFoundID == "" {
+		s.forgetClusterNotFound()
+	}
 	switch decision.Action {
 	case BindingKnown:
 		return s.deleteKnownCluster(ctx, clients, decision)
