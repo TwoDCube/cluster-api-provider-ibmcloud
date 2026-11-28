@@ -558,8 +558,9 @@ func (c *cosWireController) Requests() []cosWireRequest {
 // the wire: the path of each read, every query parameter of both pages of a name lookup (exactly name,
 // resource_group_id, resource_id and limit, plus start on the next page: no type, no state, no plan), and the
 // Authorization header of every request. The table above checks the options a fake receives; this test checks the
-// request IBM receives, which is what a live check compares with (the fakes of another package never saw a missing
-// header, QUEUE.md Q0).
+// request IBM receives, which is what a live check compares with: a fake that sees only a call's arguments cannot
+// notice a header missing from the request, and tests built that way once passed a CA rotation request that IBM
+// refused for lack of X-Auth-Resource-Group.
 func TestControlPlaneResolveCOSInstanceOnTheWire(t *testing.T) {
 	const token = "wire-token"
 	bearer := "Bearer " + token
