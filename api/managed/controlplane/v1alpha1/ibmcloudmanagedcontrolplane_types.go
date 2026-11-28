@@ -481,7 +481,7 @@ type CertificateAuthoritySpec struct {
 	// rotates: it asks IBM for a new CA (IBM's "ca create", 30 to 50 minutes); then every worker of the Cluster's
 	// IBMCloudManagedMachinePools created before the new CA must be replaced, so that each comes back with
 	// certificates of the new CA. CAPIBM replaces those of a pool whose spec.workerUpdates.policy is Automatic itself,
-	// one at a time and drained, with IBM's update. It replaces no worker of a Manual pool (the default) on its own:
+	// drained, as each pool's rollout replaces workers. It replaces no worker of a Manual pool (the default) on its own:
 	// such a pool reports its workers (WorkersUpToDate CARotationWaitingForRollout, status.caRotation),
 	// CertificateAuthorityUpToDate names it (WaitingForWorkerRollout while nothing else moves), and setting the pool's
 	// spec.rollout.after to a time after the one the messages name (the cutoff,
