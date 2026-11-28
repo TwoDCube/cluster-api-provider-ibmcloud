@@ -401,14 +401,22 @@ Events: `DrainStarted`, `DrainCompleted`, `NodeUncordoned`, `WorkerReplaceReques
 * ROKS platform components (router, registry, monitoring) bring their own PodDisruptionBudgets, which may allow no
   disruption on very small clusters, where a replacement leaves the cluster one worker short; a refused eviction holds
   the drain in `DrainBlocked`. Use the HA topology for clusters whose rollouts must not wait for that.
-* A CA rotation of the control plane (`spec.certificateAuthority.rotateAfter`,
-  [CA rotation](./kubeconfig-and-security.md#ca-rotation)) needs every worker of every pool whose Node was created
-  before the end of IBM's create step replaced. Under `Automatic` CAPIBM replaces them, through the same checks and the
-  same disruption token as above, one worker at a time per Cluster, with `update=true`; `WorkersUpToDate` and the
-  `WorkerReplaceRequested` event name the reason `CARotationRequested`. Under `Manual` CAPIBM replaces none of them on
-  its own: `WorkersUpToDate=False`, reason `CARotationWaitingForRollout`, counts them, names the cutoff and says to set
-  `spec.rollout.after` to a time after it, which then replaces them the same way (reason `RolloutRequested`). Either way
-  `status.caRotation` tells the control plane how many of the pool's workers are left (`workersToReplace` for the cutoff
-  `workersCreatedBefore`), and the control plane rotates only once every pool reports none. A worker without a Node is not replaced for it; IBM refuses
-  the rotate while such a worker is older than the new CA, which `CertificateAuthorityUpToDate` then shows. IBM pools that
-  no IBMCloudManagedMachinePool manages are not replaced at all: replace their workers yourself, or manage the pools.
+* A CA rotation of the control plane (`spec.certificateAuthority.rotateAfter`, [CA
+  rotation](./kubeconfig-and-security.md#ca-rotation)) needs every worker of every pool that IBM created before its
+  create step began replaced, also one that never joined the cluster as a Node: IBM's own check counts every worker IBM
+  lists. IBM reports no creation date for a worker, so CAPIBM tells them by their Node and by the control plane's
+  listing of the cluster's workers at the start of the rotation (`status.certificateAuthority.rotation.workers`). Under
+  `Automatic` CAPIBM replaces them, through the same checks and the same disruption token as above, one worker at a time
+  per Cluster, with `update=true`; `WorkersUpToDate` and the `WorkerReplaceRequested` event name the reason
+  `CARotationRequested`. Under `Manual` CAPIBM replaces none of them on its own: `WorkersUpToDate=False`, reason
+  `CARotationWaitingForRollout`, counts them, names the cutoff and says to set `spec.rollout.after` to a time after it
+  (or after the later time of the control plane's listing, which it then names), which then replaces them the same way (reason `RolloutRequested`). Either way `status.caRotation` tells the control
+  plane how many of the pool's workers are left (`workersToReplace` for the cutoff `workersCreatedBefore`), and the
+  control plane rotates only once every pool reports none. A worker in that listing without a Node is counted and
+  replaced too (first of its pool, since it adds no capacity; no replace of the pool waits for it, so several of them do
+  not hold each other); under `Manual` your `spec.rollout.after` at or after the listing's time replaces it, because IBM
+  created it before the listing. A worker IBM created after the listing (a replacement, a scale-up) is not the
+  rotation's; one it created between the cutoff and the listing is replaced once more than IBM needs under `Automatic`.
+  A replacement that never joins holds its replace, and with it the pool's other replacements and the rotation, until
+  its Node is Ready ([Troubleshooting](./troubleshooting.md#the-ca-rotation-does-not-finish)). IBM pools that no IBMCloudManagedMachinePool
+  manages are not replaced at all: replace their workers yourself, or manage the pools.

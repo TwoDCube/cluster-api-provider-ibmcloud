@@ -42,19 +42,21 @@ requests nothing more; IBM finishes an update it has taken). It rejects any othe
 CAPIBM then:
 
 1. checks that the cluster is in a state that allows the update: no CA rotation before `rotation_complete`
-   (`BlockedByCARotation`, [CA rotation](./kubeconfig-and-security.md#ca-rotation)), a cluster state and control plane
-   state that allow it (`BlockedByClusterState`; IBM's `unsupported`, `scaled_down` and `update_canceled` states do
-   allow it, IBM takes no update while it deploys the control plane; while it refreshes the control plane the request
-   waits as `UpgradePending`, or as `BlockedByCARotation` during a CA rotation, until CAPIBM has driven the rotation to
-   its end; and IBM's control plane health never blocks it, because a health other than `normal` does not mean that the
-   control plane is unusable), IBM's upgrade path for the cluster lists the minor (`VersionSkipNotAllowed` when it lists
-   another minor to take first, one below it in IBM's count, so that 4.23 is no step from 4.22 to 5.0;
-   `VersionNotAvailable` otherwise; no update is ever sent for a version the path does not list, and while CAPIBM cannot
-   read the path the update waits with `IBMAPIError` or `PermissionDenied`, naming IBM's answer), and no worker is too
-   far behind (`BlockedByWorkerSkew`: workers may lag the target by at most 2 minors on IKS and 1 on ROKS, and IBM
-   counts OpenShift 5.0 as one minor above 4.22, as it counts 4.23, so 4.22 workers may stay under a 5.0 control plane
-   but block the update from 5.0 to 5.1; CAPIBM never forces; the message names each pool that holds such workers and
-   what brings them onto the control plane's minor, [below](#worker-skew-and-the-manual-policy));
+   (`BlockedByCARotation`: IBM refuses control plane minor updates during a CA rotation and applies patches
+   meanwhile, [CA rotation](./kubeconfig-and-security.md#ca-rotation)), a cluster state and control plane state that
+   allow it (`BlockedByClusterState`; IBM's `unsupported`, `scaled_down` and `update_canceled` states do allow it, and
+   so do `warning` and `critical`, which do not prohibit state transitions (confirmed by IBM's IKS API team),
+   IBM takes no update while it deploys the control plane; while it refreshes the control plane the request waits as
+   `UpgradePending`, or as `BlockedByCARotation` during a CA rotation, until CAPIBM has driven the rotation to its end;
+   and IBM's control plane health never blocks it, because a health other than `normal` does not mean that the control
+   plane is unusable), IBM's upgrade path for the cluster lists the minor (`VersionSkipNotAllowed` when it lists another
+   minor to take first, one below it in IBM's count, so that 4.23 is no step from 4.22 to 5.0; `VersionNotAvailable`
+   otherwise; no update is ever sent for a version the path does not list, and while CAPIBM cannot read the path the
+   update waits with `IBMAPIError` or `PermissionDenied`, naming IBM's answer), and no worker is too far
+   behind (`BlockedByWorkerSkew`: workers may lag the target by at most 2 minors on IKS and 1 on ROKS, and IBM counts
+   OpenShift 5.0 as one minor above 4.22, as it counts 4.23, so 4.22 workers may stay under a 5.0 control plane but
+   block the update from 5.0 to 5.1; CAPIBM never forces; the message names each pool that holds such workers and what
+   brings them onto the control plane's minor, [below](#worker-skew-and-the-manual-policy));
 2. records the request in `status.versionUpdateRequest` and sets `VersionUpToDate=False` (`UpgradePending`) and
    `RollingOut=True` (`VersionUpdateInProgress`) **before** it calls IBM, so a request whose answer is lost is sent
    again only after a 5-minute grace, never on every poll; once IBM takes the request (it answers, or shows the update
@@ -322,13 +324,15 @@ asks for a replacement waits for it:
   names; under the Manual policy CAPIBM replaces none of them on its own: set spec.rollout.after to a time after
   \<time\> to replace them ..."). The `spec.rollout.after` you set then moves them to the new operating system together
   with the control plane's minor and IBM's newest fix pack.
-* A [CA rotation](./kubeconfig-and-security.md#ca-rotation) of the control plane needs every worker created before
-  IBM's new CA replaced, and IBM rotates to the new CA only then. CAPIBM replaces none of a `Manual` pool's workers for
-  it: the pool reports them (`WorkersUpToDate=False`, reason `CARotationWaitingForRollout`, with the cutoff and the
-  count; `status.caRotation` counts them too), and the control plane's `CertificateAuthorityUpToDate` names the pool
-  (`WaitingForWorkerRollout` while nothing else moves). Set the pool's `spec.rollout.after` to a time after the cutoff
-  (`status.certificateAuthority.rotation.replaceWorkersCreatedBefore`, also named in both messages) to replace them;
-  the rotation goes on once every pool reports none left.
+* A [CA rotation](./kubeconfig-and-security.md#ca-rotation) of the control plane needs every worker IBM created before
+  the rotation began replaced, also one that never joined the cluster as a Node, and IBM rotates to the new CA only
+  then. CAPIBM replaces none of a `Manual` pool's workers for it: the pool reports them (`WorkersUpToDate=False`, reason
+  `CARotationWaitingForRollout`, with the cutoff and the count; `status.caRotation` counts them too), and the control
+  plane's `CertificateAuthorityUpToDate` names the pool (`WaitingForWorkerRollout` while nothing else moves). Set the
+  pool's `spec.rollout.after` to a time after the one both messages name (the cutoff,
+  `status.certificateAuthority.rotation.replaceWorkersCreatedBefore`, or the later time at which the control plane listed
+  the cluster's workers for the rotation, `status.certificateAuthority.rotation.workers.listTime`) to replace them; the
+  rotation goes on once every pool reports none left.
 
 Under `Automatic` CAPIBM replaces the workers for each of these itself, with the same `update=true`. Neither policy
 decides the version of workers IBM **adds**:
@@ -421,8 +425,8 @@ is replaced when any of them makes it due:
 | `MinorBehind` | the worker's minor is below the control plane minor | under `Automatic` (under `Manual` only reported: `MinorUpdateAvailable`) |
 | `OperatingSystemChanged` | the worker runs another operating system than IBM records for its pool, after a [change of the pool's operating system](./worker-pools.md#changing-the-operating-system-of-a-pool) | under `Automatic`, when `spec.operatingSystem` names the pool's operating system and the worker's Node joined before IBM's pool showed it; never while a worker created since runs another one ([`OperatingSystemNotApplied`](./worker-pools.md#when-a-replacement-does-not-get-the-operating-system)); under `Manual` only reported (`OperatingSystemUpdateAvailable`) |
 | `PatchAvailable` | same minor, and IBM offers another fix pack for it | under `Automatic` (under `Manual` only reported: `PatchUpdateAvailable`) |
-| `CARotationRequested` | the control plane rotates the cluster's CA ([`spec.certificateAuthority.rotateAfter`](./kubeconfig-and-security.md#ca-rotation)) and the worker's Node was created before the end of IBM's create step | under `Automatic` (under `Manual` only reported: `CARotationWaitingForRollout`, until a `spec.rollout.after` after the cutoff) |
-| `RolloutRequested` | `spec.rollout.after` has passed and the worker's Node was created before it | always: under `Manual` the only class that replaces a worker |
+| `CARotationRequested` | the control plane rotates the cluster's CA ([`spec.certificateAuthority.rotateAfter`](./kubeconfig-and-security.md#ca-rotation)) and IBM created the worker before its create step began (by the worker's Node, or by the control plane's listing of the cluster's workers at the rotation's start, which also holds workers without a Node) | under `Automatic` (under `Manual` only reported: `CARotationWaitingForRollout`, until a `spec.rollout.after` after the cutoff) |
+| `RolloutRequested` | `spec.rollout.after` has passed and the worker's Node was created before it, or a CA rotation waits for the worker (it was created before the rotation's cutoff) and `rollout.after` is at or after that cutoff | always: under `Manual` the only class that replaces a worker |
 | `UpToDate` | none of the above | never |
 
 Every replace sends `update=true`, which brings the worker onto the control plane's minor and, per IBM's CLI reference,
@@ -467,7 +471,9 @@ Things to know about the comparison:
   `rollout.after`; otherwise CAPIBM gives the replacement up there. Since CAPIBM never clears the field, a `rollout.after`
   left from an earlier rollout never replaces a worker without that check.
 * A worker without a Node (still joining, or its Node object deleted) is not replaced, and a Node that registers again
-  gets a new timestamp and escapes the rollout.
+  gets a new timestamp and escapes the rollout. The one exception is a CA rotation that waits for the workers, with
+  `rollout.after` at or after its cutoff: a worker the control plane's listing at the rotation's start holds was created
+  before the cutoff, so before `rollout.after`, and is replaced also without a Node (IBM's rotate counts it).
 * The time of the management cluster's controller decides "has passed", the workload API server's stamp decides
   "older"; both have one-second precision, and a Node created in the same second is not older.
 * CAPIBM never clears or rewrites the field. Once the rollout is done it does nothing more; to roll again, set a
