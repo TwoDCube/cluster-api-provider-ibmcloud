@@ -23,9 +23,9 @@ Cluster API Provider IBM Cloud (CAPIBM) can manage clusters of the two IBM Cloud
 * **Red Hat OpenShift on IBM Cloud (ROKS)**, `distribution: OpenShift`.
 
 IBM runs and patches the master. CAPIBM creates the IBM cluster, publishes its endpoint and an admin kubeconfig,
-upgrades the master one minor version at a time, keeps IBM's outbound traffic protection as the spec asks, manages
-worker pools (create, scale, roll, remove, each worker removal drained first) and deletes the cluster, all through the
-IBM Cloud Kubernetes Service API. Classic infrastructure and Satellite are not supported.
+upgrades the master to a version IBM's upgrade path lists for it, keeps IBM's outbound traffic protection as the spec
+asks, manages worker pools (create, scale, roll, remove, each worker removal drained first) and deletes the cluster, all
+through the IBM Cloud Kubernetes Service API. Classic infrastructure and Satellite are not supported.
 
 Like the rest of CAPIBM, the managed Kubernetes support is released under the Apache License 2.0.
 
