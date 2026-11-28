@@ -152,9 +152,20 @@ func (o ServiceOptions) validate() error {
 // of strings, leniently: decodeVPCIDs) from the same answer. Delete when GetClusterResponse carries all five (IBM's SDK
 // team delivers the fields CAPIBM needs):
 // VpcGetClusterWithContext then gives everything again; callers do not change.
+//
+// Every lookup, by ID or by name, carries the cluster's resource group as X-Auth-Resource-Group, and an empty
+// resourceGroupID is refused without a request (requireResourceGroup): IBM needs the header on every request that names
+// a cluster, Confirmed by the IKS API team (2026-11-28), and a lookup by name is scoped by it. IBM answers 404 both for
+// a cluster that is gone (observed on IBM Cloud 2026-11-17, IKS 1.36 in eu-de: G0004 for a deleted cluster, with the
+// header) and for one it does not find in the resource group the request names (which may be a live cluster of another
+// resource group; not yet verified against IBM Cloud), so a ClassNotFound alone never proves that a cluster is gone;
+// the callers decide that (DecideBinding and the delete flows' confirmations).
 func (s *Service) GetCluster(ctx context.Context, idOrName, resourceGroupID string) (*Cluster, error) {
 	if idOrName == "" {
 		return nil, invalidRequest(OpGetCluster, "the cluster ID or name is empty; pass the IBM cluster ID, or its name for a lookup")
+	}
+	if err := requireResourceGroup(OpGetCluster, resourceGroupID); err != nil {
+		return nil, err
 	}
 	ctx, tracker := trackCall(ctx)
 	builder := core.NewRequestBuilder(core.GET).WithContext(ctx)
@@ -166,9 +177,7 @@ func (s *Service) GetCluster(ctx context.Context, idOrName, resourceGroupID stri
 		builder.AddHeader(name, value)
 	}
 	builder.AddHeader("Accept", "application/json")
-	if resourceGroupID != "" {
-		builder.AddHeader("X-Auth-Resource-Group", resourceGroupID)
-	}
+	builder.AddHeader("X-Auth-Resource-Group", resourceGroupID)
 	builder.AddQuery("cluster", idOrName)
 	request, err := builder.Build()
 	if err != nil {

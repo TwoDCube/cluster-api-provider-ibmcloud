@@ -84,7 +84,11 @@ const (
 	// ClassNone is the class of a nil error.
 	ClassNone ErrorClass = ""
 	// ClassNotFound is a 404: the cluster (or pool) does not exist or is not visible; IBM was observed to answer 404 for
-	// a deleted cluster about 5 minutes after the DELETE.
+	// a deleted cluster about 5 minutes after the DELETE. IBM's code does not tell a cluster that is gone from one it does
+	// not find in the resource group of X-Auth-Resource-Group: observed on IBM Cloud 2026-11-17 (IKS 1.36 in eu-de), for
+	// a deleted cluster and with its resource group, getCluster answered G0004 and getWorkerPools A0006, the code IBM also
+	// answered createCA without the header with for a live cluster (2026-11-27). So the class alone never proves a cluster
+	// gone; the callers confirm that (DecideBinding, the delete flows).
 	ClassNotFound ErrorClass = "NotFound"
 	// ClassClusterNameExists is code E0007 on CreateCluster: a cluster with that name exists, and this attempt
 	// created nothing.
@@ -562,6 +566,27 @@ func RateLimitBackoff(err error) time.Duration {
 //   - problem says what is wrong and what is accepted.
 func invalidRequest(op Operation, problem string) error {
 	return fmt.Errorf("%w: %s: %s", ErrInvalidRequest, op, problem)
+}
+
+// requireResourceGroup refuses, before any request and before the limiter, a request that names a cluster when
+// resourceGroupID is empty. IBM needs the cluster's resource group as X-Auth-Resource-Group on every request that names
+// a cluster, by ID or by name, in the path, the query or the body. Confirmed by the IKS API team (2026-11-28): "Send
+// resource group header for requests which require the clusterID". Without the header IBM answered createCA for an
+// existing cluster outside the account's default resource group with 404 A0006 (observed on IBM Cloud 2026-11-27, IKS
+// 1.36 in eu-de), an answer that reads like a deleted cluster; the refusal names the missing input instead. CAPIBM
+// always knows the cluster's resource group (spec.resourceGroup.id, which the IBMCloudManagedCluster requires and which
+// IBM never changes for a cluster), so an empty value is a caller's bug, never a choice: there is no fallback to the
+// account's default resource group.
+//
+// Parameters:
+//   - op is the operation, for the error.
+//   - resourceGroupID is the value the caller passes for X-Auth-Resource-Group.
+func requireResourceGroup(op Operation, resourceGroupID string) error {
+	if resourceGroupID == "" {
+		return invalidRequest(op, "the resource group ID is empty; pass spec.resourceGroup.id of the IBMCloudManagedCluster, "+
+			"which CAPIBM sends as X-Auth-Resource-Group with every request that names a cluster, as IBM requires")
+	}
+	return nil
 }
 
 // callError turns the response and error of a failed SDK or compat call into the error the caller sees.

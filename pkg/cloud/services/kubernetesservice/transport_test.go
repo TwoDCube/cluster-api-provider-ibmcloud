@@ -47,7 +47,7 @@ func limiterCalls(t *testing.T) []limiterCall {
 			name:   "GetCluster",
 			answer: reply(http.StatusOK, fixture(t, "iks-getCluster-normal.json")),
 			call: func(ctx context.Context, s *Service) error {
-				_, err := s.GetCluster(ctx, testIKSClusterID, "")
+				_, err := s.GetCluster(ctx, testIKSClusterID, testResourceGroupID)
 				return err
 			},
 		},
@@ -194,7 +194,7 @@ func TestUserAgent(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, reply(http.StatusOK, fixture(t, "iks-getCluster-normal.json")))
 		service, _ := newTestService(t, fake)
-		_, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+		_, err := service.GetCluster(context.Background(), testIKSClusterID, testResourceGroupID)
 		g.Expect(err).ToNot(HaveOccurred())
 		userAgent := fake.last(t).Header.Values("User-Agent")
 		g.Expect(userAgent).To(Equal([]string{testUserAgent}))
@@ -253,7 +253,7 @@ func TestCredentialsRejectedBeforeSending(t *testing.T) {
 			service, err := newService(opts, fake.server.Client().Transport)
 			g.Expect(err).ToNot(HaveOccurred())
 
-			_, err = service.GetCluster(context.Background(), testIKSClusterID, "")
+			_, err = service.GetCluster(context.Background(), testIKSClusterID, testResourceGroupID)
 			g.Expect(Classify(OpGetCluster, err)).To(Equal(tc.expected))
 			g.Expect(errors.Is(err, ErrCredentialsRejected)).To(Equal(tc.rejected))
 			var rejected *CredentialsRejectedError

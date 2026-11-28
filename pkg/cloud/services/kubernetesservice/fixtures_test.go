@@ -123,6 +123,12 @@ const (
 	testROKSClusterID = "roksclusterid0000002"
 )
 
+// resourceGroupRefusal is the whole problem text of requireResourceGroup, written out here so that a change of the
+// production text fails the tests. Every operation whose request names a cluster refuses an empty resource group with
+// it.
+const resourceGroupRefusal = "the resource group ID is empty; pass spec.resourceGroup.id of the IBMCloudManagedCluster, " +
+	"which CAPIBM sends as X-Auth-Resource-Group with every request that names a cluster, as IBM requires"
+
 // fixture returns the content of testdata/name and fails the test when it cannot be read. os.DirFS confines name to
 // testdata.
 func fixture(t *testing.T, name string) []byte {
