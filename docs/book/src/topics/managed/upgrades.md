@@ -347,7 +347,9 @@ ROKS, and CAPIBM never forces it. Under `Manual` the workers stay where they are
   1.37, but not to 1.38).
 
 The pool says so ahead of time: its `MinorUpdateAvailable` message ends with "the next control plane minor upgrade waits
-until they are replaced (BlockedByWorkerSkew)" once its oldest workers would block the next one. When you raise
+until they are replaced (BlockedByWorkerSkew)" once its oldest workers would block the next one, the nearest minor IBM's
+upgrade path lists for the cluster (the control plane's `status.controlPlaneVersion.available`; while that lists none,
+no control plane minor upgrade can be requested and the pool names none). When you raise
 `spec.version` too far anyway, `VersionUpToDate=False` with reason `BlockedByWorkerSkew` names the workers and,
 pool by pool, what brings them onto the control plane's minor, for example "IBM refuses a control plane update to 4.23
 while a worker runs more than 1 minor(s) below it: workers a, b; CAPIBM never forces it, so the update waits until they
