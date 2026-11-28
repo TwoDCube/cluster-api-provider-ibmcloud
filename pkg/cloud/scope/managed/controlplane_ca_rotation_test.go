@@ -828,8 +828,8 @@ func TestDecideCARotation(t *testing.T) {
 			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Cluster: caCapture(t, "ready_for_rotation"), Pools: pools, Now: caNow}
 		}, wantStatus: falseStatus, wantReason: reason("ReplacingWorkers"), wantPoll: IntervalSteadyState,
 			wantMessage: []string{"IBM created a new CA for cluster iksclusterid00000001 (CA rotation status ready_for_rotation) and rotates to it once every worker IBM created before 2026-11-26T00:18:14Z, also one that never joined as a Node, is replaced: CAPIBM replaces those of pools whose spec.workerUpdates.policy is " +
-				"Automatic, one at a time and drained, and those of Manual pools once the pool's spec.rollout.after asks for them, " +
-				"then asks IBM to rotate; left: dev-default: 2 workers, dev-spare: not counted yet"},
+				"Automatic, drained, as each pool's spec.rollout.strategy says, and those of Manual pools once the pool's " +
+				"spec.rollout.after asks for them, then asks IBM to rotate; left: dev-default: 2 workers, dev-spare: not counted yet"},
 			wantNoMessage: []string{"waiting for its spec.rollout.after"},
 			wantRecord: func(g Gomega, r controlplanev1.CertificateAuthorityRotation) {
 				g.Expect(r.ReplaceWorkersCreatedBefore.Time).To(Equal(caIKSCutoff), "the cutoff is the end of IBM's create step")
@@ -849,8 +849,8 @@ func TestDecideCARotation(t *testing.T) {
 		}, wantStatus: falseStatus, wantReason: reason("WaitingForWorkerRollout"), wantPoll: IntervalSteadyState,
 			wantMessage: []string{"; left: dev-default: 2 workers, waiting for its spec.rollout.after (Manual policy); CAPIBM " +
 				"replaces no worker of a Manual pool on its own: set spec.rollout.after of dev-default to a time after " +
-				"2026-11-26T00:18:14Z, which replaces the workers one at a time and drained (with IBM's update, onto the master's " +
-				"minor), or set spec.workerUpdates.policy: Automatic"}},
+				"2026-11-26T00:18:14Z, which replaces the workers, drained, as the pool's spec.rollout.strategy says (with IBM's " +
+				"update, onto the control plane's minor), or set spec.workerUpdates.policy: Automatic"}},
 		{name: "row 6: a Manual pool whose passed rollout.after lies before the cutoff still waits", in: func() CARotationInput {
 			return CARotationInput{RotateAfter: caIKSStart.Add(-time.Minute), Record: caListedAt(caIKSCutoff), Cluster: caCapture(t, "ready_for_rotation"),
 				Pools: caManualPools(caLeft(1), caIKSCutoff.Add(-time.Second)), Now: caNow}

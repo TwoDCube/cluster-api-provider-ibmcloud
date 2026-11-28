@@ -1416,8 +1416,8 @@ func (in MasterVersionInput) skewRemedy(skewed []string) string {
 	}
 	if len(automatic) > 0 {
 		slices.Sort(automatic)
-		remedies = append(remedies, fmt.Sprintf("%s (spec.workerUpdates.policy Automatic) %s onto the master's minor, one "+
-			"at a time once the disruption checks allow it", nameSkewPools("IBMCloudManagedMachinePool", automatic),
+		remedies = append(remedies, fmt.Sprintf("%s (spec.workerUpdates.policy Automatic) %s onto the control plane's minor, as "+
+			"spec.rollout.strategy says once the disruption checks allow it", nameSkewPools("IBMCloudManagedMachinePool", automatic),
 			pick(len(automatic), "replaces its workers", "replace their workers")))
 	}
 	switch {

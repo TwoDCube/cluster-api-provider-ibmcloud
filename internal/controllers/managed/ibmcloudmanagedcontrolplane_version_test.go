@@ -1030,8 +1030,8 @@ func TestControlPlaneMasterVersionSkewNamesThePools(t *testing.T) {
 		"workers w0, w1; CAPIBM never forces it, so the update waits until they run the master's minor: " +
 		"IBMCloudManagedMachinePool held (spec.workerUpdates.policy Manual) keeps its workers on their minor: set its " +
 		"spec.rollout.after to replace them onto the master's minor, or set its spec.workerUpdates.policy: Automatic; " +
-		"IBMCloudManagedMachinePool follows (spec.workerUpdates.policy Automatic) replaces its workers onto the master's minor, " +
-		"one at a time once the disruption checks allow it"))
+		"IBMCloudManagedMachinePool follows (spec.workerUpdates.policy Automatic) replaces its workers onto the control plane's minor, " +
+		"as spec.rollout.strategy says once the disruption checks allow it"))
 }
 
 // TestControlPlaneMasterVersionSkewPoolListFailure checks the failure path of the skew guard's pool listing: when the
