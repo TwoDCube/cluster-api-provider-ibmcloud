@@ -39,9 +39,9 @@ func ibmDate(t time.Time) string {
 
 // janitorFixture is a cluster list that holds one cluster for every rule of the janitor.
 func janitorFixture() []map[string]any {
-	old := ibmDate(janitorNow.Add(-5 * time.Hour))
+	old := ibmDate(janitorNow.Add(-6 * time.Hour))
 	return []map[string]any{
-		// Deleted: prefixed and older than 4 h.
+		// Deleted: prefixed and older than JanitorMinimumAge.
 		ibmCluster("c0stale1aaaaaaaaaaaa", "capibm-e2e-old111-iks", old, "normal"),
 		ibmROKSCluster("c0stale2aaaaaaaaaaaa", "capibm-e2e-old222-roks", ibmDate(janitorNow.Add(-JanitorMinimumAge)), "warning"),
 		// Kept: young (a run that may still be going).
@@ -90,7 +90,7 @@ func TestRunJanitorDeletesOnlyStalePrefixedClustersByID(t *testing.T) {
 		skipped[s.Cluster.Name] = s.Reason
 	}
 	g.Expect(skipped).To(HaveLen(3))
-	g.Expect(skipped["capibm-e2e-new333-iks"]).To(Equal("created 3h0m0s ago, younger than 4h0m0s"))
+	g.Expect(skipped["capibm-e2e-new333-iks"]).To(Equal("created 3h0m0s ago, younger than 5h10m0s"))
 	g.Expect(skipped["capibm-e2e-old555-iks"]).To(Equal("IBM is already deleting it (state deleting)"))
 	g.Expect(skipped["capibm-e2e-old666-iks"]).To(HavePrefix("its age is unknown"))
 	// The report never names clusters outside the prefix.
@@ -137,8 +137,9 @@ func TestJanitorAndBackstopNeverDeleteOutsideTheResourceGroup(t *testing.T) {
 	g := NewWithT(t)
 	fake := newFakeIBM(t)
 	// IBM ignores X-Auth-Resource-Group in this answer (the fake server always does): a prefixed cluster older than
-	// 4 h, named exactly like the run's cluster and created after the run started, sits in another resource group.
-	runStart := janitorNow.Add(-5 * time.Hour)
+	// JanitorMinimumAge, named exactly like the run's cluster and created after the run started, sits in another
+	// resource group.
+	runStart := janitorNow.Add(-6 * time.Hour)
 	created := ibmDate(runStart.Add(time.Minute))
 	fake.clusters = []map[string]any{
 		ibmClusterInGroup("c0otherrgaaaaaaaaaaa", "capibm-e2e-abc123-iks", created, "normal", "rg-other"),
@@ -187,7 +188,7 @@ func TestRunJanitorRefusesAYoungMinimumAgeWithoutDeleting(t *testing.T) {
 		NamePrefix: DefaultNamePrefix, MinAge: time.Hour, Now: janitorNow,
 	})
 
-	g.Expect(err).To(MatchError(ContainSubstring("janitor minimum age 1h0m0s is shorter than 4h0m0s")))
+	g.Expect(err).To(MatchError(ContainSubstring("janitor minimum age 1h0m0s is shorter than 5h10m0s")))
 	g.Expect(fake.deletes()).To(BeEmpty())
 }
 
@@ -239,7 +240,7 @@ func TestRunJanitorContinuesAfterARefusedDeletion(t *testing.T) {
 
 func TestPlanStaleClustersSkipsNameShapedIDs(t *testing.T) {
 	g := NewWithT(t)
-	old := ibmDate(janitorNow.Add(-5 * time.Hour))
+	old := ibmDate(janitorNow.Add(-6 * time.Hour))
 	clusters := []Cluster{{ID: "capibm-e2e-old111-iks", Name: "capibm-e2e-old111-iks", CreatedDate: old, State: "normal"}}
 
 	plan, err := PlanStaleClusters(clusters, DefaultNamePrefix, JanitorMinimumAge, janitorNow)

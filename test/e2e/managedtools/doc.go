@@ -23,7 +23,8 @@ limitations under the License.
 //   - The name contract (names.go): every e2e cluster is named <prefix>-<run-id>-<lane>, and the janitor relies on
 //     that shape, so both sides share one validated builder.
 //   - The janitor (janitor.go): it deletes, by IBM cluster ID only, the clusters a crashed run left behind (name
-//     starts with "<prefix>-", older than four hours) and, as the backstop of a lane's cleanup, the run's own clusters.
+//     starts with "<prefix>-", older than JanitorMinimumAge, the longest lane's hard timeout) and, as the backstop of a
+//     lane's cleanup, the run's own clusters.
 //     Both ask IBM to delete the persistent storage of the clusters they delete too, because storage kept for a test
 //     cluster stays billed; for a stale cluster no later leftover check would even report it.
 //     A wrong deletion in a shared account is the most expensive mistake an e2e tool can make, so the selection rules
@@ -74,6 +75,11 @@ limitations under the License.
 //     instead of failing on it.
 //   - The zone check (zones.go): the Ready workers per zone that a drain through IBM's Ingress ALB budgets needs, so
 //     that a step whose topology cannot drain fails with the zone's name instead of timing out in DrainBlocked.
+//   - The rollout checks (poolsize.go, surgecycles.go): the capacity guarantee of a rolling update, judged from
+//     samples of IBM's pool and the pool's Ready Nodes taken every 15 seconds while it runs, and the surge cycles it
+//     took, read from the numbered SurgeRequested and SurgeCompleted events on every poll (an event lasts an hour), so
+//     that a recycle that removed a worker before its zone's new one was Ready, or that ran a cycle too many or too few,
+//     fails although every worker was replaced in the end.
 //
 // Convention: credentials and configuration are explicit arguments. The IBM clients of this package take the service
 // URL, the core.Authenticator and the *http.Client from their caller (the lanes build the authenticator from the

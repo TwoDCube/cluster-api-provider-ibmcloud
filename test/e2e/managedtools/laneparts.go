@@ -25,13 +25,14 @@ import (
 	"time"
 )
 
-// The opt-in split mode of the IKS lane. The IKS lane is one Ordered container of eleven specs on one cluster, about
-// 3 h end to end, because every spec builds on what the earlier ones left (the pool sizes, the added pool, the
+// The opt-in split mode of the IKS lane. The IKS lane is one Ordered container of fourteen specs on one cluster, about
+// 4 h end to end, because every spec builds on what the earlier ones left (the pool sizes, the added pool, the
 // PodDisruptionBudget probe, the upgraded control plane, the moved management cluster). That is right for CI, which
 // runs one lane per account under a Boskos lease, but slow for a local feedback loop that may run several clusters at
-// once. In the split mode, E2E_MANAGED_LANE_PART selects one independent part of the lane: it creates its own cluster,
-// runs only its specs, and deletes the cluster, so that several suite processes can run the parts side by side. Without
-// the variable the suite runs today's lanes, unchanged.
+// once. In the split mode,
+// E2E_MANAGED_LANE_PART selects one independent part of the lane: it creates its own cluster, runs only its specs, and
+// deletes the cluster, so that several suite processes can run the parts side by side. Without the variable the suite
+// runs today's lanes, unchanged.
 //
 // The lane and its parts are built from one table of steps (IKSLaneSteps, IKSLaneParts), and every part is checked
 // against the same rules as the whole lane (ValidateLaneSteps): a step runs only after the steps whose results it
@@ -68,8 +69,20 @@ const (
 	// every worker on the previous minor and reports MinorUpdateAvailable (expectManualPoolHeld).
 	StepManualHold LaneStep = "manual-hold"
 	// StepRolloutAfter holds a replacement while a PodDisruptionBudget blocks the drain, then recycles the extra pool
-	// after spec.rollout.after.
+	// after spec.rollout.after through the default strategy's surge cycle.
 	StepRolloutAfter LaneStep = "rollout-after"
+	// StepRolloutSurge recycles the initial pool of 2 workers per zone after spec.rollout.after with the default strategy
+	// (maxSurge 1 per zone, maxUnavailable 0): two surge cycles, IBM's pool 2 -> 3 -> 2 workers per zone in each, never
+	// fewer Ready and schedulable Nodes than the 6 desired, every old worker removed by name.
+	StepRolloutSurge LaneStep = "rollout-surge"
+	// StepRolloutInPlace recycles the initial pool of 2 workers per zone again after spec.rollout.after with the in-place
+	// strategy (maxSurge 0, maxUnavailable 1): replaceWorker with update=true, one worker at a time, never above 2 workers
+	// per zone and never fewer than 5 Ready Nodes.
+	StepRolloutInPlace LaneStep = "rollout-in-place"
+	// StepRolloutInPlaceTwo recycles the initial pool in place with maxUnavailable 2 (maxSurge 0): batches of two
+	// replacements in flight, every batch in two different zones, never more than 2 workers per zone and never fewer than
+	// 4 Ready Nodes.
+	StepRolloutInPlaceTwo LaneStep = "rollout-in-place-two"
 	// StepDeleteInitialPool deletes the initial pool, drained; the extra pool keeps the cluster above IKS's minimum.
 	StepDeleteInitialPool LaneStep = "delete-initial-pool"
 	// StepMove moves the cluster with clusterctl to a second management cluster, which re-adopts it.
@@ -125,8 +138,9 @@ type laneStepRule struct {
 }
 
 // laneStepRules are the rules of every step. The estimates add up to about the lane's notes: set-up and create 24
-// (create measured at 20 to 23 minutes), a worker replacement 10 (8 to 10 estimated), each drain step 1 more for its
-// pinned probe pods, the move 17 plus about 5 for the target's kind cluster and providers, the deletion 18 (measured
+// (create measured at 20 to 23 minutes), an in-place worker replacement 10 (8 to 10 estimated), a surge cycle 15 (about
+// 4.5 for IBM's growth, the drain, about 1 for IBM's removal and two 3-minute settle waits, with room to spare), each
+// drain step 1 more for its pinned probe pods, the move 17 plus about 5 for the target's kind cluster and providers, the deletion 18 (measured
 // on ROKS).
 var laneStepRules = map[LaneStep]laneStepRule{
 	StepCreate: {estimate: 24 * time.Minute, provides: []laneFact{factCluster, factInitialPool}, repeatable: true},
@@ -142,17 +156,29 @@ var laneStepRules = map[LaneStep]laneStepRule{
 	// the initial pool at scaledDownReplicas Nodes and the extra pool at extraPoolReplicas).
 	StepSpreadProbe: {estimate: 2 * time.Minute, needs: []laneFact{factCluster, factInitialPool, factExtraPool},
 		provides: []laneFact{factSpreadProbe}, needsInitialPerZone: 1, partOnly: true},
-	// The control plane upgrade (19, measured from 1.35 to 1.36), 2 until the pools see it, and 3 replacements: only
-	// the initial pool, which the step sets to the Automatic policy, follows the control plane; the extra pool stays on
-	// Manual.
-	StepUpgrade: {estimate: 52 * time.Minute, needs: []laneFact{factCluster, factInitialPool, factExtraPool, factSpreadProbe},
+	// The control plane upgrade (19, measured from 1.35 to 1.36), 2 until the pools see it, and one surge cycle (15) for
+	// the initial pool's 3 workers, 1 per zone, plus 1 for the pinned probe pods: only the initial pool, which the step
+	// sets to the Automatic policy, follows the control plane; the extra pool stays on Manual.
+	StepUpgrade: {estimate: 37 * time.Minute, needs: []laneFact{factCluster, factInitialPool, factExtraPool, factSpreadProbe},
 		provides: []laneFact{factManualPoolBehind}, needsInitialPerZone: 1},
 	// The hold of manualHold (7, test/e2e/managed_test.go): DisruptionSettleDelay plus two pool polls. It checks the
 	// workers that the upgrade step recorded, so it needs that step before it.
 	StepManualHold: {estimate: 7 * time.Minute, needs: []laneFact{factCluster, factExtraPool, factManualPoolBehind}},
-	// The blocked-drain check and hold (6) and 3 replacements.
-	StepRolloutAfter: {estimate: 37 * time.Minute, needs: []laneFact{factCluster, factInitialPool, factExtraPool,
+	// The blocked-drain check and hold (6), one surge cycle (15) for the extra pool's 3 workers, 1 per zone, and 1 for the
+	// pinned probe pods.
+	StepRolloutAfter: {estimate: 22 * time.Minute, needs: []laneFact{factCluster, factInitialPool, factExtraPool,
 		factSpreadProbe}, provides: []laneFact{factRolloutAfterDone}, needsInitialPerZone: 1},
+	// The rollout steps run on the initial pool while it has 2 workers per zone and is the cluster's only pool: every
+	// zone keeps a second worker for IBM's Ingress ALB replica while one is drained, and the steps start the spread probe
+	// themselves (deployProbe applies it again unchanged where the scale-down started it already), so they need no other
+	// step. Two surge cycles (15 each) for the 6 workers, 1 per zone in each, and 1 for the pinned probe pods.
+	StepRolloutSurge: {estimate: 31 * time.Minute, needs: []laneFact{factCluster, factInitialPool}, needsInitialPerZone: 2},
+	// 6 in-place replacements (10 each), one at a time, and 1 for the pinned probe pods.
+	StepRolloutInPlace: {estimate: 61 * time.Minute, needs: []laneFact{factCluster, factInitialPool}, needsInitialPerZone: 2},
+	// 3 in-place batches of 2 replacements (11 each: two drains at once, IBM replaced two workers of one pool in about 5
+	// minutes against about 4 for one, observed on IBM Cloud 2026-11-29, and the 3-minute settle delay), and 1 for the
+	// pinned probe pods.
+	StepRolloutInPlaceTwo: {estimate: 34 * time.Minute, needs: []laneFact{factCluster, factInitialPool}, needsInitialPerZone: 2},
 	StepDeleteInitialPool: {estimate: 4 * time.Minute, needs: []laneFact{factCluster, factInitialPool, factExtraPool,
 		factSpreadProbe}, removes: []laneFact{factInitialPool}, needsInitialPerZone: 1},
 	// The move itself needs only a cluster, but what it proves needs more. clusterctl move drops status, and the move
@@ -171,10 +197,11 @@ var laneStepRules = map[LaneStep]laneStepRule{
 const iksLaneWorkersPerZone = 2
 
 // IKSLaneSteps returns the whole IKS lane's steps in their order, what a run without LanePartVariable runs. Each call
-// returns a new slice.
+// returns a new slice. The rollout steps run first, on the initial pool of 2 workers per zone, which they need and which
+// the scale-down halves after them.
 func IKSLaneSteps() []LaneStep {
-	return []LaneStep{StepCreate, StepHATopology, StepContract, StepScaleDown, StepAddPool, StepUpgrade,
-		StepManualHold, StepRolloutAfter, StepDeleteInitialPool, StepMove, StepDelete}
+	return []LaneStep{StepCreate, StepHATopology, StepContract, StepRolloutSurge, StepRolloutInPlace, StepRolloutInPlaceTwo,
+		StepScaleDown, StepAddPool, StepUpgrade, StepManualHold, StepRolloutAfter, StepDeleteInitialPool, StepMove, StepDelete}
 }
 
 // LanePartName is a value of LanePartVariable.
@@ -189,6 +216,9 @@ const (
 	// PartPools exercises the pool changes, scale-down, a new pool, rollout.after with a blocked drain and pool
 	// deletion, and then moves the cluster with clusterctl, as the whole lane does after them.
 	PartPools LanePartName = "pools"
+	// PartRollout recycles an HA pool of 2 workers per zone through spec.rollout.after with each rolling update strategy:
+	// the default surge (two cycles), in place one worker at a time, and in place two at a time (maxUnavailable 2).
+	PartRollout LanePartName = "rollout"
 )
 
 // LanePart is one independent part of the IKS lane: a cluster of its own, its steps, and its hard timeout.
@@ -224,7 +254,7 @@ const LanePartLabel = "lane-part"
 
 const (
 	// minimumPartSlack is the least time a lane's or a part's hard timeout must leave beyond its estimate, for a
-	// slower IBM: the whole IKS lane leaves about 62 minutes of its 4 h beyond the 178 minutes of laneStepRules.
+	// slower IBM: the whole IKS lane leaves about 36 minutes of its 5 h 10 m beyond the 274 minutes of laneStepRules.
 	minimumPartSlack = 30 * time.Minute
 	// iksLaneZones is the number of zones of the managed-iks flavor that the parts use.
 	iksLaneZones = 3
@@ -239,16 +269,20 @@ var clusterNameCodePattern = regexp.MustCompile(`^[a-z0-9]{1,3}$`)
 // needs no scale-down, and the Manual pool's hold after it, which checks the workers the upgrade recorded; the pool
 // changes keep the lane's order, because the rollout.after recycle and the pool deletion need both pools; and the move
 // ends the pool changes, as it ends the whole lane, because what it proves needs the pool created after the cluster
-// with its spec.rollout.after fulfilled (laneStepRules). The pools part then takes about 117 minutes and the upgrade
-// part about 108 (since only the Automatic pool follows the upgrade), so the move costs about 9 minutes of wall time
-// and no cluster of its own. What the move still does not find in a part is a control plane and workers upgraded by a
-// minor before it, which only the whole lane gives it; and in the pools part the rollout.after recycle replaces workers
-// that already run the control plane's minor, while in the whole lane it brings the Manual pool, a minor behind since
-// the upgrade, onto the control plane's minor.
+// with its spec.rollout.after fulfilled (laneStepRules); the rolling update strategies get a part of their own, on a
+// cluster of 2 workers per zone whose only pool they recycle three times, because the in-place recycle of 6 workers one
+// at a time is the lane's longest wait after the upgrade (rs-design section 12, D-rs-23). The pools part then takes
+// about 102 minutes, the rollout part about 168 and the upgrade part about 93 (since only the Automatic pool follows the
+// upgrade, in one surge cycle), and the move costs no cluster of its own. What the move still does not find in a part
+// is a control plane and workers upgraded by a minor before it, which only the whole lane gives it; and in the pools
+// part the rollout.after recycles replace workers that already run the control plane's minor, while in the whole lane
+// the first one brings the Manual pool, a minor behind since the upgrade, onto the control plane's minor.
 func IKSLaneParts() []LanePart {
 	return []LanePart{
 		{Name: PartCore, ClusterNameCode: "cor", WorkersPerZone: 2, Timeout: 2 * time.Hour,
 			Steps: []LaneStep{StepCreate, StepHATopology, StepContract, StepDelete}},
+		{Name: PartRollout, ClusterNameCode: "rol", WorkersPerZone: 2, Timeout: 3*time.Hour + 20*time.Minute,
+			Steps: []LaneStep{StepCreate, StepRolloutSurge, StepRolloutInPlace, StepRolloutInPlaceTwo, StepDelete}},
 		{Name: PartPools, ClusterNameCode: "pol", WorkersPerZone: 2, Timeout: 3 * time.Hour,
 			Steps: []LaneStep{StepCreate, StepScaleDown, StepAddPool, StepRolloutAfter, StepDeleteInitialPool, StepMove,
 				StepDelete}},

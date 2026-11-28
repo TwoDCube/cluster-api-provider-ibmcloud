@@ -46,7 +46,7 @@ import (
 // that the default focus of the managed jobs, "Managed Kubernetes" (hack/scripts/ci/ci-e2e.sh), never runs it: a
 // rotation is two IBM steps of 30 to 50 minutes plus a drained replacement of every worker. Run it with
 // E2E_FLAVOR=managed-iks-single-zone, for which ci-e2e.sh focuses on "Managed CA rotation" (or set
-// GINKGO_FOCUS="Managed CA rotation" yourself). The lane runs within the same 4 h hard timeout as the other lanes:
+// GINKGO_FOCUS="Managed CA rotation" yourself). The lane runs within the same 4 h hard timeout as the ROKS lane:
 // set-up 1, create about 23, pool add 5, the rotation (create step about 33, three replacements of 8 to 10 each, the
 // Manual pool's hold of manualHold (7), rotate step about 34, plus up to two steady polls of 5 between the steps that
 // wait on the pools) about 120, deletion 18.
@@ -116,10 +116,15 @@ var _ = Describe("Managed CA rotation", Label("managed", "ca-rotation"), func() 
 //     pool's spec.rollout.after to now, which replaces the worker (RolloutRequested) and lets the rotation go on;
 //   - every worker that existed before the rotation was replaced (none of their provider IDs is left in either pool),
 //     each drained through the Eviction API: a probe pod pinned to every worker must have been evicted, without a
-//     PodDisruptionBudget violation (pinProbePods, stopAndExpectDrained), and each replace took IBM's update: every
-//     WorkerReplaceRequested event recorded for them says update=true, the added pool's says RolloutRequested (the
-//     events are recorded on every poll of the waits, so that none expires before it is read: managedtools
-//     ReplaceRequests);
+//     PodDisruptionBudget violation (pinProbePods, stopAndExpectDrained), and each went through a surge cycle of the
+//     default strategy: every WorkerRemoveRequested event recorded for them says so, the added pool's says
+//     RolloutRequested (the events are recorded on every poll of the waits, so that none expires before it is read:
+//     managedtools ReplaceRequests), and every Node of both pools runs the control plane's minor afterwards;
+//   - the single-zone surge kept its capacity guarantee and ran in the cycles the default strategy gives: the pool size
+//     samples of the Automatic initial pool (2 -> 3 -> 2, twice) and of the Manual added pool (1 -> 2 -> 1, once) never
+//     show another size or fewer Ready and schedulable Nodes than the pool's workers (managedtools.CheckPoolSizeSamples),
+//     and their SurgeCompleted events number exactly 2 and 1 cycles (managedtools.SurgeCycles), judged once both pools'
+//     cycles have ended after the rotate request;
 //   - the kubeconfig Secret works afterwards and holds another admin certificate than before, while the certificate of
 //     the old CA no longer reaches the API server;
 //   - a spec.version raise while IBM waits for the workers is held (VersionUpToDate BlockedByCARotation), and
@@ -129,7 +134,9 @@ var _ = Describe("Managed CA rotation", Label("managed", "ca-rotation"), func() 
 //
 // The drain proof uses a workload client built from the Secret before the rotation, whose certificate (of the old CA)
 // IBM keeps accepting until well into its rotate step (about 22 minutes on IKS, observed on IBM Cloud 2026-11-26), so
-// the probe is stopped as soon as CAPIBM has asked IBM to rotate. The initial pool goes back to the Manual policy once
+// the probe is stopped as soon as CAPIBM has asked IBM to rotate. The pool size samplers read the Nodes with that client
+// too; the pools' last cycles end minutes after the rotate request (their resize back), well within that time, and the
+// samplers stop then. The initial pool goes back to the Manual policy once
 // the rotation has completed, so that a fix pack IBM publishes meanwhile replaces nothing during the lane's last steps.
 func (l *managedLane) rotateCA(specCtx SpecContext) {
 	ctx := l.stepContext(specCtx)
@@ -155,6 +162,7 @@ func (l *managedLane) rotateCA(specCtx SpecContext) {
 	l.deployProbe(ctx, workloadProxy, workload)
 	pins := l.pinProbePods(ctx, workloadProxy, workload, caRollingPools...)
 	oldKubeconfig := l.kubeconfigValue(ctx, c)
+	surges := l.startCASurgeChecks(ctx, c, workload)
 
 	probe := startDisruptionProbe(ctx, workload)
 	l.setPoolPolicy(ctx, c, initialPoolName, infrav1.WorkerUpdatePolicyAutomatic)
@@ -197,10 +205,10 @@ func (l *managedLane) rotateCA(specCtx SpecContext) {
 	l.expectVersionUpdateHeld(ctx, c)
 
 	// CAPIBM replaces the Automatic pool's workers itself, and the rotation then waits for the owner of the Manual pool.
-	// Every poll records the WorkerReplaceRequested events first: the replacements can take longer than the hour the
+	// Every poll records the removal and surge events first: the replacements can take longer than the hour the
 	// management cluster keeps an event.
 	eventually(ctx, func(g Gomega) {
-		l.recordReplaceRequests(ctx, g, c, requests, replaced)
+		l.recordRolloutEvents(ctx, g, c, requests, replaced, surges.records()...)
 		current, err := getControlPlane(ctx, c, l.cluster())
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(conditions.GetReason(current, controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition)).To(
@@ -221,7 +229,7 @@ func (l *managedLane) rotateCA(specCtx SpecContext) {
 	manualPool.Spec.Rollout.After = after
 	Expect(c.Patch(ctx, manualPool, poolPatch)).To(Succeed())
 	eventually(ctx, func(g Gomega) {
-		l.recordReplaceRequests(ctx, g, c, requests, replaced)
+		l.recordRolloutEvents(ctx, g, c, requests, replaced, surges.records()...)
 		current, err := getControlPlane(ctx, c, l.cluster())
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(current.Status.CertificateAuthority.Rotation.RotateRequestTime.IsZero()).To(BeFalse(),
@@ -235,8 +243,9 @@ func (l *managedLane) rotateCA(specCtx SpecContext) {
 		}
 	}
 	probe.stopAndExpectDrained(ctx, workload, "CA rotation", pins, len(before))
-	l.expectReplacedWithUpdate(ctx, c, requests, workersOf)
+	l.expectReplacedWithUpdate(ctx, c, workload, requests, workersOf)
 	l.expectControlPlaneEvent(ctx, c, managed.EventCARotationRotateRequested)
+	l.expectCASurges(ctx, c, requests, replaced, surges)
 
 	eventually(ctx, func(g Gomega) {
 		current, err := getControlPlane(ctx, c, l.cluster())
@@ -273,6 +282,78 @@ func (l *managedLane) rotateCA(specCtx SpecContext) {
 
 	l.expectControlPlaneEvent(ctx, c, managed.EventCARotationCompleted)
 	deletePinnedPods(ctx, fresh, l.intervals("wait-probe")...)
+}
+
+// caSurgeChecks are the checks of the CA rotation lane's single-zone surges, by IBM pool name: the pool size sampler of
+// each rolling pool with what its samples must keep, and the record of its surge cycles.
+type caSurgeChecks struct {
+	samplers     map[string]*poolSizeSampler
+	expectations map[string]managedtools.PoolSizeExpectation
+	cycles       map[string]*managedtools.SurgeCycles
+}
+
+// startCASurgeChecks starts, before the rotation is requested, the surge checks of the lane's rolling pools: each pool's
+// expectation (one zone, its size, and the default strategy status.rollout publishes: one surge worker, maxUnavailable
+// 0), its pool size sampler and an empty record of its surge cycles.
+//
+// Parameters:
+//   - ctx bounds the requests and the samplers (the step's context).
+//   - c is a management cluster client with managedScheme.
+//   - workload is the workload cluster's client (of the old CA; see rotateCA).
+func (l *managedLane) startCASurgeChecks(ctx context.Context, c client.Client, workload client.Client) *caSurgeChecks {
+	checks := &caSurgeChecks{samplers: map[string]*poolSizeSampler{}, expectations: map[string]managedtools.PoolSizeExpectation{},
+		cycles: map[string]*managedtools.SurgeCycles{}}
+	clusterID := l.clusterID(ctx, c)
+	for _, pool := range caRollingPools {
+		want := l.rolloutExpectation(ctx, c, pool.name, pool.replicas)
+		Expect(want.Surge).To(Equal(int64(1)), "pool %s surges one worker in its zone with the default strategy "+
+			"(status.rollout.maxSurgePerZone)", pool.name)
+		Expect(want.MaxUnavailable).To(BeZero(), "pool %s keeps every worker available (status.rollout.maxUnavailable)", pool.name)
+		checks.expectations[pool.name] = want
+		checks.samplers[pool.name] = startPoolSizeSampler(ctx, l.ibm.service, workload, clusterID, pool.name)
+		checks.cycles[pool.name] = managedtools.NewSurgeCycles(pool.name)
+	}
+	return checks
+}
+
+// records returns the records of the pools' surge cycles, for recordRolloutEvents.
+func (s *caSurgeChecks) records() []*managedtools.SurgeCycles {
+	records := make([]*managedtools.SurgeCycles, 0, len(caRollingPools))
+	for _, pool := range caRollingPools {
+		records = append(records, s.cycles[pool.name])
+	}
+	return records
+}
+
+// expectCASurges waits, after the rotate request, until no rolling pool has a surge cycle in flight (their last cycles
+// resize back minutes after their old workers are gone, which is what lets CAPIBM request the rotate), recording the
+// events on every poll, and then judges the surges: each pool's samples keep its capacity guarantee
+// (poolSizeSampler.stopAndExpect), and each pool ran exactly as many surge cycles as it has workers, one per worker of
+// its one zone with maxSurge 1, the last leaving no due worker (managedtools.SurgeCycles).
+//
+// Parameters:
+//   - ctx bounds the requests and the wait.
+//   - c is a management cluster client with managedScheme.
+//   - requests is the record of the removals the step keeps; the wait reads the events into it.
+//   - replaced are the IBM worker IDs the rotation replaces.
+//   - surges are the checks startCASurgeChecks started.
+func (l *managedLane) expectCASurges(ctx context.Context, c client.Client, requests managedtools.ReplaceRequests,
+	replaced []string, surges *caSurgeChecks) {
+	Byf("Waiting until the surge cycles of pools %s and %s have ended", initialPoolName, extraPoolName)
+	eventually(ctx, func(g Gomega) {
+		l.recordRolloutEvents(ctx, g, c, requests, replaced, surges.records()...)
+		for _, pool := range caRollingPools {
+			current, err := getPool(ctx, c, l.poolKey(pool.name))
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(current.Status.Disruption.Operation).To(BeEmpty(), "pool %s: status.disruption.operation", pool.name)
+		}
+	}, l.intervals("wait-pool-change")).Should(Succeed())
+	l.recordRolloutEvents(ctx, Default, c, requests, replaced, surges.records()...)
+	for _, pool := range caRollingPools {
+		surges.samplers[pool.name].stopAndExpect(fmt.Sprintf("CA rotation's surge of pool %s", pool.name),
+			surges.expectations[pool.name])
+		Expect(surges.cycles[pool.name].Check(int(pool.replicas))).To(Succeed(), "the surge cycles of pool %s", pool.name)
+	}
 }
 
 // expectManualPoolWaits checks, for manualHold once the rotation waits for the owner, that CAPIBM replaces no worker of
@@ -432,34 +513,49 @@ func (l *managedLane) recordReplaceRequests(ctx context.Context, g Gomega, c cli
 	g.Expect(c.List(ctx, events, client.InNamespace(l.namespace.Name))).To(Succeed())
 	var messages []string
 	for _, event := range events.Items {
-		if event.Reason == managed.EventWorkerReplaceRequested {
+		if event.Reason == managed.EventWorkerReplaceRequested || event.Reason == managed.EventWorkerRemoveRequested {
 			messages = append(messages, event.Message)
 		}
 	}
 	requests.Record(messages, workers)
 }
 
-// expectReplacedWithUpdate checks that every replace of the rotation took IBM's update: each worker of the Automatic
-// initial pool has a WorkerReplaceRequested message, and every one of them says update=true (CAPIBM replaced them on
-// its own, for the rotation or for another reason the Automatic policy acts on, such as a fix pack IBM published
-// meanwhile), and the worker of the Manual added pool was replaced by the owner's spec.rollout.after, whose message says
-// "with update=true (RolloutRequested)". It reads the events once more first, for a request that the last poll of the
-// wait did not see yet.
+// expectReplacedWithUpdate checks how every worker of the rotation was replaced. The lane's pools keep the default
+// strategy, so each worker went through a surge cycle: removed by name once the cycle's new worker was up, one
+// WorkerRemoveRequested message per worker ("by name for the rolling update (<reason>)"). The Automatic initial pool's
+// workers were removed by CAPIBM on its own, for the rotation or for another reason the Automatic policy acts on (a fix
+// pack IBM published meanwhile); the worker of the Manual added pool by the owner's spec.rollout.after
+// (RolloutRequested). A surge worker takes IBM's update when IBM creates it, which the message cannot show, so the step
+// also checks that every Node of both pools runs the control plane's minor (the kubelet check below). It reads
+// the events once more first, for a request that the last poll of the wait did not see yet.
 //
 // Parameters:
 //   - ctx bounds the requests.
 //   - c is a management cluster client.
+//   - workload is the workload cluster's client.
 //   - requests is the record of the waits (recordReplaceRequests).
 //   - workersOf are the IBM worker IDs of each of the lane's pools from before the rotation, by pool name.
-func (l *managedLane) expectReplacedWithUpdate(ctx context.Context, c client.Client, requests managedtools.ReplaceRequests,
+func (l *managedLane) expectReplacedWithUpdate(ctx context.Context, c, workload client.Client, requests managedtools.ReplaceRequests,
 	workersOf map[string][]string) {
 	all := append(slices.Clone(workersOf[initialPoolName]), workersOf[extraPoolName]...)
+	minor := l.controlPlaneMinorNow(ctx, c)
 	eventually(ctx, func(g Gomega) {
 		l.recordReplaceRequests(ctx, g, c, requests, all)
-		g.Expect(requests.Check(workersOf[initialPoolName], "with update=true (")).To(Succeed(),
-			"CAPIBM replaced the Automatic pool's workers with IBM's update, one WorkerReplaceRequested event per replaced worker")
-		g.Expect(requests.Check(workersOf[extraPoolName], "with update=true (RolloutRequested)")).To(Succeed(),
-			"the owner's spec.rollout.after replaced the Manual pool's worker with IBM's update")
+		g.Expect(requests.Check(workersOf[initialPoolName], "by name for the rolling update (")).To(Succeed(),
+			"CAPIBM replaced the Automatic pool's workers through surge cycles, one WorkerRemoveRequested event per replaced worker")
+		g.Expect(requests.Check(workersOf[extraPoolName], "by name for the rolling update (RolloutRequested)")).To(Succeed(),
+			"the owner's spec.rollout.after replaced the Manual pool's worker through a surge cycle")
+		for _, pool := range caRollingPools {
+			nodes, err := poolNodes(ctx, workload, pool.name)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(nodes).To(HaveLen(int(pool.replicas)), "Nodes of IBM pool %s", pool.name)
+			for i := range nodes {
+				nodeMinor, err := managedtools.KubeletMinor(nodes[i].Status.NodeInfo.KubeletVersion)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(nodeMinor).To(Equal(minor), "kubelet of Node %s of IBM pool %s: the surge worker comes on the control "+
+					"plane's minor", nodes[i].Name, pool.name)
+			}
+		}
 	}, l.intervals("wait-contract")).Should(Succeed())
 }
 

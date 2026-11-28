@@ -133,53 +133,66 @@ func TestManagedClusterWaitCoversIBMProvisioning(t *testing.T) {
 	}
 }
 
-// TestIKSWorkerRolloutWaitCoversEveryReplacement guards the interval that the IKS lane's worker rollouts wait with. Both
-// run while the lane has both of its pools, so that every zone keeps a second worker during each drain, and each
-// replaces the 3 workers of one pool, one at a time per Cluster: the worker follow of the control plane upgrade
-// replaces the initial pool's (scaled down to 1 per zone, scaledDownReplicas in managed_test.go), which the lane sets
-// to the Automatic policy, and the rollout.after recycle replaces the added pool's (1 per zone, extraPoolReplicas),
-// which the Manual policy kept on the old minor. A replacement takes about 8 to 10 minutes (the arithmetic is in the
-// e2e config), so each gets twice the upper estimate; a shorter wait would fail a rollout that is merely slow.
+// TestIKSWorkerRolloutWaitCoversEveryReplacement guards the interval that the IKS lane's worker rollouts wait with. Every
+// zone keeps a second worker during each drain. The worker follow of the control plane upgrade (the initial pool, scaled
+// down to 1 per zone, scaledDownReplicas in managed_test.go, under the Automatic policy) and the rollout.after recycle
+// with a blocked drain (the added pool, extraPoolReplicas, which the Manual policy kept on the old minor) run the
+// default strategy on 3 workers, 1 per zone: one surge cycle, about 4.5 minutes for IBM's growth, the drain, about 1
+// minute for IBM's removal and two 3-minute settle waits, 15 minutes with room. The rollout steps recycle the initial
+// pool of 2 workers per zone (iksWorkerMachineCount, 6 workers): with the default strategy in two surge cycles, and in
+// place (maxSurge 0, maxUnavailable 1) one worker at a time, about 8 to 10 minutes each (the arithmetic is in the e2e
+// config). Each cycle and each replacement gets twice its upper estimate; the longest rollout, the in-place recycle of
+// the 6 workers, sets the wait, and a shorter wait would fail a rollout that is merely slow.
 func TestIKSWorkerRolloutWaitCoversEveryReplacement(t *testing.T) {
 	const (
-		// rolloutReplacements is the number of workers the IKS lane's longest rollout replaces: 3 zones x 1 pool.
-		rolloutReplacements = 3
-		// replacementBudget is the share of the wait each replacement gets: twice the upper estimate of 10 minutes.
+		// inPlaceReplacements is the number of workers the in-place recycle replaces one at a time: 3 zones x 2 workers.
+		inPlaceReplacements = 6
+		// replacementBudget is the share of the wait each in-place replacement gets: twice the upper estimate of 10.
 		replacementBudget = 20 * time.Minute
+		// surgeCycles is the number of cycles of the longest surge rollout: two, with maxSurge 1 per zone and 2 due
+		// workers per zone; cycleBudget is twice the upper estimate of a cycle, 15 minutes.
+		surgeCycles = 2
+		cycleBudget = 30 * time.Minute
 	)
 	g := NewWithT(t)
 	cfg := loadManagedE2EConfig(t)
 	rollout := cfg.timeout(t, "managed-iks", "wait-worker-rollout")
-	g.Expect(rollout).To(BeNumerically(">=", rolloutReplacements*replacementBudget),
-		"managed-iks/wait-worker-rollout (%s) must cover %d worker replacements of %s each: each rollout replaces every "+
-			"worker of one pool, one at a time", rollout, rolloutReplacements, replacementBudget)
+	need := max(inPlaceReplacements*replacementBudget, surgeCycles*cycleBudget)
+	g.Expect(rollout).To(BeNumerically(">=", need),
+		"managed-iks/wait-worker-rollout (%s) must cover the longest worker rollout of the lane (%s): %d in-place "+
+			"replacements of %s each, or %d surge cycles of %s each", rollout, need, inPlaceReplacements, replacementBudget,
+		surgeCycles, cycleBudget)
 }
 
 // TestCARotationWaitCoversTheRotation guards the interval with which the opt-in CA rotation lane waits for each step
-// of the rotation it asks CAPIBM for (managed_carotation_test.go): no wait spans more than IBM's create step, the
-// drained replacement of the lane's 3 workers and IBM's rotate step together (the lane waits for the Automatic pool's
-// replacements and, after the owner's spec.rollout.after, for the Manual pool's apart, so the sum is a bound). IBM's
-// steps took up to 50 and 45 minutes when observed (IKS 1.36 and ROKS 4.22, 2026-11-26), a replacement gets the 20
-// minutes of wait-worker-rollout, and CAPIBM looks at a rotation that waits for the pools every 5 minutes, at most
-// twice in a row.
+// of the rotation it asks CAPIBM for (managed_carotation_test.go). The lane waits for each step apart: IBM's create
+// step, the replacement of the Automatic pool's workers, the owner's spec.rollout.after replacing the Manual pool's
+// worker until CAPIBM asks IBM to rotate, and IBM's rotate step. IBM's steps took up to 50 and 45 minutes when observed
+// (IKS 1.36 and ROKS 4.22, 2026-11-26), and CAPIBM looks at a rotation that waits for the pools every 5 minutes, at
+// most twice in a row. The pools run the default strategy in the lane's one zone: the Automatic pool's 2 workers take
+// two surge cycles (maxSurge 1 per zone), the Manual pool's one worker one cycle; each cycle gets twice its upper
+// estimate of 15 minutes, as for wait-worker-rollout. So the interval must cover the longest of those waits with the
+// polls; the sum of them (a whole rotation, about 3 hours at worst) would leave the lane's 4 h no time for the create
+// and the deletion of its cluster, and no single wait spans it.
 func TestCARotationWaitCoversTheRotation(t *testing.T) {
 	const (
 		// observedCreateStep and observedRotateStep are the longest IBM CA steps observed.
 		observedCreateStep = 50 * time.Minute
 		observedRotateStep = 45 * time.Minute
-		// laneReplacements is the number of workers the lane's rotation replaces: 2 in the initial pool, 1 added.
-		laneReplacements = 3
-		// replacementBudget is the share of the wait each replacement gets, as for wait-worker-rollout.
-		replacementBudget = 20 * time.Minute
+		// automaticCycles and manualCycles are the surge cycles of the lane's pools: the initial pool's 2 workers in one
+		// zone, and the added pool's 1; cycleBudget is twice the upper estimate of a cycle.
+		automaticCycles = 2
+		manualCycles    = 1
+		cycleBudget     = 30 * time.Minute
 		// steadyPolls is the time the control plane may take to notice that the pools are done, and IBM's next step.
 		steadyPolls = 2 * 5 * time.Minute
 	)
 	g := NewWithT(t)
 	cfg := loadManagedE2EConfig(t)
 	wait := cfg.timeout(t, "managed-iks-ca", "wait-ca-rotation")
-	need := observedCreateStep + laneReplacements*replacementBudget + observedRotateStep + steadyPolls
-	g.Expect(wait).To(BeNumerically(">=", need), "managed-iks-ca/wait-ca-rotation (%s) must cover a whole CA rotation (%s)",
-		wait, need)
+	need := max(observedCreateStep, automaticCycles*cycleBudget, manualCycles*cycleBudget, observedRotateStep) + steadyPolls
+	g.Expect(wait).To(BeNumerically(">=", need), "managed-iks-ca/wait-ca-rotation (%s) must cover the longest wait of a "+
+		"CA rotation (%s)", wait, need)
 	g.Expect(wait).To(BeNumerically("<", 4*time.Hour-time.Hour), "the CA rotation lane's 4 h must still hold the create and "+
 		"the deletion of its cluster")
 }

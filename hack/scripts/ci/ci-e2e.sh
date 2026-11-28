@@ -203,11 +203,12 @@ prerequisites_managed(){
         require_managed_variable COS_INSTANCE_CRN "export the CRN of the standard COS instance for the ROKS image registry"
     fi
     export EXP_MANAGED_KUBERNETES=true
-    # Only the managed specs run. The lanes stop their own steps at their hard timeouts (4 h for each lane, counted
-    # from the lane's set-up); Ginkgo's timeout adds 1 h 30 m for the management cluster set-up and the first
-    # cleanups. It does not bound the cleanups: each runs within its own NodeTimeout (CAPI deletion 90 m, IBM backstop
-    # 10 m, the ROKS lane's registry bucket check 45 m, inventory diff 45 m), and Ginkgo v2 grants a cleanup that
-    # starts after the suite timeout its full NodeTimeout, so the IBM backstop always runs and a run can last up to
+    # Only the managed specs run. The lanes stop their own steps at their hard timeouts (5 h 10 m for the IKS lane, whose
+    # rolling update steps recycle its HA pool three times, and 4 h for the others, counted from the lane's set-up);
+    # Ginkgo's timeout adds 1 h 30 m to the longest for the management cluster set-up and the first cleanups. It does
+    # not bound the cleanups: each runs within its own NodeTimeout (CAPI deletion 90 m, IBM backstop 10 m, the ROKS
+    # lane's registry bucket check 45 m, inventory diff 45 m), and Ginkgo v2 grants a cleanup that starts after the suite
+    # timeout its full NodeTimeout, so the IBM backstop always runs and a run can last up to
     # GINKGO_TIMEOUT plus 145 m (IKS) or 190 m (ROKS). The Boskos lease is held for all of it (heartbeat_managed_lease).
     # The CA rotation lane (E2E_FLAVOR=managed-iks-single-zone, test/e2e/managed_carotation_test.go) is its own Describe,
     # "Managed CA rotation", which the default focus never runs: a CA rotation is two IBM steps of 30 to 50 minutes plus
@@ -217,7 +218,7 @@ prerequisites_managed(){
     else
         export GINKGO_FOCUS="Managed Kubernetes"
     fi
-    export GINKGO_TIMEOUT=${GINKGO_TIMEOUT:-"5h30m"}
+    export GINKGO_TIMEOUT=${GINKGO_TIMEOUT:-"6h40m"}
 }
 
 main(){

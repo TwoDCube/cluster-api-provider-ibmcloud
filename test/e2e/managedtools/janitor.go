@@ -30,13 +30,14 @@ import (
 
 const (
 	// JanitorMinimumAge is the youngest a cluster may be for the janitor to delete it. It equals the hard timeout of
-	// the longest lane's steps (IKS and ROKS, 4 h each), so a cluster this old has left the steps of its run. The age
-	// alone does not prove that the run has ended: the lane's cleanups may still hold the cluster for up to 145 m more
-	// (CAPI deletion, IBM backstop, inventory diff), and the ROKS lane's registry bucket check adds up to 45 m before
-	// the inventory diff. That a run has ended rests on the Boskos lease: one managed run at a time per e2e account,
-	// with the lease held until the run returns (heartbeat_managed_lease in hack/scripts/ci/boskos.sh, which ci-e2e.sh
-	// starts); a run that loses it stops its steps (lease.go).
-	JanitorMinimumAge = 4 * time.Hour
+	// the longest lane's steps (the IKS lane's 5 h 10 m, which holds its rolling update steps; the ROKS and CA rotation
+	// lanes have 4 h), so a cluster this old has left the steps of its run. The age alone does not prove that the run
+	// has ended: the lane's cleanups may still hold the cluster for up to 145 m more (CAPI deletion, IBM backstop,
+	// inventory diff), and the ROKS lane's registry bucket check adds up to 45 m before the inventory diff. That a run
+	// has ended rests on the Boskos lease: one managed run at a time per e2e account, with the lease held until the run
+	// returns (heartbeat_managed_lease in hack/scripts/ci/boskos.sh, which ci-e2e.sh starts); a run that loses it stops
+	// its steps (lease.go).
+	JanitorMinimumAge = 5*time.Hour + 10*time.Minute
 
 	// RunCleanupClockSkew is how much earlier than the run's own start a cluster of the run may report its creation:
 	// IBM's createdDate and the clock of the machine that runs the suite are not synchronized.
@@ -47,7 +48,7 @@ const (
 type SkippedCluster struct {
 	// Cluster is the skipped cluster.
 	Cluster Cluster
-	// Reason says why it stays, for example "created 1h0m0s ago, younger than 4h0m0s".
+	// Reason says why it stays, for example "created 1h0m0s ago, younger than 5h10m0s".
 	Reason string
 }
 
