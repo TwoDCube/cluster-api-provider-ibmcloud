@@ -374,7 +374,7 @@ func TestControlPlaneReconcileBinding(t *testing.T) {
 				objs.cp.Status.CreateIntent = controlplanev1.CreateIntent{ClusterName: cpTestName, InFlightAttemptTime: metav1.NewTime(cpTestStart)}
 			},
 			expect: func(f *cpFixture) {
-				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(cpCluster("deploying"), nil)
+				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(cpCluster("deploying"), nil)
 			},
 			want: func(g Gomega, cp *controlplanev1.IBMCloudManagedControlPlane) {
 				expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition, metav1.ConditionFalse,
@@ -391,7 +391,7 @@ func TestControlPlaneReconcileBinding(t *testing.T) {
 				objs.cp.Status.ClusterID = cpIKSClusterID
 			},
 			expect: func(f *cpFixture) {
-				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(cpCluster("normal"), nil)
+				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(cpCluster("normal"), nil)
 			},
 			want: func(g Gomega, cp *controlplanev1.IBMCloudManagedControlPlane) {
 				condition := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition,
@@ -407,7 +407,7 @@ func TestControlPlaneReconcileBinding(t *testing.T) {
 				objs.cp.Status.ClusterID = cpIKSClusterID
 			},
 			expect: func(f *cpFixture) {
-				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(cpCluster("hibernating"), nil)
+				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(cpCluster("hibernating"), nil)
 			},
 			want: func(g Gomega, cp *controlplanev1.IBMCloudManagedControlPlane) {
 				condition := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition,
@@ -422,7 +422,7 @@ func TestControlPlaneReconcileBinding(t *testing.T) {
 				objs.cp.Status.ClusterID = cpIKSClusterID
 			},
 			expect: func(f *cpFixture) {
-				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(cpCluster("create_failed"), nil)
+				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(cpCluster("create_failed"), nil)
 			},
 			want: func(g Gomega, cp *controlplanev1.IBMCloudManagedControlPlane) {
 				condition := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition,
@@ -437,7 +437,7 @@ func TestControlPlaneReconcileBinding(t *testing.T) {
 				objs.cp.Status.ClusterID = cpIKSClusterID
 			},
 			expect: func(f *cpFixture) {
-				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(cpCluster("deleting"), nil)
+				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(cpCluster("deleting"), nil)
 			},
 			want: func(g Gomega, cp *controlplanev1.IBMCloudManagedControlPlane) {
 				expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition, metav1.ConditionFalse,
@@ -451,11 +451,33 @@ func TestControlPlaneReconcileBinding(t *testing.T) {
 				objs.cp.Status.ClusterID = cpIKSClusterID
 			},
 			expect: func(f *cpFixture) {
-				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusNotFound, ""))
+				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusNotFound, ""))
 			},
 			want: func(g Gomega, cp *controlplanev1.IBMCloudManagedControlPlane) {
 				expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition, metav1.ConditionFalse,
 					controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedIBMClusterNotFoundReason)
+			},
+			wantRequeue: 15 * time.Minute,
+		},
+		{
+			// The lookup by ID carries the resource group (IBM needs it on every request that names a cluster, Confirmed by
+			// the IKS API team (2026-11-28)), and A0006 is what IBM answers both for a deleted cluster and for one it does
+			// not find in the named group: the binding never reads it as "gone". It recreates nothing, makes no other IBM
+			// call (gomock fails the test on one), keeps status.clusterID, and the message names the group to check.
+			name: "a known ID that IBM answers with 404 A0006 is not taken for gone and names the resource group",
+			setup: func(objs *cpObjects) {
+				objs.cp.Status.ClusterID = cpIKSClusterID
+			},
+			expect: func(f *cpFixture) {
+				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusNotFound, "A0006"))
+			},
+			want: func(g Gomega, cp *controlplanev1.IBMCloudManagedControlPlane) {
+				condition := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition, metav1.ConditionFalse,
+					controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedIBMClusterNotFoundReason)
+				g.Expect(condition.Message).To(ContainSubstring("IBM Cloud reports no cluster " + cpIKSClusterID + " in resource group " +
+					testResourceGroupID + ", named by status.clusterID; CAPIBM never creates a replacement"))
+				g.Expect(condition.Message).To(ContainSubstring("if it still exists, check spec.resourceGroup.id of the IBMCloudManagedCluster"))
+				g.Expect(cp.Status.ClusterID).To(Equal(cpIKSClusterID), "the binding keeps the cluster it may still have")
 			},
 			wantRequeue: 15 * time.Minute,
 		},
@@ -481,7 +503,7 @@ func TestControlPlaneReconcileBinding(t *testing.T) {
 			expect: func(f *cpFixture) {
 				other := cpCluster("normal")
 				other.ResourceGroupID = "fedcba9876543210fedcba9876543210"
-				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(other, nil)
+				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(other, nil)
 			},
 			want: func(g Gomega, cp *controlplanev1.IBMCloudManagedControlPlane) {
 				expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition, metav1.ConditionFalse,
@@ -511,7 +533,7 @@ func TestControlPlaneReconcileBinding(t *testing.T) {
 				}})
 			},
 			expect: func(f *cpFixture) {
-				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(cpCluster("normal"), nil)
+				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(cpCluster("normal"), nil)
 			},
 			want: func(g Gomega, cp *controlplanev1.IBMCloudManagedControlPlane) {
 				expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition, metav1.ConditionFalse,
@@ -527,7 +549,7 @@ func TestControlPlaneReconcileBinding(t *testing.T) {
 				objs.cp.Status.CreateIntent = controlplanev1.CreateIntent{ClusterName: cpTestName, InFlightAttemptTime: metav1.NewTime(cpTestStart.Add(-time.Minute))}
 			},
 			expect: func(f *cpFixture) {
-				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusNotFound, ""))
+				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusNotFound, ""))
 			},
 			want: func(g Gomega, cp *controlplanev1.IBMCloudManagedControlPlane) {
 				expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition, metav1.ConditionFalse,
@@ -595,7 +617,7 @@ func TestControlPlaneReconcileBinding(t *testing.T) {
 				objs.cp.Status.ClusterID = cpIKSClusterID
 			},
 			expect: func(f *cpFixture) {
-				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusInternalServerError, "E0004"))
+				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusInternalServerError, "E0004"))
 			},
 			want: func(g Gomega, cp *controlplanev1.IBMCloudManagedControlPlane) {
 				condition := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition,
@@ -611,7 +633,7 @@ func TestControlPlaneReconcileBinding(t *testing.T) {
 				objs.cp.Status.ClusterID = cpIKSClusterID
 			},
 			expect: func(f *cpFixture) {
-				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusTooManyRequests, ""))
+				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusTooManyRequests, ""))
 			},
 			want: func(g Gomega, cp *controlplanev1.IBMCloudManagedControlPlane) {
 				expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition, metav1.ConditionFalse,
@@ -658,7 +680,7 @@ func TestControlPlaneReconcileCredentials(t *testing.T) {
 		objs := newCPObjects()
 		objs.cp.Status.ClusterID = cpIKSClusterID
 		f := newCPFixture(t, objs)
-		f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(cpCluster("normal"), nil)
+		f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(cpCluster("normal"), nil)
 
 		_, err := f.reconcile()
 
@@ -715,7 +737,7 @@ func TestControlPlaneReconcileCredentials(t *testing.T) {
 		objs := newCPObjects()
 		objs.cp.Status.ClusterID = cpIKSClusterID
 		f := newCPFixture(t, objs)
-		f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusUnauthorized, ""))
+		f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusUnauthorized, ""))
 
 		result, err := f.reconcile()
 
@@ -735,7 +757,7 @@ func TestControlPlaneReconcileCredentials(t *testing.T) {
 		objs := newCPObjects()
 		objs.cp.Status.ClusterID = cpIKSClusterID
 		f := newCPFixture(t, objs)
-		f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusForbidden, ""))
+		f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusForbidden, ""))
 
 		result, err := f.reconcile()
 
@@ -1344,7 +1366,7 @@ func TestControlPlaneConditionsIgnoreTheIncident(t *testing.T) {
 			name:  "403_on_GetCluster",
 			setup: func(objs *cpObjects) { objs.cp.Status.ClusterID = cpIKSClusterID },
 			expect: func(f *cpFixture, incident string) {
-				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").
+				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).
 					Return(nil, ibmErrorWithIncident(kubernetesservice.OpGetCluster, http.StatusForbidden, "", incident))
 			},
 			wantCondition: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition,
@@ -1354,7 +1376,7 @@ func TestControlPlaneConditionsIgnoreTheIncident(t *testing.T) {
 			name:  "400_on_GetCluster",
 			setup: func(objs *cpObjects) { objs.cp.Status.ClusterID = cpIKSClusterID },
 			expect: func(f *cpFixture, incident string) {
-				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").
+				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).
 					Return(nil, ibmErrorWithIncident(kubernetesservice.OpGetCluster, http.StatusBadRequest, "E1234", incident))
 			},
 			wantCondition: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition,
@@ -1652,7 +1674,7 @@ func TestControlPlaneEnvtestIncidentSettles(t *testing.T) {
 
 			var gets atomic.Int64
 			kube := ksmock.NewMockKubernetesService(gomock.NewController(t))
-			kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").DoAndReturn(
+			kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).DoAndReturn(
 				func(context.Context, string, string) (*kubernetesservice.Cluster, error) {
 					n := gets.Add(1)
 					return nil, ibmErrorWithIncident(kubernetesservice.OpGetCluster, tc.status, tc.code, fmt.Sprintf("incident-%d", n))

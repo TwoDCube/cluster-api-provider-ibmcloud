@@ -264,9 +264,9 @@ func TestDecideBinding(t *testing.T) {
 		{name: "row3_window_edge_is_row4", action: BindingTerminal, row: "4",
 			reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedIBMClusterNotFoundReason,
 			// IBM accepted the create (it returned the ID), so the message names the lag IBM does not bound.
-			message: []string{"IBM Cloud reports no cluster iksclusterid00000001, named by status.clusterID, although IBM " +
-				"accepted its create request sent at 2026-11-16T03:05:00Z; IBM documents no maximum delay before it lists a new " +
-				"cluster", "open an IBM support case naming cluster iksclusterid00000001"},
+			message: []string{"IBM Cloud reports no cluster iksclusterid00000001 in resource group 0123456789abcdef0123456789abcdef, " +
+				"named by status.clusterID, although IBM accepted its create request sent at 2026-11-16T03:05:00Z; IBM documents no " +
+				"maximum delay before it lists a new cluster", "open an IBM support case naming cluster iksclusterid00000001"},
 			in: func() BindingInput {
 				in := bindingIKSInput(nil)
 				in.StatusClusterID = iksID
@@ -306,10 +306,15 @@ func TestDecideBinding(t *testing.T) {
 				in.Now = time.Date(2026, 11, 16, 3, 35, 0, 0, time.UTC)
 				return in
 			}},
+		// The lookup sent the resource group, and IBM may answer 404 also for a cluster outside it: the message names the
+		// group and does not claim the cluster is gone.
 		{name: "row4_known_id_404_without_intent", action: BindingTerminal, row: "4",
-			reason:  controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedIBMClusterNotFoundReason,
-			message: []string{"reports no cluster iksclusterid00000001, named by status.clusterID", "never creates a replacement"},
-			in:      func() BindingInput { in := bindingIKSInput(nil); in.StatusClusterID = iksID; return in }},
+			reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedIBMClusterNotFoundReason,
+			message: []string{"reports no cluster iksclusterid00000001 in resource group 0123456789abcdef0123456789abcdef, named by " +
+				"status.clusterID", "never creates a replacement", "IBM may answer the same for a cluster outside that resource group, " +
+				"so if it still exists, check spec.resourceGroup.id of the IBMCloudManagedCluster that Cluster.spec.infrastructureRef " +
+				"names"},
+			in: func() BindingInput { in := bindingIKSInput(nil); in.StatusClusterID = iksID; return in }},
 		{name: "row4_secret_id_404", action: BindingTerminal, row: "4",
 			reason:  controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedIBMClusterNotFoundReason,
 			message: []string{"named by the cluster-id annotation of the kubeconfig Secret"},
@@ -574,6 +579,14 @@ func TestDecideBinding(t *testing.T) {
 			g.Expect(got.Reason).To(Equal(tc.reason))
 			g.Expect(got.ClusterID).To(Equal(tc.clusterID))
 			g.Expect(got.ProofNeeded).To(Equal(tc.proofNeeded))
+			// Rows 3 and 4 name the ID IBM answered with 404, so that the delete flow can look for it in the account-wide
+			// listing; every other row leaves NotFoundID empty.
+			if got.Row == "3" || got.Row == "4" {
+				g.Expect(got.NotFoundID).To(Equal(in.Lookup().IDOrName))
+				g.Expect(in.Lookup().ByID).To(BeTrue())
+			} else {
+				g.Expect(got.NotFoundID).To(BeEmpty())
+			}
 			for _, part := range tc.message {
 				g.Expect(got.Message).To(ContainSubstring(part))
 			}
@@ -912,10 +925,12 @@ func TestBindingInputLookup(t *testing.T) {
 		mutate func(*BindingInput)
 		want   BindingLookup
 	}{
-		{name: "status ID first, without resource group", mutate: func(in *BindingInput) { in.StatusClusterID, in.SecretClusterID = "status-id", "secret-id" },
-			want: BindingLookup{IDOrName: "status-id", ByID: true}},
-		{name: "secret ID after a move", mutate: func(in *BindingInput) { in.SecretClusterID = "secret-id" },
-			want: BindingLookup{IDOrName: "secret-id", ByID: true}},
+		// Every lookup carries the resource group: IBM needs it on every request that names a cluster, Confirmed by the IKS
+		// API team (2026-11-28).
+		{name: "status ID first, with the resource group", mutate: func(in *BindingInput) { in.StatusClusterID, in.SecretClusterID = "status-id", "secret-id" },
+			want: BindingLookup{IDOrName: "status-id", ResourceGroupID: "0123456789abcdef0123456789abcdef", ByID: true}},
+		{name: "secret ID after a move, with the resource group", mutate: func(in *BindingInput) { in.SecretClusterID = "secret-id" },
+			want: BindingLookup{IDOrName: "secret-id", ResourceGroupID: "0123456789abcdef0123456789abcdef", ByID: true}},
 		{name: "name in the resource group", mutate: func(*BindingInput) {},
 			want: BindingLookup{IDOrName: "example-test-cluster-probe-iks", ResourceGroupID: "0123456789abcdef0123456789abcdef"}},
 	}

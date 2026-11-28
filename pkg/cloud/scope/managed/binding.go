@@ -39,6 +39,25 @@ import (
 // Trust: status is written only by controllers and IBM's answers are IBM's, so both are trusted; Secret annotations,
 // Secret contents and spec.controlPlaneEndpoint can be written by anyone in the namespace, so a cluster they point at
 // is never bound without the candidate checks and, for rows 2 and 5, the proof of possession.
+//
+// Resource group: every lookup, by ID or by name, sends the IBMCloudManagedCluster's resource group as
+// X-Auth-Resource-Group, because IBM needs it on every request that names a cluster: Confirmed by the IKS API team
+// (2026-11-28). IBM's 404 codes do not tell a cluster that is gone from one IBM does not find in that resource group
+// (kubernetesservice.ClassNotFound), so a 404 to a lookup by ID never counts as "the cluster is gone" on its own. Rows 3
+// and 4 change nothing in IBM Cloud: row 3 waits, and row 4 is terminal and never creates a replacement.
+//
+// The group a lookup sends can differ from the bound cluster's. IBM never changes a cluster's resource group ("after
+// the cluster is created, you can't change its resource group", IBM's "Creating VPC clusters" documentation) and
+// spec.resourceGroup.id is immutable, but Cluster.spec.infrastructureRef can be pointed at another
+// IBMCloudManagedCluster (Cluster API's Cluster webhook forbids only removing it), and an IBMCloudManagedCluster can be
+// re-created with another value where its admission webhook does not stop the deletion. What IBM answers a lookup by ID
+// whose header names another group than the cluster's is not yet verified against IBM Cloud. If IBM returns the
+// cluster, the candidate check of its resource group (candidateProblems) decides row 1b or 2b, which change nothing. If
+// IBM answers 404, the lookup decides row 3 or 4, which change nothing in the normal flow; in delete mode, though, the
+// finalizer would go after row 4 without a DELETE and leave a live cluster running unmanaged, so the delete flow lets it
+// go only with evidence that does not depend on the header: IBM's account-wide cluster listing (it names no cluster and
+// so carries no resource group) must not show the cluster alive in any resource group, and no CAPIBM kubeconfig of that
+// ID may still authenticate.
 
 // The IBM cluster attributes the candidate checks expect. kubernetesservice keeps its own copy of the provider
 // unexported, so the values are repeated here; IBM's getCluster returned exactly these tokens for IKS and ROKS clusters
@@ -173,9 +192,10 @@ type BindingLookup struct {
 	// IDOrName is GetCluster's first argument: a cluster ID for rows 1 to 4, the effective name for rows 5 to 10.
 	IDOrName string
 
-	// ResourceGroupID is GetCluster's second argument: "" for a lookup by ID, so that a cluster in another resource
-	// group is still found and reported by the candidate checks (row 1b or 2b) instead of looking deleted (row 4); the
-	// IBMCloudManagedCluster's resource group for a lookup by name, which IBM scopes by it.
+	// ResourceGroupID is GetCluster's second argument: the IBMCloudManagedCluster's resource group, for every lookup.
+	// IBM needs it on every request that names a cluster, Confirmed by the IKS API team (2026-11-28), and scopes a lookup
+	// by name by it. A 404 to a lookup by ID decides row 3 or 4, which change nothing in IBM Cloud; the delete flow
+	// confirms row 4 before its finalizer goes (see the file comment).
 	ResourceGroupID string
 
 	// ByID is true for a lookup by ID.
@@ -187,9 +207,9 @@ type BindingLookup struct {
 func (in BindingInput) Lookup() BindingLookup {
 	switch {
 	case in.StatusClusterID != "":
-		return BindingLookup{IDOrName: in.StatusClusterID, ByID: true}
+		return BindingLookup{IDOrName: in.StatusClusterID, ResourceGroupID: in.ResourceGroupID, ByID: true}
 	case in.SecretClusterID != "":
-		return BindingLookup{IDOrName: in.SecretClusterID, ByID: true}
+		return BindingLookup{IDOrName: in.SecretClusterID, ResourceGroupID: in.ResourceGroupID, ByID: true}
 	default:
 		return BindingLookup{IDOrName: in.Name, ResourceGroupID: in.ResourceGroupID}
 	}
@@ -248,6 +268,11 @@ type BindingDecision struct {
 	// WaitUntil is when the read-after-create window of a BindingWait of rows 3 and 9 ends; the caller requeues no later
 	// than this. Zero for rows 2w and 5w: IBM documents no time by which it reports the URL the proof waits for.
 	WaitUntil time.Time
+
+	// NotFoundID is the cluster ID that IBM answered with 404 in rows 3 and 4: status.clusterID, or the cluster-id
+	// annotation of the kubeconfig Secret. "" for every other row. The delete flow checks, after row 4, that IBM no longer
+	// lists that cluster alive in any resource group before it lets the finalizer go (see the file comment).
+	NotFoundID string
 }
 
 // DecideBinding decides which IBM cluster a control plane stands for. It evaluates these rows in order:
@@ -261,7 +286,10 @@ type BindingDecision struct {
 //   - 2b: as row 2, but a candidate check or the proof fails: Terminal(OwnershipNotProven).
 //   - 3: row 1 or 2 got a 404 within CreateGracePeriod (DeleteLookupGracePeriod in delete mode) of the latest create
 //     attempt: Wait (read-after-create lag).
-//   - 4: row 1 or 2 got a 404 otherwise: Terminal(IBMClusterNotFound); a cluster that existed is never recreated.
+//   - 4: row 1 or 2 got a 404 otherwise: Terminal(IBMClusterNotFound); a cluster that existed is never recreated. The
+//     lookup named the resource group, and IBM may answer 404 also for a cluster outside it, so the message names the
+//     group, and the delete flow confirms a cluster gone (IBM's account-wide listing, the stored kubeconfig) before it
+//     removes the finalizer.
 //   - 5: no ID; the same-named cluster passes the candidate checks, spec.controlPlaneEndpoint is set and matches it
 //     (EndpointMatches, while AdoptByEndpointMatch is on), and the proof passes: Known.
 //   - 5w: as row 5, but the proof waits for the URL as in row 2w: Wait(OwnershipNotProven).
@@ -343,29 +371,34 @@ func (in BindingInput) decideByID(id string, fromStatus bool) BindingDecision {
 			if in.Deleting {
 				next = " before it counts the cluster as gone"
 			}
-			return BindingDecision{Action: BindingWait, Row: "3", WaitUntil: until,
+			return BindingDecision{Action: BindingWait, Row: "3", WaitUntil: until, NotFoundID: id,
 				Reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCreatingReason,
 				Message: fmt.Sprintf("IBM Cloud does not list cluster %s yet; CAPIBM sent its create request at %s and "+
 					"waits until %s for IBM to list it%s", id, bindingTime(latest), bindingTime(until), next)}
 		}
-		// Row 4: the cluster existed and is gone; it is never recreated.
+		// Row 4: IBM does not find the cluster in the resource group the lookup named: it is gone, or outside that group
+		// (after Cluster.spec.infrastructureRef was pointed at an IBMCloudManagedCluster of another resource group, see
+		// the file comment). It is never recreated, and nothing in IBM Cloud changes; the delete flow confirms a cluster
+		// gone before it removes the finalizer.
 		if latest, ok := in.latestAttempt(); ok && fromStatus && !in.Deleting {
 			// IBM accepted the create (it returned this ID) and still does not list the cluster after the grace. IBM
 			// documents no maximum delay, and during an IBM incident a create can stay queued indefinitely (Confirmed by the
 			// IKS API team, 2026-11-23), so the message says so; the decision is made again at every recheck, and row 1
 			// binds the cluster once IBM lists it.
-			return BindingDecision{Action: BindingTerminal, Row: "4",
+			return BindingDecision{Action: BindingTerminal, Row: "4", NotFoundID: id,
 				Reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedIBMClusterNotFoundReason,
-				Message: fmt.Sprintf("IBM Cloud reports no cluster %s, named by %s, although IBM accepted its create request "+
-					"sent at %s; IBM documents no maximum delay before it lists a new cluster, and during an IBM incident a "+
-					"create can stay queued. CAPIBM never creates a replacement; it checks again every 15 minutes and goes on "+
-					"once IBM lists the cluster. If it does not appear, open an IBM support case naming cluster %s", id, source,
-					bindingTime(latest), id)}
+				Message: fmt.Sprintf("IBM Cloud reports no cluster %s in resource group %s, named by %s, although IBM "+
+					"accepted its create request sent at %s; IBM documents no maximum delay before it lists a new cluster, and "+
+					"during an IBM incident a create can stay queued. CAPIBM never creates a replacement; it checks again every "+
+					"15 minutes and goes on once IBM lists the cluster. If it does not appear, open an IBM support case naming "+
+					"cluster %s", id, in.ResourceGroupID, source, bindingTime(latest), id)}
 		}
-		return BindingDecision{Action: BindingTerminal, Row: "4",
+		return BindingDecision{Action: BindingTerminal, Row: "4", NotFoundID: id,
 			Reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedIBMClusterNotFoundReason,
-			Message: fmt.Sprintf("IBM Cloud reports no cluster %s, named by %s; CAPIBM never creates a replacement for "+
-				"a cluster that existed. If it was deleted on purpose, delete this Cluster", id, source)}
+			Message: fmt.Sprintf("IBM Cloud reports no cluster %s in resource group %s, named by %s; CAPIBM never creates a "+
+				"replacement for a cluster that existed. If it was deleted on purpose, delete this Cluster; IBM may answer the "+
+				"same for a cluster outside that resource group, so if it still exists, check spec.resourceGroup.id of the "+
+				"IBMCloudManagedCluster that Cluster.spec.infrastructureRef names", id, in.ResourceGroupID, source)}
 	}
 	problems := in.candidateProblems(in.Found, id)
 	if fromStatus {
@@ -630,7 +663,9 @@ func (in BindingInput) nameConflict(unknown bool, first, last time.Time) Binding
 
 // candidateProblems runs the candidate checks on c (name, resource group, the cluster type of the distribution, and
 // the provider vpc-gen2) and returns one sentence per failed check; none means c may be this control plane's cluster.
-// They run before any mutation or credential fetch.
+// They run before any mutation or credential fetch. The resource group is checked although the lookup sent it as
+// X-Auth-Resource-Group: what IBM answers a lookup by ID whose header names another group than the cluster's is not yet
+// verified against IBM Cloud, so the group of IBM's answer is checked as well.
 //
 // Parameters:
 //   - c: the cluster IBM returned.

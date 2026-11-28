@@ -75,6 +75,34 @@ const EvictionBudgetPerReconcile = 10 * time.Second
 const DrainBlockedEventInterval = 30 * time.Minute
 
 // Binding: which IBM cluster a control plane stands for (DecideBinding).
+//
+// Every lookup, by ID or by name, carries the IBMCloudManagedCluster's resource group as X-Auth-Resource-Group, as
+// every request that names a cluster does. Confirmed by the IKS API team (2026-11-28): "Send resource group header for
+// requests which require the clusterID". IBM's 404 does not tell a cluster that is gone from one IBM does not find in
+// that resource group. Observed on IBM Cloud 2026-11-16 and 2026-11-17 (IKS 1.36 in eu-de, clusters that had been
+// deleted, every request with the clusters' resource group): getCluster answered 404 G0004 ("The specified cluster
+// could not be found. If applicable, make sure that you target the correct account and resource group."),
+// getWorkerPools and DELETE /v1/clusters 404 A0006 ("... make sure that you target the correct resource group or
+// region."), the code IBM also answered for a live cluster when a request lacked the header (createCA, observed on IBM
+// Cloud 2026-11-27). IBM never moves a cluster to another resource group (IBM's documentation, "Creating VPC clusters":
+// "after the cluster is created, you can't change its resource group"), and spec.resourceGroup.id is immutable, but the
+// group a lookup sends can still differ from the bound cluster's: Cluster.spec.infrastructureRef can be pointed at
+// another IBMCloudManagedCluster (CAPI parity: Cluster API v1.14.4's Cluster webhook forbids only removing it,
+// core/webhooks/admission/cluster.go:173), and an IBMCloudManagedCluster can be re-created with another value where its
+// admission webhook does not stop the deletion.
+//
+// Not yet verified against IBM Cloud: what a lookup by ID answers whose header names another resource group than the
+// cluster's. Default: an answer with the cluster decides row 1b or 2b by the candidate check of its resource group, and
+// a 404 decides row 3 or 4; none of them changes anything in IBM Cloud. In delete mode, though, a 404 that ends at row
+// 4 removes the finalizer without a DELETE, so when no CAPIBM kubeconfig of that ID still authenticates it would leave
+// a live cluster running unmanaged and billed. The delete flow therefore lists the account's clusters first (GET
+// /v2/vpc/getClusters without X-Auth-Resource-Group, a request that names no cluster) and keeps the finalizer while IBM
+// lists the cluster alive in any resource group. Not yet verified against IBM Cloud either: that this listing shows the
+// clusters of every resource group. IBM's API description of the call says "If you don't include this header, all the
+// clusters in the account that you have access to are listed", but every listing observed so far held one resource
+// group. Fallback, if IBM answers a wrong header with 404 and the listing shows one resource group only: record the
+// bound cluster's resource group from IBM's answer in the control plane's status and send that group on the lookup by
+// status.clusterID, so that row 1b decides with the candidate check, as it did while that lookup sent no header.
 
 // createdDateLayout is the layout of IBM's createdDate. Observed on IBM Cloud: "2026-11-16T03:05:33+0000", a numeric
 // zone without a colon, which time.RFC3339 does not accept.
