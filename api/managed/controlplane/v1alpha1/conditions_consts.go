@@ -332,10 +332,20 @@ const (
 
 	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateReplacingWorkersReason surfaces while IBM waits for the
 	// workers to be replaced (ready_for_rotation) and the Cluster's IBMCloudManagedMachinePools still replace workers
-	// whose Nodes are older than the new CA; the message counts the workers left per pool and names a control plane
-	// update IBM shows meanwhile (the pools wait only for one IBM applies now: IBM holds a queued one until the
-	// rotation completes).
+	// whose Nodes are older than the new CA; the message counts the workers left per pool, names the Manual pools among
+	// them that wait for their owner's spec.rollout.after (WaitingForWorkerRollout) and names a control plane update
+	// IBM shows meanwhile (the pools wait only for one IBM applies now: IBM holds a queued one until the rotation
+	// completes).
 	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateReplacingWorkersReason = "ReplacingWorkers"
+
+	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForWorkerRolloutReason surfaces while IBM waits for
+	// the workers to be replaced (ready_for_rotation) and every IBMCloudManagedMachinePool that still has workers older
+	// than the new CA keeps the Manual policy with a spec.rollout.after that does not ask for them: CAPIBM replaces no
+	// worker of a Manual pool on its own, so nothing moves until the owner sets the pool's spec.rollout.after to a time
+	// after the cutoff (or its spec.workerUpdates.policy to Automatic). The message names the pools, their workers left
+	// and the cutoff. While another pool still replaces workers the reason is ReplacingWorkers, whose message names the
+	// waiting pools the same way.
+	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForWorkerRolloutReason = "WaitingForWorkerRollout"
 
 	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForUnmanagedWorkersReason surfaces when every
 	// IBMCloudManagedMachinePool has replaced its workers but the cluster has IBM pools that no IBMCloudManagedMachinePool
