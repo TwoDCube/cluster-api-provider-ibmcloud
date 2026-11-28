@@ -55,10 +55,19 @@ type KubernetesService interface {
 	// request. On VPC, deleteResources=true asks IBM to delete only the persistent storage
 	// (which of it IBM deletes, see DeletePersistentStorage): IBM removes subnets with a cluster only on classic
 	// infrastructure, so the user's VPC resources stay either way. IBM answers 204 and was observed to report 404 about
-	// 5 minutes later. resourceGroupID ("" = none) is sent as X-Auth-Resource-Group. DELETE /v1/clusters/{idOrName}:
+	// 5 minutes later. resourceGroupID is required and sent as X-Auth-Resource-Group. DELETE /v1/clusters/{idOrName}:
 	// the SDK's RemoveCluster request with deleteOpenShiftRegistryCOSBucket added, a compat request (see
 	// Service.DeleteCluster).
 	DeleteCluster(ctx context.Context, clusterID, resourceGroupID string, options DeleteClusterOptions) error
+	// ListClusters returns every VPC Gen2 cluster of the account that the credentials can see, in every resource group
+	// and location. Its request names no cluster, so it carries no X-Auth-Resource-Group (the header goes with requests
+	// that name a cluster ID, Confirmed by the IKS API team (2026-11-28)); IBM's API description of the call says: "If you
+	// don't include this header, all the clusters in the account that you have access to are listed". That a cluster of
+	// another resource group is listed is not yet verified against IBM Cloud (every listing observed so far held one
+	// resource group). The control plane's delete flow uses it to check that a cluster which IBM answers with 404 in the
+	// IBMCloudManagedCluster's resource group is not listed alive in another one. SDK VpcGetClustersWithContext (GET
+	// /v2/vpc/getClusters?provider=vpc-gen2).
+	ListClusters(ctx context.Context) ([]ListedCluster, error)
 	// UpdateControlPlaneVersion requests a control plane minor update to version ("1.37", "4.22_openshift"; that IBM
 	// accepts a minor without a patch here is not yet verified against IBM Cloud); force is never set, so IBM's own
 	// checks stay in force. IBM answers 409 when the version is already requested (ClassVersionUpdateAlreadyRequested),

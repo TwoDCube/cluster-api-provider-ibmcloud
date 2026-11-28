@@ -1405,7 +1405,7 @@ func TestControlPlaneConditionsIgnoreTheIncident(t *testing.T) {
 				objs.cp.DeletionTimestamp = ptr.To(metav1.NewTime(cpTestStart.Add(-time.Minute)))
 			},
 			expect: func(f *cpFixture, incident string) {
-				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").
+				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).
 					Return(nil, ibmErrorWithIncident(kubernetesservice.OpGetCluster, http.StatusForbidden, "", incident))
 			},
 			wantCondition: controlplanev1.IBMCloudManagedControlPlaneDeletingCondition,

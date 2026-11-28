@@ -124,7 +124,8 @@ func (s *ControlPlaneScope) ReconcileDelete(ctx context.Context) (Outcome, bool)
 func (s *ControlPlaneScope) deleteWithoutInfraCluster() (Outcome, bool) {
 	reason := controlplanev1.IBMCloudManagedControlPlaneDeletingWaitingForInfrastructureReason
 	s.setDeleting(reason, fmt.Sprintf("%s is gone; CAPIBM needs its resource group to prove which IBM cluster to delete; "+
-		"re-apply it from its manifest, or remove the finalizer %s by hand to orphan the IBM cluster", s.infraRefName(),
+		"re-apply it from its manifest with the same spec.resourceGroup.id, the IBM cluster's resource group, which CAPIBM "+
+		"sends with every lookup, or remove the finalizer %s by hand to orphan the IBM cluster", s.infraRefName(),
 		controlplanev1.IBMCloudManagedControlPlaneFinalizer))
 	return NotDone(IntervalDelete, reason), false
 }
@@ -198,6 +199,12 @@ func (s *ControlPlaneScope) deleteUnprovenCluster(ctx context.Context, clients *
 		return NotDone(IntervalTerminalRecheck, reason), false
 	case controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedIBMClusterNotFoundReason:
 		if decision.Row == "4" {
+			// The lookup sent the IBMCloudManagedCluster's resource group, which differs from the cluster's after a
+			// re-pointed Cluster.spec.infrastructureRef: IBM's account-wide listing, which sends none, must not show the
+			// cluster alive.
+			if outcome, kept := s.keepWhileListedAlive(ctx, clients, decision.NotFoundID); kept {
+				return outcome, false
+			}
 			// A known ID that IBM answers with 404 is gone only if its stored kubeconfig no longer authenticates: the 404 may
 			// only mean that the credentials cannot see the cluster.
 			if outcome, kept := s.keepWhileKubeconfigAuthenticates(ctx, clients); kept {
@@ -213,6 +220,61 @@ func (s *ControlPlaneScope) deleteUnprovenCluster(ctx context.Context, clients *
 		}
 		return Done(), true
 	}
+}
+
+// keepWhileListedAlive keeps the finalizer of a deleting control plane after binding row 4, a lookup by ID that IBM
+// answered with 404, while IBM's account-wide cluster listing still shows that cluster alive. The lookup sent
+// spec.resourceGroup.id of the IBMCloudManagedCluster as X-Auth-Resource-Group, as every request that names a cluster
+// must, and that group is not the cluster's when Cluster.spec.infrastructureRef was pointed at an IBMCloudManagedCluster
+// of another resource group; IBM may then answer 404 for a live cluster (not yet verified against IBM Cloud, see
+// assumptions.go "Binding:"), and removing the finalizer would leave it running unmanaged and billed. The listing names
+// no cluster, so it carries no resource group and shows the clusters of every resource group the credentials can see
+// (IBM's API description; not yet verified across resource groups). A listed cluster that IBM is not deleting (any
+// state but deleting, deleted and aborted; delete_failed is a cluster IBM could not delete) keeps the finalizer with
+// OwnershipNotProven, and no DELETE is sent: CAPIBM never deletes a cluster outside the resource group of the
+// IBMCloudManagedCluster it works with. The message names where IBM lists the cluster and the ways out. kept is false
+// when IBM does not list the cluster or lists it as being deleted; the deletion then goes on as before. A failed listing
+// keeps the finalizer and is reported like every other IBM call of the delete flow (deleteCallProblem).
+//
+// Parameters:
+//   - ctx is the reconcile context.
+//   - clients are this reconcile's IBM clients.
+//   - clusterID is the ID IBM answered with 404 (BindingDecision.NotFoundID).
+func (s *ControlPlaneScope) keepWhileListedAlive(ctx context.Context, clients *controlPlaneClients, clusterID string) (Outcome, bool) {
+	listed, err := clients.kubernetes.ListClusters(ctx)
+	if err != nil {
+		return s.deleteCallProblem(ctx, &controlPlaneCallError{identity: clients.identity, op: kubernetesservice.OpListClusters,
+			action: "listing the IBM clusters of the account to check whether IBM cluster " + clusterID + " is gone", err: err}), true
+	}
+	index := slices.IndexFunc(listed, func(c kubernetesservice.ListedCluster) bool { return c.ID == clusterID })
+	if index < 0 {
+		return Outcome{}, false
+	}
+	c := listed[index]
+	switch c.State {
+	case ibmStateDeleting, ibmStateDeleted, ibmStateAborted:
+		return Outcome{}, false
+	}
+	reason := controlplanev1.IBMCloudManagedControlPlaneDeletingOwnershipNotProvenReason
+	finalizer := controlplanev1.IBMCloudManagedControlPlaneFinalizer
+	group := s.InfraCluster.Spec.ResourceGroup.ID
+	if c.ResourceGroupID == "" || c.ResourceGroupID == group {
+		// IBM's two answers disagree (getCluster 404, the listing alive): most likely a read lag between them. The cluster
+		// is not gone, so the check is repeated at the delete cadence.
+		s.setDeleting(reason, fmt.Sprintf("IBM Cloud answers 404 for IBM cluster %s in resource group %s, but its listing of "+
+			"the account still shows the cluster (resource group %q, state %s); CAPIBM counts a cluster as gone only once "+
+			"IBM no longer lists it alive, so it keeps the finalizer %s, sends no DELETE and checks again", clusterID, group,
+			c.ResourceGroupID, c.State, finalizer))
+		return NotDone(IntervalDelete, reason), true
+	}
+	s.setDeleting(reason, fmt.Sprintf("IBM Cloud answers 404 for IBM cluster %s in resource group %s, spec.resourceGroup.id "+
+		"of %s, but lists it in resource group %s (state %s), so the cluster is not gone; CAPIBM never deletes a cluster "+
+		"outside the resource group of the IBMCloudManagedCluster that Cluster.spec.infrastructureRef names, and keeps the "+
+		"finalizer %s. If that reference was pointed at another IBMCloudManagedCluster, point it back at the one with "+
+		"spec.resourceGroup.id %s, and CAPIBM deletes the cluster; or delete the cluster in IBM Cloud, and CAPIBM removes "+
+		"the finalizer once IBM no longer lists it alive; or remove the finalizer by hand, which leaves the IBM cluster alone",
+		clusterID, group, s.infraRefName(), c.ResourceGroupID, c.State, finalizer, c.ResourceGroupID))
+	return NotDone(IntervalTerminalRecheck, reason), true
 }
 
 // deleteKnownCluster deletes the bound IBM cluster: it waits while IBM deletes it, never sends DELETE again for

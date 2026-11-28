@@ -159,6 +159,21 @@ func (mr *MockKubernetesServiceMockRecorder) GetCluster(ctx, idOrName, resourceG
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetCluster", reflect.TypeOf((*MockKubernetesService)(nil).GetCluster), ctx, idOrName, resourceGroupID)
 }
 
+// ListClusters mocks base method.
+func (m *MockKubernetesService) ListClusters(ctx context.Context) ([]kubernetesservice.ListedCluster, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListClusters", ctx)
+	ret0, _ := ret[0].([]kubernetesservice.ListedCluster)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListClusters indicates an expected call of ListClusters.
+func (mr *MockKubernetesServiceMockRecorder) ListClusters(ctx any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListClusters", reflect.TypeOf((*MockKubernetesService)(nil).ListClusters), ctx)
+}
+
 // ListControlPlaneUpgrades mocks base method.
 func (m *MockKubernetesService) ListControlPlaneUpgrades(ctx context.Context, clusterID, resourceGroupID string) (*kubernetesservice.ControlPlaneUpgrades, error) {
 	m.ctrl.T.Helper()

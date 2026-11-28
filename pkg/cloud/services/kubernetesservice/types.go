@@ -422,6 +422,20 @@ func (o DeleteClusterOptions) validate() error {
 	return invalidRequest(OpDeleteCluster, strings.Join(problems, "; "))
 }
 
+// ListedCluster is one cluster of ListClusters: the fields of IBM's account-wide listing that a caller needs to find a
+// cluster by its ID and to say where IBM lists it. It is not a Cluster: the listing carries fewer fields than
+// getCluster, and a caller that needs more reads the cluster with GetCluster.
+type ListedCluster struct {
+	// ID is the IBM cluster ID.
+	ID string
+	// Name is the IBM cluster name.
+	Name string
+	// ResourceGroupID is the ID of the resource group IBM lists the cluster in (resourceGroup).
+	ResourceGroupID string
+	// State is IBM's cluster state token, as GetCluster's Cluster.State (normal, deleting, delete_failed, ...).
+	State string
+}
+
 // CreateWorkerPoolRequest is the input of CreateWorkerPool. CreateWorkerPool validates it before sending anything.
 type CreateWorkerPoolRequest struct {
 	// ClusterID is the IBM cluster ID. Required.
