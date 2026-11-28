@@ -1024,8 +1024,8 @@ func testMovedPoolStartsTheSettleDelay(t *testing.T) {
 		{ID: "w2", PoolID: ibmPool.ID, Zone: "us-south-2", ActualState: "deployed", HealthState: "normal",
 			KubeVersionActual: "1.36.5_1540", KubeVersionTarget: "1.36.5_1540"},
 	}
-	kube.EXPECT().ListWorkerPools(gomock.Any(), cpIKSClusterID).Return([]kubernetesservice.WorkerPool{ibmPool}, nil)
-	kube.EXPECT().ListWorkers(gomock.Any(), cpIKSClusterID).Return(workers, nil)
+	kube.EXPECT().ListWorkerPools(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return([]kubernetesservice.WorkerPool{ibmPool}, nil)
+	kube.EXPECT().ListWorkers(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(workers, nil)
 	c := uncachedClient(t)
 	r := &IBMCloudManagedMachinePoolReconciler{Client: c, APIReader: c, Recorder: record.NewFakeRecorder(100),
 		Resolver: &recordingResolver{}, ClientBuilder: &stubClientBuilder{kubernetes: kube},

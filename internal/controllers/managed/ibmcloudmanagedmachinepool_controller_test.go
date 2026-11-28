@@ -249,8 +249,8 @@ func (f *machinePoolFixture) expectReadyPool() {
 		workers = append(workers, kubernetesservice.Worker{ID: "w" + string(rune('0'+i)), PoolID: mpTestPoolID, Zone: zone,
 			ActualState: "deployed", HealthState: "normal", KubeVersionActual: "1.36.5_1540", KubeVersionTarget: "1.36.5_1540"})
 	}
-	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID).Return([]kubernetesservice.WorkerPool{pool}, nil)
-	f.ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID).Return(workers, nil)
+	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID, testResourceGroupID).Return([]kubernetesservice.WorkerPool{pool}, nil)
+	f.ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(workers, nil)
 }
 
 func TestIBMCloudManagedMachinePoolReconcilerValidate(t *testing.T) {
@@ -483,8 +483,8 @@ func (f *machinePoolFixture) expectListing(extra ...kubernetesservice.Worker) {
 		workers = append(workers, kubernetesservice.Worker{ID: "w" + string(rune('0'+i)), PoolID: mpTestPoolID, Zone: zone,
 			ActualState: "deployed", HealthState: "normal", KubeVersionActual: "1.36.5_1540", KubeVersionTarget: "1.36.5_1540"})
 	}
-	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID).Return([]kubernetesservice.WorkerPool{pool}, nil)
-	f.ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID).Return(append(workers, extra...), nil)
+	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID, testResourceGroupID).Return([]kubernetesservice.WorkerPool{pool}, nil)
+	f.ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(append(workers, extra...), nil)
 }
 
 // TestIBMCloudManagedMachinePoolFirstSeenTimes checks that the reconciler keeps its first-seen map behind
@@ -521,10 +521,10 @@ func TestIBMCloudManagedMachinePoolFirstSeenTimes(t *testing.T) {
 		f := newMachinePoolFixture(t)
 		r := f.reconciler()
 		r.transitional.observe(clusterUID, []kubernetesservice.Worker{mpTestOtherWorker("provisioning")}, mpTestNow)
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID).Return([]kubernetesservice.WorkerPool{{
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID, testResourceGroupID).Return([]kubernetesservice.WorkerPool{{
 			ID: mpTestPoolID, Name: "workers", Flavor: mpTestFlavor, SizePerZone: 2,
 		}}, nil)
-		f.ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID).Return(nil,
+		f.ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(nil,
 			&kubernetesservice.APIError{Operation: kubernetesservice.OpListWorkers, StatusCode: http.StatusInternalServerError})
 		_, err := f.reconcile(r)
 		g.Expect(err).To(HaveOccurred())
@@ -569,8 +569,8 @@ func testFirstSeenConcurrentPools(t *testing.T) {
 		{ID: mpTestPoolID + "-spare", Name: "spare", Flavor: mpTestFlavor, SizePerZone: 2},
 	}
 	workers := []kubernetesservice.Worker{mpTestOtherWorker("provision_pending")}
-	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID).Return(pools, nil).AnyTimes()
-	f.ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID).Return(workers, nil).AnyTimes()
+	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(pools, nil).AnyTimes()
+	f.ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(workers, nil).AnyTimes()
 
 	const reconcilesPerPool = 10
 	errs := make(chan error, 2*reconcilesPerPool)
@@ -600,15 +600,15 @@ func TestIBMCloudManagedMachinePoolReconcileHasNoFailureFields(t *testing.T) {
 	}{
 		{name: "ready pool", expect: func(f *machinePoolFixture) { f.expectReadyPool() }},
 		{name: "permission denied", expect: func(f *machinePoolFixture) {
-			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID).Return(nil,
+			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(nil,
 				&kubernetesservice.APIError{Operation: kubernetesservice.OpListWorkerPools, StatusCode: http.StatusForbidden})
 		}},
 		{name: "server error", expect: func(f *machinePoolFixture) {
-			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID).Return(nil,
+			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(nil,
 				&kubernetesservice.APIError{Operation: kubernetesservice.OpListWorkerPools, StatusCode: http.StatusInternalServerError})
 		}},
 		{name: "create refused", expect: func(f *machinePoolFixture) {
-			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID).Return(nil, nil)
+			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(nil, nil)
 			f.ibm.EXPECT().CreateWorkerPool(gomock.Any(), gomock.Any()).Return("",
 				&kubernetesservice.APIError{Operation: kubernetesservice.OpCreateWorkerPool, StatusCode: http.StatusBadRequest, Code: "E0001"})
 		}},

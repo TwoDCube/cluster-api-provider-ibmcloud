@@ -428,7 +428,7 @@ func (s *MachinePoolScope) credentialsProblem(err error) Outcome {
 //   - clients are this reconcile's IBM clients.
 func (s *MachinePoolScope) findPool(ctx context.Context, clients *poolClients) (*kubernetesservice.WorkerPool, Outcome, bool) {
 	clusterID := s.ControlPlane.Status.ClusterID
-	pools, err := clients.kubernetes.ListWorkerPools(ctx, clusterID)
+	pools, err := clients.kubernetes.ListWorkerPools(ctx, clusterID, s.InfraCluster.Spec.ResourceGroup.ID)
 	if err != nil {
 		return nil, s.ibmProblem(clients, kubernetesservice.OpListWorkerPools,
 			fmt.Sprintf("listing the worker pools of IBM cluster %s", clusterID), err), true
@@ -547,6 +547,7 @@ func (s *MachinePoolScope) createRequest(desired int64) (kubernetesservice.Creat
 	infra := s.InfraCluster
 	req := kubernetesservice.CreateWorkerPoolRequest{
 		ClusterID:          s.ControlPlane.Status.ClusterID,
+		ResourceGroupID:    infra.Spec.ResourceGroup.ID,
 		Name:               s.Pool.Spec.PoolName,
 		Flavor:             s.Pool.Spec.Flavor,
 		VPCID:              infra.Status.VPC.ID,
@@ -644,7 +645,7 @@ func clusterStateMessage(clusterID, state string) string {
 //   - pool is the IBM pool of this object.
 func (s *MachinePoolScope) observe(ctx context.Context, clients *poolClients, pool *kubernetesservice.WorkerPool) ([]kubernetesservice.Worker, Outcome, bool) {
 	clusterID := s.ControlPlane.Status.ClusterID
-	workers, err := clients.kubernetes.ListWorkers(ctx, clusterID)
+	workers, err := clients.kubernetes.ListWorkers(ctx, clusterID, s.InfraCluster.Spec.ResourceGroup.ID)
 	if err != nil {
 		return nil, s.ibmProblem(clients, kubernetesservice.OpListWorkers, fmt.Sprintf("listing the workers of IBM cluster %s", clusterID), err), true
 	}
@@ -847,7 +848,7 @@ func (s *MachinePoolScope) growPool(ctx context.Context, clients *poolClients, p
 		return outcome
 	}
 	clusterID := s.ControlPlane.Status.ClusterID
-	if err := clients.kubernetes.ResizeWorkerPool(ctx, clusterID, pool.ID, desired); err != nil {
+	if err := clients.kubernetes.ResizeWorkerPool(ctx, clusterID, s.InfraCluster.Spec.ResourceGroup.ID, pool.ID, desired); err != nil {
 		return s.ibmProblem(clients, kubernetesservice.OpResizeWorkerPool,
 			fmt.Sprintf("growing worker pool %s of IBM cluster %s to %d workers per zone", pool.Name, clusterID, desired), err)
 	}
@@ -978,7 +979,10 @@ func (s *MachinePoolScope) ibmProblemOn(report func(reason, message string), cli
 		report(reason, message)
 		return Terminal(reason, message)
 	case kubernetesservice.ClassNotFound:
-		report(reason, fmt.Sprintf("IBM Cloud answered %s while %s: the IBM cluster or pool is gone; CAPIBM looks again", answer, action))
+		// Every request names the cluster's resource group, and IBM answers 404 alike for a cluster or pool that is gone and
+		// for one it does not find in that group, so the message claims neither; nothing is decided on it.
+		report(reason, fmt.Sprintf("IBM Cloud answered %s while %s: IBM finds no such cluster or pool in resource group %s; "+
+			"CAPIBM looks again", answer, action, s.InfraCluster.Spec.ResourceGroup.ID))
 		return NotDone(IntervalSteadyState, reason)
 	case kubernetesservice.ClassRateLimited:
 		return RateLimited(kubernetesservice.RateLimitBackoff(err))

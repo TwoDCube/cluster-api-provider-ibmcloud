@@ -320,8 +320,8 @@ func condition(pool *infrav1.IBMCloudManagedMachinePool, conditionType string) *
 
 // expectObservation expects one ListWorkerPools answering pools and one ListWorkers answering workers.
 func (f *poolFixture) expectObservation(pools []kubernetesservice.WorkerPool, workers []kubernetesservice.Worker) {
-	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(pools, nil)
-	f.ibm.EXPECT().ListWorkers(gomock.Any(), poolTestClusterID).Return(workers, nil)
+	f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(pools, nil)
+	f.ibm.EXPECT().ListWorkers(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(workers, nil)
 }
 
 // events drains the fake recorder.
@@ -628,7 +628,7 @@ func TestMachinePoolScopeFindsThePool(t *testing.T) {
 		f.pool.Spec.ProviderIDList = []string{providerIDOf("w0")}
 		foreign := ibmPool("workers", 2, "us-south-1", "us-south-2")
 		foreign.Flavor = "cx2.2x4"
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return([]kubernetesservice.WorkerPool{foreign}, nil)
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return([]kubernetesservice.WorkerPool{foreign}, nil)
 		outcome := f.scope().ReconcileNormal(context.Background())
 		g.Expect(outcome.Kind).To(Equal(OutcomeTerminal))
 		ready := condition(f.pool, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCondition)
@@ -648,7 +648,7 @@ func TestMachinePoolScopeFindsThePool(t *testing.T) {
 		f := newPoolFixture(t)
 		releasing := ibmPool("workers", 2, "us-south-1")
 		releasing.ActualState = "deleting"
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return([]kubernetesservice.WorkerPool{releasing}, nil)
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return([]kubernetesservice.WorkerPool{releasing}, nil)
 		g.Expect(f.scope().ReconcileNormal(context.Background())).
 			To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyPoolNameBeingReleasedReason)))
 	})
@@ -677,9 +677,9 @@ func TestMachinePoolScopeCreatesThePool(t *testing.T) {
 		f := newPoolFixture(t)
 		f.cp.Spec.Distribution = controlplanev1.DistributionOpenShift
 		f.pool.Spec.Entitlement = infrav1.EntitlementOCPEntitled
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(nil, nil)
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, nil)
 		f.ibm.EXPECT().CreateWorkerPool(gomock.Any(), kubernetesservice.CreateWorkerPoolRequest{
-			ClusterID: poolTestClusterID, Name: "workers", Flavor: poolTestFlavor, VPCID: testVPCID, WorkerCountPerZone: 2,
+			ClusterID: poolTestClusterID, ResourceGroupID: testResourceGroupID, Name: "workers", Flavor: poolTestFlavor, VPCID: testVPCID, WorkerCountPerZone: 2,
 			Zones:       []kubernetesservice.ZoneSubnet{{Zone: "us-south-1", SubnetID: "sn-1"}, {Zone: "us-south-2", SubnetID: "sn-2"}},
 			Entitlement: "ocp_entitled",
 		}).Return(poolTestPoolID, nil)
@@ -698,7 +698,7 @@ func TestMachinePoolScopeCreatesThePool(t *testing.T) {
 		t.Run(tc.name+" is adopted by name later", func(t *testing.T) {
 			g := NewWithT(t)
 			f := newPoolFixture(t)
-			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(nil, nil)
+			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, nil)
 			f.ibm.EXPECT().CreateWorkerPool(gomock.Any(), gomock.Any()).Return("", tc.err)
 			g.Expect(f.scope().ReconcileNormal(context.Background())).
 				To(Equal(NotDone(IntervalClusterProvisioning, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCreatingReason)))
@@ -709,9 +709,9 @@ func TestMachinePoolScopeCreatesThePool(t *testing.T) {
 		g := NewWithT(t)
 		f := newPoolFixture(t)
 		f.pool.Spec.OperatingSystem = "UBUNTU_24_64"
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(nil, nil)
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, nil)
 		f.ibm.EXPECT().CreateWorkerPool(gomock.Any(), kubernetesservice.CreateWorkerPoolRequest{
-			ClusterID: poolTestClusterID, Name: "workers", Flavor: poolTestFlavor, VPCID: testVPCID, WorkerCountPerZone: 2,
+			ClusterID: poolTestClusterID, ResourceGroupID: testResourceGroupID, Name: "workers", Flavor: poolTestFlavor, VPCID: testVPCID, WorkerCountPerZone: 2,
 			Zones:           []kubernetesservice.ZoneSubnet{{Zone: "us-south-1", SubnetID: "sn-1"}, {Zone: "us-south-2", SubnetID: "sn-2"}},
 			OperatingSystem: "UBUNTU_24_64",
 		}).Return(poolTestPoolID, nil)
@@ -722,7 +722,7 @@ func TestMachinePoolScopeCreatesThePool(t *testing.T) {
 		g := NewWithT(t)
 		f := newPoolFixture(t)
 		f.pool.Spec.OperatingSystem = "UBUNTU_18_64"
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(nil, nil)
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, nil)
 		f.ibm.EXPECT().CreateWorkerPool(gomock.Any(), gomock.Any()).Return("", apiError(kubernetesservice.OpCreateWorkerPool, http.StatusBadRequest, "E0001"))
 		g.Expect(f.scope().ReconcileNormal(context.Background()).Kind).To(Equal(OutcomeTerminal))
 		g.Expect(condition(f.pool, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCondition).Message).
@@ -731,7 +731,7 @@ func TestMachinePoolScopeCreatesThePool(t *testing.T) {
 	t.Run("a refused request needs a human", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newPoolFixture(t)
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(nil, nil)
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, nil)
 		f.ibm.EXPECT().CreateWorkerPool(gomock.Any(), gomock.Any()).Return("", apiError(kubernetesservice.OpCreateWorkerPool, http.StatusBadRequest, "E0001"))
 		outcome := f.scope().ReconcileNormal(context.Background())
 		g.Expect(outcome.Kind).To(Equal(OutcomeTerminal))
@@ -765,7 +765,7 @@ func TestMachinePoolScopeCreatesThePool(t *testing.T) {
 			f := newPoolFixture(t)
 			f.pool.Spec.PoolName, f.pool.Spec.Creation = tc.poolName, tc.creation
 			f.cp.Status.Initialization.ControlPlaneInitialized = nil
-			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(nil, nil)
+			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, nil)
 			g.Expect(f.scope().ReconcileNormal(context.Background())).
 				To(Equal(NotDone(IntervalClusterProvisioning, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyWaitingForControlPlaneReason)))
 			g.Expect(condition(f.pool, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCondition).Message).To(Equal(tc.wantMessage))
@@ -775,9 +775,9 @@ func TestMachinePoolScopeCreatesThePool(t *testing.T) {
 		g := NewWithT(t)
 		f := newPoolFixture(t)
 		f.pool.Spec.PoolName, f.pool.Spec.Creation = "system", infrav1.PoolCreationWithCluster
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(nil, nil)
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, nil)
 		f.ibm.EXPECT().CreateWorkerPool(gomock.Any(), kubernetesservice.CreateWorkerPoolRequest{
-			ClusterID: poolTestClusterID, Name: "system", Flavor: poolTestFlavor, VPCID: testVPCID, WorkerCountPerZone: 2,
+			ClusterID: poolTestClusterID, ResourceGroupID: testResourceGroupID, Name: "system", Flavor: poolTestFlavor, VPCID: testVPCID, WorkerCountPerZone: 2,
 			Zones: []kubernetesservice.ZoneSubnet{{Zone: "us-south-1", SubnetID: "sn-1"}, {Zone: "us-south-2", SubnetID: "sn-2"}},
 		}).Return(poolTestPoolID, nil)
 		g.Expect(f.scope().ReconcileNormal(context.Background())).
@@ -789,7 +789,7 @@ func TestMachinePoolScopeCreatesThePool(t *testing.T) {
 		g := NewWithT(t)
 		f := newPoolFixture(t)
 		f.infra.Status.Zones[1].Subnet.ID = ""
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(nil, nil)
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, nil)
 		g.Expect(f.scope().ReconcileNormal(context.Background())).
 			To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyWaitingForInfrastructureReason)))
 	})
@@ -819,7 +819,7 @@ func TestMachinePoolScopeCreatesThePool(t *testing.T) {
 			f.cp.Spec.Distribution, f.cp.Spec.Version = controlplanev1.DistributionOpenShift, "4.21"
 			f.cp.Spec.OpenShift.NetworkPlugin, f.cp.Status.NetworkPlugin = tc.specPlugin, tc.statusPlugin
 			f.infra.Status.Zones[0].IPv4CIDRBlock, f.infra.Status.Zones[1].IPv4CIDRBlock = "10.240.0.0/24", tc.cidr
-			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(nil, nil)
+			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, nil)
 			// No CreateWorkerPool: gomock fails the test on a call.
 
 			outcome := f.scope().ReconcileNormal(context.Background())
@@ -845,7 +845,7 @@ func TestMachinePoolScopeCreatesThePool(t *testing.T) {
 			f := newPoolFixture(t)
 			f.cp.Status.NetworkPlugin = tc.statusPlugin
 			f.infra.Status.Zones[0].IPv4CIDRBlock, f.infra.Status.Zones[1].IPv4CIDRBlock = "10.240.0.0/24", tc.cidr
-			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(nil, nil)
+			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, nil)
 			f.ibm.EXPECT().CreateWorkerPool(gomock.Any(), gomock.Any()).Return(poolTestPoolID, nil)
 			g.Expect(f.scope().ReconcileNormal(context.Background())).
 				To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCreatingReason)))
@@ -879,7 +879,7 @@ func TestMachinePoolScopeMarkerMovedBetweenCreateAttempts(t *testing.T) {
 		f := newPoolFixture(t)
 		f.pool.Spec.PoolName, f.pool.Spec.Creation = "workers", infrav1.PoolCreationWithCluster
 		f.cp.Status.Initialization.ControlPlaneInitialized = nil
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(listed, nil)
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(listed, nil)
 		g.Expect(f.scope().ReconcileNormal(context.Background())).To(Equal(waiting))
 		g.Expect(f.pool.Status.PoolID).To(BeEmpty())
 		g.Expect(f.pool.Spec.ProviderIDList).To(BeEmpty())
@@ -890,9 +890,9 @@ func TestMachinePoolScopeMarkerMovedBetweenCreateAttempts(t *testing.T) {
 		g := NewWithT(t)
 		f := newPoolFixture(t)
 		f.pool.Spec.PoolName, f.pool.Spec.Creation = "workers", infrav1.PoolCreationWithCluster
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(listed, nil)
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(listed, nil)
 		f.ibm.EXPECT().CreateWorkerPool(gomock.Any(), kubernetesservice.CreateWorkerPoolRequest{
-			ClusterID: poolTestClusterID, Name: "workers", Flavor: poolTestFlavor, VPCID: testVPCID, WorkerCountPerZone: 2,
+			ClusterID: poolTestClusterID, ResourceGroupID: testResourceGroupID, Name: "workers", Flavor: poolTestFlavor, VPCID: testVPCID, WorkerCountPerZone: 2,
 			Zones: []kubernetesservice.ZoneSubnet{{Zone: "us-south-1", SubnetID: "sn-1"}, {Zone: "us-south-2", SubnetID: "sn-2"}},
 		}).Return(poolTestClusterID+"-workers", nil)
 		g.Expect(f.scope().ReconcileNormal(context.Background())).
@@ -910,7 +910,7 @@ func TestMachinePoolScopeClusterStateGate(t *testing.T) {
 			g := NewWithT(t)
 			f := newPoolFixture(t)
 			f.cp.Status.State = state
-			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(nil, nil)
+			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, nil)
 			g.Expect(f.scope().ReconcileNormal(context.Background())).
 				To(Equal(NotDone(IntervalGuarded, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyWaitingForClusterStateReason)))
 		})
@@ -930,7 +930,7 @@ func TestMachinePoolScopeClusterStateGate(t *testing.T) {
 		g := NewWithT(t)
 		f := newPoolFixture(t)
 		f.cp.Status.State = "unsupported"
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(nil, nil)
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, nil)
 		f.scope().ReconcileNormal(context.Background())
 		g.Expect(condition(f.pool, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCondition).Message).
 			To(ContainSubstring("upgrade the control plane first"))
@@ -998,8 +998,8 @@ func TestMachinePoolScopeObserves(t *testing.T) {
 		f := newPoolFixture(t)
 		f.pool.Spec.ProviderIDList = []string{providerIDOf("w0")}
 		f.pool.Status.Replicas = ptr.To[int32](1)
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(pools, nil)
-		f.ibm.EXPECT().ListWorkers(gomock.Any(), poolTestClusterID).Return(nil, apiError(kubernetesservice.OpListWorkers, http.StatusInternalServerError, ""))
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(pools, nil)
+		f.ibm.EXPECT().ListWorkers(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, apiError(kubernetesservice.OpListWorkers, http.StatusInternalServerError, ""))
 		outcome := f.scope().ReconcileNormal(context.Background())
 		g.Expect(outcome.Kind).To(Equal(OutcomeTransient))
 		g.Expect(f.pool.Spec.ProviderIDList).To(Equal([]string{providerIDOf("w0")}))
@@ -1180,8 +1180,8 @@ func TestMachinePoolScopeListedWorkers(t *testing.T) {
 	t.Run("a failed listing hands back nothing", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newPoolFixture(t)
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(pools, nil)
-		f.ibm.EXPECT().ListWorkers(gomock.Any(), poolTestClusterID).Return(nil, apiError(kubernetesservice.OpListWorkers, http.StatusInternalServerError, ""))
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(pools, nil)
+		f.ibm.EXPECT().ListWorkers(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, apiError(kubernetesservice.OpListWorkers, http.StatusInternalServerError, ""))
 		scope := f.scope()
 		scope.ReconcileNormal(context.Background())
 		listed, ok := scope.ListedWorkers()
@@ -1205,7 +1205,7 @@ func TestMachinePoolScopeSize(t *testing.T) {
 		f := newPoolFixture(t)
 		f.machinePool.Spec.Replicas = ptr.To[int32](6)
 		f.expectObservation([]kubernetesservice.WorkerPool{ibmPool("workers", 2, "us-south-1", "us-south-2")}, readyWorkers(4))
-		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(3)).Return(nil)
+		f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(3)).Return(nil)
 		g.Expect(f.scope().ReconcileNormal(context.Background())).
 			To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyResizingReason)))
 	})
@@ -1247,7 +1247,7 @@ func TestMachinePoolScopeSize(t *testing.T) {
 			f := newPoolFixture(t)
 			f.machinePool.Spec.Replicas = ptr.To[int32](6)
 			f.expectObservation([]kubernetesservice.WorkerPool{ibmPool("workers", 2, "us-south-1", "us-south-2")}, readyWorkers(4))
-			f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(3)).Return(tc.err)
+			f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(3)).Return(tc.err)
 			outcome := f.scope().ReconcileNormal(context.Background())
 			g.Expect(outcome.Kind).To(Equal(OutcomeTerminal))
 			g.Expect(outcome.Reason).To(Equal(MachinePoolIBMAPIErrorReason))
@@ -1421,7 +1421,7 @@ func TestMachinePoolScopeIBMErrors(t *testing.T) {
 		},
 		{
 			name: "404 looks again", err: apiError(kubernetesservice.OpListWorkerPools, http.StatusNotFound, ""),
-			wantKind: OutcomeNotDone, wantCondition: "the IBM cluster or pool is gone",
+			wantKind: OutcomeNotDone, wantCondition: "IBM finds no such cluster or pool in resource group " + testResourceGroupID,
 		},
 		{name: "429 backs off", err: apiError(kubernetesservice.OpListWorkerPools, http.StatusTooManyRequests, ""), wantKind: OutcomeRateLimited},
 		{name: "5xx is transient", err: apiError(kubernetesservice.OpListWorkerPools, http.StatusServiceUnavailable, ""), wantKind: OutcomeTransient},
@@ -1431,7 +1431,7 @@ func TestMachinePoolScopeIBMErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
 			f := newPoolFixture(t)
-			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID).Return(nil, tc.err)
+			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, tc.err)
 			outcome := f.scope().ReconcileNormal(context.Background())
 			g.Expect(outcome.Kind).To(Equal(tc.wantKind))
 			ready := condition(f.pool, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCondition)
