@@ -95,6 +95,13 @@ package kubernetesservice
 //   - error-E0d39-pool-name-exists.json: the 409 of createWorkerPool with the name of a pool IBM still lists as deleting.
 //   - error-E1437-iks-resize-last-pool.json: the 400 E1437 of a resize to 0 of the last pool that had workers while
 //     another pool was already at 0 (the cluster minimum is counted over the whole cluster).
+//
+// A third capture comes from 2026-11-29 (one IKS 1.36 cluster in eu-de, a pool on a subnet with 16 addresses whose free
+// addresses were all reserved before the pool was resized up), scrubbed the same way (cluster ID iksclusterid00000001,
+// the subnet 02b7-...0004 also inside IBM's message):
+//
+//   - iks-getWorkers-provision-pending-no-subnet-addresses.json: the new worker 30 minutes after resizeWorkerPool's 202:
+//     still provision_pending at attempt 21, the reason only in lifecycle.messageDetails; IBM never failed it.
 
 import (
 	"context"

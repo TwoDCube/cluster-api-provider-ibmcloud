@@ -1479,6 +1479,34 @@ func TestListWorkers(t *testing.T) {
 		}))
 	})
 
+	t.Run("lifecycle.message is decoded for the surge give-back reports", func(t *testing.T) {
+		g := NewWithT(t)
+		body := []byte(`[{"id":"w1","poolID":"p1","lifecycle":{"actualState":"provision_failed",` +
+			`"message":"Insufficient IP addresses in subnet"}},{"id":"w2","poolID":"p1","lifecycle":{"actualState":"deployed"}}]`)
+		fake := newFakeIKS(t, reply(http.StatusOK, body))
+		service, _ := newTestService(t, fake)
+		workers, err := service.ListWorkers(context.Background(), testIKSClusterID)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(workers).To(Equal([]Worker{
+			{ID: "w1", PoolID: "p1", ActualState: "provision_failed", Message: "Insufficient IP addresses in subnet"},
+			{ID: "w2", PoolID: "p1", ActualState: "deployed"},
+		}))
+	})
+
+	t.Run("lifecycle.messageDetails is decoded: IBM's reason for a worker it keeps provision_pending", func(t *testing.T) {
+		g := NewWithT(t)
+		fake := newFakeIKS(t, servePath("/global/v2/vpc/getWorkers", http.StatusOK,
+			fixture(t, "iks-getWorkers-provision-pending-no-subnet-addresses.json")))
+		service, _ := newTestService(t, fake)
+		workers, err := service.ListWorkers(context.Background(), testIKSClusterID)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(workers).To(ConsistOf(SatisfyAll(
+			HaveField("ID", "kube-"+testIKSClusterID+"-exampletest-addrpro-00000f08"),
+			HaveField("ActualState", "provision_pending"),
+			HaveField("Message", "Attempting to provision worker (attempt 21)"),
+			HaveField("MessageDetails", "The subnet '02b7-00000000-0000-4000-8000-000000000004' has no available IPv4 addresses."))))
+	})
+
 	t.Run("an operating system of the wrong type is a decode error, not a worker list", func(t *testing.T) {
 		g := NewWithT(t)
 		body := []byte(`[{"id":"w1","poolID":"p1","lifecycle":{"actualState":"deployed","actualOperatingSystem":7}}]`)

@@ -1,0 +1,41 @@
+[
+  {
+    "id": "kube-iksclusterid00000001-exampletest-addrpro-00000f08",
+    "lifecycle": {
+      "desiredState": "deployed",
+      "actualState": "provision_pending",
+      "message": "Attempting to provision worker (attempt 21)",
+      "messageDate": "2026-11-29T13:08:41+0000",
+      "pendingOperation": "",
+      "reasonForDelete": "",
+      "messageDetails": "The subnet '02b7-00000000-0000-4000-8000-000000000004' has no available IPv4 addresses.",
+      "messageDetailsDate": "2026-11-29T13:08:42+0000",
+      "desiredOperatingSystem": "UBUNTU_24_64",
+      "actualOperatingSystem": "UBUNTU_24_64"
+    },
+    "health": {
+      "state": "",
+      "message": ""
+    },
+    "kubeVersion": {
+      "desired": "1.36.5_1540",
+      "actual": "",
+      "target": "1.36.5_1540",
+      "eos": "",
+      "masterEOS": ""
+    },
+    "flavor": "cx2.2x4",
+    "location": "eu-de-1",
+    "poolID": "iksclusterid00000001-125893a",
+    "poolName": "addr-probe",
+    "provider": "vpc-gen2",
+    "networkInterfaces": [
+      {
+        "subnetID": "02b7-00000000-0000-4000-8000-000000000004",
+        "ipAddress": "",
+        "cidr": "",
+        "primary": true
+      }
+    ]
+  }
+]
