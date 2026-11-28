@@ -379,14 +379,30 @@ the worker replacements; these are the cases that need you:
 * **`WaitingForIBM` naming a state**: CAPIBM sends no CA request while the control plane is not `deployed` or the
   cluster is in a state that holds control plane updates (a `warning` state does not hold it); it continues on its own
   once IBM's state allows it.
+* **`WaitingForIBM` with HTTP 404**: IBM answered a CA request with "not found" although CAPIBM's `GetCluster` found the
+  cluster in the same reconcile, and the message quotes IBM's code and description. IBM took nothing. The request
+  targeted the resource group the message names, the IBMCloudManagedCluster's `spec.resourceGroup.id`, and the binding
+  checks in every reconcile that the cluster is in that group, so there is nothing to compare on your side. With code
+  `A0006` ("make sure that you target the correct resource group or region") the answer is IBM's to explain: open an IBM
+  support case with the cluster ID, the code, the time of the request (`createRequestTime` or `rotateRequestTime` in
+  `status.certificateAuthority.rotation`) and IBM's incident ID, which the controller log has ("IBM Cloud did not
+  complete a call"; the error ends with `[incident <id>]`). CAPIBM asks again ten minutes after a `createCA` and five
+  after a `rotateCACert`, and shows IBM's answer until then. If the cluster was deleted meanwhile,
+  `IBMClusterProvisioned` reports it at the next look.
+* **`WaitingForIBM` with HTTP 401, 429 or another 4xx CAPIBM has no rule for** (a 400, 403 or 422 is `RotationRefused`,
+  below, unless IBM's code is `Effc1`, `Ef9cc` or `E27fd`): IBM refused the request and took nothing; the message
+  quotes IBM's answer. After a 401 (or a refusal of the API key by the IAM token service) CAPIBM rebuilds its
+  authenticator; check that the API key is valid if it repeats. After a 429 CAPIBM waits for IBM's `Retry-After`.
+  Either way CAPIBM asks again ten minutes after a `createCA` and five after a `rotateCACert`.
 * **`ReplacingWorkers` that says CAPIBM cannot count the workers left**: IBM refused the listing of the cluster's worker
   pools (for a 403, grant the role the message names). The pools go on replacing their workers meanwhile; CAPIBM asks
   IBM to rotate once it can count them again.
 * **`ReplacingWorkers` naming a control plane update**: IBM shows a control plane update during the rotation. The pools
   wait only while IBM applies one; one IBM only shows queued (a newer target version) is held by IBM until the rotation
   has completed and does not stop the replacements.
-* **`RotationRefused`**: IBM refused a request with 403 (grant the role the message names) or 400 (the controller log has
-  IBM's description); CAPIBM asks again an hour after the refused request, or at once after you change the spec.
+* **`RotationRefused`**: IBM refused a request with 403 (grant the role the message names), or with a 400 or 422 (the
+  message quotes IBM's code and description); CAPIBM asks again an hour after the refused request, or at once after you
+  change the spec.
 * **`WaitingForVersionUpdate`**: a control plane update goes first; the rotation starts once it has finished.
 * **`CreatingCertificateAuthority` that says the rotation began before `rotateAfter`**: someone started a rotation by
   hand before the time you asked for. CAPIBM finishes it and then starts another one, which replaces every worker again;

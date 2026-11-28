@@ -103,18 +103,25 @@ them until it has finished.
 (`create_in_progress`, `rotating`) and while a CA request CAPIBM has just sent is not shown by IBM yet
 (`OutboundTrafficProtectionUpToDate` `WaitingForCluster`); while the pools replace workers (`ready_for_rotation`) it goes
 out. When IBM answers a CA request as busy (`E27fd`, `Ef9cc` or another 409, for example while it refreshes the control
-plane for another change), it took nothing: `CertificateAuthorityUpToDate` is `WaitingForIBM` with IBM's code, and
-CAPIBM asks again ten minutes after a `createCA` or five after a `rotateCACert`, not an hour later as after a refusal. A
-change of a pool's `spec.operatingSystem` and the rotation share the replacements: a worker on another operating system
-that is older than the rotation's cutoff is replaced once, for its operating system, and comes back on the new CA as
-well.
+plane for another change), it took nothing: `CertificateAuthorityUpToDate` is `WaitingForIBM` with IBM's status, code
+and description, and CAPIBM asks again ten minutes after a `createCA` or five after a `rotateCACert`, not an hour later
+as after a refusal. The same holds for a 404 although CAPIBM's `GetCluster` found the cluster in the same reconcile (for
+example `A0006`, which IBM answered for a `createCA` without the cluster's resource group), a 401, a 429 and another 4xx
+CAPIBM has no rule for (a 400, 403 or 422 without IBM's code `Effc1`, `Ef9cc` or `E27fd` is `RotationRefused`, below):
+IBM took nothing, the condition quotes IBM's answer until the next request, and such an answer does not hold the change
+of `spec.outboundTrafficProtection` (after a 429, the change waits for IBM's `Retry-After`). A 5xx or a lost answer may
+have reached IBM: the condition stays `CreatingCertificateAuthority` or `RotatingCertificateAuthority`, and the change
+waits. A change of a
+pool's `spec.operatingSystem` and the rotation share the replacements: a worker on another operating system that is older
+than the rotation's cutoff is replaced once, for its operating system, and comes back on the new CA as well.
 
 **IBM pools that no IBMCloudManagedMachinePool manages.** IBM refuses the rotate (`Effc1`) until every worker of the
 cluster has been replaced, also workers CAPIBM does not manage. CAPIBM starts and drives the rotation anyway, because a CA
-rotation can be urgent: it names each such pool and its worker count in `CertificateAuthorityUpToDate`, emits the Warning
-event `CARotationUnmanagedWorkers` once per rotation, and asks IBM to rotate every five minutes once its own pools are done
-(`WaitingForUnmanagedWorkers`). Replace those workers (`ibmcloud ks worker replace --cluster <id> --worker <worker>`), or
-manage the pools with IBMCloudManagedMachinePools.
+rotation can be urgent: it names each such pool and its worker count in every `CertificateAuthorityUpToDate` message of
+the step (IBM's refusals of the rotate included), emits the Warning event `CARotationUnmanagedWorkers` once per
+rotation, and asks IBM to rotate every five minutes once its own pools are done (`WaitingForUnmanagedWorkers`). Replace
+those workers (`ibmcloud ks worker replace --cluster <id> --worker <worker>`), or manage the pools with
+IBMCloudManagedMachinePools.
 
 **A rotation started outside CAPIBM.** If someone ran `ibmcloud ks cluster ca create` (or `ibmcloud oc`), IBM shows the
 rotation, and what CAPIBM does depends on whether `rotateAfter` asks for it:
@@ -162,11 +169,14 @@ CAPIBM records the rotation in `status.certificateAuthority.rotation`: the `rota
 step began (`startTime`), CAPIBM's requests (`createRequestTime`, `createAttempts`, `rotateRequestTime`), the worker
 cutoff (`replaceWorkersCreatedBefore`), the completion (`completionTime`) and IBM's last step. A request is written
 before it is sent, so a request whose answer was lost is not sent again for ten minutes (the create) or five (the
-rotate); a request IBM refused with HTTP 403 or 400 (`RotationRefused`, which names IBM's code) is sent again an hour
-later, or at once after a change of the spec. Until IBM shows the create step of a new rotation, the record keeps the
-start of the last one, so a request IBM refused, lost or does not show yet never counts as satisfied by the rotation
-before it. After `clusterctl move` the record starts empty and CAPIBM derives it again from IBM; for a rotation IBM
-already shows completed, IBM's rotate request date stands in for the create's start.
+rotate), and neither is a request IBM refused in a way CAPIBM retries on its own (`WaitingForIBM`, above); a request IBM
+refused with HTTP 403, 400 or 422 (`RotationRefused`, which names IBM's code and description) is sent again an hour
+later, or at once after a change of the spec, also within those ten or five minutes, because a refused request is not in
+flight. While such a hold lasts, the condition reports IBM's answer to that request, also when IBM's state changes in
+between. Until IBM shows the create step of a new rotation, the record keeps the start of the last one, so a request
+IBM refused, lost or does not show yet never counts as satisfied by the rotation before it. After `clusterctl move` the
+record starts empty and CAPIBM derives it again from IBM; for a rotation IBM already shows completed, IBM's rotate
+request date stands in for the create's start.
 
 These steps, timings and answers were observed on IBM Cloud on IKS 1.36 and ROKS 4.22 (2026-11-26). A kubeconfig
 copied out of the Secret before the rotation (more precisely, before CAPIBM's refresh at `ready_for_rotation`) holds a
