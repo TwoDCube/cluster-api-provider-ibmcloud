@@ -154,8 +154,8 @@ func (w *scaleDownWorkload) podsOn(t *testing.T, node string) []corev1.Pod {
 // workers.
 func (f *machinePoolFixture) listings(sizePerZone int64, workers []kubernetesservice.Worker) []any {
 	return []any{
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID).Return(sdTestPool(sizePerZone), nil),
-		f.ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID).Return(workers, nil),
+		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(sdTestPool(sizePerZone), nil),
+		f.ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(workers, nil),
 	}
 }
 
@@ -221,7 +221,7 @@ func testScaleDownPersistsEveryPhase(t *testing.T) {
 	r := f.reconciler()
 	steady := sdTestWorkers(nil)
 	remove := func(id string) any {
-		return f.ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, id).DoAndReturn(func(context.Context, string, string) error {
+		return f.ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, testResourceGroupID, id).DoAndReturn(func(context.Context, string, string, string) error {
 			persisted := f.stored().Status.Disruption
 			g.Expect(persisted.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM), "persisted before the call")
 			g.Expect(persisted.IBMRequestTime.IsZero()).To(BeFalse())
@@ -238,7 +238,7 @@ func testScaleDownPersistsEveryPhase(t *testing.T) {
 	calls = append(calls, remove("w0"), remove("w1"))
 	calls = append(calls, f.listings(2, sdTestWorkers(map[string]string{"w0": "deleting", "w1": "deleting"}))...)
 	calls = append(calls, f.listings(2, deleted)...)
-	calls = append(calls, f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), mpTestClusterID, mpTestPoolID, int64(1)).Return(nil))
+	calls = append(calls, f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), mpTestClusterID, testResourceGroupID, mpTestPoolID, int64(1)).Return(nil))
 	calls = append(calls, f.listings(1, deleted)...)
 	gomock.InOrder(calls...)
 
@@ -292,7 +292,7 @@ func testScaleDownRacingE1437(t *testing.T) {
 	for range 3 {
 		f.listings(2, steady)
 	}
-	f.ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, "w0").Return(e1437)
+	f.ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, testResourceGroupID, "w0").Return(e1437)
 	for _, step := range []time.Duration{0, 20 * time.Second, 20 * time.Second} {
 		f.clock.Step(step)
 		_, err := f.reconcile(r)
@@ -316,7 +316,7 @@ func testScaleDownRacingE1437(t *testing.T) {
 
 	f.clock.Step(2 * time.Minute)
 	f.listings(2, steady)
-	f.ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, "w0").Return(e1437)
+	f.ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, testResourceGroupID, "w0").Return(e1437)
 	_, err := f.reconcile(r)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(f.stored().Status.Disruption.IBMRequestTime.Time).To(BeTemporally(">", refusedAt.Time.Add(managedscope.DisruptionSettleDelay)))
@@ -334,8 +334,8 @@ func testScaleDownUnchosenRemoval(t *testing.T) {
 	for range 3 {
 		f.listings(2, steady)
 	}
-	f.ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, "w0").Return(nil)
-	f.ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, "w1").Return(nil)
+	f.ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, testResourceGroupID, "w0").Return(nil)
+	f.ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, testResourceGroupID, "w1").Return(nil)
 	for _, step := range []time.Duration{0, 20 * time.Second, 20 * time.Second} {
 		f.clock.Step(step)
 		_, err := f.reconcile(r)
@@ -429,7 +429,7 @@ func TestIBMCloudManagedMachinePoolScaleDownFirstReconcile(t *testing.T) {
 
 	// The next reconcile grows the pool.
 	f.listings(2, sdTestWorkers(nil))
-	f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), mpTestClusterID, mpTestPoolID, int64(3)).Return(nil)
+	f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), mpTestClusterID, testResourceGroupID, mpTestPoolID, int64(3)).Return(nil)
 	result, err := f.reconcile(r)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(result).NotTo(Equal(ctrl.Result{}))
@@ -491,10 +491,10 @@ func TestIBMCloudManagedMachinePoolScaleDownEnvtest(t *testing.T) {
 	}
 	sizePerZone := int64(2)
 	ibm := ksmock.NewMockKubernetesService(gomock.NewController(t))
-	ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID).DoAndReturn(func(context.Context, string) ([]kubernetesservice.WorkerPool, error) {
+	ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID, testResourceGroupID).DoAndReturn(func(context.Context, string, string) ([]kubernetesservice.WorkerPool, error) {
 		return sdTestPool(sizePerZone), nil
 	}).AnyTimes()
-	ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID).DoAndReturn(func(context.Context, string) ([]kubernetesservice.Worker, error) {
+	ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID, testResourceGroupID).DoAndReturn(func(context.Context, string, string) ([]kubernetesservice.Worker, error) {
 		return workers, nil
 	}).AnyTimes()
 	reader := testEnv.GetAPIReader()
@@ -510,7 +510,7 @@ func TestIBMCloudManagedMachinePoolScaleDownEnvtest(t *testing.T) {
 		return pods.Items
 	}
 	for _, id := range []string{"sd-w0", "sd-w1"} {
-		ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, id).DoAndReturn(func(context.Context, string, string) error {
+		ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, testResourceGroupID, id).DoAndReturn(func(context.Context, string, string, string) error {
 			g.Expect(stored().Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM), "persisted before the call")
 			g.Expect(podsOn("10.0.9.1")).To(BeEmpty(), "the victims' pods are gone before the IBM call")
 			g.Expect(podsOn("10.0.9.2")).To(BeEmpty())
@@ -518,7 +518,7 @@ func TestIBMCloudManagedMachinePoolScaleDownEnvtest(t *testing.T) {
 		}).Times(1)
 	}
 	// The final resize to the size the zones hold, once IBM lists the victims deleted.
-	ibm.EXPECT().ResizeWorkerPool(gomock.Any(), mpTestClusterID, mpTestPoolID, int64(1)).DoAndReturn(func(context.Context, string, string, int64) error {
+	ibm.EXPECT().ResizeWorkerPool(gomock.Any(), mpTestClusterID, testResourceGroupID, mpTestPoolID, int64(1)).DoAndReturn(func(context.Context, string, string, string, int64) error {
 		g.Expect(stored().Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForRemoval), "the token is still held")
 		sizePerZone = 1
 		return nil
