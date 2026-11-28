@@ -465,24 +465,29 @@ type DeletionSpec struct {
 // additive.
 // +kubebuilder:validation:MinProperties=1
 type CertificateAuthoritySpec struct {
-	// rotateAfter asks CAPIBM to rotate the cluster's CA. Once this time has passed, CAPIBM makes sure that the cluster's
-	// current CA was created at or after it and that the old CA has been removed; a cluster IBM created at or after it
-	// already has a newer CA and is not rotated, so a template may carry the field. Otherwise CAPIBM rotates: it asks
-	// IBM for a new CA (IBM's "ca create", 30 to 50 minutes), replaces every worker of the Cluster's
-	// IBMCloudManagedMachinePools one at a time and drained, as spec.rollout.after does, so that each comes back with
-	// certificates of the new CA (a worker of a pool whose spec.workerUpdates.policy is not Automatic, and that nothing
-	// else makes due, is replaced with update=false, which keeps its minor: the rotation upgrades no Manual pool), then
-	// asks IBM to rotate to the new CA (IBM's "ca rotate", 30 to 45 minutes), which
-	// removes the old CA and invalidates every certificate it issued. A whole rotation takes two to three hours plus
-	// the worker replacements. CAPIBM refreshes the kubeconfig Secret at every step. Master updates wait while IBM
-	// rotates, and a rotation waits for a master update in flight. A CA rotation IBM already runs (for example one
-	// started with the CLI) that began while this request was not yet satisfied is finished first; when it began before
-	// this time, CAPIBM starts another one once it has completed (CertificateAuthorityUpToDate says so). A rotation that
-	// begins after the request was satisfied (by the cluster's creation or by an earlier rotation) is not CAPIBM's: it
-	// replaces no worker and sends nothing for it, and CertificateAuthorityUpToDate names the time to set this field to
-	// so that CAPIBM finishes it. A future time schedules the rotation. Removing the field stops CAPIBM at the next step
-	// boundary: it sends nothing more, and IBM finishes the step it runs. Workers of IBM pools no
-	// IBMCloudManagedMachinePool manages are not replaced, and IBM refuses the rotate until they are.
+	// rotateAfter asks CAPIBM to rotate the cluster's CA. Once this time has passed, CAPIBM makes sure that the
+	// cluster's current CA was created at or after it and that the old CA has been removed; a cluster IBM created at
+	// or after it already has a newer CA and is not rotated, so a template may carry the field. Otherwise CAPIBM
+	// rotates: it asks IBM for a new CA (IBM's "ca create", 30 to 50 minutes); then every worker of the Cluster's
+	// IBMCloudManagedMachinePools created before the new CA must be replaced, so that each comes back with
+	// certificates of the new CA. CAPIBM replaces those of a pool whose spec.workerUpdates.policy is Automatic itself,
+	// one at a time and drained, with IBM's update. It replaces no worker of a Manual pool (the default) on its own:
+	// such a pool reports its workers (WorkersUpToDate CARotationWaitingForRollout, status.caRotation),
+	// CertificateAuthorityUpToDate names it (WaitingForWorkerRollout while nothing else moves), and setting the pool's
+	// spec.rollout.after to a time after the cutoff (status.certificateAuthority.rotation.replaceWorkersCreatedBefore)
+	// replaces them the same way. A replacement deletes the worker before IBM creates the new one, so a 1-worker
+	// cluster has no worker meanwhile. Once every pool reports its workers replaced, CAPIBM asks IBM to rotate to the
+	// new CA (IBM's "ca rotate", 30 to 45 minutes), which removes the old CA and invalidates every certificate it
+	// issued. A whole rotation takes two to three hours plus the worker replacements. CAPIBM refreshes the kubeconfig
+	// Secret at every step. Master updates wait while IBM rotates, and a rotation waits for a master update in flight.
+	// A CA rotation IBM already runs (for example one started with the CLI) that began while this request was not yet
+	// satisfied is finished first; when it began before this time, CAPIBM starts another one once it has completed
+	// (CertificateAuthorityUpToDate says so). A rotation that begins after the request was satisfied (by the cluster's
+	// creation or by an earlier rotation) is not CAPIBM's: it replaces no worker and sends nothing for it, and
+	// CertificateAuthorityUpToDate names the time to set this field to so that CAPIBM finishes it. A future time
+	// schedules the rotation. Removing the field stops CAPIBM at the next step boundary: it sends nothing more, and
+	// IBM finishes the step it runs. Workers of IBM pools no IBMCloudManagedMachinePool manages are not replaced, and
+	// IBM refuses the rotate until they are.
 	// RFC 3339, for example "2026-11-27T09:00:00Z".
 	// +optional
 	RotateAfter metav1.Time `json:"rotateAfter,omitempty,omitzero"`
