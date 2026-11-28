@@ -52,8 +52,10 @@ stored Secret; a probe failure makes `Available` `False` (`WorkloadAPIUnreachabl
 ### CA rotation
 
 Rotating the cluster CA is how you revoke every credential the old CA issued, the admin certificates included. You ask
-for it declaratively, and CAPIBM carries out all of it; you never run `ibmcloud ks cluster ca create` or
-`ibmcloud ks cluster ca rotate`:
+for it declaratively, and CAPIBM carries out IBM's steps; you never run `ibmcloud ks cluster ca create` or
+`ibmcloud ks cluster ca rotate`. CAPIBM replaces the workers of pools whose `spec.workerUpdates.policy` is `Automatic`
+itself; the workers of a `Manual` pool (the default) are replaced when you set that pool's `spec.rollout.after`, because
+Manual stays manual (step 2 below):
 
 ```yaml
 apiVersion: controlplane.cluster.x-k8s.io/v1alpha1
@@ -77,19 +79,39 @@ at the next step boundary: it sends nothing more, and IBM finishes the step it r
 
 1. It asks IBM for a new CA (`createCA`; IBM's `ca create`). IBM creates it and refreshes the master, which takes 30 to 50
    minutes; IBM reports the master as `updating` meanwhile, but it stays usable.
-2. Once IBM reports the new CA ready (`ready_for_rotation`), every IBMCloudManagedMachinePool of the Cluster replaces
-   each worker whose Node was created before the end of IBM's create step: one worker at a time per Cluster, drained
-   like a [`spec.rollout.after`](./worker-pools.md) rollout (the disruption token, the Eviction API with
-   PodDisruptionBudgets, the capacity guard, IBM's minimum, `minReadySeconds`). The replacements carry certificates of
-   the new CA. The workers' events and `WorkersUpToDate` name the reason, `CARotationRequested`. The rotation upgrades no
-   worker to a newer minor on a pool whose `spec.workerUpdates.policy` is not `Automatic`: CAPIBM replaces those
-   workers with `update=false`, which keeps each worker's minor (observed on IBM Cloud: a 1.36 worker under a 1.37 master came back
-   on 1.36; which fix pack of its minor IBM gives it once IBM offers a newer one is not verified yet), unless
-   `spec.rollout.after` asks for the same worker, which takes the update. While the workload cluster is not connected
-   (such a replace sends its call only once the drain and volume-detach time limits have run out), CAPIBM cannot date the
-   worker's Node, so it cannot tell whether `spec.rollout.after` asks for it, and it keeps the minor: a later
-   `spec.rollout.after` still takes it, while an upgrade could not be undone. On an `Automatic` pool the replacements
-   take IBM's update (`update=true`), as the pool would anyway. There is no surge: each worker is replaced in place.
+2. Once IBM reports the new CA ready (`ready_for_rotation`), every worker of the Cluster's IBMCloudManagedMachinePools
+   whose Node was created before the end of IBM's create step (the cutoff, `replaceWorkersCreatedBefore`) must be
+   replaced, so that it carries certificates of the new CA. Each replacement is drained like a
+   [`spec.rollout.after`](./upgrades.md#rolling-workers-on-request-specrolloutafter) rollout, one worker at a time per
+   Cluster (the disruption token, the Eviction API with PodDisruptionBudgets, `minReadySeconds`; IBM's cluster minimum
+   holds no replacement, so a 1-worker IKS cluster has no worker while its only one is replaced, see
+   [Capacity](./upgrades.md#capacity-a-replacement-leaves-a-gap)), and takes IBM's update (`update=true`, onto the
+   master's minor and IBM's newest fix pack of it). Who starts the replacements is each pool's
+   `spec.workerUpdates.policy`'s:
+   * **`Automatic`**: CAPIBM replaces the pool's workers on its own. The workers' events and `WorkersUpToDate` name the
+     reason, `CARotationRequested`.
+   * **`Manual`** (also when the policy is omitted): CAPIBM replaces none of the pool's workers on its own, for the
+     rotation neither. The pool reports them, `WorkersUpToDate=False`, reason `CARotationWaitingForRollout`: "2 of 3
+     workers of pool default (workers w1, w2) were created before 2026-11-27T09:40:00Z, the cutoff of the control
+     plane's CA rotation, which IBM finishes only once they are replaced; under the Manual policy CAPIBM replaces none
+     of them on its own: set spec.rollout.after to a time after 2026-11-27T09:40:00Z to replace them, one at a time and
+     drained, with IBM's update (onto the master's minor and IBM's newest fix pack of it), or set
+     spec.workerUpdates.policy: Automatic". `status.caRotation` counts them, and the control plane's
+     `CertificateAuthorityUpToDate` names the pool ("\<pool\>: 2 workers, waiting for its spec.rollout.after (Manual
+     policy)"), with reason `WaitingForWorkerRollout` while no other pool replaces workers. Set the pool's
+     `spec.rollout.after` to a time after the cutoff, for example now:
+
+     ```console
+     kubectl patch ibmcloudmanagedmachinepool my-iks-default -n default --type merge \
+       -p '{"spec":{"rollout":{"after":"'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"'"}}}'
+     ```
+
+     That rollout replaces every worker whose Node is older (reason `RolloutRequested`), and the rotation goes on once
+     every pool reports none left. Because the replace takes IBM's update, a `Manual` pool that lags the master moves
+     onto the master's minor with it: plan the rotation like any rollout of the pool. A `spec.rollout.after` that lies
+     ahead replaces the workers at its time; one before the cutoff does not replace the workers the rotation waits for.
+
+   There is no surge: each worker is replaced in place.
 3. Once every pool reports its workers replaced, CAPIBM asks IBM to rotate to the new CA (`rotateCACert`; IBM's
    `ca rotate`). IBM removes the old CA in 30 to 45 minutes, which invalidates every certificate the old CA issued.
 4. IBM reports `rotation_complete`; `CertificateAuthorityUpToDate` turns `True` (`RotationComplete`).
@@ -120,7 +142,8 @@ of `spec.outboundTrafficProtection` (after a 429, the change waits for IBM's `Re
 have reached IBM: the condition stays `CreatingCertificateAuthority` or `RotatingCertificateAuthority`, and the change
 waits. A change of a
 pool's `spec.operatingSystem` and the rotation share the replacements: a worker on another operating system that is older
-than the rotation's cutoff is replaced once, for its operating system, and comes back on the new CA as well.
+than the rotation's cutoff is replaced once and comes back on the new CA as well (under `Automatic` by CAPIBM, under
+`Manual` by your `spec.rollout.after`).
 
 **IBM pools that no IBMCloudManagedMachinePool manages.** IBM refuses the rotate (`Effc1`) until every worker of the
 cluster has been replaced, also workers CAPIBM does not manage. CAPIBM starts and drives the rotation anyway, because a CA
@@ -134,11 +157,11 @@ IBMCloudManagedMachinePools.
 rotation, and what CAPIBM does depends on whether `rotateAfter` asks for it:
 
 * Without `rotateAfter`, CAPIBM drives nothing and tells you how to let it finish the rotation: set `rotateAfter` to the
-  start of that rotation, which the message names. CAPIBM then replaces the workers and rotates.
+  start of that rotation, which the message names. The workers are then replaced as in step 2, and CAPIBM rotates.
 * With a `rotateAfter` that the cluster's CA had not satisfied when the rotation began, CAPIBM finishes the running
   rotation (IBM takes no new one while it runs). When the rotation began before `rotateAfter`, CAPIBM then starts
-  another, which replaces every worker again; the message says so, and setting `rotateAfter` to the running rotation's
-  start accepts it instead.
+  another, which needs every worker replaced again; the message says so, and setting `rotateAfter` to the running
+  rotation's start accepts it instead.
 * With a `rotateAfter` that was already satisfied when the rotation began (by the cluster's creation, for example from a
   template that carries the field, or by an earlier rotation), the rotation is not CAPIBM's: CAPIBM replaces no worker
   and sends nothing for it, so that nobody's credentials of the old CA stop working without a request.
@@ -154,7 +177,7 @@ How the steps show:
 |---|---|---|---|---|---|
 | empty | no CA rotation was ever started | `True` (`NoRotationRequested`, `RotationScheduled`, `RotationComplete` for a newer cluster) or `False` `CreatingCertificateAuthority` once CAPIBM asks (or `WaitingForMasterUpdate`, `WaitingForIBM`, `RotationRefused`); `Unknown` `UnknownRotationStatus` when IBM reported a step before (IBM's error path) | from the probe | allowed | steady |
 | `create_in_progress` | IBM creates the new CA and refreshes the master (30 to 50 minutes); worker replacements wait (`WaitingForControlPlaneUpgrade`) | `False` `CreatingCertificateAuthority` | from the probe, note `CARotationInProgress`; a failure is `Unknown`, `CARotationInProgress` | held (`BlockedByCARotation`) | every minute |
-| `ready_for_rotation` | the new CA is in use; the pools replace their workers, then CAPIBM asks IBM to rotate | `False` `ReplacingWorkers` (also while a listing of the pools fails: the pools go on replacing), then `RotatingCertificateAuthority`; `WaitingForUnmanagedWorkers` or `WaitingForIBM` while IBM answers `Effc1` or its state holds the rotate | from the probe, note `CARotationWaiting`; a failure is `False` | held | steady |
+| `ready_for_rotation` | the new CA is in use; the workers are replaced (by CAPIBM in `Automatic` pools, by `spec.rollout.after` in `Manual` ones), then CAPIBM asks IBM to rotate | `False` `ReplacingWorkers` (also while a listing of the pools fails: the pools go on replacing), `WaitingForWorkerRollout` while only `Manual` pools that wait for their `spec.rollout.after` are left, then `RotatingCertificateAuthority`; `WaitingForUnmanagedWorkers` or `WaitingForIBM` while IBM answers `Effc1` or its state holds the rotate | from the probe, note `CARotationWaiting`; a failure is `False` | held | steady |
 | `rotating` | IBM removes the old CA (30 to 45 minutes); certificates it issued stop working; worker replacements wait | `False` `RotatingCertificateAuthority` | from the probe, note `CARotationInProgress`; a failure is `Unknown`, `CARotationInProgress` | held | every minute |
 | `rotation_complete` | done; IBM keeps this status until the next rotation | `True` `RotationComplete` when the request is satisfied; otherwise (a `rotateAfter` later than the last rotation's start) `False` `CreatingCertificateAuthority` once CAPIBM asks for the next rotation, or `WaitingForMasterUpdate`, `WaitingForIBM` or `RotationRefused` while something holds that request | from the probe | allowed | steady |
 | any other value | a status CAPIBM does not know; CAPIBM sends nothing | `Unknown` `UnknownRotationStatus` | from the probe, note `CARotationStatusUnknown` | held | steady |
@@ -383,9 +406,9 @@ documents the deviation with these mitigations.
 * **CA rotation is the only revocation.** Rotating the cluster CA invalidates every admin certificate the old CA
   issued, that is every one issued before IBM published the new CA during `ca create`, whoever fetched it, also after
   the IAM credentials that fetched it were removed. Set `spec.certificateAuthority.rotateAfter` to now, and CAPIBM runs
-  IBM's whole procedure: the new CA, a drained replacement of every worker, the rotate, and a new credential at each
-  step ([CA rotation](#ca-rotation)); master upgrades wait until IBM reports `rotation_complete`
-  (`BlockedByCARotation`).
+  IBM's whole procedure: the new CA, a drained replacement of every worker (CAPIBM's own for `Automatic` pools, your
+  `spec.rollout.after` for `Manual` ones), the rotate, and a new credential at each step ([CA rotation](#ca-rotation));
+  master upgrades wait until IBM reports `rotation_complete` (`BlockedByCARotation`).
 * **Never copy the Secret to move a cluster.** Copying it hands over cluster-admin. Use
   [clusterctl move](./clusterctl-move.md).
 

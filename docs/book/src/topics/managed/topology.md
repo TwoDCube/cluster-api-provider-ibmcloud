@@ -35,7 +35,7 @@ each one creates a `Cluster`, an `IBMCloudManagedCluster`, an `IBMCloudManagedCo
 | `COS_INSTANCE_REFERENCE` | ROKS flavors | which field of `spec.openShift.imageRegistry.cos.reference` `COS_INSTANCE` sets: `name` (default), `crn` or `id` |
 | `WORKER_MACHINE_COUNT` | all | total workers of the initial pool across its zones; pass it as `--worker-machine-count` (6 for the HA flavors, 2 for the single-zone flavors). `clusterctl generate cluster` sets it to 0 when neither the flag nor the variable is given, so the template default (6 or 2) applies only to other renderers such as `envsubst` |
 | `IBMCLOUD_WORKER_FLAVOR` | all | VPC worker flavor (default `cx2.2x4` for IKS, `bx2.4x16` for ROKS; ROKS needs at least 4 vCPU and 16 GB) |
-| `WORKER_UPDATE_POLICY` | all | `Manual` (default: worker minors and fix packs are only reported until `spec.rollout.after`) or `Automatic` (CAPIBM rolls both) ([Upgrades](./upgrades.md#worker-updates-and-the-update-policy)) |
+| `WORKER_UPDATE_POLICY` | all | `Manual` (default: CAPIBM replaces no worker on its own; worker minors, fix packs, a new operating system and a CA rotation's workers are only reported until `spec.rollout.after`) or `Automatic` (CAPIBM replaces them) ([Upgrades](./upgrades.md#worker-updates-and-the-update-policy)) |
 | `DELETION_PERSISTENT_STORAGE` | all | what CAPIBM asks IBM to do with the persistent storage of the cluster when it is deleted: `Retain` (default) to keep it, `Delete` to delete it, which cannot be undone but may leave VPC Block volumes behind, so check for them afterwards ([Deleting a cluster](./deleting.md#persistent-storage)) |
 | `DELETION_REGISTRY_BUCKET` | ROKS flavors | what CAPIBM asks IBM to do with the registry bucket of the cluster in the COS instance when it is deleted: `Retain` (default) to keep it, `Delete` to delete it with its images and its service key, which cannot be undone ([Deleting a cluster](./deleting.md#registry-bucket)) |
 
@@ -58,8 +58,9 @@ Both HA flavors default to the topology IBM recommends for both IKS and ROKS:
 * "By default, each ALB has 2 replicas" (IBM docs `cs_managed_traefik_ingress_alb.md`, last updated 2026-10-12), which
   is why one worker per zone leaves an ALB replica unscheduled.
 
-It is also the smallest topology in which every worker rollout passes CAPIBM's capacity check on both distributions and
-every zone keeps a worker while one worker is replaced ([Upgrades](./upgrades.md#capacity-the-1-worker-a-rollout-needs)).
+It is also the smallest topology in which every zone keeps a worker, and an Ingress ALB replica, while one worker is
+replaced: a replacement leaves a gap of one worker until IBM's new one is up
+([Upgrades](./upgrades.md#capacity-a-replacement-leaves-a-gap)).
 
 ## Smaller topologies are not HA
 
@@ -69,13 +70,15 @@ The single-zone flavors and every topology smaller than 3 zones × 2 workers are
 * IBM reports the cluster's **ingress status as `warning` or `critical`**. This is expected and informational: it
   always happens with fewer than 2 workers per zone, and also on any topology without a public gateway. CAPIBM never
   looks at the ingress status; it does not affect `Available` or any other condition.
-* A **1-worker cluster can never replace a worker**: IKS keeps at least 1 worker, so fix packs and minors under
-  `Automatic` and `rollout.after` wait in `WaitingForCapacity`, and after two master minors the next master upgrade is
-  blocked by the worker skew (`BlockedByWorkerSkew`). `WORKER_MACHINE_COUNT=1` (IKS single zone only) gives such a
-  cluster.
-* An IKS cluster needs at least 2 workers for a rollout, a ROKS cluster at least 3 (ROKS keeps at least 2). A
-  `managed-roks-single-zone` cluster therefore needs a temporary third worker for every rollout; the
-  `WaitingForCapacity` message names the MachinePool size that allows it.
+* A **1-worker IKS cluster has no worker while that one is replaced**: a rollout (your `spec.rollout.after`, or under
+  `Automatic` a newer version, a CA rotation or a change of the operating system) replaces it without a temporary
+  second worker (IBM's cluster minimum of 1 does not hold a replace),
+  so every workload is down until the new worker is `Ready`, and the drain needs `nodeDrainTimeoutSeconds`, because
+  IBM's ALB budget refuses the eviction of its one ALB replica. `WORKER_MACHINE_COUNT=1` (IKS single zone only) gives
+  such a cluster.
+* A **2-worker ROKS cluster** (`managed-roks-single-zone`) runs on 1 worker while one is replaced; it needs no
+  temporary third worker (IBM's cluster minimum of 2 does not hold a replace either). Removals still respect the
+  minimum: neither cluster can be scaled down below it.
 * ROKS needs **at least 2 workers in total** in the initial pool at create time (an OpenShift minimum; at least 1 in
   each zone of the pool), so the smallest `managed-roks` cluster has 3 workers (1 in each of 3 zones, not HA) and the
   smallest `managed-roks-single-zone` cluster has 2.

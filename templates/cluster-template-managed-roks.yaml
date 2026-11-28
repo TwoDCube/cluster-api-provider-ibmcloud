@@ -114,7 +114,8 @@ spec:
   - name: "${IBMCLOUD_ZONE_2}"
   - name: "${IBMCLOUD_ZONE_3}"
   workerUpdates:
-    # Manual: a newer worker minor or fix pack rolls only after spec.rollout.after; Automatic: CAPIBM rolls both. See
+    # Manual: CAPIBM replaces no worker on its own (a newer minor or fix pack, a new operatingSystem, a CA rotation of
+    # the control plane): spec.rollout.after does; Automatic: CAPIBM replaces them. See
     # https://cluster-api-ibmcloud.sigs.k8s.io/topics/managed/upgrades.html#worker-updates-and-the-update-policy
     policy: "${WORKER_UPDATE_POLICY:=Manual}"
   # To replace every worker on request, set spec.rollout.after; see

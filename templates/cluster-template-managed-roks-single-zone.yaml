@@ -79,7 +79,8 @@ metadata:
   name: "${CLUSTER_NAME}-default"
 spec:
   clusterName: "${CLUSTER_NAME}"
-  # 2 workers in the one zone, the ROKS minimum; every rollout needs a temporary third worker. See
+  # 2 workers in the one zone, the ROKS minimum; a rollout replaces them one at a time without a temporary third worker
+  # (the cluster runs on 1 worker meanwhile). See
   # https://cluster-api-ibmcloud.sigs.k8s.io/topics/managed/topology.html#smaller-topologies-are-not-ha
   replicas: ${WORKER_MACHINE_COUNT:=2}
   template:
@@ -107,7 +108,8 @@ spec:
   zones:
   - name: "${IBMCLOUD_ZONE_1}"
   workerUpdates:
-    # Manual: a newer worker minor or fix pack rolls only after spec.rollout.after; Automatic: CAPIBM rolls both. See
+    # Manual: CAPIBM replaces no worker on its own (a newer minor or fix pack, a new operatingSystem, a CA rotation of
+    # the control plane): spec.rollout.after does; Automatic: CAPIBM replaces them. See
     # https://cluster-api-ibmcloud.sigs.k8s.io/topics/managed/upgrades.html#worker-updates-and-the-update-policy
     policy: "${WORKER_UPDATE_POLICY:=Manual}"
   # To replace every worker on request, set spec.rollout.after; see
