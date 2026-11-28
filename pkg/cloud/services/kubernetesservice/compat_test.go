@@ -841,6 +841,7 @@ func TestUserAgentOnTheCompatPath(t *testing.T) {
 func iksCreateWorkerPoolRequest() CreateWorkerPoolRequest {
 	return CreateWorkerPoolRequest{
 		ClusterID:          testIKSClusterID,
+		ResourceGroupID:    testResourceGroupID,
 		Name:               "example-test-cluster-pool",
 		Flavor:             "bx2.4x16",
 		VPCID:              testVPCID,
@@ -869,8 +870,8 @@ func TestCreateWorkerPool(t *testing.T) {
 		g.Expect(request.Header.Get("Authorization")).To(Equal("Bearer " + testToken))
 		g.Expect(request.Header.Get("Content-Type")).To(Equal("application/json"))
 		g.Expect(request.Header.Get("User-Agent")).To(Equal(testUserAgent))
-		g.Expect(request.Header.Values("X-Auth-Resource-Group")).To(BeEmpty(),
-			"the request observed on IBM Cloud: IBM finds the cluster by its ID without the header")
+		g.Expect(request.Header.Values("X-Auth-Resource-Group")).To(Equal([]string{testResourceGroupID}),
+			"IBM needs the resource group on every request that names a cluster, Confirmed by the IKS API team (2026-11-28)")
 		g.Expect(string(request.Body)).To(MatchJSON(fixture(t, "golden/createWorkerPool.json")))
 		g.Expect(limiter.count()).To(Equal(1))
 	})
@@ -945,6 +946,7 @@ func TestCreateWorkerPool(t *testing.T) {
 		messages []string
 	}{
 		{name: "empty cluster ID", mutate: func(r *CreateWorkerPoolRequest) { r.ClusterID = "" }, messages: []string{"ClusterID is empty"}},
+		{name: "empty resource group", mutate: func(r *CreateWorkerPoolRequest) { r.ResourceGroupID = "" }, messages: []string{"ResourceGroupID is empty", "X-Auth-Resource-Group"}},
 		{name: "empty name", mutate: func(r *CreateWorkerPoolRequest) { r.Name = "" }, messages: []string{"Name is empty"}},
 		{name: "empty flavor", mutate: func(r *CreateWorkerPoolRequest) { r.Flavor = "" }, messages: []string{"Flavor is empty"}},
 		{name: "empty VPC", mutate: func(r *CreateWorkerPoolRequest) { r.VPCID = "" }, messages: []string{"VPCID is empty"}},

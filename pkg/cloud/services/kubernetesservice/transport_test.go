@@ -110,7 +110,7 @@ func limiterCalls(t *testing.T) []limiterCall {
 			name:   "ListWorkerPools",
 			answer: reply(http.StatusOK, fixture(t, "iks-getWorkerPools-normal.json")),
 			call: func(ctx context.Context, s *Service) error {
-				_, err := s.ListWorkerPools(ctx, testIKSClusterID)
+				_, err := s.ListWorkerPools(ctx, testIKSClusterID, testResourceGroupID)
 				return err
 			},
 		},
@@ -126,7 +126,7 @@ func limiterCalls(t *testing.T) []limiterCall {
 			name:   "ResizeWorkerPool",
 			answer: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) },
 			call: func(ctx context.Context, s *Service) error {
-				return s.ResizeWorkerPool(ctx, testIKSClusterID, testPoolID, 2)
+				return s.ResizeWorkerPool(ctx, testIKSClusterID, testResourceGroupID, testPoolID, 2)
 			},
 		},
 		{
@@ -140,7 +140,7 @@ func limiterCalls(t *testing.T) []limiterCall {
 			name:   "ListWorkers",
 			answer: reply(http.StatusOK, fixture(t, "iks-getWorkers-normal.json")),
 			call: func(ctx context.Context, s *Service) error {
-				_, err := s.ListWorkers(ctx, testIKSClusterID)
+				_, err := s.ListWorkers(ctx, testIKSClusterID, testResourceGroupID)
 				return err
 			},
 		},
@@ -148,14 +148,14 @@ func limiterCalls(t *testing.T) []limiterCall {
 			name:   "ReplaceWorker",
 			answer: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) },
 			call: func(ctx context.Context, s *Service) error {
-				return s.ReplaceWorker(ctx, testIKSClusterID, "w1", true)
+				return s.ReplaceWorker(ctx, testIKSClusterID, testResourceGroupID, "w1", true)
 			},
 		},
 		{
 			name:   "RemoveWorker",
 			answer: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) },
 			call: func(ctx context.Context, s *Service) error {
-				return s.RemoveWorker(ctx, testIKSClusterID, "w1")
+				return s.RemoveWorker(ctx, testIKSClusterID, testResourceGroupID, "w1")
 			},
 		},
 	}

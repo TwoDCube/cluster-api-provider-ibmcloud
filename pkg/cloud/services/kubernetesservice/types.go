@@ -440,6 +440,10 @@ type ListedCluster struct {
 type CreateWorkerPoolRequest struct {
 	// ClusterID is the IBM cluster ID. Required.
 	ClusterID string
+	// ResourceGroupID is the cluster's resource group (spec.resourceGroup.id of the IBMCloudManagedCluster), sent as
+	// X-Auth-Resource-Group, which IBM needs on every request that names a cluster, Confirmed by the IKS API team
+	// (2026-11-28). Required.
+	ResourceGroupID string
 	// Name is the pool name (IBMCloudManagedMachinePool spec.poolName). Required.
 	Name string
 	// Flavor is the worker flavor, for example "bx2.4x16". Required.
@@ -563,6 +567,10 @@ func (r CreateWorkerPoolRequest) validate() error {
 	var problems []string
 	if r.ClusterID == "" {
 		problems = append(problems, "ClusterID is empty; pass status.clusterID of the IBMCloudManagedControlPlane")
+	}
+	if r.ResourceGroupID == "" {
+		problems = append(problems, "ResourceGroupID is empty; pass spec.resourceGroup.id of the IBMCloudManagedCluster, which "+
+			"CAPIBM sends as X-Auth-Resource-Group with every request that names a cluster, as IBM requires")
 	}
 	if r.Name == "" {
 		problems = append(problems, "Name is empty; pass the pool name (IBMCloudManagedMachinePool spec.poolName)")

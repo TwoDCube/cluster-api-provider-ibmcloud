@@ -205,47 +205,47 @@ func (mr *MockKubernetesServiceMockRecorder) ListVersions(ctx any) *gomock.Call 
 }
 
 // ListWorkerPools mocks base method.
-func (m *MockKubernetesService) ListWorkerPools(ctx context.Context, clusterID string) ([]kubernetesservice.WorkerPool, error) {
+func (m *MockKubernetesService) ListWorkerPools(ctx context.Context, clusterID, resourceGroupID string) ([]kubernetesservice.WorkerPool, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ListWorkerPools", ctx, clusterID)
+	ret := m.ctrl.Call(m, "ListWorkerPools", ctx, clusterID, resourceGroupID)
 	ret0, _ := ret[0].([]kubernetesservice.WorkerPool)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // ListWorkerPools indicates an expected call of ListWorkerPools.
-func (mr *MockKubernetesServiceMockRecorder) ListWorkerPools(ctx, clusterID any) *gomock.Call {
+func (mr *MockKubernetesServiceMockRecorder) ListWorkerPools(ctx, clusterID, resourceGroupID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListWorkerPools", reflect.TypeOf((*MockKubernetesService)(nil).ListWorkerPools), ctx, clusterID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListWorkerPools", reflect.TypeOf((*MockKubernetesService)(nil).ListWorkerPools), ctx, clusterID, resourceGroupID)
 }
 
 // ListWorkers mocks base method.
-func (m *MockKubernetesService) ListWorkers(ctx context.Context, clusterID string) ([]kubernetesservice.Worker, error) {
+func (m *MockKubernetesService) ListWorkers(ctx context.Context, clusterID, resourceGroupID string) ([]kubernetesservice.Worker, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ListWorkers", ctx, clusterID)
+	ret := m.ctrl.Call(m, "ListWorkers", ctx, clusterID, resourceGroupID)
 	ret0, _ := ret[0].([]kubernetesservice.Worker)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // ListWorkers indicates an expected call of ListWorkers.
-func (mr *MockKubernetesServiceMockRecorder) ListWorkers(ctx, clusterID any) *gomock.Call {
+func (mr *MockKubernetesServiceMockRecorder) ListWorkers(ctx, clusterID, resourceGroupID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListWorkers", reflect.TypeOf((*MockKubernetesService)(nil).ListWorkers), ctx, clusterID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListWorkers", reflect.TypeOf((*MockKubernetesService)(nil).ListWorkers), ctx, clusterID, resourceGroupID)
 }
 
 // RemoveWorker mocks base method.
-func (m *MockKubernetesService) RemoveWorker(ctx context.Context, clusterID, workerID string) error {
+func (m *MockKubernetesService) RemoveWorker(ctx context.Context, clusterID, resourceGroupID, workerID string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "RemoveWorker", ctx, clusterID, workerID)
+	ret := m.ctrl.Call(m, "RemoveWorker", ctx, clusterID, resourceGroupID, workerID)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // RemoveWorker indicates an expected call of RemoveWorker.
-func (mr *MockKubernetesServiceMockRecorder) RemoveWorker(ctx, clusterID, workerID any) *gomock.Call {
+func (mr *MockKubernetesServiceMockRecorder) RemoveWorker(ctx, clusterID, resourceGroupID, workerID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemoveWorker", reflect.TypeOf((*MockKubernetesService)(nil).RemoveWorker), ctx, clusterID, workerID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemoveWorker", reflect.TypeOf((*MockKubernetesService)(nil).RemoveWorker), ctx, clusterID, resourceGroupID, workerID)
 }
 
 // RemoveWorkerPool mocks base method.
@@ -263,31 +263,31 @@ func (mr *MockKubernetesServiceMockRecorder) RemoveWorkerPool(ctx, clusterID, po
 }
 
 // ReplaceWorker mocks base method.
-func (m *MockKubernetesService) ReplaceWorker(ctx context.Context, clusterID, workerID string, update bool) error {
+func (m *MockKubernetesService) ReplaceWorker(ctx context.Context, clusterID, resourceGroupID, workerID string, update bool) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ReplaceWorker", ctx, clusterID, workerID, update)
+	ret := m.ctrl.Call(m, "ReplaceWorker", ctx, clusterID, resourceGroupID, workerID, update)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // ReplaceWorker indicates an expected call of ReplaceWorker.
-func (mr *MockKubernetesServiceMockRecorder) ReplaceWorker(ctx, clusterID, workerID, update any) *gomock.Call {
+func (mr *MockKubernetesServiceMockRecorder) ReplaceWorker(ctx, clusterID, resourceGroupID, workerID, update any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReplaceWorker", reflect.TypeOf((*MockKubernetesService)(nil).ReplaceWorker), ctx, clusterID, workerID, update)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReplaceWorker", reflect.TypeOf((*MockKubernetesService)(nil).ReplaceWorker), ctx, clusterID, resourceGroupID, workerID, update)
 }
 
 // ResizeWorkerPool mocks base method.
-func (m *MockKubernetesService) ResizeWorkerPool(ctx context.Context, clusterID, poolID string, sizePerZone int64) error {
+func (m *MockKubernetesService) ResizeWorkerPool(ctx context.Context, clusterID, resourceGroupID, poolID string, sizePerZone int64) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ResizeWorkerPool", ctx, clusterID, poolID, sizePerZone)
+	ret := m.ctrl.Call(m, "ResizeWorkerPool", ctx, clusterID, resourceGroupID, poolID, sizePerZone)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // ResizeWorkerPool indicates an expected call of ResizeWorkerPool.
-func (mr *MockKubernetesServiceMockRecorder) ResizeWorkerPool(ctx, clusterID, poolID, sizePerZone any) *gomock.Call {
+func (mr *MockKubernetesServiceMockRecorder) ResizeWorkerPool(ctx, clusterID, resourceGroupID, poolID, sizePerZone any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ResizeWorkerPool", reflect.TypeOf((*MockKubernetesService)(nil).ResizeWorkerPool), ctx, clusterID, poolID, sizePerZone)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ResizeWorkerPool", reflect.TypeOf((*MockKubernetesService)(nil).ResizeWorkerPool), ctx, clusterID, resourceGroupID, poolID, sizePerZone)
 }
 
 // RotateCACertificate mocks base method.
