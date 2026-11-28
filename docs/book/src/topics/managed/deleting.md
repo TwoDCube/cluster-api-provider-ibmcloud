@@ -244,19 +244,34 @@ yet, which ends by itself:
 | `OwnershipNotProven` | the IBM cluster that the kubeconfig Secret's `cluster-id` names differs in name, resource group, distribution or provider, or the Secret's credential does not pass the cluster-admin access review there | put a fresh `ibmcloud ks cluster config --admin` kubeconfig into the Secret ([clusterctl move](./clusterctl-move.md#recovering-from-ownershipnotproven)), or remove the finalizer by hand to leave the IBM cluster alone |
 | `OwnershipNotProven` (message "... but IBM does not report the cluster's \<field\> yet (IBM sets it once the master is deployed), so the proof has not run ...") | with [`spec.endpoints.management`](./kubeconfig-and-security.md#the-management-endpoint) `Private` or `VirtualPrivateEndpoint`, the proof of possession goes only to the URL that value selects, and IBM does not report it yet; nothing is deleted and the finalizer stays until the proof has run | nothing: CAPIBM checks every minute, and deletes the cluster once the proof passes |
 | `OwnershipNotProven` (message "... named by status.clusterID, does not match this control plane: ...") | the IBM cluster that `status.clusterID` names differs in name, resource group, distribution or provider; `status.clusterID` decides this, not the kubeconfig Secret, so a new Secret changes nothing | check that cluster in IBM Cloud: if it belongs to this Cluster, delete it there, and CAPIBM removes the finalizer once it finds the cluster gone; otherwise remove the finalizer by hand to leave the IBM cluster alone |
+| `OwnershipNotProven` (message "IBM Cloud answers 404 for IBM cluster \<id\> in resource group \<group\>, ... but lists it in resource group \<other\> ...") | IBM does not find the cluster in the resource group CAPIBM sends (`spec.resourceGroup.id` of the `IBMCloudManagedCluster` that `Cluster.spec.infrastructureRef` names), but its account-wide cluster listing, which carries no resource group, shows it alive in another one; CAPIBM never deletes a cluster outside the resource group of that `IBMCloudManagedCluster`, and checks every 15 minutes | if `infrastructureRef` was pointed at another `IBMCloudManagedCluster`, point it back at the one with the cluster's resource group, and CAPIBM deletes the cluster; otherwise delete the cluster in IBM Cloud, or remove the finalizer by hand to leave the IBM cluster alone |
+| `OwnershipNotProven` (message "... but its listing of the account still shows the cluster ...") | IBM answers 404 for the cluster in the resource group CAPIBM sends but still lists it there: IBM's two answers disagree | nothing: CAPIBM checks every minute, and goes on once IBM no longer lists the cluster alive |
 | `PossibleOwnClusterFound` | a create attempt's outcome was unknown, and a same-named IBM cluster appeared whose creation time does not prove it is ours, or which IBM created in that time but in another VPC than the `IBMCloudManagedCluster`'s, or for which CAPIBM could not compare the VPCs (the message ends "(IBM reports the cluster in VPC \<vpc\>, not in VPC \<vpc\> ... CAPIBM does not remove the finalizer on IBM's VPC report alone: check the cluster in IBM Cloud before the finalizer is removed by hand)" or names what it could not compare) | check in IBM Cloud, including the cluster's VPC: if it is this Cluster's, delete it there; otherwise remove the finalizer by hand |
-| `IBMClusterNotVisible` | IBM says the cluster does not exist, but the stored kubeconfig still works against it: "The credentials of the CAPIBM controller identity cannot see IBM cluster \<id\> in account \<account-id\>, but its kubeconfig Secret still authenticates against it; check the account and IAM scope of those credentials. ..."; once reported, it stays while the kubeconfig cannot be checked ("... authenticated against it before but cannot be checked now (...); ...") | give CAPIBM's credentials access to that account and resource group (for example after a move to a management cluster with other credentials), or remove the finalizer by hand to leave the IBM cluster alone |
-| `WaitingForInfrastructure` | the `IBMCloudManagedCluster` is gone while an IBM cluster may exist; CAPIBM needs its resource group to prove which cluster to delete | re-apply it from its manifest, or remove the finalizer by hand to leave the IBM cluster alone |
+| `IBMClusterNotVisible` | IBM says the cluster does not exist, but the stored kubeconfig still works against it: "The credentials of the CAPIBM controller identity cannot see IBM cluster \<id\> in resource group \<group\> of account \<account-id\>, but its kubeconfig Secret still authenticates against it; check that the cluster is in that resource group (spec.resourceGroup.id of the IBMCloudManagedCluster), and the account and IAM scope of those credentials. ...". Once the kubeconfig has authenticated after IBM's 404, CAPIBM records that on the control plane (annotation `ibmcloudmanaged.controlplane.cluster.x-k8s.io/ibm-cluster-not-found-kubeconfig-authenticated-at`), and the finalizer stays while the kubeconfig cannot be checked ("... authenticated against it before but cannot be checked now (...); ..."), whatever the deletion reports in between (for example `PermissionDenied`) and also after a controller restart, until the kubeconfig is rejected or a lookup finds the cluster again | check that `spec.resourceGroup.id` of the `IBMCloudManagedCluster` names the cluster's resource group (IBM may answer 404 also for a cluster outside the resource group CAPIBM sends), give CAPIBM's credentials access to that account and resource group (for example after a move to a management cluster with other credentials), or remove the finalizer by hand to leave the IBM cluster alone |
+| `WaitingForInfrastructure` | the `IBMCloudManagedCluster` is gone while an IBM cluster may exist; CAPIBM needs its resource group to prove which cluster to delete | re-apply it from its manifest with the same `spec.resourceGroup.id` (the IBM cluster's resource group, which CAPIBM sends with every lookup), or remove the finalizer by hand to leave the IBM cluster alone |
 | `DeleteFailed` | IBM reports `delete_failed` | open an IBM support case; CAPIBM never sends `DELETE` again for it |
-| `PermissionDenied` | IBM refused a call of the deletion with 403: the lookup of the cluster, the CA fetch of the ownership proof, or the `DELETE`; the message names the call | grant the Kubernetes Service role ([Prerequisites](./prerequisites.md#iam-permissions)); CAPIBM checks again every 15 minutes |
+| `PermissionDenied` | IBM refused a call of the deletion with 403: the lookup of the cluster, the account-wide cluster listing (`getClusters`, sent before a 404 for a known cluster counts as gone), the CA fetch of the ownership proof, or the `DELETE`; the message names the call | grant the Kubernetes Service role ([Prerequisites](./prerequisites.md#iam-permissions)); CAPIBM checks again every 15 minutes |
 | `PermissionDenied` | IBM answered a call of the deletion with 401 ("IBM Cloud rejected the credentials of the CAPIBM controller identity with HTTP 401 while \<action\>; ..."), or the IAM token service refused the API key before the call was sent ("The IAM token service of IBM Cloud rejected the credentials of the CAPIBM controller identity with HTTP \<status\> while \<action\>, so the request was not sent; ...", where the status is IAM's answer, 400 for a deleted or unknown API key) | no role is missing: IBM does not accept the API key the manager was installed with (`IBMCLOUD_API_KEY`), for example because it was deleted; check the key, or replace it; CAPIBM checks again after about 5 minutes |
 
 When IBM answers 404 for a known cluster before CAPIBM sent its `DELETE` and the stored kubeconfig cannot be checked
 (the API server does not answer, or answers with a 5xx), CAPIBM cannot tell a cluster its credentials cannot see from
 one that is gone. It reports `WaitingForIBMDeletion` ("IBM answers 404 for cluster \<id\>, and its kubeconfig Secret
-could not be checked against it (...); ...") and checks again every minute until 30 minutes after the deletion started;
-then it counts the cluster as deleted out of band and removes the finalizer. A kubeconfig that is rejected (401, a
-certificate that no longer verifies) removes the finalizer at once.
+could not be checked against it (...); ...") and checks again every minute until 30 minutes after the first check of
+the current series of checks, which it records on the control plane (annotation
+`ibmcloudmanaged.controlplane.cluster.x-k8s.io/ibm-cluster-not-found-since`): a deletion that waited long before its
+first 404 still gets the whole 30 minutes, and a controller restart does not start them again. A reconcile in between
+that does not check the kubeconfig ends the series, and the next check starts the 30 minutes again: one that reports
+something else (`PermissionDenied`, `OwnershipNotProven`, `WaitingForInfrastructure`), and one whose IBM call failed
+and is retried. A pause of the Cluster (`spec.paused`) or of the control plane (annotation `cluster.x-k8s.io/paused`)
+ends it as well: the first check after the unpause starts the 30 minutes again. Once the series is 30 minutes old, the
+next check that cannot reach the API server counts the cluster as deleted out of band, and the finalizer goes. Time in
+which the controller does not reconcile the control plane at all (stopped, crash-looping, or without the leader lease)
+ends nothing and counts towards the 30 minutes, so after such a stop of 30 minutes or more the first check that cannot
+reach the API server ends the deletion. Before you stop the controller for longer than a few minutes, pause the
+Clusters whose control plane carries the `ibm-cluster-not-found-since` annotation, and unpause them once the controller
+runs again and the control plane's `Paused` condition is `True` ([Trust model](./trust-model.md)). A kubeconfig that
+is rejected (401, a certificate that no longer verifies) removes the finalizer at once. A lookup that finds the cluster
+again ends the record, and a later 404 starts a new 30 minutes.
 
 A Cluster deleted right after its create request may name an IBM cluster that IBM does not list yet: one IBM accepted
 ("IBM Cloud does not list cluster \<id\> yet; CAPIBM sent its create request at \<time\> and waits until \<time\> for
@@ -300,6 +315,30 @@ out for a call IBM never took: remove the annotation
 cordons and load-balancer exclusions (and its other drain annotations) on them and removes the finalizer. While the
 workload cluster is not connected the deletion waits in `WaitingForWorkloadCluster`, unless both
 [exclusion annotations](./worker-pools.md#drain-settings) are set.
+
+When IBM answers 404 for the IBM cluster while a pool object is deleted on its own (the Cluster and the control plane
+are not being deleted), CAPIBM does not take the 404 alone for a cluster that is gone: every request names the
+resource group of the `IBMCloudManagedCluster`, and IBM's 404 does not tell a cluster that is gone from one it does not
+find in that resource group. CAPIBM records such a 404 and whether the workload cluster answered after it on the pool
+object (annotations `ibmcloudmanagedmachinepool.infrastructure.cluster.x-k8s.io/ibm-cluster-not-found-since` and
+`.../ibm-cluster-not-found-workload-answered-at`). Every reconcile of the deletion records an answer of the workload
+cluster, also one that then reports something else (an `IBMAPIError` after a 401 or 403, a missing
+`IBMCloudManagedCluster`, an IBM call that failed and is retried); the record survives a controller restart and every
+such report, and goes once IBM finds the cluster again. While the workload cluster still answers with its kubeconfig,
+the deletion waits in `IBMClusterNotVisible` (`Deleting`), makes no IBM call and checks again every 15 minutes, and once
+the workload cluster has answered after the 404, it keeps waiting while the workload cluster is not connected (for
+example after a controller restart); check `spec.resourceGroup.id` of the `IBMCloudManagedCluster` and the account and
+IAM scope of the credentials, or remove the finalizer by hand to leave the IBM pool alone. When the workload cluster has
+not answered since the 404, the deletion waits in `WaitingForWorkloadCluster` until 30 minutes after the first 404 of
+the current series of 404 checks, and after that until the controller's own attempt to connect to the workload cluster
+has failed (right after a restart it has not tried yet); only then does the pool count as gone with its cluster (IBM
+deletes a cluster's pools with it), and its finalizer goes. A reconcile in between that reports another reason (for
+example `IBMAPIError` or `WaitingForInfrastructure`) ends that series, and so does a pause of the Cluster or of the pool
+(annotation `cluster.x-k8s.io/paused`); the next 404 starts the 30 minutes again. An IBM call that failed and is retried
+does not end it, because Cluster API keeps trying to connect to the workload cluster in the meantime, and CAPIBM records
+what it sees. Time in which the controller does not reconcile the pool at all (stopped, crash-looping, or without the
+leader lease) ends nothing and counts towards the 30 minutes; after such a stop the restarted controller's first failed
+connection attempt is enough. Pause the Cluster before such a stop, as for the control plane above.
 
 ## Keep the gate on until the deletion is done
 
