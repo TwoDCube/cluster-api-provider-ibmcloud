@@ -184,7 +184,12 @@ spec:
                       status.caRotation.workersCreatedBefore). This is the MachineDeployment semantics (rollout even
                       without changes), so it also recycles workers that are up to date. The time is compared with the creationTimestamp
                       of each worker's Node in the workload cluster, so the comparison waits for a connected workload cluster, a worker
-                      without a Node is not replaced, and a Node that registers again gets a new timestamp and escapes the rollout.
+                      without a Node is not replaced, and a Node that registers again gets a new timestamp and escapes the rollout. The
+                      one exception is a CA rotation of the control plane that waits for the workers, with this time at or after the
+                      time its messages name (the cutoff, or the later time at which the control plane listed the cluster's workers for
+                      it, status.certificateAuthority.rotation.workers.listTime): a worker that IBM's listing places before the cutoff
+                      (status.caRotation counts it) was created before that listing, so before this time too, and is replaced also when
+                      it never joined the cluster as a Node, so that the rotation does not wait on it for good.
                       Workers created after it are never replaced because of it; to roll again, set a later time (CAPIBM never clears
                       or rewrites the field). RFC 3339, for example "2026-11-20T09:00:00Z".
                       CAPI never reads this field (MachinePool has no rollout field, and the only rollout.after accessor is the control
@@ -221,10 +226,12 @@ spec:
                       of a CA rotation; every replacement takes IBM's update (update=true).
                       How IBM moves a worker's kubeVersion.target when it publishes a fix pack is not yet verified against IBM Cloud:
                       CAPIBM counts as a newer fix pack any target of the worker's minor other than the version it runs.
-                      A CA rotation the control plane drives needs every worker created before its cutoff replaced, and IBM rotates to
-                      the new CA only then: under Automatic CAPIBM replaces them; under Manual the pool reports them
+                      A CA rotation the control plane drives needs every worker IBM created before its cutoff replaced, also one that
+                      never joined the cluster as a Node, and IBM rotates to the new CA only then: under Automatic CAPIBM replaces them;
+                      under Manual the pool reports them
                       (CARotationWaitingForRollout, status.caRotation), the control plane names the pool, and setting spec.rollout.after
-                      to a time after the cutoff replaces them, so that the rotation goes on.
+                      to a time after the one the messages name (the cutoff, or the later time of the control plane's listing of the
+                      workers) replaces them, so that the rotation goes on.
                     enum:
                     - Manual
                     - Automatic
@@ -273,7 +280,7 @@ spec:
               caRotation:
                 description: |-
                   caRotation reports, while the Cluster's IBMCloudManagedControlPlane rotates the cluster's CA and IBM waits for
-                  the workers to be replaced, how many of this pool's workers still carry certificates of the old CA, whatever the
+                  the workers to be replaced, how many of this pool's workers IBM created before the rotation began, whatever the
                   policy: under Manual it counts the workers that wait for spec.rollout.after too. The control plane reads it from
                   every pool of the Cluster and asks IBM to rotate once every pool reports none for its cutoff.
                   Absent while no rotation waits for the workers.
@@ -287,10 +294,11 @@ spec:
                     type: string
                   workersToReplace:
                     description: |-
-                      workersToReplace counts the pool's workers whose Node was created before workersCreatedBefore, plus a replace of
-                      this pool in flight; 0 means the pool is done. A worker without a Node is not counted: CAPIBM replaces only
-                      workers whose Node it can date, and should IBM still refuse the rotate for such a worker, the control plane's
-                      CertificateAuthorityUpToDate shows IBM's refusal.
+                      workersToReplace counts the pool's workers that IBM created before workersCreatedBefore, plus a replace of this
+                      pool in flight; 0 means the pool is done. IBM reports no creation date for a worker, so CAPIBM tells them by their
+                      Node's creationTimestamp and by IBM's listing of the cluster's workers at the start of the rotation (the control
+                      plane's status.certificateAuthority.rotation.workers): a worker that never joined the cluster as a Node is
+                      counted too, because IBM's rotate counts every worker it lists.
                     format: int32
                     minimum: 0
                     type: integer

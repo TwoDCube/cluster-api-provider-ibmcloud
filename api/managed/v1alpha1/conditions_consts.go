@@ -263,9 +263,10 @@ const (
 	IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemUpdateAvailableReason = "OperatingSystemUpdateAvailable"
 
 	// IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason surfaces under the Manual policy while
-	// the control plane rotates the cluster's CA and workers of the pool whose Node was created before the rotation's
-	// cutoff (status.caRotation.workersCreatedBefore) are not replaced yet: CAPIBM replaces no worker of a Manual pool on
-	// its own, for a CA rotation neither, and IBM rotates to the new CA only once every such worker is replaced. The
+	// the control plane rotates the cluster's CA and workers of the pool that IBM created before the rotation's cutoff
+	// (status.caRotation.workersCreatedBefore), those that never joined the cluster as a Node included, are not
+	// replaced yet: CAPIBM replaces no worker of a Manual pool on its own, for a CA rotation neither, and IBM rotates to
+	// the new CA only once every such worker is replaced. The
 	// message counts them, names the cutoff, and says to set spec.rollout.after to a time after it (which replaces them,
 	// one at a time and drained, with IBM's update) or spec.workerUpdates.policy to Automatic; with a spec.rollout.after
 	// ahead it names when that replaces them. status.caRotation.workersToReplace counts them for the control plane.
