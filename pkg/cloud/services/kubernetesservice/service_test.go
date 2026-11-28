@@ -172,7 +172,7 @@ func TestNewServiceIgnoresEnvironment(t *testing.T) {
 
 		service, err := newService(opts, fake.server.Client().Transport)
 		g.Expect(err).ToNot(HaveOccurred())
-		cluster, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+		cluster, err := service.GetCluster(context.Background(), testIKSClusterID, testResourceGroupID)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(cluster.ID).To(Equal(testIKSClusterID))
 		request := fake.last(t)
@@ -284,7 +284,7 @@ func TestGetCluster(t *testing.T) {
 			g := NewWithT(t)
 			fake := newFakeIKS(t, reply(http.StatusOK, fixture(t, tc.fixture)))
 			service, _ := newTestService(t, fake)
-			cluster, err := service.GetCluster(context.Background(), tc.clusterID, "")
+			cluster, err := service.GetCluster(context.Background(), tc.clusterID, testResourceGroupID)
 			g.Expect(err).ToNot(HaveOccurred())
 			g.Expect(*cluster).To(Equal(tc.expected), tc.fixture)
 		}
@@ -300,7 +300,7 @@ func TestGetCluster(t *testing.T) {
 			g := NewWithT(t)
 			fake := newFakeIKS(t, reply(http.StatusOK, []byte(body)))
 			service, _ := newTestService(t, fake)
-			cluster, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+			cluster, err := service.GetCluster(context.Background(), testIKSClusterID, testResourceGroupID)
 			g.Expect(err).ToNot(HaveOccurred(), body)
 			g.Expect(cluster.ID).To(Equal(testIKSClusterID))
 			g.Expect(cluster.MasterURL).To(Equal("https://c111.eu-de.containers.cloud.ibm.com:30101"))
@@ -312,7 +312,7 @@ func TestGetCluster(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, reply(http.StatusOK, []byte(`{"id":"`+testIKSClusterID+`","virtualPrivateEndpointURL":7}`)))
 		service, _ := newTestService(t, fake)
-		cluster, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+		cluster, err := service.GetCluster(context.Background(), testIKSClusterID, testResourceGroupID)
 		g.Expect(cluster).To(BeNil())
 		g.Expect(err).To(MatchError(ContainSubstring("kubernetesservice: GetCluster: decoding IBM's answer: ")))
 		g.Expect(err.Error()).To(ContainSubstring("virtualPrivateEndpointURL"))
@@ -347,7 +347,7 @@ func TestGetCluster(t *testing.T) {
 			g := NewWithT(t)
 			fake := newFakeIKS(t, reply(http.StatusOK, tc.body))
 			service, _ := newTestService(t, fake)
-			cluster, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+			cluster, err := service.GetCluster(context.Background(), testIKSClusterID, testResourceGroupID)
 			g.Expect(err).ToNot(HaveOccurred())
 			g.Expect(cluster.OutboundTrafficProtection).To(Equal(tc.outbound))
 			g.Expect(cluster.SecureByDefault).To(Equal(tc.secure))
@@ -360,7 +360,7 @@ func TestGetCluster(t *testing.T) {
 			g := NewWithT(t)
 			fake := newFakeIKS(t, reply(http.StatusOK, []byte(`{"id":"`+testIKSClusterID+`","`+key+`":true}`)))
 			service, _ := newTestService(t, fake)
-			cluster, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+			cluster, err := service.GetCluster(context.Background(), testIKSClusterID, testResourceGroupID)
 			g.Expect(cluster).To(BeNil())
 			g.Expect(err).To(MatchError(ContainSubstring("kubernetesservice: GetCluster: decoding IBM's answer: ")))
 			g.Expect(err.Error()).To(ContainSubstring(key))
@@ -377,7 +377,7 @@ func TestGetCluster(t *testing.T) {
 		for _, name := range names {
 			fake := newFakeIKS(t, reply(http.StatusOK, fixture(t, filepath.Base(name))))
 			service, _ := newTestService(t, fake)
-			cluster, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+			cluster, err := service.GetCluster(context.Background(), testIKSClusterID, testResourceGroupID)
 			g.Expect(err).ToNot(HaveOccurred(), name)
 			g.Expect(cluster.VPCIDs).To(Equal([]string{testVPCID}), name)
 		}
@@ -392,7 +392,7 @@ func TestGetCluster(t *testing.T) {
 			g := NewWithT(t)
 			fake := newFakeIKS(t, reply(http.StatusOK, []byte(body)))
 			service, _ := newTestService(t, fake)
-			cluster, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+			cluster, err := service.GetCluster(context.Background(), testIKSClusterID, testResourceGroupID)
 			g.Expect(err).ToNot(HaveOccurred(), body)
 			g.Expect(cluster.VPCIDs).To(BeEmpty(), body)
 		}
@@ -403,7 +403,7 @@ func TestGetCluster(t *testing.T) {
 		body := `{"id":"` + testIKSClusterID + `","vpcs":["r010-a","` + testVPCID + `"]}`
 		fake := newFakeIKS(t, reply(http.StatusOK, []byte(body)))
 		service, _ := newTestService(t, fake)
-		cluster, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+		cluster, err := service.GetCluster(context.Background(), testIKSClusterID, testResourceGroupID)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(cluster.VPCIDs).To(Equal([]string{"r010-a", testVPCID}))
 	})
@@ -429,7 +429,7 @@ func TestGetCluster(t *testing.T) {
 				logged = append(logged, args)
 			}, funcr.Options{}))
 			for range 2 {
-				cluster, err := service.GetCluster(ctx, testIKSClusterID, "")
+				cluster, err := service.GetCluster(ctx, testIKSClusterID, testResourceGroupID)
 				g.Expect(err).ToNot(HaveOccurred(), tc.body)
 				g.Expect(cluster.ID).To(Equal(testIKSClusterID), tc.body)
 				g.Expect(cluster.VPCIDs).To(BeNil(), tc.body)
@@ -445,7 +445,7 @@ func TestGetCluster(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, reply(http.StatusOK, []byte(`{"id":"`+testIKSClusterID+`","vpcs":7}`)))
 		service, _ := newTestService(t, fake)
-		cluster, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+		cluster, err := service.GetCluster(context.Background(), testIKSClusterID, testResourceGroupID)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(cluster.VPCIDs).To(BeNil())
 	})
@@ -464,7 +464,7 @@ func TestGetCluster(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, reply(http.StatusOK, []byte(`{"id":7}`)))
 		service, _ := newTestService(t, fake)
-		cluster, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+		cluster, err := service.GetCluster(context.Background(), testIKSClusterID, testResourceGroupID)
 		g.Expect(cluster).To(BeNil())
 		g.Expect(err).To(MatchError(ContainSubstring("kubernetesservice: GetCluster: decoding IBM's answer: ")))
 	})
@@ -505,7 +505,7 @@ func TestGetCluster(t *testing.T) {
 			g := NewWithT(t)
 			fake := newFakeIKS(t, reply(http.StatusOK, fixture(t, tc.fixture)))
 			service, _ := newTestService(t, fake)
-			cluster, err := service.GetCluster(context.Background(), "some-cluster", "")
+			cluster, err := service.GetCluster(context.Background(), "some-cluster", testResourceGroupID)
 			g.Expect(err).ToNot(HaveOccurred())
 			g.Expect(cluster.State).To(Equal(tc.state))
 			g.Expect(cluster.MasterState).To(Equal(tc.masterState))
@@ -515,19 +515,33 @@ func TestGetCluster(t *testing.T) {
 		})
 	}
 
-	t.Run("request by ID without a resource group", func(t *testing.T) {
+	t.Run("request by ID carries the resource group", func(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, reply(http.StatusOK, fixture(t, "iks-getCluster-normal.json")))
 		service, _ := newTestService(t, fake)
-		_, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+		_, err := service.GetCluster(context.Background(), testIKSClusterID, testResourceGroupID)
 		g.Expect(err).ToNot(HaveOccurred())
 		request := fake.last(t)
 		g.Expect(request.Method).To(Equal(http.MethodGet))
 		g.Expect(request.Path).To(Equal("/global/v2/vpc/getCluster"))
 		g.Expect(request.RawQuery).To(Equal("cluster=" + testIKSClusterID))
 		g.Expect(request.Header.Get("Authorization")).To(Equal("Bearer " + testToken))
-		g.Expect(request.Header.Values("X-Auth-Resource-Group")).To(BeEmpty())
+		g.Expect(request.Header.Values("X-Auth-Resource-Group")).To(Equal([]string{testResourceGroupID}),
+			"IBM needs the resource group on every request that names a cluster, Confirmed by the IKS API team (2026-11-28)")
 		g.Expect(request.Header.Get("Accept")).To(Equal("application/json"))
+	})
+
+	t.Run("an empty resource group is refused before sending", func(t *testing.T) {
+		g := NewWithT(t)
+		fake := newFakeIKS(t, reply(http.StatusOK, fixture(t, "iks-getCluster-normal.json")))
+		service, limiter := newTestService(t, fake)
+		for _, idOrName := range []string{testIKSClusterID, "example-test-cluster-probe-iks"} {
+			_, err := service.GetCluster(context.Background(), idOrName, "")
+			g.Expect(err).To(MatchError(ErrInvalidRequest))
+			g.Expect(err.Error()).To(HaveSuffix(string(OpGetCluster) + ": " + resourceGroupRefusal))
+		}
+		g.Expect(fake.received()).To(BeEmpty())
+		g.Expect(limiter.count()).To(BeZero())
 	})
 
 	t.Run("name lookup scoped by X-Auth-Resource-Group", func(t *testing.T) {
@@ -546,7 +560,7 @@ func TestGetCluster(t *testing.T) {
 		body := []byte(`{"incidentID":"00000000-0000-4000-8000-0000000000aa","code":"G0004","description":"The specified cluster could not be found.","type":"General"}`)
 		fake := newFakeIKS(t, reply(http.StatusNotFound, body))
 		service, _ := newTestService(t, fake)
-		_, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+		_, err := service.GetCluster(context.Background(), testIKSClusterID, testResourceGroupID)
 		g.Expect(Classify(OpGetCluster, err)).To(Equal(ClassNotFound))
 		var apiErr *APIError
 		g.Expect(errors.As(err, &apiErr)).To(BeTrue())
@@ -575,7 +589,7 @@ func TestGetCluster(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 		service, _ := newTestService(t, fake)
-		cluster, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+		cluster, err := service.GetCluster(context.Background(), testIKSClusterID, testResourceGroupID)
 		g.Expect(cluster).To(BeNil())
 		g.Expect(err).To(MatchError(ContainSubstring("kubernetesservice: GetCluster: ")))
 		g.Expect(Classify(OpGetCluster, err)).To(Equal(ClassTransient))

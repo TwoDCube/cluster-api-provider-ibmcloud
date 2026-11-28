@@ -448,7 +448,7 @@ func TestRateLimitedAnswer(t *testing.T) {
 	g := NewWithT(t)
 	fake := newFakeIKS(t, replyWithHeaders(http.StatusTooManyRequests, map[string]string{"Retry-After": "120"}, []byte(`{"description":"Too many requests."}`)))
 	service, _ := newTestService(t, fake)
-	_, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+	_, err := service.GetCluster(context.Background(), testIKSClusterID, testResourceGroupID)
 	g.Expect(Classify(OpGetCluster, err)).To(Equal(ClassRateLimited))
 	g.Expect(RateLimitBackoff(err)).To(Equal(2 * time.Minute))
 }

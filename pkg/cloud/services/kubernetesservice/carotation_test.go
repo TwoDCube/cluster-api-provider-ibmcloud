@@ -82,7 +82,7 @@ func TestGetClusterCARotationFields(t *testing.T) {
 			fake := newFakeIKS(t, reply(http.StatusOK, fixture(t, tc.fixture)))
 			service, _ := newTestService(t, fake)
 
-			cluster, err := service.GetCluster(context.Background(), tc.id, "")
+			cluster, err := service.GetCluster(context.Background(), tc.id, testResourceGroupID)
 
 			g.Expect(err).ToNot(HaveOccurred())
 			g.Expect(cluster.ID).To(Equal(tc.id))
@@ -109,7 +109,7 @@ func TestGetClusterCARotationFields(t *testing.T) {
 		fake := newFakeIKS(t, reply(http.StatusOK, body))
 		service, _ := newTestService(t, fake)
 
-		cluster, err := service.GetCluster(context.Background(), testIKSClusterID, "")
+		cluster, err := service.GetCluster(context.Background(), testIKSClusterID, testResourceGroupID)
 
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(cluster.CARotationStatus).To(BeEmpty())

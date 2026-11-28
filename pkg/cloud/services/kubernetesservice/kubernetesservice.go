@@ -27,9 +27,19 @@ import (
 // uses. It speaks CAPIBM domain types, so a compat function can be replaced by a regenerated SDK method without
 // touching callers. Every method honours ctx and returns *APIError for HTTP failures (classify them with Classify).
 // No method reads the environment or global state.
+//
+// Every method whose request names a cluster, by ID or by name, in the path, the query or the body, takes the
+// cluster's resource group (spec.resourceGroup.id of the IBMCloudManagedCluster) right after the cluster, or in its
+// request type, and sends it as X-Auth-Resource-Group; an empty one is refused without a request. IBM needs the header
+// on every such request: Confirmed by the IKS API team (2026-11-28), "Send resource group header for requests which
+// require the clusterID". CreateCluster sends the resource group it creates the cluster in. A method whose request
+// names no cluster sends none, and its doc says so.
 type KubernetesService interface {
-	// GetCluster returns a cluster by ID or name. resourceGroupID ("" = account default) scopes a name lookup; it is
-	// sent as X-Auth-Resource-Group. SDK VpcGetClusterWithContext (GET /v2/vpc/getCluster).
+	// GetCluster returns a cluster by ID or name. resourceGroupID is required and sent as X-Auth-Resource-Group; it also
+	// scopes a name lookup. IBM's 404 codes do not tell a cluster that is gone from one IBM does not find in that
+	// resource group (IBM may answer 404 also for a cluster that lives in another resource group; not yet verified
+	// against IBM Cloud), so ClassNotFound never proves on its own that a cluster is gone. SDK VpcGetClusterWithContext
+	// (GET /v2/vpc/getCluster).
 	GetCluster(ctx context.Context, idOrName, resourceGroupID string) (*Cluster, error)
 	// CreateCluster creates a VPC Gen2 cluster. Never retried by the client: a failed POST is reported once and the
 	// caller decides. A 201 may carry non-critical errors (observed on IBM Cloud), returned in the result, never as an
