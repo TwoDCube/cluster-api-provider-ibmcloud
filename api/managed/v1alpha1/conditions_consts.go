@@ -251,7 +251,7 @@ const (
 	// holds minors like fix packs. The message counts them and names their minors, names a newer fix pack of other
 	// workers too, says how spec.rollout.after or the Automatic policy rolls them, that the pool runs several minors when
 	// some workers run the control plane's minor already (IBM creates the workers it adds on the control plane's minor),
-	// and that the next control plane minor upgrade waits for them when they would lag it by more than IBM allows.
+	// and that the next control plane minor upgrade waits for them when they would block it (BlockedByWorkerSkew).
 	IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason = "MinorUpdateAvailable"
 
 	// IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemUpdateAvailableReason surfaces while workers of the pool
