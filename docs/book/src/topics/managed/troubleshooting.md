@@ -525,14 +525,17 @@ updates stay held, until `rotateAfter` is set again.
   the control plane first).
 * **`WaitingForClusterMinimum`**: a scale-down or a pool removal would go below IBM's minimum (1 worker on IKS, 2 on
   ROKS); add workers or another pool first. A worker replacement never waits for the minimum: it leaves the cluster
-  one worker short until IBM's new worker is up ([Capacity](./upgrades.md#capacity-a-replacement-leaves-a-gap)), so on
+  one worker short until IBM's new worker is up ([Capacity](./upgrades.md#capacity-during-a-rollout)), so on
   `WorkersUpToDate` this reason means that IBM itself refused the replace with `E1437`, which IBM is not expected to
   do; CAPIBM asks again at most every 3 minutes, and should it stay, add ready workers or open an IBM support case.
 * **`AutoRebalanceDisabled`**: IBM's auto-rebalance is off in a zone of the pool. On `WorkersUpToDate`, a replace in
   the worker's zone would create no replacement, so it waits. On `WorkerPoolReady`, the zone holds fewer workers than
   the pool's size and IBM adds none (the message names the zones). A worker removed by hand (`ibmcloud ks worker rm`)
   turns it off for its zone; CAPIBM's own scale-down turns it back on with its final resize. Run
-  `ibmcloud ks worker-pool rebalance --cluster <cluster> --worker-pool <pool>`.
+  `ibmcloud ks worker-pool rebalance --cluster <cluster> --worker-pool <pool>`. A replace checks it again right before
+  its `replaceWorker` call and holds there with the drained Nodes cordoned when a worker was removed by hand during the
+  drain; a worker of the batch itself removed by hand before that call ends the whole batch instead (its other Nodes
+  uncordoned, nothing replaced), and the next batch waits here until you rebalance.
 * **`ReplacementNotCreated`**: IBM created no new worker 30 minutes after deleting the old one; check auto-rebalance and
   the zone's capacity and quota. CAPIBM keeps waiting for the replacement.
 * **`WorkerOperationStuck`** (`WorkerPoolReady` for a scale-down, `WorkersUpToDate` for a replace): IBM has not
@@ -558,6 +561,75 @@ updates stay held, until `rotateAfter` is set again.
   removed another worker of the pool on its own (the event names it). Nothing is needed: CAPIBM never acts on it, its
   final resize keeps a worker IBM created, and the next scale-down removes it. If it repeats, check the pool in IBM
   Cloud for an autoscaler or someone resizing the pool by hand.
+
+### A rolling update does not surge
+
+The default `spec.rollout.strategy` grows the pool by one worker per zone before it removes any due worker
+([Rolling update strategy](./worker-pools.md#rolling-update-strategy)). `WorkersUpToDate` and
+`status.rollout.surgeHold` say what holds it:
+
+* **`SurgeRefused`**: IBM refused the resize, for example for the account's worker quota (`GET /v2/getQuota` shows it,
+  with the resource group header for credentials scoped to one group) or a VPC quota; the message carries IBM's HTTP status, code and description, the
+  Warning event `SurgeRefused` also IBM's incident ID. `SurgeRefused` also ends a cycle whose growth IBM's pool did not
+  show after 4 requests, whether IBM's answers to them were lost (a timeout, a server error, a rate limit or a status
+  CAPIBM has no rule for, such as a 409) or IBM accepted them: "IBM's pool did not show the resize to \<n\> workers per
+  zone after 4 requests (the latest answer: HTTP 500, code E0000: ...)", or "(IBM accepted the latest)", which points at
+  IBM's side: open a case with IBM support with the cluster and pool IDs. Until then `Surging` carries IBM's latest
+  answer and when CAPIBM sends the same size again (3 minutes apart, or at the `Retry-After` of an IBM 429 when that is
+  later); the cycle ends with the Cluster's disruption token released, so a
+  failing IBM never keeps the other pools waiting. Fix the cause and change any of `spec.rollout`,
+  `spec.workerUpdates.policy` or `spec.operatingSystem` to make CAPIBM ask at once, or wait for the next attempt (3, 6,
+  12, 24, 48, then every 60 minutes).
+* **`SurgeWorkerFailed`**, **`SurgeWorkerStuck`**: IBM took the growth, but a new worker failed, was still not available
+  an hour later (IBM retries a pending worker without end), or a zone had still not got its new worker then. The cycle
+  removed its new workers again by name, the one IBM still keeps pending too (from that hour on the removal no longer
+  waits for its own workers to stop changing), and resized the pool back; no due worker was touched. The Warning event
+  and the condition (for as long as the hold lasts, from `status.rollout.surgeHold.message`) name the worker, its state
+  and IBM's message with its details, or the zone: check the quotas, the free addresses of the pool's subnets and the
+  zone's auto-rebalance (`ibmcloud ks worker-pool get`; `ibmcloud ks worker-pool rebalance` turns it back on). A subnet
+  without a free address shows only this way: IBM accepts the resize and keeps the new worker `provision_pending`
+  ("Attempting to provision worker (attempt N)"), retrying about every 1.5 minutes without end, and names the subnet
+  only in `lifecycle.messageDetails` ("The subnet '\<id\>' has no available IPv4 addresses.", observed on IBM Cloud
+  2026-11-29); `WorkersUpToDate` names such a worker from 3 minutes after the resize. Free addresses in the subnet
+  before the hour is over and IBM takes one at its next attempt by itself; the surge then goes on.
+* **`SurgeNotApplied`**: IBM created the new workers on an older fix pack than the newest when the cycle began, or on
+  another operating system than a replacement with `update=true` gives, so a surge would not apply the update; CAPIBM
+  gave them back and starts no surge until IBM lists another newest worker version for the pool or you change the
+  rollout inputs.
+* **`SurgeExceedsPoolLimit`**: the pool is so large that one more worker per zone would exceed the 500 workers it can
+  list.
+* **`WaitingForPoolSize`**: a cycle starts only from a pool exactly at the `MachinePool`'s size in every zone, with
+  IBM's auto-rebalance on (`AutoRebalanceDisabled` otherwise: `ibmcloud ks worker-pool rebalance`); during a cycle IBM's
+  pool asks for a size no record explains (someone resized it): CAPIBM makes no IBM call until it does. Before its
+  resize back a cycle also holds so, with the disruption token released, when a zone holds more workers than the base
+  after its removal and they are not all the cycle's own, or when IBM added workers there again after the cycle removed
+  the ones it added before (`status.disruption.surge.extraRemovalRounds`): CAPIBM never resizes above the base, which
+  would leave the normal scale-down to remove a worker in its own order. Check the zone's auto-rebalance and remove the
+  workers above the base by name (`ibmcloud ks worker rm`); the cycle then resizes the pool back and ends.
+* **`SettlingPoolSize`** naming requests IBM's pool does not show: the resize back to the base was sent and IBM's pool
+  still asks for the grown size; the message carries IBM's answer to the latest request when it did not say whether
+  IBM took it (`status.disruption.surge.lastResizeError`). CAPIBM sends it again 3, 6, 12, 24, 48, then every 60
+  minutes after the one before (`resizeBackRequests`), and after 4 it releases the Cluster's disruption token, since the
+  resize removes no worker; the cycle ends once IBM's pool shows the base. Check IBM's status for the region and the
+  pool (`ibmcloud ks worker-pool get`).
+* **`SurgeWorkerFailed`** before the resize back: the cycle left a failed new worker to a person because removeWorker
+  is not known to take one (the fallback of `RemoveWorkerTakesFailedWorkers`); remove it with the command the message
+  names, and the cycle resizes the pool back once IBM lists it deleted.
+* **`WorkersNotReady`** during a cycle: removing a due worker now would leave fewer available workers than the desired
+  workers minus `maxUnavailable`, because a worker that is not due became unavailable. The cycle's new workers stay up
+  and the Cluster's disruption token is released; repair or replace that worker, or raise `maxUnavailable`.
+* **`SurgeRefillIncomplete`** (Warning event): a cycle removed its workers and resized the pool back, but an hour later
+  IBM had still not refilled a zone to the pool's size (`ReplacementNotCreated` reported it after 30 minutes) or a
+  worker IBM re-created was not available. The cycle ended so as not to keep the Cluster's disruption token; the next
+  cycle starts only once every zone holds its size and every worker that is not due is available. Check the zone's
+  auto-rebalance and capacity (`ibmcloud ks worker-pool rebalance`) and the worker the event names.
+* **`InvalidConfiguration`** naming the `surge-cycle` annotation: the annotation cannot be read, or IBM's pool asks for
+  more workers than it names. Check IBM's pool (`ibmcloud ks worker-pool get`), remove the workers no one wants by name
+  if needed, then remove the annotation; CAPIBM then plans afresh.
+
+To end a cycle that still waits for its new workers, set `spec.rollout.strategy.rollingUpdate.maxSurge: 0` (with
+`maxUnavailable: 1`): the cycle gives its new workers back, and the in-place path then replaces the due workers one at
+a time, each with a gap ([Capacity](./upgrades.md#capacity-during-a-rollout)). CAPIBM never makes that switch on its own.
 
 ### A pool removal or scale-down waits in WaitingForWorkloadCluster
 
@@ -590,7 +662,14 @@ call IBM; the replacement then waits in `WaitingForReplacement` until the worklo
 replacement that only the pool's `spec.rollout.after` asks for (under `Manual` that is every replacement) makes no IBM
 call even then, because only the worker's Node says whether it is older than `spec.rollout.after`: it waits in
 `WaitingForWorkloadCluster` (the message names `spec.rollout.after`) and goes on, or is given up, once CAPIBM reaches
-the workload cluster again. Restore access to the
+the workload cluster again. A surge cycle (the default strategy) waits the same way: in `Surging` its new workers
+cannot be read available, so it waits for them, also past the hour it otherwise gives them, and gives nothing back,
+because an empty list of due workers then only means that no Node can be dated; its removal of due workers makes no
+IBM call before the workload cluster is back (`WaitingForWorkloadCluster`: "... can read neither whether workers
+\<ids\> are still due nor whether removing them keeps the available workers at or above ..."). The cycle keeps the
+Cluster's disruption token meanwhile, which holds no other pool back: none of them can drain without the workload
+cluster either. After its resize back, the cycle's wait for the workers IBM re-creates ends after the hour as any
+refill does (`SurgeRefillIncomplete`). Restore access to the
 workload cluster (network, CBR rules, a valid kubeconfig Secret), or, if the pool can go, remove the whole pool with
 the annotations above.
 

@@ -94,14 +94,22 @@ at the next step boundary: it sends nothing more, and IBM finishes the step it r
    for it; whether it keeps working once the rotate has removed the old CA is not yet verified against IBM Cloud, and
    should one fail, its pool's `spec.rollout.after` replaces it. A worker that never joined is replaced too, first of
    its pool, because it adds no capacity, and no replace of the pool waits for such a worker, so several of them in one
-   pool do not hold each other. A *replacement* that never joins is different: its replace waits until its Node is
-   Ready, which holds the pool's other replacements and the rotate, and CAPIBM does not replace it again on its own (see
-   [Troubleshooting](./troubleshooting.md#the-ca-rotation-does-not-finish)). Each replacement is
-   drained like a [`spec.rollout.after`](./upgrades.md#rolling-workers-on-request-specrolloutafter) rollout, one worker
-   at a time per Cluster (the disruption token, the Eviction API with PodDisruptionBudgets, `minReadySeconds`; IBM's
-   cluster minimum holds no replacement, so a 1-worker IKS cluster has no worker while its only one is replaced, see
-   [Capacity](./upgrades.md#capacity-a-replacement-leaves-a-gap)), and takes IBM's update (`update=true`, onto the
-   control plane's minor and IBM's newest fix pack of it). Who starts the replacements is each pool's
+   pool do not hold each other. A *replacement* that never joins is different: an in-place replace (`maxSurge: 0`)
+   waits until its Node is Ready, which holds the pool's other replacements and the rotate, and CAPIBM does not replace
+   it again on its own; a surge cycle gives its new workers back an hour after the growth (`SurgeWorkerStuck`) and
+   grows the pool again with backoff, so the rotate waits as well (see
+   [Troubleshooting](./troubleshooting.md#the-ca-rotation-does-not-finish)). Each replacement runs as its pool's
+   [`spec.rollout.strategy`](./worker-pools.md#rolling-update-strategy) says, drained like a
+   [`spec.rollout.after`](./upgrades.md#rolling-workers-on-request-specrolloutafter) rollout (the Eviction API with
+   PodDisruptionBudgets, `minReadySeconds`), one pool of the Cluster at a time (the disruption token). By default a
+   surge cycle adds a worker to every zone of the pool, waits until it is Ready, then drains and removes the old workers
+   by name: the pool never runs short of its workers, and a 1-worker IKS cluster keeps a worker throughout. The new
+   workers come on the control plane's minor (observed on IBM Cloud) and, CAPIBM expects, on IBM's newest fix pack of
+   it (not yet verified against IBM Cloud). IBM takes the surge's resizes and removals by name during every step of a
+   rotation (observed on IBM Cloud 2026-11-29). With `maxSurge: 0` the in-place path replaces the workers
+   `maxUnavailable` at a time with IBM's update (`update=true`, onto the control plane's minor and IBM's newest fix pack of it); IBM's cluster minimum
+   holds no such replacement, so a 1-worker IKS cluster then has no worker while its only one is replaced (see
+   [Capacity](./upgrades.md#capacity-during-a-rollout)). Who starts the replacements is each pool's
    `spec.workerUpdates.policy`'s:
    * **`Automatic`**: CAPIBM replaces the pool's workers on its own. The workers' events and `WorkersUpToDate` name the
      reason, `CARotationRequested`.
@@ -110,11 +118,12 @@ at the next step boundary: it sends nothing more, and IBM finishes the step it r
      workers of pool default (workers w1, w2) were created before 2026-11-27T09:40:00Z, the cutoff of the control
      plane's CA rotation, which IBM finishes only once they are replaced; under the Manual policy CAPIBM replaces none
      of them on its own: set spec.rollout.after to a time after 2026-11-27T09:40:05Z (when CAPIBM listed the cluster's
-     workers for the rotation; the cutoff is 2026-11-27T09:40:00Z) to replace them, one at a time and drained, with
-     IBM's update (onto the control plane's minor and IBM's newest fix pack of it), or set spec.workerUpdates.policy:
-     Automatic". The time to set it after is the cutoff, or the time of CAPIBM's listing when that is later (it is,
-     by seconds, when CAPIBM asked for the new CA itself): the listing places a worker only before its own time, and
-     `spec.rollout.after` never replaces a worker IBM created after it. `status.caRotation` counts them, and the control plane's
+     workers for the rotation; the cutoff is 2026-11-27T09:40:00Z) to replace them, drained, as spec.rollout.strategy
+     says, with IBM's update (onto the control plane's minor and IBM's newest fix pack of it), or set
+     spec.workerUpdates.policy: Automatic". The time to set it after is the cutoff, or the time of CAPIBM's listing when
+     that is later (it is, by seconds, when CAPIBM asked for the new CA itself): the listing places a worker only before
+     its own time, and `spec.rollout.after` never replaces a worker IBM created after it. `status.caRotation` counts
+     them, and the control plane's
      `CertificateAuthorityUpToDate` names the pool ("\<pool\>: 2 workers, waiting for its spec.rollout.after (Manual
      policy)"), with reason `WaitingForWorkerRollout` while no other pool replaces workers. Set the pool's
      `spec.rollout.after` to a time after the one the messages name, for example now:
@@ -126,13 +135,10 @@ at the next step boundary: it sends nothing more, and IBM finishes the step it r
 
      That rollout replaces every worker whose Node is older (reason `RolloutRequested`), and also every worker the
      rotation counts that never joined the cluster as a Node (IBM's listing places it before the listing's time, so
-     before yours),
-     and the rotation goes on once every pool reports none left. Because the replace takes IBM's update, a `Manual` pool
-     that lags the control plane moves onto the control plane's minor with it: plan the rotation like any rollout of the
-     pool. A `spec.rollout.after` that lies ahead replaces the workers at its time; one before the named time does not
-     replace every worker the rotation waits for.
-
-   There is no surge: each worker is replaced in place.
+     before yours), and the rotation goes on once every pool reports none left. Because the replace takes IBM's update,
+     a `Manual` pool that lags the control plane moves onto the control plane's minor with it: plan the rotation like
+     any rollout of the pool. A `spec.rollout.after` that lies ahead replaces the workers at its time; one before the
+     named time does not replace every worker the rotation waits for.
 3. Once every pool reports its workers replaced, CAPIBM asks IBM to rotate to the new CA (`rotateCACert`; IBM's
    `ca rotate`). IBM removes the old CA in 30 to 45 minutes, which invalidates every certificate the old CA issued.
 4. IBM reports `rotation_complete`; `CertificateAuthorityUpToDate` turns `True` (`RotationComplete`).

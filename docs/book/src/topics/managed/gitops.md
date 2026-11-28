@@ -29,9 +29,12 @@ The controllers write exactly two spec fields, both required by the Cluster API 
 Besides status and their finalizers, the only metadata they write on these objects is the transient
 `ibmcloudmanaged.controlplane.cluster.x-k8s.io/create-hold-until` annotation on the control plane after a definitive
 create refusal, never once an IBM cluster is bound ([Troubleshooting](./troubleshooting.md#the-create-hold-after-a-refusal)),
-and the `ibm-cluster-not-found-*` annotations on a control plane or pool object that is being deleted while IBM answers
-404 for its cluster, which record that wait ([When CAPIBM does not delete](./deleting.md#when-capibm-does-not-delete));
-a deletion that goes as planned writes none. Leave all of these out of Git. If your tool reports drift on the two spec fields, tell it to ignore them (for example
+the `ibm-cluster-not-found-*` annotations on a control plane or pool object that is being deleted while IBM answers
+404 for its cluster, which record that wait (a deletion that goes as planned writes none;
+[When CAPIBM does not delete](./deleting.md#when-capibm-does-not-delete)), and the
+`ibmcloudmanagedmachinepool.infrastructure.cluster.x-k8s.io/surge-cycle` annotation on a pool while a surge cycle of
+its rolling update runs ([Worker pools](./worker-pools.md#what-survives-restarts-and-moves)).
+Leave all of these out of Git. If your tool reports drift on the two spec fields, tell it to ignore them (for example
 Argo CD `ignoreDifferences` with the JSON pointers `/spec/controlPlaneEndpoint` and `/spec/providerIDList`).
 
 ## Protect pool objects from pruning

@@ -61,8 +61,11 @@ Use the clusterctl flavor templates described in [Topology and flavors](./topolo
   (see [Trust model](./trust-model.md)). Importing a cluster that CAPIBM did not create is not supported.
 * It drains a worker's Node, respecting PodDisruptionBudgets, before every IBM call that removes the worker
   (rollout, scale-down, pool removal). It never force-deletes a pod and never deletes a Node object.
-* It runs one worker disruption per Cluster at a time and never removes workers below IBM's minimum worker count; a
-  replacement may leave the cluster one worker short until IBM's new worker is up, which IBM allows.
+* It runs one worker disruption per Cluster at a time, and a scale-down or a pool removal never takes the cluster below
+  IBM's minimum worker count. A replacement is not held for that minimum, which IBM allows: in place it leaves the
+  cluster short of the workers it replaces at once (one, or up to `maxUnavailable`) until IBM's new workers are up, and a surge cycle with `maxUnavailable` above 0 may remove
+  that many due workers beyond the new ones it added, also below IBM's minimum (with the default `maxUnavailable: 0` a
+  surge never goes below the desired workers).
 * It rotates the cluster's certificate authority when you ask for it (`spec.certificateAuthority.rotateAfter`): IBM's
   new CA, a drained replacement of every worker it manages (of `Manual` pools once you set their `spec.rollout.after`),
   IBM's rotate, and a new kubeconfig at each step; you never run `ibmcloud ks cluster ca create` or `ca rotate` (see
@@ -78,8 +81,8 @@ Use the clusterctl flavor templates described in [Topology and flavors](./topolo
 
 Not supported in this release (each one can be added later without breaking the API): worker pool labels and taints,
 adding or removing zones of a pool, cluster autoscaling (IBM's autoscaler add-on is detected and respected, but not
-configured), per-pool subnets and security groups (security groups for the whole cluster are supported), surge
-rollouts, `MachineDrainRule`, ClusterClass, and per-cluster credentials.
+configured), per-pool subnets and security groups (security groups for the whole cluster are supported),
+`MachineDrainRule`, ClusterClass, and per-cluster credentials.
 
 ## Status at a glance
 

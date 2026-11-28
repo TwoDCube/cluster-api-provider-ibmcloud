@@ -34,6 +34,14 @@ The IBM cluster ID that status held is also kept durably on the moved Secret as 
 `ibmcloudmanaged.controlplane.cluster.x-k8s.io/cluster-id`, which is why only initialized control planes (with that
 Secret) can be moved.
 
+A surge cycle of a pool's rolling update that runs during the move resumes on the target: CAPIBM keeps its facts in the
+annotation `ibmcloudmanagedmachinepool.infrastructure.cluster.x-k8s.io/surge-cycle` on the `IBMCloudManagedMachinePool`,
+which moves with the object, and rebuilds the cycle from it, IBM's listing and the drain markers on the Nodes
+([Worker pools](./worker-pools.md#what-survives-restarts-and-moves)). The annotation does not say which workers the cycle
+had asked IBM to remove, so the rebuilt cycle resizes the pool back only once IBM lists every worker it is removing
+deleted, and 3 minutes later. Moving between cycles is simpler to follow:
+`status.disruption` of every pool is empty then.
+
 ## The binding on the target
 
 On the source, clusterctl pauses the Cluster and deletes the objects with the

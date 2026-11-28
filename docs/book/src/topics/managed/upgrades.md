@@ -10,8 +10,12 @@ IBM manages versions differently from self-managed Kubernetes:
   `spec.rollout.after`, `Automatic` rolls them. **Manual stays manual**: CAPIBM replaces no worker of a `Manual` pool on
   its own, for any reason; a change of the pool's operating system and a CA rotation wait for your `spec.rollout.after`
   too. Workers that IBM adds to a pool (a scale-up) always come on the control plane's minor.
-* Every worker update is an IBM **replace**: the worker is deleted and a new one is provisioned. CAPIBM drains each
-  worker first, replaces one worker at a time per Cluster, and always takes IBM's update (`update=true`).
+* Every worker update replaces the worker: CAPIBM drains each worker first, and one pool of the Cluster replaces workers
+  at a time. How a pool replaces them is its `spec.rollout.strategy` ([below](#deployment-knobs-in-capibm-and-at-ibm)): by
+  default a **surge** cycle grows IBM's pool by one worker per zone, waits until the new workers are Ready, then
+  removes the old ones by name, so the pool never runs short; with `maxSurge: 0` an **in-place** replace
+  (`replaceWorker` with `update=true`) deletes the worker and provisions a new one, `maxUnavailable` workers at a
+  time, leaving a gap meanwhile. Either way the new worker comes on the control plane's minor.
 
 ## Upgrading the control plane minor
 
@@ -288,7 +292,7 @@ Workers are linked to the control plane only by its minor. When the control plan
 old minor are a minor behind (`MinorBehind`), and the pool's `spec.workerUpdates.policy` decides what happens to them,
 as it does for fix packs ([below](#worker-updates-and-the-update-policy)):
 
-* Under `Automatic` CAPIBM replaces them, one at a time per Cluster and drained, onto the control plane's minor.
+* Under `Automatic` CAPIBM replaces them, drained, as `spec.rollout.strategy` says (one pool of the Cluster at a time), onto the control plane's minor.
 * Under `Manual` (also when the policy is omitted) CAPIBM replaces none of them on its own. The pool reports
   `WorkersUpToDate=False`, reason `MinorUpdateAvailable`, for example "4 of 4 workers run 1.36, below the control
   plane's minor 1.37; set spec.rollout.after to roll them, or set spec.workerUpdates.policy: Automatic", and its `Ready`
@@ -345,8 +349,10 @@ decides the version of workers IBM **adds**:
   the pool has, and CAPIBM leaves the pool so)") and never "repairs" it: it neither replaces the new workers back nor
   holds the growth.
   `status.workerVersions` lists both minors.
-* There is no surge, and no replacement needs a temporary extra worker: CAPIBM replaces workers in place, one at a time
-  ([Capacity](#capacity-a-replacement-leaves-a-gap)). Added workers would land on the control plane's minor.
+* A rollout's surge workers (the default strategy) land on the control plane's minor too, which is what a replacement
+  with `update=true` gives, and, CAPIBM expects, on IBM's newest fix pack of it (not yet verified against IBM Cloud:
+  should IBM give them an older one, CAPIBM gives them back and stops surging, `SurgeNotApplied`). Under `Manual` a
+  surge happens only through the owner's `spec.rollout.after` ([Capacity](#capacity-during-a-rollout)).
 
 ### Worker skew and the Manual policy
 
@@ -391,11 +397,11 @@ while a worker runs more than 1 minor(s) below it: workers a, b; CAPIBM never fo
 run the control plane's minor: IBMCloudManagedMachinePool my-roks-default (spec.workerUpdates.policy Manual) keeps its
 workers on their minor: set its spec.rollout.after to replace them onto the control plane's minor, or set its
 spec.workerUpdates.policy:
-Automatic". A pool under `Automatic` "replaces its workers onto the control plane's minor, one at a time once the
-disruption checks allow it"; the workers of an IBM pool that no `IBMCloudManagedMachinePool` manages are yours to
-replace (`ibmcloud ks worker replace --update`). While an `IBMCloudManagedMachinePool` of the Cluster has no
-`status.poolID` yet (a new pool, or every pool right after `clusterctl move` until it adopts its IBM pool again), CAPIBM
-cannot tell which IBM pool it stands for, so the message calls no IBM pool unmanaged: it names the pools without a
+Automatic". A pool under `Automatic` "replaces its workers onto the control plane's minor, as spec.rollout.strategy says once the disruption
+checks allow it"; the workers of an IBM pool that no `IBMCloudManagedMachinePool` manages are yours to replace
+(`ibmcloud ks worker replace --update`). While an `IBMCloudManagedMachinePool` of the Cluster has no `status.poolID`
+yet (a new pool, or every pool right after `clusterctl move` until it adopts its IBM pool again), CAPIBM cannot tell
+which IBM pool it stands for, so the message calls no IBM pool unmanaged: it names the pools without a
 `status.poolID` and gives the remedy once they have recorded their IBM pools. Do not replace such workers with IBM's
 CLI meanwhile: that bypasses CAPIBM's drain and the pool's policy. The control plane looks at the workers again before
 every request, so the update goes out once they run a minor close enough.
@@ -409,7 +415,7 @@ behind the control plane or IBM offers it another fix pack of its minor:
 | Policy | Behaviour |
 |---|---|
 | `Manual` (also when omitted) | CAPIBM replaces no worker on its own. Workers are only reported: `WorkersUpToDate=False`, reason `MinorUpdateAvailable` while a worker is a minor behind (other workers' fix packs are named in the same message), otherwise `PatchUpdateAvailable`, for example "3 of 6 workers can move to IBM fix pack 1.36.5_1545; set spec.rollout.after to roll them, or set spec.workerUpdates.policy: Automatic". Workers on another operating system than `spec.operatingSystem` sets (`OperatingSystemUpdateAvailable`) and workers a CA rotation waits for (`CARotationWaitingForRollout`) are only reported as well. `spec.rollout.after` replaces them. The pool's `Ready` stays `True`. |
-| `Automatic` | CAPIBM replaces such workers, and those of a change of `spec.operatingSystem` and of a CA rotation, once every [disruption check](./worker-pools.md#one-disruption-at-a-time) passes, the 3-minute settle delay after the last removal of the Cluster has passed and the pool holds the Cluster's disruption token: one at a time per Cluster, drained. |
+| `Automatic` | CAPIBM replaces such workers, and those of a change of `spec.operatingSystem` and of a CA rotation, once every [disruption check](./worker-pools.md#one-disruption-at-a-time) passes, the 3-minute settle delay after the last removal of the Cluster has passed and the pool holds the Cluster's disruption token: one pool of the Cluster at a time, drained, as `spec.rollout.strategy` says. |
 
 Whether a worker has another fix pack is read from IBM's `kubeVersion.target`: a target of the worker's own minor that
 differs from the version it runs counts, an older one included. How IBM moves `target` when it publishes a fix pack is
@@ -451,10 +457,12 @@ packs. The `Policy` column (`kubectl get ibmcmmp -o wide`) is blank when the pol
 ## Rolling workers on request: `spec.rollout.after`
 
 `spec.rollout.after` has the Cluster API MachineDeployment semantics: once the time has passed, **every** worker whose
-Node was created before it is replaced, one at a time and drained, with `update=true`, under both policies and also
-when it is up to date. The replacement comes on the control plane's minor (confirmed by IBM's IKS API team) and, per
-IBM's CLI reference, on IBM's newest worker fix pack of it. It is the only way the workers of a `Manual` pool are
-replaced: to take a newer minor or fix pack, to move them to a new `spec.operatingSystem`, and for a
+Node was created before it is replaced, drained, as the pool's `spec.rollout.strategy` says
+([Capacity](#capacity-during-a-rollout)), under both policies and also when it is up to date. The replacement comes on
+the control plane's minor (confirmed by IBM's IKS API team for `replaceWorker` with `update=true`, observed on IBM Cloud
+for the workers a surge adds) and on IBM's newest worker fix pack of it (per IBM's CLI reference for `replaceWorker`
+with `update=true`; not yet verified against IBM Cloud for the workers a surge adds, which CAPIBM gives back when they
+come on an older one, `SurgeNotApplied`). It is the only way the workers of a `Manual` pool are replaced: to take a newer minor or fix pack, to move them to a new `spec.operatingSystem`, and for a
 [CA rotation](./kubeconfig-and-security.md#ca-rotation) of the control plane, for which you set it to a time after the
 rotation's cutoff (the pool's `CARotationWaitingForRollout` message names it). Workers created after that time are
 never replaced because of it. An `Automatic` pool needs no `rollout.after` for any of these: CAPIBM replaces its
@@ -500,18 +508,37 @@ workers with an update joined after it, the message says "spec.rollout.after \<t
 whose Node is older: set a later time to roll them, ..." (`CARotationWaitingForRollout`: "spec.rollout.after \<time\>
 lies before the cutoff: set spec.rollout.after to a time after \<cutoff\> ...").
 
-## Capacity: a replacement leaves a gap
+## Capacity during a rollout
 
-A replacement removes the worker before the new one exists (IBM deletes, then creates; there is no surge), so for that
-time the pool, and the cluster, has one worker less. CAPIBM does **not** hold a replacement for IBM's cluster minimum
-(1 worker on IKS, 2 on ROKS): a replace keeps the pool's size, and IBM does not apply its minimum to it (confirmed by
-IBM's IKS API team). No rollout, CA rotation or change of the operating system needs a temporary extra worker. What
-the gap means for small clusters:
+How CAPIBM replaces the due workers is the pool's `spec.rollout.strategy`, Cluster API's MachineDeployment rollout
+strategy ([Rolling update strategy](./worker-pools.md#rolling-update-strategy)). By default (`maxSurge: 1`,
+`maxUnavailable: 0`, MachineDeployment's defaults) a rollout **surges**: CAPIBM first grows IBM's pool by one worker in
+every zone, waits until the new workers are deployed, healthy and their Nodes `Ready` for `minReadySeconds`, and only
+then drains and removes the due workers by name, so the pool never runs below its size and no rollout leaves a gap.
+The growth needs IBM quota and a free subnet address for `status.rollout.maxSurgePerZone` more workers per zone
+(`cx2.2x4` on IKS, `bx2.4x16` on ROKS in the examples). On IKS a 1-worker zone is expected to keep an Ingress ALB
+replica on the new worker during the drain, so that the drain needs no `nodeDrainTimeoutSeconds` (not yet verified
+against IBM Cloud: no e2e lane drains a 1-worker zone under the surge yet).
+
+With `maxSurge: 0` and `maxUnavailable` at least 1 a rollout replaces **in place** (`replaceWorker` with
+`update=true`). A replacement then removes the worker before the new one exists (IBM deletes, then creates), so for
+that time the pool, and the cluster, has one worker less for each worker replaced at once. CAPIBM replaces up to
+`maxUnavailable` due workers at once, one worker of each zone before a second worker of any zone and the zones with
+the most due workers left first, with one `replaceWorker` each in the same reconcile, and starts the next batch once
+every replacement is deployed and `Ready` for `minReadySeconds`. IBM took two `replaceWorker` calls on one pool at
+once, in one zone and in two (observed on IBM Cloud 2026-11-29 on IKS: two calls in the same millisecond were both
+accepted and both workers replaced in their zones; IBM deleted the second worker around when the first was gone, so a
+batch of two took about 5 minutes against about 4 for one). More than two calls at once, and concurrent calls on ROKS,
+are not verified against IBM Cloud yet; a call IBM does not take is reported with IBM's code and sent again once 3
+minutes have passed and no worker of the cluster is changing, so an IBM limit would only make a batch slower. CAPIBM
+does **not** hold a replacement for IBM's cluster minimum (1 worker on IKS,
+2 on ROKS): a replace keeps the pool's size, and IBM does not apply its minimum to it (confirmed by IBM's IKS API team).
+What the in-place gap means for small clusters:
 
 * A **1-worker IKS** cluster has **no worker** while IBM replaces its only one: every pod, the Ingress ALB and the
-  cluster DNS included, is down until the new worker is `Ready`. Its drain also needs `nodeDrainTimeoutSeconds`
-  (below): IBM's ALB budget refuses the eviction of the one ALB replica that runs, so without a time limit the drain
-  stays `DrainBlocked`.
+  cluster DNS included, is down until the new worker is `Ready`; IBM reports a cluster without workers as `warning`,
+  "No Workers" (observed on IBM Cloud). Its drain also needs `nodeDrainTimeoutSeconds` (below): IBM's ALB budget refuses
+  the eviction of the one ALB replica that runs, so without a time limit the drain stays `DrainBlocked`.
 * A **2-worker ROKS** cluster (for example `managed-roks-single-zone`) runs on **1 worker** while IBM replaces the
   other. The OpenShift router and the other platform components that spread their replicas over the workers run with
   one replica less meanwhile, and their PodDisruptionBudgets may refuse an eviction on so small a cluster (not verified
@@ -521,23 +548,85 @@ the gap means for small clusters:
   `E1437`, it holds the same way, with the drained Node cordoned (`WorkersUpToDate=False`, reason
   `WaitingForClusterMinimum`: "IBM refused the replace because the cluster would fall below its minimum workers (E1437),
   which IBM does not apply to a replace ..."), and CAPIBM asks again at most every 3 minutes.
-* To keep capacity during a rollout, size the cluster for it: the HA flavors (3 zones × 2 workers) keep a worker in
-  every zone while one is replaced. A temporary scale-up is your choice, never CAPIBM's, and the workers it adds come
-  on the control plane's minor ([What `Manual` holds](#what-manual-holds-and-what-it-does-not)).
 
-Expect a pool of N workers to roll in roughly N × (drain time + 6 minutes); the next worker starts only after the
-replacement is deployed, healthy and its Node has been `Ready` for `minReadySeconds`.
+Expect a surge cycle to take about 4.5 minutes for IBM's growth, plus `minReadySeconds`, the drain, about a minute for
+IBM's removal, and two 3-minute settle waits; a cycle replaces up to `maxSurgePerZone` due workers per zone (plus
+`maxUnavailable` more across the pool). IBM listed a growth's workers within a second of its answer and had them
+deployed and their Nodes `Ready` after about 4 minutes on IKS and 6.5 minutes on ROKS (observed on IBM Cloud
+2026-11-29). An in-place rollout of N workers takes roughly N / `maxUnavailable` × (drain time + 6 minutes).
 
-On IKS, a worker also drains only while its zone holds at least **2 workers** of any pool. Each zone's Ingress ALB
-runs 2 replicas, at most one per worker ([Topology](./topology.md#ibms-ha-topology-3-zones--2-workers-per-zone)), and
-IBM's PodDisruptionBudget for it keeps one available: in a zone with 1 worker only one replica runs, its eviction is
-refused, and the drain stays `DrainBlocked` ("... the disruption budget public-cr\<cluster ID\>-alb1 needs 1 healthy
-pods and has 1 currently") until you set `nodeDrainTimeoutSeconds` in the `MachinePool`'s `spec.template.spec.deletion`
-([drain settings](./worker-pools.md#drain-settings)). After that time CAPIBM continues without the eviction, and the
-zone has no running ALB replica until the replacement is up. To roll a pool of 1 worker per zone without that, first
-add a second pool with a worker in each of its zones.
+On IKS, a worker drains only while its zone holds at least **2 workers** of any pool. Each zone's Ingress ALB runs 2
+replicas, at most one per worker ([Topology](./topology.md#ibms-ha-topology-3-zones--2-workers-per-zone)), and IBM's
+PodDisruptionBudget for it keeps one available: in a zone with 1 worker only one replica runs, its eviction is refused,
+and the drain stays `DrainBlocked` ("... the disruption budget public-cr\<cluster ID\>-alb1 needs 1 healthy pods and has
+1 currently") until you set `nodeDrainTimeoutSeconds` in the `MachinePool`'s `spec.template.spec.deletion`
+([drain settings](./worker-pools.md#drain-settings)). The default surge adds a second worker to such a zone before the
+drain, which is expected to avoid this (not yet verified against IBM Cloud); on the in-place path set the time limit, or
+first add a second pool with a worker in each of its zones. The same holds for an in-place batch that takes every worker
+the cluster has in a zone, for example `maxUnavailable: 2` on a single-zone pool of 2 workers: both ALB replicas are
+evicted from cordoned Nodes, the first one finds no Node of its zone to run on, and the second eviction is refused.
+CAPIBM spreads every batch over the zones so that this happens only when `maxUnavailable` is larger than the number of
+zones that still have due workers: on a pool of three zones with 2 workers each, `maxUnavailable: 2` replaces workers of
+two different zones in every batch.
+
+### Deployment knobs in CAPIBM and at IBM
+
+| Deployment / MachineDeployment | CAPIBM | IBM calls |
+|---|---|---|
+| `strategy.type: RollingUpdate` | `spec.rollout.strategy.type` (the only value; omitted means it) | - |
+| `strategy.type: Recreate` | `maxSurge: 0`, `maxUnavailable: 100%` | `replaceWorker` for every due worker, all at once (one batch) |
+| `strategy.type: OnDelete` (MachineDeployment) | `spec.workerUpdates.policy: Manual` | none until `spec.rollout.after` |
+| `maxSurge` | per **zone**, rounded up against the workers per zone; default 1 | `resizeWorkerPool` up, `removeWorker` per victim, `resizeWorkerPool` back |
+| `maxUnavailable` | across the pool, rounded down; default 0 | extra `removeWorker` calls in a surge cycle, or that many `replaceWorker` calls at once in place |
+| both 0 | rejected by the API; values that only resolve to 0 make `maxUnavailable` 1 | - |
+| `minReadySeconds` | `MachinePool` `spec.template.spec.minReadySeconds` | - |
+| `progressDeadlineSeconds` | none: `WorkerOperationStuck` reports, IBM retries; a surge worker not available, or a zone without one, after 60 minutes is given back (`SurgeWorkerStuck`); a refill not done 60 minutes after the resize back ends the cycle (`SurgeRefillIncomplete`) | - |
+| `rolloutAfter` | `spec.rollout.after` | - |
+| revision history, rollback | none | - |
 
 ## Progress and blockers
+
+A surge cycle reports its own steps on `WorkersUpToDate`: `Surging` while IBM grows the pool and the new workers come
+up (the message names the sizes, the workers it waits for, from 3 minutes after the resize a new worker IBM still lists
+`provision_pending` (as IBM does for a subnet without free addresses), and a zone that has not got its new worker yet;
+`AutoRebalanceDisabled` when IBM's auto-rebalance is off in such a zone, which keeps IBM from adding a worker there),
+then the drain and removal steps (`DrainingNode`, `ReplacingWorker`), `SettlingPoolSize` while it resizes the pool back
+to its base, and `WaitingForReplacement` while IBM re-creates the workers `maxUnavailable` let it remove and the workers
+the cycle created become available. A cycle never waits for a worker it did not create: one that breaks during the
+cycle holds the next cycle (`WorkersNotReady`), or is replaced by it when it is due. A refill IBM has not finished 30
+minutes after the resize back is reported (`ReplacementNotCreated`), and after 60 minutes the cycle ends with the
+Warning event `SurgeRefillIncomplete` naming the zones and workers, and releases the Cluster's disruption token; the
+next cycle starts once the zones hold their size again. `status.rollout` counts the progress: `dueWorkers` (kept at
+its last count while the workload cluster is not connected and the due workers need the Nodes' creation times),
+`surgeWorkers` (the cycle's new workers), `removedWorkers` (the due workers the cycles of the latest rollout removed)
+and `completedCycles` (the cycles of the latest rollout that removed due workers), next to the resolved
+`maxSurgePerZone` and `maxUnavailable`; the last two restart at 0 when a rollout begins and keep their values once it
+has ended, so after a rollout of 2 workers per zone in three zones they read 6 and 2. A rollout begins when workers
+become due after none were, also while a scale-down of the pool is in flight; workers that become due during a surge
+cycle or an in-place replacement join the rollout that runs it. The messages name the cycle in
+flight by its number and count the replaced workers against the desired ones ("rolling update of pool workers, cycle
+2 (replaced 3 of 6): ..."), never the new workers IBM added for the cycle, and between two cycles they name the cycles
+so far and the next one ("rolling update of pool workers, replaced 3 of 6; 1 rolling update cycle so far; cycle 2
+waits: ..."). The `SurgeCompleted` event of every cycle carries the same number, so a rollout of 2 workers per zone
+with the default strategy shows cycles 1 and 2; the `SurgeRequested` event of a cycle's growth carries it too, emitted
+when IBM accepts the growth or, when IBM's answer did not say whether it took the request, once IBM's pool shows the
+size (a growth whose request sent again IBM refused before its pool showed the first has none). What holds the surge
+path is in
+`status.rollout.surgeHold` and on `WorkersUpToDate`: `SurgeRefused` (IBM refused the growth, with IBM's HTTP status,
+code and description, or its pool did not show the growth after 4 requests, whether IBM's answers to them were lost
+or IBM accepted them, with IBM's latest answer; the cycle ends and releases the Cluster's disruption token), `SurgeWorkerFailed` and `SurgeWorkerStuck`
+(a new worker failed, or an hour after the growth a new worker was not available or a zone had none; the cycle gave its
+new workers back; a subnet without free addresses ends here, because IBM keeps such a worker `provision_pending` and
+never fails it, and the message then carries IBM's `lifecycle.message` and `messageDetails`), `SurgeNotApplied` (IBM created
+the new workers on an older fix pack than the newest when the cycle began, or on another operating system than a
+replacement gives), `SurgeExceedsPoolLimit` (not even one more worker per zone fits the 500 workers a pool can list),
+`WaitingForPoolSize` (IBM's pool is not at the size the cycle expects) and
+`SurgeNotSupported`. CAPIBM asks again 3, 6, 12, 24, 48, then every 60 minutes, or at once after a change of
+`spec.rollout`, `spec.workerUpdates.policy` or `spec.operatingSystem`, and never switches to the in-place path on its
+own ([Troubleshooting](./troubleshooting.md#a-rolling-update-does-not-surge)). A cycle waits with `WorkersNotReady`
+when removing a due worker would leave fewer available workers than the desired workers minus `maxUnavailable` (a
+worker that is not due became unavailable); its new workers stay up and the Cluster's disruption token is released
+meanwhile.
 
 While a rollout runs, `WorkersUpToDate` carries the step (`DrainingNode`, `ReplacingWorker`, `WaitingForReplacement`)
 or `RollingOut` between workers, with a message such as "replaced 2 of 6; ...". During a change of the pool's
@@ -546,7 +635,8 @@ system than the pool's UBUNTU_24_64); ...". It waits with the reasons of the
 [disruption checks](./worker-pools.md#one-disruption-at-a-time) (`WaitingForSettledCluster`,
 `WaitingForDisruptionToken`, `WaitingForClusterState`, `WaitingForWorkloadCluster`), and reports `AutoRebalanceDisabled`
 (IBM auto-rebalance is off in the worker's zone, so IBM would create no replacement; fix: `ibmcloud ks worker-pool
-rebalance`), `ReplacementNotCreated` (IBM has created no replacement 30 minutes after CAPIBM's `replaceWorker` call)
+rebalance`; checked before the drain and again right before the call, which then holds with the drained Nodes
+cordoned), `ReplacementNotCreated` (IBM has created no replacement 30 minutes after CAPIBM's `replaceWorker` call)
 and `WorkerOperationStuck` (60 minutes after the call IBM still has not removed the old worker, or a worker of the
 Cluster stays in a changing state; a replacement that IBM created but is still provisioning shows
 `WaitingForReplacement`, naming it). Both only report: the replacement keeps waiting, because IBM retries a worker that

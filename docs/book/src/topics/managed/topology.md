@@ -59,8 +59,9 @@ Both HA flavors default to the topology IBM recommends for both IKS and ROKS:
   is why one worker per zone leaves an ALB replica unscheduled.
 
 It is also the smallest topology in which every zone keeps a worker, and an Ingress ALB replica, while one worker is
-replaced: a replacement leaves a gap of one worker until IBM's new one is up
-([Upgrades](./upgrades.md#capacity-a-replacement-leaves-a-gap)).
+replaced in place (`maxSurge: 0`): an in-place replacement leaves a gap of one worker until IBM's new one is up. The
+default surge adds the new workers before it removes the old ones, so it leaves no gap in any topology
+([Upgrades](./upgrades.md#capacity-during-a-rollout)).
 
 ## Smaller topologies are not HA
 
