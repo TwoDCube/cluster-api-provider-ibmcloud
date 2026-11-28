@@ -312,6 +312,10 @@ type managedLane struct {
 	// manualPoolBefore is the spec.providerIDList of the added pool (Manual policy) when the upgrade step began; the
 	// upgrade and expectManualPoolHeld check that the control plane minor upgrade replaced none of these workers.
 	manualPoolBefore []string
+	// controlPlaneUpgraded is true once the upgrade step has seen the control plane run IKS_VERSION_UPGRADE_TO; the
+	// steps after it expect the control plane on that minor (controlPlaneMinorNow), and on IKS_VERSION while it is
+	// false (a part without the upgrade step).
+	controlPlaneUpgraded bool
 	// moveTargetProvider is the kind cluster of the move target, disposed at the end of the lane.
 	moveTargetProvider bootstrap.ClusterProvider
 	moveTargetProxy    framework.ClusterProxy
@@ -541,8 +545,9 @@ func (l *managedLane) setUp(specCtx SpecContext) {
 // cluster's persistent storage with the cluster, for a lane with RegistryBuckets the templates will ask IBM to delete
 // the cluster's registry bucket with the cluster, COS_INSTANCE_CRN is a COS instance CRN, E2E_MANAGED_COS_REFERENCE
 // names a field of the reference (with COS_INSTANCE_NAME for name) and the 404 wait of the registry bucket check leaves
-// it registryBucketGoneTimeout, and, for the IKS lane, the upgrade is one minor. It also reads the path through which
-// the CI heartbeat reports a lost Boskos lease.
+// it registryBucketGoneTimeout, and, for the IKS lane, IKS_VERSION_UPGRADE_TO is a minor above IKS_VERSION (whether
+// IBM's upgrade path lists it, only the cluster can say: the upgrade step waits for that, expectUpgradeListed). It also
+// reads the path through which the CI heartbeat reports a lost Boskos lease.
 func (l *managedLane) validateVariables() {
 	var missing []string
 	for _, name := range l.input.RequiredVariables {
@@ -1247,6 +1252,7 @@ func (l *managedLane) upgrade(specCtx SpecContext) {
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(minor).To(Equal(target), "status.controlPlaneVersion.current %s", current.Status.ControlPlaneVersion.Current)
 	}, l.intervals("wait-control-plane-upgrade")).Should(Succeed())
+	l.controlPlaneUpgraded = true
 
 	Byf("Waiting for the workers of the Automatic pool %s to follow the control plane to %s", initialPoolName, target)
 	eventually(ctx, func(g Gomega) {
@@ -1388,15 +1394,18 @@ func expectWorkersOnMinor(ctx context.Context, g Gomega, c, workload client.Clie
 }
 
 // rolloutAfterWithBlockedDrain sets spec.rollout.after on the added pool, which the Manual policy has kept a minor behind
-// the control plane since the upgrade, while a PodDisruptionBudget allows no disruption on any worker: CAPIBM must
-// report DrainBlocked and replace nothing; once the budget is relaxed, every worker of the added pool whose Node is
-// older than rollout.after is replaced, one at a time, drained, onto the control plane's minor (update=true): the
-// Manual policy's way to take a minor. The initial
-// pool's worker in each zone keeps the zone's ALB replica running meanwhile. Each of the added pool's 3 workers holds a
-// pinned probe pod, so every replacement must show its drain as an eviction through the Eviction API. The pinned pod of
-// the first worker goes while the blocker still holds that drain: a drain evicts every pod no budget protects at once
-// and waits only for the refused ones, and the step's blocked-drain check is about the worker's replacement, not
-// about its pods. Each of the initial pool's 3 workers holds a pinned probe pod as well, which must stay untouched:
+// the control plane since the upgrade (in the whole lane; the pools part of the split mode runs no upgrade, so there
+// its workers already run the control plane's minor), while a PodDisruptionBudget allows no disruption on any worker:
+// CAPIBM must report DrainBlocked and replace nothing; once the budget is relaxed, every worker of the added pool whose
+// Node is older than rollout.after is replaced, one at a time, drained, onto the control plane's minor (update=true):
+// the Manual policy's way to take a minor. The step reads the minor the control plane reports (controlPlaneMinorNow)
+// and checks it against the lane's: IKS_VERSION_UPGRADE_TO once the upgrade step has run, IKS_VERSION otherwise. The
+// initial pool's worker in each zone keeps the zone's ALB replica running meanwhile. Each of the added pool's 3 workers
+// holds a pinned probe pod, so every replacement must show its drain as an eviction through the Eviction API. The
+// pinned pod of the first worker goes while the blocker still holds that drain: a drain evicts every pod no budget
+// protects at once and waits only for the refused ones, and the step's blocked-drain check is about the worker's
+// replacement, not about its pods. Each of the initial pool's 3 workers holds a pinned probe pod as well, which must
+// stay untouched:
 // rollout.after on one pool must neither drain nor replace a worker of the other.
 func (l *managedLane) rolloutAfterWithBlockedDrain(specCtx SpecContext) {
 	ctx := l.stepContext(specCtx)
@@ -1420,6 +1429,7 @@ func (l *managedLane) rolloutAfterWithBlockedDrain(specCtx SpecContext) {
 	waitForProbeHealthy(ctx, workload, "spread", probeReplicas, l.intervals("wait-probe")...)
 	pins := l.pinProbePods(ctx, workloadProxy, workload, iksRollingPools...)
 
+	controlPlaneMinor := l.controlPlaneMinorNow(ctx, c)
 	pool, err := getPool(ctx, c, l.poolKey(extraPoolName))
 	Expect(err).NotTo(HaveOccurred())
 	before := slices.Clone(pool.Spec.ProviderIDList)
@@ -1458,7 +1468,7 @@ func (l *managedLane) rolloutAfterWithBlockedDrain(specCtx SpecContext) {
 			g.Expect(replaced[i].CreationTimestamp.Before(&after)).To(BeFalse(), "Node %s predates rollout.after", replaced[i].Name)
 			minor, err := managedtools.KubeletMinor(replaced[i].Status.NodeInfo.KubeletVersion)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(minor).To(Equal(e2eConfig.GetVariableOrEmpty(varIKSUpgradeTo)),
+			g.Expect(minor).To(Equal(controlPlaneMinor),
 				"kubelet of Node %s: rollout.after brings the Manual pool onto the control plane's minor", replaced[i].Name)
 		}
 	}, l.intervals("wait-worker-rollout")).Should(Succeed())
@@ -1466,6 +1476,29 @@ func (l *managedLane) rolloutAfterWithBlockedDrain(specCtx SpecContext) {
 		int(extraPoolReplicas))
 	deleteBlocker(ctx, workload, l.intervals("wait-probe")...)
 	deletePinnedPods(ctx, workload, l.intervals("wait-probe")...)
+}
+
+// controlPlaneMinorNow returns the minor that the control plane reports (status.controlPlaneVersion.current) and checks
+// it against the lane's: IKS_VERSION_UPGRADE_TO once the upgrade step has run (controlPlaneUpgraded), IKS_VERSION
+// otherwise, as in the pools part of the split mode, which runs no upgrade. A step that checks the minor a replacement
+// lands on (update=true lands on the control plane's minor) takes it from here, so that it holds in the whole lane and
+// in every part.
+//
+// Parameters:
+//   - ctx bounds the request.
+//   - c is a management cluster client with managedScheme.
+func (l *managedLane) controlPlaneMinorNow(ctx context.Context, c client.Client) string {
+	want := e2eConfig.GetVariableOrEmpty(varIKSVersion)
+	if l.controlPlaneUpgraded {
+		want = e2eConfig.GetVariableOrEmpty(varIKSUpgradeTo)
+	}
+	cp, err := getControlPlane(ctx, c, l.cluster())
+	Expect(err).NotTo(HaveOccurred())
+	minor, err := managedtools.IBMVersionMinor(cp.Status.ControlPlaneVersion.Current)
+	Expect(err).NotTo(HaveOccurred(), "status.controlPlaneVersion.current %q of %s", cp.Status.ControlPlaneVersion.Current, cp.Name)
+	Expect(minor).To(Equal(want), "the control plane's minor (status.controlPlaneVersion.current %s; the upgrade step ran: %t)",
+		cp.Status.ControlPlaneVersion.Current, l.controlPlaneUpgraded)
+	return minor
 }
 
 // move moves the cluster to a second kind management cluster with clusterctl and checks that CAPIBM there re-adopts
