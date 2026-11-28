@@ -2397,7 +2397,7 @@ func TestControlPlaneCreate(t *testing.T) {
 		// Only the observation by ID, once per reconcile: gomock fails the test on a lookup, ListVersions or CreateCluster.
 		// The master is still deploying, so the kubeconfig step does not run; the IBM cluster exists, which is all the
 		// marker rule depends on.
-		f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(cpCluster("deploying"), nil).Times(2)
+		f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(cpCluster("deploying"), nil).Times(2)
 		_, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		before := f.controlPlane()
