@@ -106,6 +106,9 @@ var _ = Describe("Managed CA rotation", Label("managed", "ca-rotation"), func() 
 //
 //   - CertificateAuthorityUpToDate reaches True RotationComplete, and IBM reports rotation_complete for a rotation whose
 //     create step began at or after rotateAfter (the record's startTime, within CARotationStartSkew);
+//   - the worker cutoff is IBM's create trigger (the record's startTime), and the record holds the listing of the
+//     cluster's workers CAPIBM took during the create step, with every worker of the rolling pools: IBM reports no
+//     creation date for a worker, and IBM's rotate counts every worker it lists (confirmed by IBM's IKS API team);
 //   - Manual stays manual: the initial pool, set to the Automatic policy just before the request, has its workers
 //     replaced by CAPIBM, while the added pool, which keeps the Manual policy, waits: for manualHold its worker is not
 //     replaced, the pool reports CARotationWaitingForRollout and counts it in status.caRotation, and the control plane
@@ -180,6 +183,16 @@ func (l *managedLane) rotateCA(specCtx SpecContext) {
 		g.Expect(current.Status.CertificateAuthority.Rotation.Step).To(Equal(managed.CARotationStatusReadyForRotation),
 			"CertificateAuthorityUpToDate: %s", caConditionText(current))
 	}, l.intervals("wait-ca-rotation")).Should(Succeed())
+	// The cutoff is IBM's create trigger, and CAPIBM listed the cluster's workers while IBM ran the create step, every
+	// worker of the rolling pools included: IBM reports no creation date for a worker, and its rotate counts every worker
+	// it lists (confirmed by IBM's IKS API team).
+	ready, err := getControlPlane(ctx, c, l.cluster())
+	Expect(err).NotTo(HaveOccurred())
+	readyRecord := ready.Status.CertificateAuthority.Rotation
+	Expect(readyRecord.ReplaceWorkersCreatedBefore.Time).To(BeTemporally("==", readyRecord.StartTime.Time),
+		"the cutoff is the start of IBM's create step")
+	Expect(readyRecord.Workers.Step).To(Equal(managed.CARotationStatusCreateInProgress), "listed during the create step")
+	Expect(readyRecord.Workers.IDs).To(ContainElements(replaced), "every worker of the rolling pools is in the listing")
 	l.expectMasterUpdateHeld(ctx, c)
 
 	// CAPIBM replaces the Automatic pool's workers itself, and the rotation then waits for the owner of the Manual pool.
@@ -264,7 +277,8 @@ func (l *managedLane) rotateCA(specCtx SpecContext) {
 // expectManualPoolWaits checks, for manualHold once the rotation waits for the owner, that CAPIBM replaces no worker of
 // the added pool, whose spec.workerUpdates.policy is Manual: its providerIDList keeps its workers from before the
 // rotation, no worker disruption starts and no WorkerReplaceRequested event names its worker; WorkersUpToDate is False
-// with reason CARotationWaitingForRollout and names the cutoff to set spec.rollout.after after; status.caRotation counts
+// with reason CARotationWaitingForRollout and names the time to set spec.rollout.after after (the cutoff, or the later
+// time at which the control plane listed the cluster's workers for the rotation, H10); status.caRotation counts
 // the worker for that cutoff; and the control plane keeps WaitingForWorkerRollout, names the pool, and sends no rotate.
 //
 // Parameters:
@@ -303,8 +317,14 @@ func (l *managedLane) expectManualPoolWaits(ctx context.Context, c client.Client
 			infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCondition, pool.Generation)
 		g.Expect(upToDate.Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason),
 			"pool %s: %s", pool.Name, upToDate.Message)
+		// A Manual pool's spec.rollout.after replaces the workers IBM's listing places before the cutoff only at or after the
+		// listing's time, which CAPIBM took after IBM's trigger (H10), so the message names the later of the two.
+		from := cutoff
+		if listed := cp.Status.CertificateAuthority.Rotation.Workers.ListTime; listed.After(cutoff.Time) {
+			from = listed
+		}
 		g.Expect(upToDate.Message).To(ContainSubstring("set spec.rollout.after to a time after " +
-			cutoff.UTC().Format(time.RFC3339)))
+			from.UTC().Format(time.RFC3339)))
 		for _, worker := range manualWorkers {
 			g.Expect(slices.ContainsFunc(pool.Spec.ProviderIDList, func(providerID string) bool {
 				id, err := managedtools.WorkerIDOfProviderID(providerID)
