@@ -68,8 +68,10 @@ type KubernetesService interface {
 	// IBMCloudManagedCluster's resource group is not listed alive in another one. SDK VpcGetClustersWithContext (GET
 	// /v2/vpc/getClusters?provider=vpc-gen2).
 	ListClusters(ctx context.Context) ([]ListedCluster, error)
-	// UpdateMaster requests a master minor update to version ("1.37", "4.22_openshift"; that IBM accepts a minor without
-	// a patch here is not yet verified against IBM Cloud); force is never set, so IBM's own checks stay in force. IBM
+	// UpdateMaster requests a master minor update to version, in IBM's minor-only form ("1.37", "4.22_openshift",
+	// "5.0_openshift"), and IBM picks the patch: confirmed by the IKS API team (2026-11-23, and 2026-11-28 for
+	// "5.0_openshift") and observed on IBM Cloud 2026-11-17 (the citations are on managed.MasterUpdateVersion, which
+	// builds the string). force is never set, so IBM's own checks stay in force. IBM
 	// answers 409 when the version is already requested (ClassMasterUpdateAlreadyRequested), and, observed on IBM Cloud
 	// 2026-11-26, 409 E27fd during a CA rotation (ClassCARotationInProgress) and 400 Ef9cc while the master is not
 	// deployed (ClassMasterNotDeployed), both without taking the request. Classify makes a 403
@@ -82,9 +84,10 @@ type KubernetesService interface {
 	// ListMasterUpgrades returns the versions IBM lists for the cluster's master to be updated to, IBM's upgrade path of
 	// that one cluster (possibleUpgrades of IBM's GraphQL API, the request behind `ibmcloud ks experimental cluster
 	// master update-versions`): the versions of the next minors IBM allows, which after OpenShift 4.22 are 4.23 and 5.0,
-	// and (not yet verified against IBM Cloud) a newer patch of the master's minor; empty when IBM lists none. It is the
-	// only source of the version a master update may request (Confirmed by the IKS API team, 2026-11-23: "Everything
-	// should use that endpoint for determining the next version"). resourceGroupID is required and sent as
+	// and the newer patches of the control plane's own minor (Confirmed by the IKS API team, 2026-11-28:
+	// "possibleUpgrades lists newer patch of own minor"); empty when IBM lists none. It is the only source of the
+	// version a master update may request (Confirmed by the IKS API team, 2026-11-23: "Everything should use that
+	// endpoint for determining the next version"). resourceGroupID is required and sent as
 	// X-Auth-Resource-Group. IBM answers a cluster it does not know with no node (ErrUpgradePathClusterNotFound,
 	// ClassNotFound) and a query it cannot complete with GraphQL errors (*GraphQLError). Every error of a request it
 	// sends is an *UpgradePathError, which names the URL it was sent to and unwraps to the error itself. A compat

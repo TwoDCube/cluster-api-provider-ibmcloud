@@ -79,8 +79,10 @@ const masterEndOfSupportNotice = 45 * 24 * time.Hour
 const masterPermissionDeniedReason = controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDatePermissionDeniedReason
 
 // masterMaxWorkerSkew returns how many minors IBM lets workers run behind the master: 2 for Kubernetes (IKS worker
-// nodes may be up to two minors behind the master) and 1 for OpenShift (ROKS: one minor), so a master update to target
-// is refused while a worker runs a minor below target - skew (BlockedByWorkerSkew). CAPIBM checks it before the call
+// nodes may be up to two minors behind the master) and 1 for OpenShift (ROKS: one minor), so a control plane update to
+// a target is refused while a worker runs more than this many minors below it, counted in IBM's order of minors
+// (MinorsApart: OpenShift 5.0 is one minor above 4.22), as workerMinorSkewed decides (BlockedByWorkerSkew). The target
+// minus this number is no rule: across OpenShift's major no such minor exists. CAPIBM checks it before the call
 // because the only way past IBM's check is force, which CAPIBM never sends. An unknown distribution gets the stricter
 // 1.
 //
@@ -336,12 +338,13 @@ type masterVersions struct {
 //     (upgradePathNumbering; which numbers IBM sends for OpenShift is not yet verified against IBM Cloud): IBMAPIError,
 //     CAPIBM cannot read the path, and nothing is requested from it.
 //   - Row 7. IBM's upgrade path for the cluster (UpgradePath) does not list spec.version but lists a minor between the
-//     master's and spec.version: VersionSkipNotAllowed, naming the listed minors to set first.
+//     master's and spec.version, below spec.version in IBM's order of minors (belowInIBMOrder: OpenShift 4.23 is not on
+//     the way from 4.22 to 5.0): VersionSkipNotAllowed, naming the listed minors to set first.
 //   - Row 8. IBM's upgrade path does not list spec.version, and no listed minor lies below it: VersionNotAvailable,
 //     naming what IBM lists (often nothing: a master on the newest version).
-//   - Row 9. A worker further below the target than IBM allows (skewedWorkers), or, across a major, below the master's
-//   - Row 9. A worker further below the target than IBM allows (skewedWorkers), or, across a major, below the master's
-//     minor (CAPIBM's own default, lowestWorkerMinorUnder): BlockedByWorkerSkew (never force; skewMessage). The
+//   - Row 9. A worker further below the target than IBM allows, counted in IBM's order of minors, where OpenShift 5.0
+//     is one minor above 4.22 (skewedWorkers, workerMinorSkewed, MinorsApart); across a major IBM has not placed,
+//     below the control plane's minor (CAPIBM's own default): BlockedByWorkerSkew (never force; skewMessage). The
 //     message names, pool by pool, how the skewed workers reach the master's minor (skewRemedy): under the Manual
 //     policy, which holds minors, only through the owner's spec.rollout.after or the Automatic policy.
 //   - Row 12. Otherwise: request the update (RequestUpdate). After the rows above, a request on record that gets here
@@ -573,6 +576,12 @@ func (in MasterVersionInput) specProblem(v masterVersions) (metav1.Condition, bo
 // false when the path lists the minor of spec.version, whatever patch it lists for it: CAPIBM sends the minor and IBM
 // picks the patch (MasterUpdateVersion). It is pure.
 //
+// A listed minor is on the way to spec.version only when IBM's order of minors puts it below spec.version
+// (belowInIBMOrder), not when ibmversion order does: OpenShift 4.22 forks into 4.23 and 5.0, which IBM counts as the
+// same distance from 4.22, so a path that lists 4.23 but not 5.0 is VersionNotAvailable for spec.version 5.0. Naming
+// 4.23 as the step to take first would move the control plane onto the other branch, from which IBM need not list 5.0
+// at all; the message names 4.23 as what IBM lists instead.
+//
 // Parameters:
 //   - v: the parsed versions; desired is above observed.
 func (in MasterVersionInput) pathProblem(v masterVersions) (metav1.Condition, bool) {
@@ -583,7 +592,7 @@ func (in MasterVersionInput) pathProblem(v masterVersions) (metav1.Condition, bo
 	id := in.Cluster.ID
 	var before []string
 	for _, minor := range listed {
-		if minor.Compare(v.desired) < 0 {
+		if belowInIBMOrder(in.Distribution, minor, v.desired) {
 			before = append(before, minor.String())
 		}
 	}
@@ -803,9 +812,10 @@ func upgradePathNumbering(d controlplanev1.Distribution, path *kubernetesservice
 
 // upgradePathUnreadable returns the clause a message uses for a failed read of IBM's upgrade path: "CAPIBM cannot read
 // IBM's upgrade path for IBM cluster <id> at <URL>: <IBM's answer>". The URL is the one the request went to when the
-// error names it (kubernetesservice.UpgradePathError), because the GraphQL API's host is derived from the service URL
-// and IBM's private hosts are not yet verified to serve it. The answer is upgradePathAnswer's, stable for the same
-// failure. It is pure.
+// error names it (kubernetesservice.UpgradePathError), because the GraphQL API's host follows the configured service
+// URL (public by default, a private service endpoint only when configured), so the operator sees which of the hosts
+// they configured, or which proxy, refused or could not be reached. The answer is upgradePathAnswer's, stable for the
+// same failure. It is pure.
 //
 // Parameters:
 //   - clusterID: the IBM cluster ID.
@@ -852,10 +862,10 @@ func upgradeMinors(d controlplanev1.Distribution, master ibmversion.Minor, path 
 
 // upgradePatch returns the newest fix pack of the master's minor that IBM's upgrade path lists above the version the
 // master runs, in IBM's form ("1.37.2_1530", "4.22.17_1540_openshift"), for status.availablePatchVersion; "" when the
-// path lists none, or the master's version names no fix pack. Not yet verified against IBM Cloud: that IBM lists a
-// master patch it has not applied yet in the path (the IKS API team described the endpoint as also the way to see
-// one; no such answer was observed yet); default: an entry on the master's minor above its fix pack is that patch;
-// fallback: none is reported, which changes nothing else. It is pure.
+// path lists none, or the master's version names no fix pack. IBM's path lists the newer patches of the control
+// plane's own minor next to the minors above it, so an entry on that minor above the version it runs is such a patch.
+// Confirmed by the IKS API team (2026-11-28): "possibleUpgrades lists newer patch of own minor". The patch is reported
+// only; CAPIBM never requests it, because IBM applies control plane patches itself. It is pure.
 //
 // Parameters:
 //   - d: spec.distribution.
@@ -1090,9 +1100,9 @@ func (in MasterVersionInput) decideUpdate(v masterVersions, action MasterAction)
 	if !in.WorkersListed {
 		return MasterAction{NeedsWorkers: true}
 	}
-	if skewed := in.skewedWorkers(v.desired); len(skewed) > 0 {
+	if skew := in.skewedWorkers(v); len(skew.ids) > 0 {
 		action.UpToDate = masterCondition(controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateBlockedByWorkerSkewReason,
-			in.skewMessage(v, skewed))
+			in.skewMessage(v, skew))
 		return action
 	}
 	action.RequestUpdate, action.UpdateVersion = true, version
@@ -1296,26 +1306,51 @@ func (in MasterVersionInput) offeredMinors() string {
 	return strings.Join(names, ", ")
 }
 
-// skewedWorkers returns, sorted, the IDs of the workers that run a minor below the lowest one IBM accepts under a
-// master on target (lowestWorkerMinor), or whose version does not parse (fail safe: CAPIBM cannot show they are close
-// enough). Deleted workers and workers without an actual version yet (provisioning) are left out.
+// workerSkew is what skewedWorkers found: the workers that block a control plane update, and which rule judged them,
+// so that skewMessage names the rule that holds the update.
+type workerSkew struct {
+	// ids are the IDs of the skewed workers, sorted; empty when no worker blocks the update.
+	ids []string
+	// uncounted is true when CAPIBM's own default judged a skewed worker: its minor and the target are of different
+	// majors, one of them a major IBM has not placed in its order of minors (workerMinorSkewed).
+	uncounted bool
+	// acrossMajor is true when IBM's rule judged a skewed worker whose minor is of another major than the target, for
+	// example a 4.22 worker under an update from 5.0 to 5.1, so that the message says how IBM counts across the major.
+	acrossMajor bool
+}
+
+// skewedWorkers returns the workers that block the update from the control plane's minor v.observed to v.desired
+// (workerMinorSkewed), or whose version does not parse (fail safe: CAPIBM cannot show they are close enough). Deleted
+// workers and workers without an actual version yet (provisioning) are left out.
 //
 // Parameters:
-//   - target: the minor the master would be updated to.
-func (in MasterVersionInput) skewedWorkers(target ibmversion.Minor) []string {
-	lowest := in.lowestWorkerMinor(target)
-	var skewed []string
+//   - v: the parsed versions; masterParsed is true and desired is above observed (row 9).
+func (in MasterVersionInput) skewedWorkers(v masterVersions) workerSkew {
+	var skew workerSkew
 	for _, w := range in.Workers {
 		if w.ActualState == WorkerStateDeleted || w.KubeVersionActual == "" {
 			continue
 		}
 		actual, err := ibmversion.Parse(w.KubeVersionActual)
-		if err != nil || actual.MinorVersion().Compare(lowest) < 0 {
-			skewed = append(skewed, w.ID)
+		if err != nil {
+			skew.ids = append(skew.ids, w.ID)
+			continue
+		}
+		minor := actual.MinorVersion()
+		skewed, counted := workerMinorSkewed(in.Distribution, v.observed, v.desired, minor)
+		if !skewed {
+			continue
+		}
+		skew.ids = append(skew.ids, w.ID)
+		switch {
+		case !counted:
+			skew.uncounted = true
+		case minor.Major != v.desired.Major:
+			skew.acrossMajor = true
 		}
 	}
-	slices.Sort(skewed)
-	return skewed
+	slices.Sort(skew.ids)
+	return skew
 }
 
 // skewRemedy says, pool by pool, how the skewed workers come to run the master's minor, for the BlockedByWorkerSkew
@@ -1422,61 +1457,86 @@ func nameSkewPools(kind string, names []string) string {
 	return fmt.Sprintf("%ss %s and %d more", kind, strings.Join(names[:maxNamedSkewPools], ", "), len(names)-maxNamedSkewPools)
 }
 
-// skewMessage returns the BlockedByWorkerSkew message of row 9 for the workers skewed under a master update to
-// v.desired (skewedWorkers). Within one major it names IBM's documented rule (IKS 2, ROKS 1 minor behind the master).
-// Across a major (OpenShift 4.22 to 5.0) the rule is CAPIBM's own default, not yet verified against IBM Cloud
-// (lowestWorkerMinor), and the message says so and names the minor it checks, so that an operator neither takes it for
-// IBM's refusal nor counts minors across two majors. Both end with skewRemedy: pool by pool, how the skewed workers
-// reach the master's minor under the pool's policy, because under Manual CAPIBM replaces none of them on its own.
+// skewAcrossMajorNote is the clause the BlockedByWorkerSkew message adds when IBM's rule holds a worker of another
+// major than the target (workerSkew.acrossMajor), so that an operator counts minors across OpenShift's major as IBM
+// does (MinorsApart) instead of guessing: 4.22 workers block an update from 5.0 to 5.1, two minors in IBM's count.
+// MinorsApart counts across a major only for OpenShift 4 and 5, so the clause names those.
+const skewAcrossMajorNote = " (IBM counts OpenShift 5.0 as one minor above 4.22, as it counts 4.23)"
+
+// skewMessage returns the BlockedByWorkerSkew message of row 9 for the workers that block the update to v.desired
+// (skewedWorkers). It names IBM's documented rule (IKS 2, ROKS 1 minor behind the target), with skewAcrossMajorNote
+// when it holds a worker of another major. When CAPIBM's own default held a worker (workerSkew.uncounted: a major IBM
+// has not placed in its order of minors), the message names that default and the minor it checks instead, so that an
+// operator does not take it for IBM's refusal. Both end with skewRemedy: pool by pool, how the skewed workers reach the
+// master's minor under the pool's policy, because under Manual CAPIBM replaces none of them on its own.
 //
 // Parameters:
 //   - v: the parsed versions; masterParsed is true and desired is above observed.
-//   - skewed: the IDs of the skewed workers, sorted; at least one.
-func (in MasterVersionInput) skewMessage(v masterVersions, skewed []string) string {
-	if v.desired.Major != v.observed.Major {
-		return fmt.Sprintf("CAPIBM requests the master update to %s, a new major, only once every worker runs at least %s, "+
-			"the master's minor (IBM documents no worker rule across a major, and CAPIBM never forces an update), and an "+
-			"older minor runs on %s; the update waits until they run the master's minor: %s", v.desired,
-			in.lowestWorkerMinor(v.desired), listWorkers(skewed), in.skewRemedy(skewed))
+//   - skew: what skewedWorkers found; ids holds at least one worker.
+func (in MasterVersionInput) skewMessage(v masterVersions, skew workerSkew) string {
+	if skew.uncounted {
+		return fmt.Sprintf("CAPIBM cannot count how many minors IBM puts between a worker of another major and %s, so it "+
+			"requests the update to %s only once every worker runs at least %s, the control plane's minor (CAPIBM never "+
+			"forces an update), and an older minor runs on %s; the update waits until they run the control plane's minor: %s",
+			v.desired, v.desired, v.observed, listWorkers(skew.ids), in.skewRemedy(skew.ids))
 	}
-	return fmt.Sprintf("IBM refuses a master update to %s while a worker runs more than %d minor(s) below it: %s; CAPIBM "+
+	note := ""
+	if skew.acrossMajor {
+		note = skewAcrossMajorNote
+	}
+	return fmt.Sprintf("IBM refuses a master update to %s while a worker runs more than %d minor(s) below it%s: %s; CAPIBM "+
 		"never forces it, so the update waits until they run the master's minor: %s", v.desired,
-		masterMaxWorkerSkew(in.Distribution), listWorkers(skewed), in.skewRemedy(skewed))
+		masterMaxWorkerSkew(in.Distribution), note, listWorkers(skew.ids), in.skewRemedy(skew.ids))
 }
 
-// lowestWorkerMinor returns the lowest worker minor IBM accepts under a master updated to target, for this input's
-// distribution and master (lowestWorkerMinorUnder). A masterKubeVersion that does not parse gives the rule within
-// target's major (never reached: DecideMasterAction decides row 9 only for a master version that parses).
+// workerMinorSkewed reports whether a worker on the minor worker blocks an update of a control plane of distribution d
+// from the minor current to the minor target, and whether IBM's count decided it (counted). IBM refuses the update
+// while a worker runs more than masterMaxWorkerSkew minors (IKS 2, ROKS 1) below target, counted in IBM's order of
+// minors (MinorsApart), where OpenShift 5.0 is one minor above 4.22 (Confirmed by the IKS API team, 2026-11-28): workers
+// on 4.22 do not block an update from 4.22 to 5.0, and they do block one from 5.0 to 5.1. CAPIBM checks it before the
+// request because the only way past IBM's check is force, which CAPIBM never sends.
 //
-// Parameters:
-//   - target: the minor the master would be updated to.
-func (in MasterVersionInput) lowestWorkerMinor(target ibmversion.Minor) ibmversion.Minor {
-	master := target
-	if parsed, err := ibmversion.Parse(in.Cluster.MasterKubeVersion); err == nil {
-		master = parsed.MinorVersion()
-	}
-	return lowestWorkerMinorUnder(in.Distribution, master, target)
-}
-
-// lowestWorkerMinorUnder returns the lowest worker minor IBM accepts under a master of distribution d that moves from
-// master to target. Within one major it is target minus masterMaxWorkerSkew (IKS 2, ROKS 1 minor). Across a major,
-// which IBM's upgrade path lists after OpenShift 4.22 (4.22 to 5.0), minors of two majors cannot be counted against
-// each other, so the lowest is master, the minor the path leads from: a worker on it is one step behind the target, as
-// a worker of the master's minor is in every update within a major, and an older one is skewed. Not yet verified
-// against IBM Cloud (no OpenShift 5.0 is generally available, and IBM documents no worker rule across a major):
-// default as above; fallback: IBM refuses the update, which MasterUpdateCallOutcome reports with IBM's code, and
-// CAPIBM never forces it. It is pure, and the one rule for every caller that asks whether workers would block a master
-// update (row 9, and a pool that reports what blocks the master's next update).
+// When MinorsApart cannot count (worker and target are of different majors, and IBM has not placed one of them; no
+// such major exists as of 2026-11-28), counted is false and CAPIBM's own default decides: a worker below current, the
+// minor the update leads from, blocks, and one on it does not, because a worker on the control plane's minor is one
+// minor behind the target, as in every update IBM's upgrade path lists. Not yet verified against IBM Cloud (no such
+// major exists yet): default as above; fallback: IBM refuses an update this lets through, which
+// MasterUpdateCallOutcome reports with IBM's code, and CAPIBM never forces it.
+//
+// It is pure, and the one rule for every caller that asks whether workers would block a control plane update: row 9,
+// and a pool that reports whether its workers would block the next one.
 //
 // Parameters:
 //   - d: spec.distribution.
-//   - master: the master's minor now.
-//   - target: the minor the master would be updated to.
-func lowestWorkerMinorUnder(d controlplanev1.Distribution, master, target ibmversion.Minor) ibmversion.Minor {
-	if master.Major != target.Major {
-		return master
+//   - current: the control plane's minor now, the minor the update leads from.
+//   - target: the minor the control plane would be updated to.
+//   - worker: the minor the worker runs.
+func workerMinorSkewed(d controlplanev1.Distribution, current, target, worker ibmversion.Minor) (skewed, counted bool) {
+	if behind, ok := MinorsApart(d, worker, target); ok {
+		return behind > masterMaxWorkerSkew(d), true
 	}
-	return ibmversion.Minor{Major: target.Major, Minor: target.Minor - masterMaxWorkerSkew(d)}
+	return worker.Compare(current) < 0, false
+}
+
+// belowInIBMOrder reports whether IBM's order of minors puts the minor lower below the minor higher of distribution d:
+// at least one minor below in IBM's count (MinorsApart). It differs from ibmversion order across OpenShift's major,
+// where 4.23 and 5.0 stand at the same place and neither is below the other (CAPIBM's default for that pair, not yet
+// verified against IBM Cloud; see MinorsApart for the fallback). Where IBM's count is unknown (two majors, one of
+// them a major IBM has not placed), ibmversion order decides, which puts every minor of the new major above the old
+// major's; that is all CAPIBM knows of such a pair.
+//
+// It is pure. Row 7 uses it to tell which listed minors lie on the way to spec.version (pathProblem), and a pool's
+// report to tell which listed minor is the control plane's next minor update.
+//
+// Parameters:
+//   - d: spec.distribution.
+//   - lower: the minor that may stand below.
+//   - higher: the minor it is compared with.
+func belowInIBMOrder(d controlplanev1.Distribution, lower, higher ibmversion.Minor) bool {
+	if apart, ok := MinorsApart(d, lower, higher); ok {
+		return apart > 0
+	}
+	return lower.Compare(higher) < 0
 }
 
 // masterProduct names the IBM product of a distribution in messages.

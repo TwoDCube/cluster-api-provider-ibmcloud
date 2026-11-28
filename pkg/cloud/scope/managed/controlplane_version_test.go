@@ -698,12 +698,22 @@ func TestReconcileMasterVersionAvailableVersions(t *testing.T) {
 		{answer: errors.New("connection reset"), wantProblem: "CAPIBM cannot read IBM's upgrade path for IBM cluster c1: IBM gave no " +
 			"usable answer (a timeout, a connection error, or an answer CAPIBM cannot read)"},
 		{
-			// A private service endpoint host that does not serve IBM's GraphQL API (not yet verified that it does): the
-			// note names where CAPIBM asked.
+			// A configured private service endpoint that the management cluster cannot reach (IBM serves the GraphQL API
+			// there, but the management cluster need not run in IBM Cloud): the note names where CAPIBM asked.
 			answer: &kubernetesservice.UpgradePathError{URL: "https://private.eu-de.containers.cloud.ibm.com/unsafe/graphql",
+				Err: errors.New("dial tcp: i/o timeout")},
+			wantProblem: "CAPIBM cannot read IBM's upgrade path for IBM cluster c1 at " +
+				"https://private.eu-de.containers.cloud.ibm.com/unsafe/graphql: IBM gave no usable answer (a timeout, a " +
+				"connection error, or an answer CAPIBM cannot read)",
+		},
+		{
+			// A proxy in front of the configured host that does not pass IBM's GraphQL path answers in IBM's place.
+			// CAPIBM cannot tell that answer from IBM's own, so the note attributes the status to IBM; it names the URL,
+			// which is what lets the operator check the proxy and the configured host before suspecting IBM.
+			answer: &kubernetesservice.UpgradePathError{URL: "https://containers.cloud.ibm.com/unsafe/graphql",
 				Err: &kubernetesservice.APIError{Operation: kubernetesservice.OpListMasterUpgrades, StatusCode: http.StatusNotFound}},
 			wantProblem: "CAPIBM cannot read IBM's upgrade path for IBM cluster c1 at " +
-				"https://private.eu-de.containers.cloud.ibm.com/unsafe/graphql: IBM answered HTTP 404",
+				"https://containers.cloud.ibm.com/unsafe/graphql: IBM answered HTTP 404",
 		},
 	} {
 		t.Run("a failed read keeps the last values and the condition True, and says why: "+tc.answer.Error(), func(t *testing.T) {

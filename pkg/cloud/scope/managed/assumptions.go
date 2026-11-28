@@ -1554,10 +1554,10 @@ const ScaleDownSettleResize = true
 // cluster: "1.37" for Kubernetes and "4.22_openshift" for OpenShift. Confirmed by the IKS API team (2026-11-23): the
 // minor-only form is the intended one for both flavors (a full version is accepted too, but changes with every version
 // IBM publishes). Observed on IBM Cloud 2026-11-17 and 2026-11-18 (IKS e2e lane): updateMaster with "1.36" updated a
-// 1.35 master to 1.36.5_1537. Not yet verified against IBM Cloud for a new major (OpenShift 5.0, not generally
-// available yet): default "5.0_openshift", the same form; fallback: IBM's refusal is reported with its code
-// (MasterUpdateCallOutcome). An unknown distribution returns "", which kubernetesservice.UpdateMaster rejects before
-// sending anything.
+// 1.35 master to 1.36.5_1537. A new major takes the same form: "5.0_openshift" moves an OpenShift 4.22 control plane to
+// 5.0. Confirmed by the IKS API team (2026-11-28): "you can just upgrade to 5.0 with an upgrade request to
+// 5.0_openshift". IBM's refusal of any request is still reported with its code (MasterUpdateCallOutcome). An unknown
+// distribution returns "", which kubernetesservice.UpdateMaster rejects before sending anything.
 //
 // Parameters:
 //   - d: the control plane's spec.distribution.
@@ -1565,6 +1565,74 @@ const ScaleDownSettleResize = true
 //     and 8).
 func MasterUpdateVersion(d controlplanev1.Distribution, minor ibmversion.Minor) string {
 	return ibmMinorVersion(d, minor)
+}
+
+// openShiftFiveZeroPlace is the place of OpenShift 5.0 in IBM's order of OpenShift minors, counted in OpenShift 4
+// minors: 23, the place of 4.23, one minor above 4.22. Confirmed by the IKS API team (2026-11-28): "5.0 is basically
+// equivalent to 4.23" and "5.0 is 1 version away from 4.22, just like 4.23 is". IBM placed 5.0 against 4.22; how IBM
+// counts between 5.0 and 4.23, or a later OpenShift 4 minor, is CAPIBM's default (MinorsApart).
+const openShiftFiveZeroPlace = 23
+
+// MinorsApart returns how many minors IBM counts from the minor from up to the minor to of distribution d, negative
+// when to is below from. It is the count of IBM's worker skew rule (masterMaxWorkerSkew: workers may run at most 2
+// minors below the control plane on IKS and 1 on ROKS), so it decides which workers block a control plane update.
+//
+// Within one major it is the difference of the minors. Across OpenShift's major, 5.0 takes the place of 4.23
+// (openShiftFiveZeroPlace), one minor above 4.22, and 5.y stands y minors above 5.0, as within any major; the count is
+// the difference of the two places (openShiftMinorPlace). Confirmed by the IKS API team (2026-11-28): "5.0 is 1 version
+// away from 4.22, just like 4.23 is" and "yes 4.22 workers work with 5.0". So 4.22 -> 5.0 is 1 minor, and workers on
+// 4.22 may stay under a 5.0 control plane (ROKS allows 1); 4.22 -> 5.1 is 2, so they block an update from 5.0 to 5.1;
+// and an older OpenShift 4 minor counts on from 4.22 (4.21 -> 5.0 is 2).
+//
+// Not yet verified against IBM Cloud: the count between an OpenShift 4 minor from 4.23 on and an OpenShift 5 minor
+// (IBM placed 5.0 against 4.22 only, and no OpenShift 5 is generally available as of 2026-11-28). Default: the same
+// places, so 4.23 and 5.0 stand at the same place (4.23 -> 5.0 is 0, 4.23 -> 5.1 is 1), and a 4.24 would stand where
+// 5.1 does. Fallback: IBM refuses an update this count lets through, MasterUpdateCallOutcome reports IBM's code, and
+// CAPIBM never forces it; an update this count holds that IBM would take waits only until the workers run the control
+// plane's minor, which the BlockedByWorkerSkew message names. The first ROKS lane on OpenShift 5 can observe it.
+//
+// ok is false for two minors of different majors when IBM has not said where one of the majors stands: every
+// Kubernetes major but 1 (IKS has only 1.x), every OpenShift major but 4 and 5. CAPIBM does not guess a count across
+// such a major; a caller falls back to a rule that needs no count (workerMinorSkewed, belowInIBMOrder). It is pure.
+//
+// Parameters:
+//   - d: the control plane's spec.distribution.
+//   - from: the lower minor, for example a worker's.
+//   - to: the higher minor, for example the minor a control plane update moves to.
+func MinorsApart(d controlplanev1.Distribution, from, to ibmversion.Minor) (int, bool) {
+	if from.Major == to.Major {
+		return to.Minor - from.Minor, true
+	}
+	fromPlace, fromOK := openShiftMinorPlace(d, from)
+	toPlace, toOK := openShiftMinorPlace(d, to)
+	if !fromOK || !toOK {
+		return 0, false
+	}
+	return toPlace - fromPlace, true
+}
+
+// openShiftMinorPlace returns the place of an OpenShift minor in IBM's order of OpenShift minors, counted in OpenShift
+// 4 minors: 4.y stands at y, 5.y at openShiftFiveZeroPlace + y. Confirmed by the IKS API team (2026-11-28) for a count
+// between an OpenShift 4 minor up to 4.22 and an OpenShift 5 minor (see MinorsApart).
+// Not yet verified against IBM Cloud for a count between 4.23, or a later OpenShift 4 minor, and an OpenShift 5 minor;
+// default and fallback as MinorsApart names them. ok is false for another distribution and for any other major, whose
+// place IBM has not given.
+//
+// Parameters:
+//   - d: the control plane's spec.distribution.
+//   - minor: the minor to place.
+func openShiftMinorPlace(d controlplanev1.Distribution, minor ibmversion.Minor) (int, bool) {
+	if d != controlplanev1.DistributionOpenShift {
+		return 0, false
+	}
+	switch minor.Major {
+	case 4:
+		return minor.Minor, true
+	case 5:
+		return openShiftFiveZeroPlace + minor.Minor, true
+	default:
+		return 0, false
+	}
 }
 
 // MasterUpdatePendingGrace is how long after an updateMaster request, or after IBM took it, CAPIBM trusts no answer

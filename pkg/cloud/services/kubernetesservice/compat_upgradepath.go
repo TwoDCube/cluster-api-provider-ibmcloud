@@ -57,11 +57,12 @@ const UpgradePathGraphQLPath = "/unsafe/graphql"
 // ArmadaGraphqlEndpoint.GetClusterMasterPossibleUpgrades, read from the plugin's strings; the plugin was never run).
 // Sending IBM's own query keeps CAPIBM's request one that IBM already serves and reviews. Its $id is the cluster ID:
 // observed on IBM Cloud 2026-11-28 (eu-de), IBM answered the query for an IKS cluster's ID, and the schema's
-// KubernetesCluster.id is "The cluster's unique identifier". Not yet verified against IBM Cloud that the node of a ROKS
-// (OpenShift) cluster matches the fragment "... on KubernetesCluster" (no ROKS cluster was asked; IBM's CLI sends the
-// same query for both products). Default: it does. Fallback: a node the fragment does not match comes back without
-// controlPlane, which decodeMasterUpgrades turns into an error rather than an empty list, so the master update waits
-// and the control plane's MasterVersionUpToDate condition says that CAPIBM cannot read the path.
+// KubernetesCluster.id is "The cluster's unique identifier". The one query serves both products: an OpenShift (ROKS)
+// cluster is a KubernetesCluster in IBM's GraphQL schema too, so its node matches the fragment "... on
+// KubernetesCluster" (Confirmed by the IKS API team, 2026-11-28: "In the API, openshift is a KubernetesCluster as
+// well"), as IBM's CLI, which sends the same query for both products, assumes. A node that the fragment does not match
+// would still come back without controlPlane, which decodeMasterUpgrades turns into an error rather than an empty
+// list, so that no answer CAPIBM cannot read is ever taken for "nothing listed".
 const masterUpgradesQuery = "query($id: ID!) {\n" +
 	"\tnode(id: $id) {\n" +
 	"\t\t... on KubernetesCluster {\n" +
@@ -135,9 +136,10 @@ var ErrUpgradePathClusterNotFound = errors.New("kubernetesservice: IBM's GraphQL
 
 // UpgradePathError is every error ListMasterUpgrades returns for a request it sent, or tried to send, to IBM's
 // GraphQL API: the error and the URL of the request. The URL is the service URL's host with UpgradePathGraphQLPath
-// (graphQLURL), and it is not yet verified against IBM Cloud that IBM serves the GraphQL API on its private service
-// endpoint hosts, so a failure must say where CAPIBM asked: a 404 from a host without the API reads like any other 404
-// otherwise. Unwrap gives the error, so Classify, errors.Is and errors.As (APIError, GraphQLError,
+// (graphQLURL), so it follows the configured service URL, public or private (graphQLURL says why), and a failure says
+// where CAPIBM asked: an operator who configured a service URL, or a proxy in front of IBM's, sees which host refused
+// or could not be reached, instead of a 404 or a timeout that reads like any other. Unwrap gives the error, so
+// Classify, errors.Is and errors.As (APIError, GraphQLError,
 // ErrUpgradePathClusterNotFound, ErrCredentialsRejected) see through it. A request refused before the URL is known (an
 // empty cluster ID or resource group, or a service URL without a host) is an ErrInvalidRequest without it.
 type UpgradePathError struct {
@@ -243,11 +245,11 @@ type masterUpgradeVersionBody struct {
 // clusterID}} and X-Auth-Resource-Group. Observed on IBM Cloud 2026-11-28 (eu-de, an IKS cluster of a resource group
 // other than the account's default, the header sent): HTTP 200 {"data": {"node": {"controlPlane": {"possibleUpgrades":
 // []}}}} for a master on the newest version, and {"data": {"node": null}} for an ID IBM does not know. The host is the
-// service URL's, so a private service endpoint gets its own host; not yet verified against IBM Cloud that IBM serves
-// the GraphQL API on its private hosts (default: the service URL's host; fallback: every error of the request is an
-// *UpgradePathError that names the URL, the control plane reports it, and the master update waits). The answer holds
-// no credential, so the request goes through BaseService.Request like every SDK call, without retries (NewService
-// disables them).
+// service URL's (graphQLURL): the public one by default, a private service endpoint only when the service URL is
+// configured to one, because IBM serves the GraphQL API there as well but the management cluster need not run in IBM
+// Cloud (Confirmed by the IKS API team, 2026-11-28). Every error of the request is an *UpgradePathError that names the
+// URL, which the control plane reports while the update waits. The answer holds no credential, so the request goes
+// through BaseService.Request like every SDK call, without retries (NewService disables them).
 //
 // The answer is mapped strictly: a version with a missing or out-of-range number, a null entry, a missing node or
 // controlPlane, a null possibleUpgrades, or an errors member that is not a list is an error naming what is wrong,
@@ -307,8 +309,14 @@ func (s *Service) requestMasterUpgrades(ctx context.Context, endpoint, clusterID
 }
 
 // graphQLURL returns the URL of IBM's GraphQL API for a service URL: its scheme and host with UpgradePathGraphQLPath,
-// for example https://containers.cloud.ibm.com/unsafe/graphql for https://containers.cloud.ibm.com/global. The error
-// names the service URL when it has no http(s) scheme or no host.
+// for example https://containers.cloud.ibm.com/unsafe/graphql for https://containers.cloud.ibm.com/global, and
+// https://private.us-south.containers.cloud.ibm.com/unsafe/graphql for that region's private service endpoint. The
+// GraphQL API follows the configured service URL, and nothing else chooses its host: IBM serves the GraphQL API on its
+// private service endpoint as well, but CAPIBM must not assume that the management cluster runs in IBM Cloud, so the
+// private host is used only when the operator configured the private service URL, and the public one by default.
+// Confirmed by the IKS API team (2026-11-28): "The graphql api should be available on private endpoint as well, but we
+// must not assume the management cluster is in IBM Cloud. So that's a potential option, must not be always private".
+// The error names the service URL when it has no http(s) scheme or no host.
 //
 // Parameters:
 //   - serviceURL is the SDK client's service URL (ServiceOptions.URL, or the SDK's default).
@@ -540,26 +548,36 @@ func masterUpgradeVersionFrom(entry *masterUpgradeVersionBody) (MasterUpgradeVer
 	return version, ""
 }
 
-// classifyGraphQL classifies a *GraphQLError by its code. The codes are the ones GraphQL servers commonly send in
-// extensions.code (the Apollo Server set); which codes IBM's GraphQL API sends is not yet verified against IBM Cloud
-// (no GraphQL error was observed). Default: these codes mean what they mean elsewhere. Fallback: any other code, and an
-// error without one, is ClassUnknown, which callers treat like ClassTransient and report.
+// graphQLErrorClasses is the one table that classifies the GraphQL errors of a successful (2xx) answer of IBM's GraphQL
+// API (*GraphQLError) by extensions.code: classifyGraphQL reads nothing else, so fitting the classification to the
+// codes IBM sends is an edit of this table and of its test (TestGraphQLErrorClasses) alone. An answer outside 2xx is an
+// *APIError instead, classified by its HTTP status like every other operation's answer, whatever GraphQL code it
+// carries (graphQLCallError only copies the code into the error for logs and messages).
+//
+// Not yet verified against IBM Cloud: the codes are the ones GraphQL servers commonly send in extensions.code (the
+// Apollo Server set); no GraphQL error of IBM's has been observed yet, and the IKS API team does not list IBM's codes
+// (2026-11-28: "For graphql errors, just send a few requests, can't give out the entire list of error codes"), so the
+// table is to be fitted from live probes of IBM's answers. Default: these codes mean what they mean elsewhere.
+// Fallback: a code the table does not hold, and an error without a code, are ClassUnknown, which callers treat like
+// ClassTransient and report.
+var graphQLErrorClasses = map[string]ErrorClass{
+	"UNAUTHENTICATED":           ClassUnauthorized,
+	"FORBIDDEN":                 ClassPermissionDenied,
+	"NOT_FOUND":                 ClassNotFound,
+	"BAD_USER_INPUT":            ClassBadRequest,
+	"GRAPHQL_VALIDATION_FAILED": ClassBadRequest,
+	"GRAPHQL_PARSE_FAILED":      ClassBadRequest,
+	"INTERNAL_SERVER_ERROR":     ClassTransient,
+}
+
+// classifyGraphQL classifies a *GraphQLError by its code through graphQLErrorClasses: the table's class for a code it
+// holds, ClassUnknown for any other code and for an error without one.
 //
 // Parameters:
 //   - graphQLErr is the answer.
 func classifyGraphQL(graphQLErr *GraphQLError) ErrorClass {
-	switch graphQLErr.Code {
-	case "UNAUTHENTICATED":
-		return ClassUnauthorized
-	case "FORBIDDEN":
-		return ClassPermissionDenied
-	case "NOT_FOUND":
-		return ClassNotFound
-	case "BAD_USER_INPUT", "GRAPHQL_VALIDATION_FAILED", "GRAPHQL_PARSE_FAILED":
-		return ClassBadRequest
-	case "INTERNAL_SERVER_ERROR":
-		return ClassTransient
-	default:
-		return ClassUnknown
+	if class, ok := graphQLErrorClasses[graphQLErr.Code]; ok && graphQLErr.Code != "" {
+		return class
 	}
+	return ClassUnknown
 }
