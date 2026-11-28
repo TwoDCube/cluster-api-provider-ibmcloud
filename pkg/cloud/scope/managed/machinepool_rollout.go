@@ -1667,9 +1667,9 @@ func (ro *workerRollout) operatingSystemUpdateAvailable(other int) string {
 // these are not ("set a later spec.rollout.after"); in each case the alternative is the Automatic policy. When workers
 // are a minor behind it adds that the pool runs several minors, when some run the control plane's minor already (IBM
 // creates the workers it adds on the control plane's minor, ResizeAddsWorkersOnControlPlaneMinor: CAPIBM reports that
-// and leaves it), and that the next control plane minor upgrade waits for them when they would lag its target by more
-// than IBM allows (controlPlaneMaxWorkerSkew, BlockedByWorkerSkew). It is deterministic, so a repeated reconcile writes
-// no status.
+// and leaves it), and that the next control plane minor upgrade waits for them when they would block it
+// (nextControlPlaneMinorBlocked: the nearest minor IBM's upgrade path lists, with the rule of BlockedByWorkerSkew). It
+// is deterministic, so a repeated reconcile writes no status.
 func (ro *workerRollout) updateAvailableMessage() string {
 	summary := ro.summary
 	var held []string
@@ -1708,9 +1708,14 @@ func (ro *workerRollout) updateAvailableMessage() string {
 }
 
 // nextControlPlaneMinorBlocked reports whether the oldest minor the pool's workers run would block the control plane's
-// next minor upgrade: it lies more than controlPlaneMaxWorkerSkew minors below the minor after the control plane's, the
-// check of DecideControlPlaneAction's BlockedByWorkerSkew row. False while the control plane's minor or the workers'
-// minors are not known.
+// next minor upgrade, with the rule of DecideControlPlaneAction's BlockedByWorkerSkew row (lowestWorkerMinorUnder:
+// within one major at most controlPlaneMaxWorkerSkew minors below the target, across a major not below the control
+// plane's minor). The next minor is the nearest one above the control plane's that IBM's upgrade path for the cluster
+// lists, as the control plane records it in status.controlPlaneVersion.available: the path, not CAPIBM, says which
+// minor comes next (OpenShift 4.22 forks into 4.23 and 5.0, and the rule gives the same answer for both there). False
+// while the control plane's minor or the workers' minors are not known, and while the list names no minor above the
+// control plane's: no control plane minor upgrade can be requested then, and the list is empty until the control plane
+// has read the path.
 func (ro *workerRollout) nextControlPlaneMinorBlocked() bool {
 	controlPlane := ro.s.controlPlaneMinor()
 	if controlPlane == (ibmversion.Minor{}) || len(ro.summary.BehindMinors) == 0 {
@@ -1720,9 +1725,24 @@ func (ro *workerRollout) nextControlPlaneMinorBlocked() bool {
 	if err != nil {
 		return false
 	}
-	next := controlPlane.Next()
-	lowest := ibmversion.Minor{Major: next.Major, Minor: next.Minor - controlPlaneMaxWorkerSkew(ro.s.ControlPlane.Spec.Distribution)}
-	return oldest.Compare(lowest) < 0
+	var next ibmversion.Minor
+	found := false
+	for _, listed := range ro.s.ControlPlane.Status.ControlPlaneVersion.Available {
+		// The control plane writes only minors above the control plane's, ascending (upgradeMinors, keptNewerMinors);
+		// the pool still filters and takes the minimum, so that its answer depends neither on that order nor on how the
+		// list is kept, and an entry that does not parse is no minor to block.
+		minor, err := ibmversion.ParseMinor(listed)
+		if err != nil || minor.Compare(controlPlane) <= 0 {
+			continue
+		}
+		if !found || minor.Compare(next) < 0 {
+			next, found = minor, true
+		}
+	}
+	if !found {
+		return false
+	}
+	return oldest.Compare(lowestWorkerMinorUnder(ro.s.ControlPlane.Spec.Distribution, controlPlane, next)) < 0
 }
 
 // joinWords joins words as a sentence lists them: "a", "a and b", "a, b and c".
