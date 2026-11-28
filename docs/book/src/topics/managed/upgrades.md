@@ -7,10 +7,11 @@ IBM manages versions differently from self-managed Kubernetes:
 * **Workers** are linked to the control plane only by the minor. Both kinds of worker update, the **control plane's
   minor** for a worker that runs an older one and newer **fix packs** (IBM worker patch levels, independent of control
   plane patches), follow the pool's update policy: `Manual` (the default) only reports them until you ask with
-  `spec.rollout.after`, `Automatic` rolls them. Workers that IBM adds to a pool (a scale-up) always come on the control
-  plane's minor.
+  `spec.rollout.after`, `Automatic` rolls them. **Manual stays manual**: CAPIBM replaces no worker of a `Manual` pool on
+  its own, for any reason; a change of the pool's operating system and a CA rotation wait for your `spec.rollout.after`
+  too. Workers that IBM adds to a pool (a scale-up) always come on the control plane's minor.
 * Every worker update is an IBM **replace**: the worker is deleted and a new one is provisioned. CAPIBM drains each
-  worker first and replaces one worker at a time per Cluster.
+  worker first, replaces one worker at a time per Cluster, and always takes IBM's update (`update=true`).
 
 ## Upgrading the control plane minor
 
@@ -248,30 +249,41 @@ rotation](./kubeconfig-and-security.md#ca-rotation)).
 
 ### What `Manual` holds, and what it does not
 
-`Manual` holds the workers a pool **has**. It does not decide the version of workers IBM **adds**:
+`Manual` holds the workers a pool **has**: CAPIBM replaces none of them on its own, whatever asks for it, and your
+`spec.rollout.after` is the one way to replace them ([below](#rolling-workers-on-request-specrolloutafter)). That
+replace always takes IBM's update (`update=true`), which brings a worker a minor behind onto the control plane's minor
+(confirmed by IBM's IKS API team) and, per IBM's CLI reference, onto IBM's newest worker fix pack of it. Whatever
+asks for a replacement waits for it:
 
-* A scale-up (a larger `MachinePool.spec.replicas`, or the temporary worker that `WaitingForCapacity` asks for) gets
-  workers on the control plane's minor, whatever the policy. IBM's pool has no version of its own (observed on IBM Cloud
-  on 2026-11-27: with the control plane on 1.37 and the workers on 1.36, a resize from 2 to 3 workers created the new
-  one on 1.37.1_1521). After a control plane minor upgrade a `Manual` pool that grows therefore runs several minors.
-  CAPIBM reports that ("...; the pool runs several minors (IBM creates the workers it adds, a scale-up's too, on the
-  control plane's minor; the Manual policy holds only the workers the pool has, and CAPIBM leaves the pool so)") and
-  never "repairs" it: it neither replaces the new workers back nor holds the growth. `status.workerVersions` lists both
-  minors.
-* A change of [`spec.operatingSystem`](./worker-pools.md#changing-the-operating-system-of-a-pool) replaces the workers
-  with `update=true`, the only replace that moves a worker to a new operating system, and `update=true` always lands on
-  the control plane's minor (confirmed by IBM's IKS API team). Under `Manual` a worker a minor behind therefore takes
-  the control plane's minor with its new operating system: the change of the field is your request to replace the
-  workers.
-* A [CA rotation](./kubeconfig-and-security.md#ca-rotation) replaces every worker, but on a pool that is not
-  `Automatic` it sends `update=false`, which keeps the worker's minor (observed on IBM Cloud on 2026-11-27: a 1.36
-  worker under a 1.37 control plane came back on 1.36): a CA rotation never upgrades a `Manual` pool. When a passed
-  `spec.rollout.after` asks for the same worker, the one replace takes the update; while the workload cluster is not
-  connected CAPIBM cannot date the worker's Node and keeps the minor, which a later `spec.rollout.after` still takes.
-  Which fix pack of its minor IBM gives such a replacement once IBM offers a newer one is not verified yet; IBM
-  documents the replace without `--update` as a patch refresh.
-* There is no surge: CAPIBM replaces workers in place, one at a time (a surge would add workers, which land on the
-  control plane's minor).
+* A newer minor or fix pack is reported (`MinorUpdateAvailable`, `PatchUpdateAvailable`), as above.
+* A change of [`spec.operatingSystem`](./worker-pools.md#changing-the-operating-system-of-a-pool) sets the pool's
+  operating system at IBM, and IBM gives it to the workers it creates from then on, but CAPIBM replaces none of the
+  pool's workers for it: the pool reports them (`WorkersUpToDate=False`, reason `OperatingSystemUpdateAvailable`,
+  "4 of 4 workers run another operating system than IBM's pool default (UBUNTU_24_64), which spec.operatingSystem
+  names; under the Manual policy CAPIBM replaces none of them on its own: set spec.rollout.after to a time after
+  \<time\> to replace them ..."). The `spec.rollout.after` you set then moves them to the new operating system together
+  with the control plane's minor and IBM's newest fix pack.
+* A [CA rotation](./kubeconfig-and-security.md#ca-rotation) of the control plane needs every worker created before
+  IBM's new CA replaced, and IBM rotates to the new CA only then. CAPIBM replaces none of a `Manual` pool's workers for
+  it: the pool reports them (`WorkersUpToDate=False`, reason `CARotationWaitingForRollout`, with the cutoff and the
+  count; `status.caRotation` counts them too), and the control plane's `CertificateAuthorityUpToDate` names the pool
+  (`WaitingForWorkerRollout` while nothing else moves). Set the pool's `spec.rollout.after` to a time after the cutoff
+  (`status.certificateAuthority.rotation.replaceWorkersCreatedBefore`, also named in both messages) to replace them;
+  the rotation goes on once every pool reports none left.
+
+Under `Automatic` CAPIBM replaces the workers for each of these itself, with the same `update=true`. Neither policy
+decides the version of workers IBM **adds**:
+
+* A scale-up (a larger `MachinePool.spec.replicas`) gets workers on the control plane's minor, whatever the policy.
+  IBM's pool has no version of its own (observed on IBM Cloud on 2026-11-27: with the control plane on 1.37 and the
+  workers on 1.36, a resize from 2 to 3 workers created the new one on 1.37.1_1521). After a control plane minor upgrade
+  a `Manual` pool that grows therefore runs several minors. CAPIBM reports that ("...; the pool runs several minors (IBM
+  creates the workers it adds, a scale-up's too, on the control plane's minor; the Manual policy holds only the workers
+  the pool has, and CAPIBM leaves the pool so)") and never "repairs" it: it neither replaces the new workers back nor
+  holds the growth.
+  `status.workerVersions` lists both minors.
+* There is no surge, and no replacement needs a temporary extra worker: CAPIBM replaces workers in place, one at a time
+  ([Capacity](#capacity-a-replacement-leaves-a-gap)). Added workers would land on the control plane's minor.
 
 ### Worker skew and the Manual policy
 
@@ -308,8 +320,8 @@ behind the control plane or IBM offers it another fix pack of its minor:
 
 | Policy | Behaviour |
 |---|---|
-| `Manual` (also when omitted) | Workers are only reported: `WorkersUpToDate=False`, reason `MinorUpdateAvailable` while a worker is a minor behind (other workers' fix packs are named in the same message), otherwise `PatchUpdateAvailable`, for example "3 of 6 workers can move to IBM fix pack 1.36.5_1545; set spec.rollout.after to roll them, or set spec.workerUpdates.policy: Automatic". The pool's `Ready` stays `True`. |
-| `Automatic` | CAPIBM replaces such workers once every [disruption check](./worker-pools.md#one-disruption-at-a-time) passes, the 3-minute settle delay after the last removal of the Cluster has passed and the pool holds the Cluster's disruption token: one at a time per Cluster, drained. |
+| `Manual` (also when omitted) | CAPIBM replaces no worker on its own. Workers are only reported: `WorkersUpToDate=False`, reason `MinorUpdateAvailable` while a worker is a minor behind (other workers' fix packs are named in the same message), otherwise `PatchUpdateAvailable`, for example "3 of 6 workers can move to IBM fix pack 1.36.5_1545; set spec.rollout.after to roll them, or set spec.workerUpdates.policy: Automatic". Workers on another operating system than `spec.operatingSystem` sets (`OperatingSystemUpdateAvailable`) and workers a CA rotation waits for (`CARotationWaitingForRollout`) are only reported as well. `spec.rollout.after` replaces them. The pool's `Ready` stays `True`. |
+| `Automatic` | CAPIBM replaces such workers, and those of a change of `spec.operatingSystem` and of a CA rotation, once every [disruption check](./worker-pools.md#one-disruption-at-a-time) passes, the 3-minute settle delay after the last removal of the Cluster has passed and the pool holds the Cluster's disruption token: one at a time per Cluster, drained. |
 
 Whether a worker has another fix pack is read from IBM's `kubeVersion.target`: a target of the worker's own minor that
 differs from the version it runs counts, an older one included. How IBM moves `target` when it publishes a fix pack is
@@ -323,21 +335,23 @@ is replaced when any of them makes it due:
 | Class | When | Replaced |
 |---|---|---|
 | `MinorBehind` | the worker's minor is below the control plane minor | under `Automatic` (under `Manual` only reported: `MinorUpdateAvailable`) |
-| `OperatingSystemChanged` | the worker runs another operating system than IBM records for its pool, after a [change of the pool's operating system](./worker-pools.md#changing-the-operating-system-of-a-pool) | when `spec.operatingSystem` names the pool's operating system and the worker's Node joined before IBM's pool showed it, whatever the policy; never while a worker created since runs another one ([`OperatingSystemNotApplied`](./worker-pools.md#when-a-replacement-does-not-get-the-operating-system)) |
+| `OperatingSystemChanged` | the worker runs another operating system than IBM records for its pool, after a [change of the pool's operating system](./worker-pools.md#changing-the-operating-system-of-a-pool) | under `Automatic`, when `spec.operatingSystem` names the pool's operating system and the worker's Node joined before IBM's pool showed it; never while a worker created since runs another one ([`OperatingSystemNotApplied`](./worker-pools.md#when-a-replacement-does-not-get-the-operating-system)); under `Manual` only reported (`OperatingSystemUpdateAvailable`) |
 | `PatchAvailable` | same minor, and IBM offers another fix pack for it | under `Automatic` (under `Manual` only reported: `PatchUpdateAvailable`) |
-| `CARotationRequested` | the control plane rotates the cluster's CA ([`spec.certificateAuthority.rotateAfter`](./kubeconfig-and-security.md#ca-rotation)) and the worker's Node was created before the end of IBM's create step | always; with `update=false` when nothing else makes the worker due and the policy is not `Automatic` |
-| `RolloutRequested` | `spec.rollout.after` has passed and the worker's Node was created before it | always |
+| `CARotationRequested` | the control plane rotates the cluster's CA ([`spec.certificateAuthority.rotateAfter`](./kubeconfig-and-security.md#ca-rotation)) and the worker's Node was created before the end of IBM's create step | under `Automatic` (under `Manual` only reported: `CARotationWaitingForRollout`, until a `spec.rollout.after` after the cutoff) |
+| `RolloutRequested` | `spec.rollout.after` has passed and the worker's Node was created before it | always: under `Manual` the only class that replaces a worker |
 | `UpToDate` | none of the above | never |
 
 Every replace sends `update=true`, which brings the worker onto the control plane's minor and, per IBM's CLI reference,
-the newest worker fix pack of it, except the CA rotation's replace of a worker of a pool that is not `Automatic` and
-that nothing else makes due, which sends `update=false`. The `WorkerReplaceRequested` event names the flag it sent.
+the newest worker fix pack of it: under `Automatic` the pool takes IBM's updates anyway, and under `Manual` CAPIBM
+replaces only the workers your `spec.rollout.after` asks for. No replace keeps a worker's version. The
+`WorkerReplaceRequested` event names the flag and the class it replaced the worker for.
 
 When several workers are due, CAPIBM picks the next one in its own order, modelled on the order IBM documents for the
 workers a pool resize removes but not the same: unhealthy workers first, then a worker whose replace brings it onto the
-control plane's minor, then one due for `OperatingSystemChanged`, then the oldest version, then by zone and worker ID. A
-worker that reports no operating system yet (still provisioning) is never due for one. With `spec.operatingSystem`
-omitted, workers on another operating system than the pool's are only reported (`OperatingSystemUpdateAvailable`).
+control plane's minor (a worker a minor behind), then one due for `OperatingSystemChanged`, then the oldest version,
+then by zone and worker ID. A worker
+that reports no operating system yet (still provisioning) is never due for one. With `spec.operatingSystem` omitted,
+workers on another operating system than the pool's are only reported (`OperatingSystemUpdateAvailable`).
 
 Whatever the policy, `status.workersWithUpdateAvailable` (the `Updates` column) counts the workers that are a minor
 behind or have another fix pack, `status.workerVersions` counts the workers per IBM version, and
@@ -351,17 +365,23 @@ packs. The `Policy` column (`kubectl get ibmcmmp -o wide`) is blank when the pol
 `spec.rollout.after` has the Cluster API MachineDeployment semantics: once the time has passed, **every** worker whose
 Node was created before it is replaced, one at a time and drained, with `update=true`, under both policies and also
 when it is up to date. The replacement comes on the control plane's minor (confirmed by IBM's IKS API team) and, per
-IBM's CLI reference, on IBM's newest worker fix pack of it. It is how a `Manual` pool takes a newer minor or fix pack.
-Workers created after that time are never replaced because of it. A CA rotation needs no `rollout.after`: the control
-plane's `spec.certificateAuthority.rotateAfter` replaces every worker through the same drained path
-([CA rotation](./kubeconfig-and-security.md#ca-rotation)). With both, a worker whose Node is older than either time is
-replaced once, with `update=true` when `rollout.after` asks for it.
+IBM's CLI reference, on IBM's newest worker fix pack of it. It is the only way the workers of a `Manual` pool are
+replaced: to take a newer minor or fix pack, to move them to a new `spec.operatingSystem`, and for a
+[CA rotation](./kubeconfig-and-security.md#ca-rotation) of the control plane, for which you set it to a time after the
+rotation's cutoff (the pool's `CARotationWaitingForRollout` message names it). Workers created after that time are
+never replaced because of it. An `Automatic` pool needs no `rollout.after` for any of these: CAPIBM replaces its
+workers through the same drained path. With a CA rotation or a change of the operating system and `rollout.after` at
+once, a worker is replaced once.
 
 Things to know about the comparison:
 
 * It uses the `creationTimestamp` of the worker's **Node** in the workload cluster (IBM's worker record has no creation
   time), so it needs the connected workload cluster; while it is not connected, `WorkersUpToDate` says
-  `WaitingForWorkloadCluster` and nothing is replaced.
+  `WaitingForWorkloadCluster` and nothing is replaced. That holds for a replacement whose drain had already started,
+  too, once its drain time limits have run out: when only `rollout.after` asks for the worker (under `Manual` that is
+  every replacement), its IBM call waits until the workload cluster is back and shows the Node older than
+  `rollout.after`; otherwise CAPIBM gives the replacement up there. Since CAPIBM never clears the field, a `rollout.after`
+  left from an earlier rollout never replaces a worker without that check.
 * A worker without a Node (still joining, or its Node object deleted) is not replaced, and a Node that registers again
   gets a new timestamp and escapes the rollout.
 * The time of the management cluster's controller decides "has passed", the workload API server's stamp decides
@@ -384,31 +404,39 @@ kubectl patch ibmcloudmanagedmachinepool my-iks-default -n default --type merge 
 ```
 
 The value is an RFC 3339 time, for example `"2026-11-20T09:00:00Z"`; a time in the future schedules the rollout, and
-the `MinorUpdateAvailable` or `PatchUpdateAvailable` message then says "spec.rollout.after rolls them at \<time\>". When
-the time has passed but the workers with an update joined after it, the message says "spec.rollout.after \<time\> has
-passed and rolls only workers whose Node is older: set a later time to roll them, ...".
+the `MinorUpdateAvailable` or `PatchUpdateAvailable` message then says "spec.rollout.after rolls them at \<time\>"
+(`CARotationWaitingForRollout`: "spec.rollout.after replaces them at \<time\>"). When the time has passed but the
+workers with an update joined after it, the message says "spec.rollout.after \<time\> has passed and rolls only workers
+whose Node is older: set a later time to roll them, ..." (`CARotationWaitingForRollout`: "spec.rollout.after \<time\>
+lies before the cutoff: set spec.rollout.after to a time after \<cutoff\> ...").
 
-## Capacity: the +1 worker a rollout needs
+## Capacity: a replacement leaves a gap
 
-A replacement first removes the worker (IBM deletes, then creates; there is no surge yet), so the ready workers that remain
-during the replacement must still hold IBM's cluster minimum (1 on IKS, 2 on ROKS):
+A replacement removes the worker before the new one exists (IBM deletes, then creates; there is no surge), so for that
+time the pool, and the cluster, has one worker less. CAPIBM does **not** hold a replacement for IBM's cluster minimum
+(1 worker on IKS, 2 on ROKS): a replace keeps the pool's size, and IBM does not apply its minimum to it (confirmed by
+IBM's IKS API team). No rollout, CA rotation or change of the operating system needs a temporary extra worker. What
+the gap means for small clusters:
 
-* An **IKS** cluster needs at least **2** workers to roll a worker; a **ROKS** cluster at least **3**.
-* Below that, replacements wait with `WorkersUpToDate=False`, reason `WaitingForCapacity`, and the message names the fix:
-  "...; scale MachinePool \<name\> to \<n\> to allow a rolling replacement". `<n>` adds whole workers per zone of the
-  pool (IBM sizes pools per zone), so a single-zone pool grows by one. Scale to it, let the rollout finish, then scale
-  back down.
-* A 1-worker IKS cluster can never roll a worker, and after two control plane minors its next control plane upgrade is
-  `BlockedByWorkerSkew`. A 2-worker ROKS cluster (for example `managed-roks-single-zone`) needs the temporary third
-  worker for every rollout.
-* The temporary worker of a scale-up comes on the control plane's minor (IBM gives every worker it adds the control
-  plane's minor), so on a `Manual` pool a minor behind it is the one worker that does not lag. Scaling back down removes
-  the workers with the oldest version first, so the pool keeps the new worker and runs several minors
-  ([What `Manual` holds](#what-manual-holds-and-what-it-does-not)).
+* A **1-worker IKS** cluster has **no worker** while IBM replaces its only one: every pod, the Ingress ALB and the
+  cluster DNS included, is down until the new worker is `Ready`. Its drain also needs `nodeDrainTimeoutSeconds`
+  (below): IBM's ALB budget refuses the eviction of the one ALB replica that runs, so without a time limit the drain
+  stays `DrainBlocked`.
+* A **2-worker ROKS** cluster (for example `managed-roks-single-zone`) runs on **1 worker** while IBM replaces the
+  other. The OpenShift router and the other platform components that spread their replicas over the workers run with
+  one replica less meanwhile, and their PodDisruptionBudgets may refuse an eviction on so small a cluster (not verified
+  yet); a refused eviction holds the drain in `DrainBlocked`, as on any cluster.
+* The minimum still holds every **removal**: a scale-down and a pool deletion wait in `WaitingForClusterMinimum` while
+  the ready workers left would be below it (IBM refuses those with `E1437`). Should IBM ever refuse a replacement with
+  `E1437`, it holds the same way, with the drained Node cordoned (`WorkersUpToDate=False`, reason
+  `WaitingForClusterMinimum`: "IBM refused the replace because the cluster would fall below its minimum workers (E1437),
+  which IBM does not apply to a replace ..."), and CAPIBM asks again at most every 3 minutes.
+* To keep capacity during a rollout, size the cluster for it: the HA flavors (3 zones × 2 workers) keep a worker in
+  every zone while one is replaced. A temporary scale-up is your choice, never CAPIBM's, and the workers it adds come
+  on the control plane's minor ([What `Manual` holds](#what-manual-holds-and-what-it-does-not)).
 
-The HA flavors (3 zones × 2 workers) need no extra worker. Expect a pool of N workers to roll in roughly N × (drain
-time + 6 minutes); the next worker starts only after the replacement is deployed, healthy and its Node has been `Ready`
-for `minReadySeconds`.
+Expect a pool of N workers to roll in roughly N × (drain time + 6 minutes); the next worker starts only after the
+replacement is deployed, healthy and its Node has been `Ready` for `minReadySeconds`.
 
 On IKS, a worker also drains only while its zone holds at least **2 workers** of any pool. Each zone's Ingress ALB
 runs 2 replicas, at most one per worker ([Topology](./topology.md#ibms-ha-topology-3-zones--2-workers-per-zone)), and
@@ -438,8 +466,10 @@ worker of the pool is not deployed, healthy and `Ready` for `minReadySeconds`, f
 a replacement completes only once every worker of the pool is, so it never starts next to a worker it would wait for
 indefinitely, and such a worker holds this pool's rollout without holding the disruption token of the other pools.
 Repair or replace that worker (`ibmcloud ks worker replace`). If a rollout is no longer wanted before CAPIBM's IBM call
-(the policy set back to `Manual` for a worker that is due only for its minor or fix pack, or `spec.rollout.after`
-removed or moved into the future, for example), CAPIBM uncordons what it cordoned and stops; so it does after a call that IBM refused,
+(the policy set back to `Manual` for a worker that CAPIBM replaces for its minor, fix pack, operating system or a CA
+rotation and that no `spec.rollout.after` asks for, or `spec.rollout.after` removed or moved into the future, for
+example), CAPIBM uncordons what it cordoned and stops, as soon as it can reach the workload cluster (a replacement of a
+`Manual` pool makes no IBM call before that); so it does after a call that IBM refused,
 or that IBM's worker list still does not show 3 minutes later (IBM marks a worker it is asked to replace at once), for
 example a server error whose request never reached IBM. A replacement IBM has taken runs to its end. A replacement
 already in progress runs on while the pool grows, also when IBM refuses the growth or the cluster state forbids it; a

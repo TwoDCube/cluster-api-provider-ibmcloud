@@ -280,7 +280,7 @@ on record, binds the cluster as soon as IBM lists it, and asks IBM again about e
 | `KubeconfigReady=False` `VerificationFailed` | a new credential failed the check against the control plane (the previous Secret is kept), the stored credential is rejected with 401 (CAPIBM fetches IBM's admin credential again with a backoff of 1 to 10 minutes), or the control plane's certificate no longer verifies with the stored trust (both trust modes are tried again at most once every 10 minutes) |
 | `KubeconfigReady=False` `UserProvidedSecretInvalid` | your Secret lacks the `cluster.x-k8s.io/cluster-name` label or a non-empty `value` key |
 | `KubeconfigReady=Unknown` `CARotationInProgress` | the kubeconfig failed while IBM works on a step of a CA rotation (`create_in_progress` or `rotating`, 30 to 50 minutes each); IBM's refresh of the control plane may cause it (for about a minute IBM's new certificate was rejected by some API server replicas); CAPIBM checks every minute and fetches the new CA and credential when the step ends. A failure that stays after the step is reported as `False`. A failed probe also makes `Available` `False` (`WorkloadAPIUnreachable`), and with it `Ready`, during the step as well |
-| `KubeconfigReady=True` with `CARotationWaiting` | IBM created a new CA and waits for every worker to be replaced and for the rotate. While `spec.certificateAuthority.rotateAfter` asks for the rotation, CAPIBM does both (`CertificateAuthorityUpToDate` shows how far); if someone ran `ibmcloud ks cluster ca create` by hand and `rotateAfter` does not ask for that rotation, set `rotateAfter` to the time the note names, and CAPIBM finishes it. Control plane updates are held until the rotation completes ([CA rotation](./kubeconfig-and-security.md#ca-rotation)) |
+| `KubeconfigReady=True` with `CARotationWaiting` | IBM created a new CA and waits for every worker to be replaced and for the rotate. While `spec.certificateAuthority.rotateAfter` asks for the rotation, CAPIBM replaces the workers of `Automatic` pools, the `spec.rollout.after` you set replaces those of `Manual` pools, and CAPIBM then rotates (`CertificateAuthorityUpToDate` shows how far); if someone ran `ibmcloud ks cluster ca create` by hand and `rotateAfter` does not ask for that rotation, set `rotateAfter` to the time the note names, and CAPIBM finishes it. Control plane updates are held until the rotation completes ([CA rotation](./kubeconfig-and-security.md#ca-rotation)) |
 | `Available=False` `WaitingForIBMCluster` | "The IBM cluster of this control plane is not provisioned or CAPIBM cannot read it; IBMClusterProvisioned says why": `IBMClusterProvisioned` is False, and its reason says why. That may be a wait (there is no IBM cluster yet, or IBM is still creating it). It also appears when CAPIBM cannot read the IBM cluster, or cannot use the control plane URL that IBM reports for it, while the control plane is not initialized on this management cluster (for example `PermissionDenied` after IBM rejected the API key, or `IBMAPIError`). That includes a control plane right after `clusterctl move`, whose status starts empty, until it is bound and initialized again on the target, although its IBM cluster keeps running ([The binding on the target](./clusterctl-move.md#the-binding-on-the-target)). And it appears when IBM reports the cluster failed, deleted or not found, also on a control plane that was available (for example `CreateFailed`, `DeletedOutOfBand` or `IBMClusterNotFound`). In these cases waiting does not help; fix what that reason names ([The IBM cluster is not created](#the-ibm-cluster-is-not-created)). "The control plane of IBM cluster \<id\> is ready; the control plane becomes available once CAPIBM has verified its kubeconfig and initialized it": the control plane is ready, but no kubeconfig has passed the check against it yet; the `KubeconfigReady` reason above says why, for example `EndpointUnreachable` when the management cluster cannot reach a private-only control plane. "The control plane of IBM cluster \<id\> is ready, but spec.endpoints.management \<value\> selects IBM's \<field\>, which IBM does not report for cluster \<id\> yet ...; CAPIBM manages the cluster only through that endpoint and waits for it": IBM has not reported the URL that [`spec.endpoints.management`](./kubeconfig-and-security.md#the-management-endpoint) selects; CAPIBM checks every minute, and a verified Secret keeps `KubeconfigReady` as it was meanwhile |
 | `Available=Unknown` `IBMAPIError` | "CAPIBM cannot tell whether the control plane of IBM cluster \<id\> is available: ...": CAPIBM initialized this control plane on this management cluster but now cannot read its IBM cluster, or cannot use the control plane URL that IBM reports for it, so the Cluster's `ControlPlaneAvailable` is Unknown as well; the workload cluster may be running normally. The rest of the message is that of `IBMClusterProvisioned` and says what to fix: after "IBM Cloud rejected the credentials ... with HTTP 401", or "The IAM token service of IBM Cloud rejected the credentials ... with HTTP \<status\>" (IAM's answer, 400 for a deleted or unknown API key), check or replace the API key the manager was installed with (`IBMCLOUD_API_KEY`); after "IBM Cloud refused \<action\> with HTTP 403", grant the role it names ([IAM permissions](./prerequisites.md#iam-permissions)); after "IBM Cloud refused \<action\> with HTTP 400", the controller log has IBM's description; after "CAPIBM cannot use the control plane URL that IBM reports", the message names the URL and what CAPIBM does not accept in it (for example a scheme other than https). CAPIBM checks the cluster again after about 5 minutes (a 401 or an IAM refusal) or 15 minutes (a 403, a 400 or an unusable control plane URL), and `Available` is True or False again once that succeeds |
 | `Available=False` `ControlPlaneNotReady` | IBM does not report the control plane ready (state `deployed`, status Ready, a control plane URL); a control plane IBM refreshes for a CA rotation (`updating`, "Refresh in progress.") counts as ready; a control plane IBM updates (status "Version update ...", or a refresh outside a CA rotation: status "Refresh requested." or state `updating`) counts as usable for a control plane that was initialized, and the probe decides `Available`, unless IBM reports the update failed or canceled; IBM's control plane health never sets it, and a health of `error` or `unavailable` is only named in the message of `Available=True` |
@@ -344,15 +344,15 @@ protection as IBM reports it, and setting the field is what makes CAPIBM change 
 * **`BlockedByWorkerSkew`**: some workers are too many minors behind, and CAPIBM never forces the update. The message
   names, pool by pool, what brings them onto the control plane's minor: on a `Manual` pool (the default) nothing does
   until you set its `spec.rollout.after` (or switch it to `Automatic`); an `Automatic` pool replaces them itself, unless
-  a check holds it (see `WaitingForCapacity` below); workers of an IBM pool that no `IBMCloudManagedMachinePool` manages
-  are yours to replace (`ibmcloud ks worker replace --update`). A `Manual` ROKS pool needs a rollout before every second
-  control plane minor upgrade, a `Manual` IKS pool before every third
+  a check holds it (see [Workers do not roll or scale](#workers-do-not-roll-or-scale)); workers of an IBM pool that no
+  `IBMCloudManagedMachinePool` manages are yours to replace (`ibmcloud ks worker replace --update`). A `Manual` ROKS
+  pool needs a rollout before every second control plane minor upgrade, a `Manual` IKS pool before every third
   ([worker skew](./upgrades.md#worker-skew-and-the-manual-policy)).
 * **`BlockedByCARotation`**: IBM holds control plane updates until a CA rotation reaches `rotation_complete`. While IBM
   creates the new CA or rotates to it, wait (30 to 50 minutes each). While IBM waits for the workers
-  (`ready_for_rotation`), CAPIBM replaces them and rotates when `spec.certificateAuthority.rotateAfter` asks for it; for
-  a rotation started by hand, set `rotateAfter` as the message says. The update follows within minutes of
-  `rotation_complete`.
+  (`ready_for_rotation`), the workers are replaced (by CAPIBM in `Automatic` pools, by their `spec.rollout.after` in
+  `Manual` pools) and CAPIBM rotates when `spec.certificateAuthority.rotateAfter` asks for it; for a rotation started by
+  hand, set `rotateAfter` as the message says. The update follows within minutes of `rotation_complete`.
   A status CAPIBM does not know is quoted in the message and holds the update until IBM reports a known one.
 * **`BlockedByClusterState`**: wait for IBM's cluster state, or for IBM to finish deploying the control plane; the
   message names the state. IBM's control plane health never blocks the update. If IBM refused a request (for example
@@ -366,9 +366,17 @@ protection as IBM reports it, and setting the field is what makes CAPIBM change 
 asks for stands ([CA rotation](./kubeconfig-and-security.md#ca-rotation)). A whole rotation takes two to three hours plus
 the worker replacements; these are the cases that need you:
 
+* **`WaitingForWorkerRollout`**: every pool left keeps the Manual policy, and CAPIBM replaces no worker of a Manual
+  pool on its own, for a CA rotation neither. The message names each pool ("\<pool\>: 2 workers, waiting for its
+  spec.rollout.after (Manual policy)") and the cutoff; each such pool reports `WorkersUpToDate=False`, reason
+  `CARotationWaitingForRollout`, with the same cutoff. Set each pool's `spec.rollout.after` to a time after the cutoff
+  ([Rolling workers on request](./upgrades.md#rolling-workers-on-request-specrolloutafter)), or set its
+  `spec.workerUpdates.policy: Automatic`; the replacements then follow as for any rollout, and the rotation goes on once
+  every pool reports none left. While another pool still replaces workers the reason is `ReplacingWorkers`, and its
+  message names the waiting pools the same way.
 * **`ReplacingWorkers` for long**: the message counts the workers left per pool. Look at each pool's `WorkersUpToDate`:
   the replacements are ordinary drained replacements and wait for the same things (`DrainBlocked` for a
-  PodDisruptionBudget that allows no eviction, `WaitingForCapacity`, `WaitingForWorkloadCluster`, an autoscaled pool,
+  PodDisruptionBudget that allows no eviction, `WaitingForWorkloadCluster`, an autoscaled pool,
   see [Workers do not roll or scale](#workers-do-not-roll-or-scale)). A pool "not counted yet" has not reconciled since
   IBM created the new CA, or cannot read its Nodes.
 * **`WaitingForUnmanagedWorkers`**: IBM refused the rotate with `Effc1` because the cluster has IBM pools no
@@ -410,8 +418,8 @@ the worker replacements; these are the cases that need you:
   change the spec.
 * **`WaitingForVersionUpdate`**: a control plane update goes first; the rotation starts once it has finished.
 * **`CreatingCertificateAuthority` that says the rotation began before `rotateAfter`**: someone started a rotation by
-  hand before the time you asked for. CAPIBM finishes it and then starts another one, which replaces every worker again;
-  to accept the running one instead, set `rotateAfter` to its start (the message names it) or earlier.
+  hand before the time you asked for. CAPIBM finishes it and then starts another one, which needs every worker replaced
+  again; to accept the running one instead, set `rotateAfter` to its start (the message names it) or earlier.
 * **`RotationComplete` while IBM shows another rotation**: someone started a rotation by hand after `rotateAfter` was
   satisfied (for example on a cluster created after it, from a template). CAPIBM does not drive it and replaces no
   worker for it; IBM waits for its owner, and control plane updates stay held. To let CAPIBM finish it, set
@@ -427,14 +435,16 @@ updates stay held, until `rotateAfter` is set again.
 
 ## Workers do not roll or scale
 
-* **`WaitingForCapacity`**: the cluster is too small to remove a worker. Scale the `MachinePool` to the count the message
-  names (one more worker per zone of the pool), then back down after the rollout
-  ([Upgrades](./upgrades.md#capacity-the-1-worker-a-rollout-needs)).
 * **`MinorUpdateAvailable`**, **`PatchUpdateAvailable`**: not an error; the `Manual` policy holds the control plane's
   minor and new fix packs alike until `spec.rollout.after` (or `Automatic`). When the message says that
   `spec.rollout.after` has passed, the waiting workers joined after it: set a later time. A pool that "runs several
   minors" grew after a control plane minor upgrade (IBM adds workers on the control plane's minor); CAPIBM leaves it so
   until you roll it.
+* **`OperatingSystemUpdateAvailable`** under `Manual` after a change of `spec.operatingSystem`, and
+  **`CARotationWaitingForRollout`** while the control plane rotates the cluster's CA: not an error either; Manual stays
+  manual, so CAPIBM replaces these workers only once you set `spec.rollout.after` to a time after the one the message
+  names (or set `spec.workerUpdates.policy: Automatic`). A CA rotation waits for them (`CertificateAuthorityUpToDate`
+  `WaitingForWorkerRollout`, [above](#the-ca-rotation-does-not-finish)).
 * **`DrainBlocked`** (`Draining` condition): a PodDisruptionBudget refuses an eviction; the message lists the pods and
   budgets. Add capacity, fix the budget, or set `nodeDrainTimeoutSeconds` on the `MachinePool`. CAPIBM never forces.
 * **`WaitingForVolumeDetach`** (`Draining` condition): the drained Nodes still have volumes attached; the message lists
@@ -454,8 +464,11 @@ updates stay held, until `rotateAfter` is set again.
   `ibmcloud ks worker replace --cluster <cluster> --worker <worker>`.
 * **`WaitingForClusterState`**: IBM's cluster state blocks worker operations (`scaled_down`, or `unsupported`: upgrade
   the control plane first).
-* **`WaitingForClusterMinimum`**: the change would go below IBM's minimum (1 worker on IKS, 2 on ROKS); add workers or
-  another pool first.
+* **`WaitingForClusterMinimum`**: a scale-down or a pool removal would go below IBM's minimum (1 worker on IKS, 2 on
+  ROKS); add workers or another pool first. A worker replacement never waits for the minimum: it leaves the cluster
+  one worker short until IBM's new worker is up ([Capacity](./upgrades.md#capacity-a-replacement-leaves-a-gap)), so on
+  `WorkersUpToDate` this reason means that IBM itself refused the replace with `E1437`, which IBM is not expected to
+  do; CAPIBM asks again at most every 3 minutes, and should it stay, add ready workers or open an IBM support case.
 * **`AutoRebalanceDisabled`**: IBM's auto-rebalance is off in a zone of the pool. On `WorkersUpToDate`, a replace in
   the worker's zone would create no replacement, so it waits. On `WorkerPoolReady`, the zone holds fewer workers than
   the pool's size and IBM adds none (the message names the zones). A worker removed by hand (`ibmcloud ks worker rm`)
@@ -514,7 +527,11 @@ The escape hatch does **not** cover a **worker replacement**. A replacement wait
 (`WorkersUpToDate=False`) before its IBM call while CAPIBM cannot reach the workload cluster, with or without the
 annotations, because it has to see its new Node become `Ready` before the next worker. If the workload cluster went
 away after the drain had started, the drain and detach time limits still run out as above and let the replacement
-call IBM; the replacement then waits in `WaitingForReplacement` until the workload cluster is reachable again. Restore access to the
+call IBM; the replacement then waits in `WaitingForReplacement` until the workload cluster is reachable again. A
+replacement that only the pool's `spec.rollout.after` asks for (under `Manual` that is every replacement) makes no IBM
+call even then, because only the worker's Node says whether it is older than `spec.rollout.after`: it waits in
+`WaitingForWorkloadCluster` (the message names `spec.rollout.after`) and goes on, or is given up, once CAPIBM reaches
+the workload cluster again. Restore access to the
 workload cluster (network, CBR rules, a valid kubeconfig Secret), or, if the pool can go, remove the whole pool with
 the annotations above.
 

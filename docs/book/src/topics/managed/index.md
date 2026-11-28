@@ -61,10 +61,12 @@ Use the clusterctl flavor templates described in [Topology and flavors](./topolo
   (see [Trust model](./trust-model.md)). Importing a cluster that CAPIBM did not create is not supported.
 * It drains a worker's Node, respecting PodDisruptionBudgets, before every IBM call that removes the worker
   (rollout, scale-down, pool removal). It never force-deletes a pod and never deletes a Node object.
-* It runs one worker disruption per Cluster at a time and never goes below IBM's minimum worker count.
+* It runs one worker disruption per Cluster at a time and never removes workers below IBM's minimum worker count; a
+  replacement may leave the cluster one worker short until IBM's new worker is up, which IBM allows.
 * It rotates the cluster's certificate authority when you ask for it (`spec.certificateAuthority.rotateAfter`): IBM's
-  new CA, a drained replacement of every worker it manages, IBM's rotate, and a new kubeconfig at each step; you never
-  run `ibmcloud ks cluster ca create` or `ca rotate` (see [CA rotation](./kubeconfig-and-security.md#ca-rotation)).
+  new CA, a drained replacement of every worker it manages (of `Manual` pools once you set their `spec.rollout.after`),
+  IBM's rotate, and a new kubeconfig at each step; you never run `ibmcloud ks cluster ca create` or `ca rotate` (see
+  [CA rotation](./kubeconfig-and-security.md#ca-rotation)).
 * It writes only two spec fields, both required by Cluster API: `IBMCloudManagedControlPlane.spec.controlPlaneEndpoint`
   (kept on the IBM control plane URL that
   [`spec.endpoints.management`](./kubeconfig-and-security.md#the-management-endpoint) selects) and
