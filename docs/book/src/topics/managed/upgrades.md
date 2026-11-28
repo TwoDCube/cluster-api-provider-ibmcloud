@@ -342,7 +342,9 @@ CAPIBM never forces it. Under `Manual` the workers stay where they are until you
   but not to 1.38).
 
 The pool says so ahead of time: its `MinorUpdateAvailable` message ends with "the next master minor upgrade waits until
-they are replaced (BlockedByWorkerSkew)" once its oldest workers would block the next one. When you raise
+they are replaced (BlockedByWorkerSkew)" once its oldest workers would block the next one, the nearest minor IBM's
+upgrade path lists for the cluster (the control plane's `status.availableDistributionVersions`; while that lists none,
+no master minor upgrade can be requested and the pool names none). When you raise
 `spec.version` too far anyway, `MasterVersionUpToDate=False` with reason `BlockedByWorkerSkew` names the workers and,
 pool by pool, what brings them onto the master's minor, for example "IBM refuses a master update to 4.23 while a worker
 runs more than 1 minor(s) below it: workers a, b; CAPIBM never forces it, so the update waits until they run the
