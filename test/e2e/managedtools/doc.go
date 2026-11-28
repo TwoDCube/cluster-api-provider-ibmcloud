@@ -59,8 +59,9 @@ limitations under the License.
 //     it may remove; the pod of each removed worker must have been evicted through the Eviction API and the pod of
 //     each kept worker left alone, wherever the scheduler put the spread probe's pods.
 //   - The replace requests (replacements.go): the CA rotation lane's record of CAPIBM's WorkerReplaceRequested events,
-//     read on every poll of its wait because the management cluster keeps an event for one hour only, and the check that
-//     each replaced worker of a Manual pool was replaced with update=false.
+//     read on every poll of its waits because the management cluster keeps an event for one hour only, the check that
+//     no worker of the Manual pool was replaced before the owner's spec.rollout.after, and the check that each replace
+//     took IBM's update (update=true), the Manual pool's for RolloutRequested.
 //   - The timeout limit (timeouts.go): it lowers every wait's timeout to the time left until the lane's hard timeout,
 //     because the CAPI framework helpers the lanes call poll without a context.
 //   - The lease check (lease.go): in CI only the Boskos lease keeps a second managed run out of the account, so the

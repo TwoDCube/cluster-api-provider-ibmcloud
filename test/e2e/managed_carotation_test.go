@@ -22,11 +22,13 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/cluster-api/util/conditions"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -45,8 +47,9 @@ import (
 // rotation is two IBM steps of 30 to 50 minutes plus a drained replacement of every worker. Run it with
 // E2E_FLAVOR=managed-iks-single-zone, for which ci-e2e.sh focuses on "Managed CA rotation" (or set
 // GINKGO_FOCUS="Managed CA rotation" yourself). The lane runs within the same 4 h hard timeout as the other lanes:
-// set-up 1, create about 23, pool add 5, the rotation (create step about 33, three replacements of 8 to 10 each, rotate
-// step about 34, plus up to two steady polls of 5 between the steps that wait on the pools) about 110, deletion 18.
+// set-up 1, create about 23, pool add 5, the rotation (create step about 33, three replacements of 8 to 10 each, the
+// Manual pool's hold of manualHold (7), rotate step about 34, plus up to two steady polls of 5 between the steps that
+// wait on the pools) about 120, deletion 18.
 
 const (
 	// iksSingleZoneFlavor is the CA rotation lane's flavor: 1 zone x 2 cx2.2x4 workers (not HA), to cap the cost of a
@@ -56,7 +59,9 @@ const (
 	caInitialWorkers int64 = 2
 	// caExtraPoolReplicas is the size of the pool the lane adds in the same zone: with it the zone holds 3 workers, so
 	// that each of the rotation's drains keeps the 2 workers that IBM's ALB PodDisruptionBudgets need
-	// (drainWorkersPerZone), and the rotation replaces workers of two pools, which it must do one at a time.
+	// (drainWorkersPerZone), and the rotation replaces workers of two pools, which it must do one at a time. It is no
+	// temporary worker for IBM's cluster minimum: the minimum holds no replacement
+	// (managed.ClusterMinimumHoldsReplace), so the flavor itself rolls its 2 workers without one.
 	caExtraPoolReplicas int32 = 1
 	// caLaneTimeout is the CA rotation lane's hard timeout; it must not exceed managedtools.JanitorMinimumAge.
 	caLaneTimeout = 4 * time.Hour
@@ -65,8 +70,9 @@ const (
 	caRotationStartSkew = managed.CARotationStartSkew
 )
 
-// caRollingPools are the CA rotation lane's pools during the rotation: the initial pool of 2 and the added pool of 1,
-// all in the one zone.
+// caRollingPools are the CA rotation lane's pools during the rotation: the initial pool of 2, which the rotation step
+// sets to the Automatic policy so that CAPIBM replaces its workers itself, and the added pool of 1, which keeps the
+// Manual policy (the default) and so waits for the lane's spec.rollout.after, all in the one zone.
 var caRollingPools = []rollingPool{
 	{name: initialPoolName, replicas: int32(caInitialWorkers)},
 	{name: extraPoolName, replicas: caExtraPoolReplicas},
@@ -89,8 +95,9 @@ var _ = Describe("Managed CA rotation", Label("managed", "ca-rotation"), func() 
 		It("adds a worker pool of 1 worker in the same zone", func(specCtx SpecContext) {
 			lane.addExtraPool(lane.stepContext(specCtx), caExtraPoolReplicas)
 		})
-		It("rotates the cluster CA on spec.certificateAuthority.rotateAfter: one new CA, every worker replaced and drained "+
-			"through the Eviction API, the rotate, a working new kubeconfig, and a master update held meanwhile", lane.rotateCA)
+		It("rotates the cluster CA on spec.certificateAuthority.rotateAfter: one new CA, the Automatic pool's workers replaced "+
+			"by CAPIBM, the Manual pool's worker held until its spec.rollout.after, every worker drained through the Eviction "+
+			"API, the rotate, a working new kubeconfig, and a master update held meanwhile", lane.rotateCA)
 		It("deletes the cluster: IBM answers 404 and the LeftoverResources event is recorded", lane.delete)
 	})
 })
@@ -99,11 +106,16 @@ var _ = Describe("Managed CA rotation", Label("managed", "ca-rotation"), func() 
 //
 //   - CertificateAuthorityUpToDate reaches True RotationComplete, and IBM reports rotation_complete for a rotation whose
 //     create step began at or after rotateAfter (the record's startTime, within CARotationStartSkew);
+//   - Manual stays manual: the initial pool, set to the Automatic policy just before the request, has its workers
+//     replaced by CAPIBM, while the added pool, which keeps the Manual policy, waits: for manualHold its worker is not
+//     replaced, the pool reports CARotationWaitingForRollout and counts it in status.caRotation, and the control plane
+//     reports WaitingForWorkerRollout naming the pool and sends no rotate; then the lane, as the owner, sets the added
+//     pool's spec.rollout.after to now, which replaces the worker (RolloutRequested) and lets the rotation go on;
 //   - every worker that existed before the rotation was replaced (none of their provider IDs is left in either pool),
 //     each drained through the Eviction API: a probe pod pinned to every worker must have been evicted, without a
-//     PodDisruptionBudget violation (pinProbePods, stopAndExpectDrained), and, both pools keeping the Manual policy,
-//     each was replaced with update=false, which keeps the worker's minor (the pools' WorkerReplaceRequested events,
-//     recorded on every poll of the wait for the rotate, so that none expires before it is read: managedtools
+//     PodDisruptionBudget violation (pinProbePods, stopAndExpectDrained), and each replace took IBM's update: every
+//     WorkerReplaceRequested event recorded for them says update=true, the added pool's says RolloutRequested (the
+//     events are recorded on every poll of the waits, so that none expires before it is read: managedtools
 //     ReplaceRequests);
 //   - the kubeconfig Secret works afterwards and holds another admin certificate than before, while the certificate of
 //     the old CA no longer reaches the API server;
@@ -114,25 +126,27 @@ var _ = Describe("Managed CA rotation", Label("managed", "ca-rotation"), func() 
 //
 // The drain proof uses a workload client built from the Secret before the rotation, whose certificate (of the old CA)
 // IBM keeps accepting until well into its rotate step (about 22 minutes on IKS, observed on IBM Cloud 2026-11-26), so
-// the probe is stopped as soon as CAPIBM has asked IBM to rotate.
+// the probe is stopped as soon as CAPIBM has asked IBM to rotate. The initial pool goes back to the Manual policy once
+// the rotation has completed, so that a fix pack IBM publishes meanwhile replaces nothing during the lane's last steps.
 func (l *managedLane) rotateCA(specCtx SpecContext) {
 	ctx := l.stepContext(specCtx)
 	c := managedClient(l.mgmt)
 	workloadProxy, workload := l.workload(ctx)
 	before := []string{}
+	workersOf := map[string][]string{}
 	for _, pool := range caRollingPools {
 		waitForPoolNodes(ctx, workload, pool.name, int(pool.replicas), l.intervals("wait-contract")...)
 		current, err := getPool(ctx, c, l.poolKey(pool.name))
 		Expect(err).NotTo(HaveOccurred())
 		before = append(before, current.Spec.ProviderIDList...)
+		for _, providerID := range current.Spec.ProviderIDList {
+			worker, err := managedtools.WorkerIDOfProviderID(providerID)
+			Expect(err).NotTo(HaveOccurred())
+			workersOf[pool.name] = append(workersOf[pool.name], worker)
+		}
 	}
 	Expect(before).To(HaveLen(int(caInitialWorkers) + int(caExtraPoolReplicas)))
-	replaced := make([]string, 0, len(before))
-	for _, providerID := range before {
-		worker, err := managedtools.WorkerIDOfProviderID(providerID)
-		Expect(err).NotTo(HaveOccurred())
-		replaced = append(replaced, worker)
-	}
+	replaced := append(slices.Clone(workersOf[initialPoolName]), workersOf[extraPoolName]...)
 	requests := managedtools.ReplaceRequests{}
 	waitForDrainableZones(ctx, workload, l.intervals("wait-contract")...)
 	l.deployProbe(ctx, workloadProxy, workload)
@@ -140,6 +154,7 @@ func (l *managedLane) rotateCA(specCtx SpecContext) {
 	oldKubeconfig := l.kubeconfigValue(ctx, c)
 
 	probe := startDisruptionProbe(ctx, workload)
+	l.setPoolPolicy(ctx, c, initialPoolName, infrav1.WorkerUpdatePolicyAutomatic)
 	rotateAfter := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
 	cp, err := getControlPlane(ctx, c, l.cluster())
 	Expect(err).NotTo(HaveOccurred())
@@ -167,9 +182,30 @@ func (l *managedLane) rotateCA(specCtx SpecContext) {
 	}, l.intervals("wait-ca-rotation")).Should(Succeed())
 	l.expectMasterUpdateHeld(ctx, c)
 
-	// CAPIBM asks IBM to rotate only once every worker was replaced; stop the drain proof right then, while the old
-	// certificate of the probe's client still works. Every poll records the WorkerReplaceRequested events first: the
-	// replacements can take longer than the hour the management cluster keeps an event.
+	// CAPIBM replaces the Automatic pool's workers itself, and the rotation then waits for the owner of the Manual pool.
+	// Every poll records the WorkerReplaceRequested events first: the replacements can take longer than the hour the
+	// management cluster keeps an event.
+	eventually(ctx, func(g Gomega) {
+		l.recordReplaceRequests(ctx, g, c, requests, replaced)
+		current, err := getControlPlane(ctx, c, l.cluster())
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(conditions.GetReason(current, controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition)).To(
+			Equal(controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForWorkerRolloutReason),
+			"CertificateAuthorityUpToDate: %s", caConditionText(current))
+	}, l.intervals("wait-ca-rotation")).Should(Succeed())
+	l.expectManualPoolWaits(ctx, c, requests, workersOf)
+
+	// The owner's rollout.after, after the cutoff, replaces the Manual pool's worker; CAPIBM asks IBM to rotate only once
+	// every worker was replaced. Stop the drain proof right then, while the old certificate of the probe's client still
+	// works.
+	manualPool, err := getPool(ctx, c, l.poolKey(extraPoolName))
+	Expect(err).NotTo(HaveOccurred())
+	after := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
+	Byf("Setting spec.rollout.after of pool %s to %s, as the owner of a Manual pool does for a CA rotation", extraPoolName,
+		after.Format(time.RFC3339))
+	poolPatch := client.MergeFrom(manualPool.DeepCopy())
+	manualPool.Spec.Rollout.After = after
+	Expect(c.Patch(ctx, manualPool, poolPatch)).To(Succeed())
 	eventually(ctx, func(g Gomega) {
 		l.recordReplaceRequests(ctx, g, c, requests, replaced)
 		current, err := getControlPlane(ctx, c, l.cluster())
@@ -185,7 +221,7 @@ func (l *managedLane) rotateCA(specCtx SpecContext) {
 		}
 	}
 	probe.stopAndExpectDrained(ctx, workload, "CA rotation", pins, len(before))
-	l.expectReplacedWithoutUpdate(ctx, c, requests, replaced)
+	l.expectReplacedWithUpdate(ctx, c, requests, workersOf)
 	l.expectControlPlaneEvent(ctx, c, managed.EventCARotationRotateRequested)
 
 	eventually(ctx, func(g Gomega) {
@@ -196,6 +232,7 @@ func (l *managedLane) rotateCA(specCtx SpecContext) {
 		g.Expect(condition.Status).To(Equal(metav1.ConditionTrue), "%s: %s", condition.Reason, condition.Message)
 		g.Expect(condition.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotationCompleteReason))
 	}, l.intervals("wait-ca-rotation")).Should(Succeed())
+	l.setPoolPolicy(ctx, c, initialPoolName, infrav1.WorkerUpdatePolicyManual)
 
 	cp, err = getControlPlane(ctx, c, l.cluster())
 	Expect(err).NotTo(HaveOccurred())
@@ -222,6 +259,62 @@ func (l *managedLane) rotateCA(specCtx SpecContext) {
 
 	l.expectControlPlaneEvent(ctx, c, managed.EventCARotationCompleted)
 	deletePinnedPods(ctx, fresh, l.intervals("wait-probe")...)
+}
+
+// expectManualPoolWaits checks, for manualHold once the rotation waits for the owner, that CAPIBM replaces no worker of
+// the added pool, whose spec.workerUpdates.policy is Manual: its providerIDList keeps its workers from before the
+// rotation, no worker disruption starts and no WorkerReplaceRequested event names its worker; WorkersUpToDate is False
+// with reason CARotationWaitingForRollout and names the cutoff to set spec.rollout.after after; status.caRotation counts
+// the worker for that cutoff; and the control plane keeps WaitingForWorkerRollout, names the pool, and sends no rotate.
+//
+// Parameters:
+//   - ctx bounds the requests.
+//   - c is a management cluster client with managedScheme.
+//   - requests is the record of the replace requests the step keeps; the check reads the events into it.
+//   - workersOf are the IBM worker IDs of each of the lane's pools from before the rotation, by pool name.
+func (l *managedLane) expectManualPoolWaits(ctx context.Context, c client.Client, requests managedtools.ReplaceRequests,
+	workersOf map[string][]string) {
+	manualWorkers := workersOf[extraPoolName]
+	waits := func(g Gomega) {
+		l.recordReplaceRequests(ctx, g, c, requests, manualWorkers)
+		for _, worker := range manualWorkers {
+			g.Expect(requests[worker]).To(BeEmpty(), "CAPIBM asked IBM to replace worker %s of the Manual pool on its own", worker)
+		}
+		cp, err := getControlPlane(ctx, c, l.cluster())
+		g.Expect(err).NotTo(HaveOccurred())
+		cutoff := cp.Status.CertificateAuthority.Rotation.ReplaceWorkersCreatedBefore
+		g.Expect(cutoff.IsZero()).To(BeFalse(), "the rotation's cutoff")
+		g.Expect(cp.Status.CertificateAuthority.Rotation.RotateRequestTime.IsZero()).To(BeTrue(),
+			"no rotate while the Manual pool's worker waits: %s", caConditionText(cp))
+		condition := conditions.Get(cp, controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition)
+		g.Expect(condition).NotTo(BeNil())
+		g.Expect(condition.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForWorkerRolloutReason),
+			"CertificateAuthorityUpToDate: %s", condition.Message)
+		g.Expect(condition.Message).To(ContainSubstring(l.poolKey(extraPoolName).Name + ": 1 worker, waiting for its " +
+			"spec.rollout.after (Manual policy)"))
+		pool, err := getPool(ctx, c, l.poolKey(extraPoolName))
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(pool.Spec.WorkerUpdates.Policy).To(BeElementOf(infrav1.WorkerUpdatePolicy(""), infrav1.WorkerUpdatePolicyManual))
+		g.Expect(pool.Status.Disruption.Operation).To(BeEmpty(), "pool %s (Manual) status.disruption", pool.Name)
+		g.Expect(pool.Status.CARotation.WorkersToReplace).To(Equal(ptr.To(caExtraPoolReplicas)), "pool %s status.caRotation", pool.Name)
+		g.Expect(pool.Status.CARotation.WorkersCreatedBefore.Time).To(BeTemporally("==", cutoff.Time))
+		upToDate := currentCondition(pool, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCondition)
+		g.Expect(upToDate).NotTo(BeNil(), "pool %s condition %s for generation %d", pool.Name,
+			infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCondition, pool.Generation)
+		g.Expect(upToDate.Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason),
+			"pool %s: %s", pool.Name, upToDate.Message)
+		g.Expect(upToDate.Message).To(ContainSubstring("set spec.rollout.after to a time after " +
+			cutoff.UTC().Format(time.RFC3339)))
+		for _, worker := range manualWorkers {
+			g.Expect(slices.ContainsFunc(pool.Spec.ProviderIDList, func(providerID string) bool {
+				id, err := managedtools.WorkerIDOfProviderID(providerID)
+				return err == nil && id == worker
+			})).To(BeTrue(), "worker %s of the Manual pool %s is still there", worker, pool.Name)
+		}
+	}
+	Byf("Checking for %s that the CA rotation waits for the owner of the Manual pool %s", manualHold, extraPoolName)
+	eventually(ctx, waits, l.intervals("wait-contract")).Should(Succeed())
+	Consistently(ctx, waits, manualHold, 20*time.Second).Should(Succeed())
 }
 
 // expectMasterUpdateHeld raises spec.version by one minor (IKS_VERSION_UPGRADE_TO) while IBM waits for the workers of
@@ -323,27 +416,27 @@ func (l *managedLane) recordReplaceRequests(ctx context.Context, g Gomega, c cli
 	requests.Record(messages, workers)
 }
 
-// expectReplacedWithoutUpdate checks that the CA rotation replaced the workers of the lane's pools, which keep the
-// Manual policy, with update=false: every WorkerReplaceRequested message recorded for them names update=false and the
-// reason CARotationRequested, and each replaced worker has one. It reads the events once more first, for a request that
-// the last poll of the wait did not see yet.
+// expectReplacedWithUpdate checks that every replace of the rotation took IBM's update: each worker of the Automatic
+// initial pool has a WorkerReplaceRequested message, and every one of them says update=true (CAPIBM replaced them on
+// its own, for the rotation or for another reason the Automatic policy acts on, such as a fix pack IBM published
+// meanwhile), and the worker of the Manual added pool was replaced by the owner's spec.rollout.after, whose message says
+// "with update=true (RolloutRequested)". It reads the events once more first, for a request that the last poll of the
+// wait did not see yet.
 //
 // Parameters:
 //   - ctx bounds the requests.
 //   - c is a management cluster client.
-//   - requests is the record of the wait for the rotate (recordReplaceRequests).
-//   - workers are the IBM worker IDs of the workers the rotation replaced.
-func (l *managedLane) expectReplacedWithoutUpdate(ctx context.Context, c client.Client, requests managedtools.ReplaceRequests,
-	workers []string) {
-	for _, pool := range caRollingPools {
-		current, err := getPool(ctx, c, l.poolKey(pool.name))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(current.Spec.WorkerUpdates.Policy).To(Equal(infrav1.WorkerUpdatePolicyManual), "pool %s keeps the Manual policy", current.Name)
-	}
+//   - requests is the record of the waits (recordReplaceRequests).
+//   - workersOf are the IBM worker IDs of each of the lane's pools from before the rotation, by pool name.
+func (l *managedLane) expectReplacedWithUpdate(ctx context.Context, c client.Client, requests managedtools.ReplaceRequests,
+	workersOf map[string][]string) {
+	all := append(slices.Clone(workersOf[initialPoolName]), workersOf[extraPoolName]...)
 	eventually(ctx, func(g Gomega) {
-		l.recordReplaceRequests(ctx, g, c, requests, workers)
-		g.Expect(requests.Check(workers, "with update=false (CARotationRequested)")).To(Succeed(),
-			"a CA rotation keeps the minor of a Manual pool's workers, one WorkerReplaceRequested event per replaced worker")
+		l.recordReplaceRequests(ctx, g, c, requests, all)
+		g.Expect(requests.Check(workersOf[initialPoolName], "with update=true (")).To(Succeed(),
+			"CAPIBM replaced the Automatic pool's workers with IBM's update, one WorkerReplaceRequested event per replaced worker")
+		g.Expect(requests.Check(workersOf[extraPoolName], "with update=true (RolloutRequested)")).To(Succeed(),
+			"the owner's spec.rollout.after replaced the Manual pool's worker with IBM's update")
 	}, l.intervals("wait-contract")).Should(Succeed())
 }
 

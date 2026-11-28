@@ -156,10 +156,12 @@ func TestIKSWorkerRolloutWaitCoversEveryReplacement(t *testing.T) {
 }
 
 // TestCARotationWaitCoversTheRotation guards the interval with which the opt-in CA rotation lane waits for each step
-// of the rotation it asks CAPIBM for (managed_carotation_test.go): the longest wait spans IBM's create step, the drained
-// replacement of the lane's 3 workers and IBM's rotate step. IBM's steps took up to 50 and 45 minutes when observed
-// (IKS 1.36 and ROKS 4.22, 2026-11-26), a replacement gets the 20 minutes of wait-worker-rollout, and CAPIBM looks at a
-// rotation that waits for the pools every 5 minutes, at most twice in a row.
+// of the rotation it asks CAPIBM for (managed_carotation_test.go): no wait spans more than IBM's create step, the
+// drained replacement of the lane's 3 workers and IBM's rotate step together (the lane waits for the Automatic pool's
+// replacements and, after the owner's spec.rollout.after, for the Manual pool's apart, so the sum is a bound). IBM's
+// steps took up to 50 and 45 minutes when observed (IKS 1.36 and ROKS 4.22, 2026-11-26), a replacement gets the 20
+// minutes of wait-worker-rollout, and CAPIBM looks at a rotation that waits for the pools every 5 minutes, at most
+// twice in a row.
 func TestCARotationWaitCoversTheRotation(t *testing.T) {
 	const (
 		// observedCreateStep and observedRotateStep are the longest IBM CA steps observed.

@@ -23,12 +23,14 @@ import (
 	"strings"
 )
 
-// This file holds the pure part of the CA rotation lane's check that CAPIBM replaced each worker of its Manual pools
-// with update=false. CAPIBM records one WorkerReplaceRequested event per ReplaceWorker call ("asked IBM to replace
-// worker <id> of pool <pool> with update=<flag> (<reason>)"), and the kind management cluster keeps events for
-// kube-apiserver's default --event-ttl of one hour, while the replacements of a rotation take up to an hour or more. So
-// the lane records the messages on every poll of its wait for the rotate (ReplaceRequests.Record) instead of reading
-// them once at the end, when the first ones may have expired, and checks the record afterwards (ReplaceRequests.Check).
+// This file holds the pure part of the CA rotation lane's check of how each worker was replaced: CAPIBM replaced the
+// Automatic pool's workers on its own with IBM's update, and the owner's spec.rollout.after replaced the Manual pool's
+// worker with it (CAPIBM sends every replace with update=true, and replaces no worker of a Manual pool on its own).
+// CAPIBM records one WorkerReplaceRequested event per ReplaceWorker call ("asked IBM to replace worker <id> of pool
+// <pool> with update=<flag> (<reason>)"), and the kind management cluster keeps events for kube-apiserver's default
+// --event-ttl of one hour, while the replacements of a rotation take up to an hour or more. So the lane records the
+// messages on every poll of its waits (ReplaceRequests.Record) instead of reading them once at the end, when the first
+// ones may have expired, and checks the record afterwards (ReplaceRequests.Check).
 
 // WorkerIDOfProviderID returns the IBM worker ID that a CAPIBM provider ID ends with: CAPIBM writes
 // ibm://<account>///<cluster ID>/<worker ID> into spec.providerIDList. It returns an error naming the provider ID when
@@ -71,7 +73,7 @@ func (r ReplaceRequests) Record(messages []string, workers []string) {
 //
 // Parameters:
 //   - workers are the IBM worker IDs the step expects to be replaced; at least one.
-//   - want is the text every message must contain, for example "with update=false (CARotationRequested)".
+//   - want is the text every message must contain, for example "with update=true (RolloutRequested)".
 func (r ReplaceRequests) Check(workers []string, want string) error {
 	if len(workers) == 0 {
 		return errors.New("no worker to check; pass the IBM worker IDs the step expects to be replaced")
