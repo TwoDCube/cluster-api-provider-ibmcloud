@@ -639,7 +639,8 @@ func credentialsRejection(identity, action string, err error) string {
 // Parameters:
 //   - identity is the Description of the identity IBM refused.
 //   - action says what the call did.
-//   - reference is IBM's code (cpIBMCode); "" when IBM sent none.
+//   - reference follows the HTTP status: IBM's code (cpIBMCode), or a caller's longer text naming IBM's code and
+//     description; "" when IBM sent neither.
 //   - resourceGroupID is the resource group the roles are needed on.
 func cpPermissionDeniedMessage(identity, action, reference, resourceGroupID string) string {
 	return fmt.Sprintf("IBM Cloud refused %s with HTTP 403%s: the credentials of %s need %s on resource group %s; %s",
