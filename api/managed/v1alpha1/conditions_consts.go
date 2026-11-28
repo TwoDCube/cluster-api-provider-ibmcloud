@@ -268,8 +268,9 @@ const (
 	// replaced yet: CAPIBM replaces no worker of a Manual pool on its own, for a CA rotation neither, and IBM rotates to
 	// the new CA only once every such worker is replaced. The
 	// message counts them, names the cutoff, and says to set spec.rollout.after to a time after it (which replaces them,
-	// one at a time and drained, with IBM's update) or spec.workerUpdates.policy to Automatic; with a spec.rollout.after
-	// ahead it names when that replaces them. status.caRotation.workersToReplace counts them for the control plane.
+	// drained, as spec.rollout.strategy says, onto the control plane's minor) or spec.workerUpdates.policy to Automatic;
+	// with a spec.rollout.after ahead it names when that replaces them. status.caRotation.workersToReplace counts them
+	// for the control plane.
 	IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason = "CARotationWaitingForRollout"
 
 	// IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemNotAppliedReason surfaces while a worker whose Node joined
@@ -298,7 +299,9 @@ const (
 	// IBMCloudManagedMachinePoolWorkersUpToDateWorkersNotReadyReason surfaces while a replacement waits to start because
 	// another worker of the pool is not deployed, healthy and Ready for minReadySeconds: a replacement completes only once
 	// every worker of the pool is, so it starts only then, and a worker that stays broken holds the rollout of its own
-	// pool instead of the disruption token of the whole Cluster. The message names the workers. It is the token
+	// pool instead of the disruption token of the whole Cluster. The message names the workers. A surge cycle that would take
+	// the pool's available workers below the desired workers minus maxUnavailable reports it too, keeping its surge
+	// workers up and the Cluster's disruption token released until the worker recovers. It is the token
 	// WorkerPoolReady uses for workers of the pool that are not ready.
 	IBMCloudManagedMachinePoolWorkersUpToDateWorkersNotReadyReason = "WorkersNotReady"
 
@@ -330,7 +333,8 @@ const (
 	IBMCloudManagedMachinePoolWorkersUpToDateWaitingForWorkloadClusterReason = "WaitingForWorkloadCluster"
 
 	// IBMCloudManagedMachinePoolWorkersUpToDateAutoRebalanceDisabledReason surfaces when the victim's zone has IBM
-	// auto-rebalance disabled; the message gives the CLI fix.
+	// auto-rebalance disabled, when a zone of IBM's pool has it off before a surge cycle starts (a resize would add no
+	// worker there), or while a surge cycle waits for a new worker in such a zone; the message gives the CLI fix.
 	IBMCloudManagedMachinePoolWorkersUpToDateAutoRebalanceDisabledReason = "AutoRebalanceDisabled"
 
 	// IBMCloudManagedMachinePoolWorkersUpToDateReplacementNotCreatedReason surfaces when IBM created no new worker within
@@ -352,6 +356,67 @@ const (
 	// IBM's error code; the replacement is requested again at most once every 3 minutes. It is the token WorkerPoolReady
 	// and Deleting use for a failed IBM call.
 	IBMCloudManagedMachinePoolWorkersUpToDateIBMAPIErrorReason = "IBMAPIError"
+
+	// IBMCloudManagedMachinePoolWorkersUpToDateSurgingReason surfaces while a surge cycle waits for the workers IBM adds
+	// to the pool: deployed, healthy and their Nodes Ready for minReadySeconds. The message names the cycle, the sizes and
+	// the workers it waits for.
+	IBMCloudManagedMachinePoolWorkersUpToDateSurgingReason = "Surging"
+
+	// IBMCloudManagedMachinePoolWorkersUpToDateSurgeRefusedReason surfaces when IBM refused the resize that grows the pool
+	// for a surge cycle (quota, subnet addresses, any code), or when IBM's pool did not show it after 4 requests, whether
+	// IBM's answers to them were lost (a timeout, a server error, a rate limit or a status CAPIBM has no rule for) or IBM
+	// accepted them (the cycle ends and releases the Cluster's disruption token). The message carries IBM's HTTP status, code and
+	// description (one line, at most 256 characters, kept in status.rollout.surgeHold.message for as long as the hold
+	// lasts), when CAPIBM asks again (status.rollout.surgeHold.retryTime) and how to replace in place instead (maxSurge
+	// 0, maxUnavailable 1); CAPIBM never switches to the in-place path on its own.
+	IBMCloudManagedMachinePoolWorkersUpToDateSurgeRefusedReason = "SurgeRefused"
+
+	// IBMCloudManagedMachinePoolWorkersUpToDateSurgeWorkerFailedReason surfaces when a worker IBM added for a surge
+	// reached a definitive failed state (provision_failed, deploy_failed): the cycle gives its workers back and CAPIBM
+	// asks again later. The message carries the worker's state and IBM's message (status.rollout.surgeHold.message) for
+	// as long as the hold lasts; while the cycle removes its workers, the removal's reasons carry it too.
+	IBMCloudManagedMachinePoolWorkersUpToDateSurgeWorkerFailedReason = "SurgeWorkerFailed"
+
+	// IBMCloudManagedMachinePoolWorkersUpToDateSurgeWorkerStuckReason surfaces when a worker IBM added for a surge was not
+	// available an hour after the resize while IBM still worked on it, or a zone got no new worker by then: the cycle
+	// gives its workers back and CAPIBM asks again later. The message carries the worker's state and IBM's message, or the
+	// zone (status.rollout.surgeHold.message), for as long as the hold lasts.
+	IBMCloudManagedMachinePoolWorkersUpToDateSurgeWorkerStuckReason = "SurgeWorkerStuck"
+
+	// IBMCloudManagedMachinePoolWorkersUpToDateSurgeNotAppliedReason surfaces when IBM created surge workers on another
+	// version or operating system than a replacement with update=true gives: the cycle gave them back, and no surge
+	// starts until IBM lists another newest worker version or the owner changes spec.rollout, spec.workerUpdates.policy
+	// or spec.operatingSystem.
+	IBMCloudManagedMachinePoolWorkersUpToDateSurgeNotAppliedReason = "SurgeNotApplied"
+
+	// IBMCloudManagedMachinePoolWorkersUpToDateSurgeNotSupportedReason surfaces when the surge path is switched off in
+	// CAPIBM (SurgeSupported) and maxSurge resolves above 0: the message names the in-place setting.
+	IBMCloudManagedMachinePoolWorkersUpToDateSurgeNotSupportedReason = "SurgeNotSupported"
+
+	// IBMCloudManagedMachinePoolWorkersUpToDateSurgeExceedsPoolLimitReason surfaces when not even one more worker per zone
+	// fits the 500 workers spec.providerIDList can list: no surge cycle starts.
+	IBMCloudManagedMachinePoolWorkersUpToDateSurgeExceedsPoolLimitReason = "SurgeExceedsPoolLimit"
+
+	// IBMCloudManagedMachinePoolWorkersUpToDateWaitingForPoolSizeReason surfaces while a surge cycle cannot start or go
+	// on because IBM's pool is not at the size the cycle expects: before a cycle, IBM's size or a zone's worker count is
+	// not the MachinePool's; during one, IBM's pool asks for more than the cycle's grown size (another actor resized it),
+	// a zone holds more than the base after the cycle's removal with workers the cycle did not create, or IBM added
+	// workers to a zone again after the cycle removed the ones it added before (status.disruption.surge.extraRemovalRounds);
+	// and while a cycle rebuilt from its annotation waits for a resize IBM may still show. A zone with IBM's
+	// auto-rebalance off is AutoRebalanceDisabled.
+	IBMCloudManagedMachinePoolWorkersUpToDateWaitingForPoolSizeReason = "WaitingForPoolSize"
+
+	// IBMCloudManagedMachinePoolWorkersUpToDateSettlingPoolSizeReason surfaces while a surge cycle, its workers removed,
+	// resizes the pool back to its base, which removes no worker and turns IBM's auto-rebalance back on. A resize back
+	// IBM's pool does not show is sent again after a doubling delay, and the message carries IBM's answer to the latest
+	// when it did not say whether IBM took it (status.disruption.surge.lastResizeError); after 4 such requests the cycle
+	// releases the Cluster's disruption token and keeps its record.
+	IBMCloudManagedMachinePoolWorkersUpToDateSettlingPoolSizeReason = "SettlingPoolSize"
+
+	// IBMCloudManagedMachinePoolWorkersUpToDateInvalidConfigurationReason surfaces when the rollout cannot be planned from
+	// the object: the surge-cycle annotation does not parse or IBM's pool contradicts it, or spec.rollout.strategy holds a
+	// value CEL would reject. The message names the field or annotation and the fix.
+	IBMCloudManagedMachinePoolWorkersUpToDateInvalidConfigurationReason = "InvalidConfiguration"
 )
 
 // Draining is an activity condition (v1beta2 style): True while CAPIBM drains Nodes of the pool.
