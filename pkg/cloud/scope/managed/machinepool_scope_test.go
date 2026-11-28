@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
 	clocktesting "k8s.io/utils/clock/testing"
@@ -190,12 +191,16 @@ func newPoolFixture(t *testing.T) *poolFixture {
 	return f
 }
 
-// poolObject returns an IBMCloudManagedMachinePool of the test Cluster in both zones.
+// poolObject returns an IBMCloudManagedMachinePool of the test Cluster in both zones. It replaces due workers in place
+// one at a time (spec.rollout.strategy maxSurge 0, maxUnavailable 1), the behaviour every replace test of this package
+// was written for: the in-place path with maxUnavailable 1 makes exactly the decisions CAPIBM made before the strategy
+// existed, which these tests keep as the regression bar. The surge tests use surgePoolObject.
 //
 // Parameters:
 //   - name is the object's name.
 //   - poolName is spec.poolName.
 func poolObject(name, poolName string) *infrav1.IBMCloudManagedMachinePool {
+	zero, one := intstr.FromInt32(0), intstr.FromInt32(1)
 	return &infrav1.IBMCloudManagedMachinePool{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: poolTestNamespace, Name: name, UID: types.UID("uid-" + name),
@@ -205,6 +210,8 @@ func poolObject(name, poolName string) *infrav1.IBMCloudManagedMachinePool {
 			PoolName: poolName,
 			Flavor:   poolTestFlavor,
 			Zones:    []infrav1.WorkerPoolZone{{Name: "us-south-1"}, {Name: "us-south-2"}},
+			Rollout: infrav1.PoolRolloutSpec{Strategy: infrav1.PoolRolloutStrategy{
+				RollingUpdate: infrav1.PoolRolloutStrategyRollingUpdate{MaxSurge: &zero, MaxUnavailable: &one}}},
 		},
 	}
 }
