@@ -1853,7 +1853,7 @@ func (s *ControlPlaneScope) fetchKubeconfigParts(ctx context.Context, clients *c
 		return parts, nil
 	}
 	management := s.ControlPlane.Spec.Endpoints.Management
-	admin, err := clients.kubernetes.GetAdminKubeconfig(ctx, c.ID, AdminKubeconfigEndpoint(management))
+	admin, err := clients.kubernetes.GetAdminKubeconfig(ctx, c.ID, s.InfraCluster.Spec.ResourceGroup.ID, AdminKubeconfigEndpoint(management))
 	if err != nil {
 		return nil, s.fetchFailed(ctx, clients, kubernetesservice.OpGetAdminKubeconfig, "fetching the admin kubeconfig of IBM cluster "+c.ID, err)
 	}
@@ -1922,7 +1922,7 @@ func (s *ControlPlaneScope) caFor(ctx context.Context, clients *controlPlaneClie
 		parts.ca, parts.caFetched = parts.kubeconfigCA, true
 		return parts.ca, nil
 	}
-	ca, err := clients.kubernetes.GetCACertificate(ctx, c.ID)
+	ca, err := clients.kubernetes.GetCACertificate(ctx, c.ID, s.InfraCluster.Spec.ResourceGroup.ID)
 	if err != nil {
 		return nil, s.fetchFailed(ctx, clients, kubernetesservice.OpGetCACertificate, "fetching the CA of IBM cluster "+c.ID, err)
 	}
