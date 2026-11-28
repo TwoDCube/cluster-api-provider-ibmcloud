@@ -1038,7 +1038,7 @@ func testCARotationWaitsForAManualPool(t *testing.T) {
 	f.setPoolCARotation(cutoff, 0)
 	f.clock.SetTime(f.clock.Now().Add(5 * time.Minute))
 	gomock.InOrder(f.expectObserve(ready), f.expectPools(caIBMPools()),
-		f.kube.EXPECT().RotateCACertificate(gomock.Any(), cpIKSClusterID).Return(nil))
+		f.kube.EXPECT().RotateCACertificate(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(nil))
 	_, err = f.reconcile()
 	g.Expect(err).NotTo(HaveOccurred())
 	f.caCondition(g, metav1.ConditionFalse, "RotatingCertificateAuthority")

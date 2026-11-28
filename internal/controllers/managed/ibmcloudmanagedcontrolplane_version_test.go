@@ -1027,7 +1027,7 @@ func TestControlPlaneVersionSkewNamesThePools(t *testing.T) {
 	workers := controlPlaneTestWorkers("1.34.9_1520", "1.34.9_1520", "1.36.5_1540")
 	workers[0].PoolID, workers[1].PoolID, workers[2].PoolID = "p-held", "p-follows", "p-held"
 	f.expectObserve(cpCluster("normal"))
-	gomock.InOrder(f.expectVersions(), f.expectWorkers(workers)) // no UpdateControlPlaneVersion: gomock fails the test on one
+	gomock.InOrder(f.expectUpgrades(), f.expectWorkers(workers)) // no UpdateControlPlaneVersion: gomock fails the test on one
 
 	_, err := f.reconcile()
 
@@ -1065,7 +1065,7 @@ func TestControlPlaneVersionSkewPoolListFailure(t *testing.T) {
 	f.expectObserve(cpCluster("normal"))
 	listWorkers := f.expectWorkers(controlPlaneTestWorkers("1.36.5_1540", "1.36.5_1540")).
 		Do(func(context.Context, string) { workersListed.Store(true) })
-	gomock.InOrder(f.expectVersions(), listWorkers) // no UpdateControlPlaneVersion: gomock fails the test on one
+	gomock.InOrder(f.expectUpgrades(), listWorkers) // no UpdateControlPlaneVersion: gomock fails the test on one
 
 	_, err := f.reconcile()
 

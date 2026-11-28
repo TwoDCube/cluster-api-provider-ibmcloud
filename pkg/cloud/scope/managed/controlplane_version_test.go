@@ -29,6 +29,8 @@ import (
 	clocktesting "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
 
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/util/conditions"
 
@@ -803,8 +805,13 @@ func TestReconcileControlPlaneVersionAvailableVersions(t *testing.T) {
 		kube.EXPECT().ListWorkers(gomock.Any(), "c1").Return(nil, nil)
 		kube.EXPECT().UpdateControlPlaneVersion(gomock.Any(), "c1", "1.37").Return(nil)
 		cp := newControlPlane("1.37")
+		// The worker skew guard also lists the Cluster's IBMCloudManagedMachinePools from the management cluster
+		// (controlPlaneWorkers, for the pools the BlockedByWorkerSkew message names), so the client must know their
+		// kind; with the default scheme that listing fails and no update is requested.
+		params := newCPScopeParams(&cpScopeBuilder{kubernetes: kube})
+		params.Client = fake.NewClientBuilder().WithScheme(cpScopeScheme(t)).Build()
 
-		run(g, newCPScopeParams(&cpScopeBuilder{kubernetes: kube}), cp, controlPlane)
+		run(g, params, cp, controlPlane)
 
 		g.Expect(cp.Status.ControlPlaneVersion.Available).To(Equal([]string{"1.37"}), "the control plane still runs 1.36")
 		g.Expect(cp.Status.VersionUpdateRequest.Version).To(Equal("1.37"))

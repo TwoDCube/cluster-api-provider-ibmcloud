@@ -855,15 +855,21 @@ func TestDecideControlPlaneAction(t *testing.T) {
 		{name: "OpenShift 4.22 to 5.0 while a worker runs 4.21 blocks (across a major the control plane's minor is the lowest)",
 			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByWorkerSkewReason,
 			// CAPIBM's own default across a major, named as such and with the minor it checks, never as IBM's refusal or
-			// as a count of minors across two majors.
+			// as a count of minors across two majors, followed, as within a major, by what brings the pool's workers onto
+			// the control plane's minor under its policy (skewRemedy).
 			message: []string{"CAPIBM requests the control plane update to 5.0, a new major, only once every worker runs at least " +
 				"4.22, the control plane's minor (IBM documents no worker rule across a major, and CAPIBM never forces an update), " +
-				"and an older minor runs on worker w-421; the update waits until CAPIBM has replaced them with workers of " +
-				"the control plane's minor"},
+				"and an older minor runs on worker w-421; the update waits until they run the control plane's minor: " +
+				"IBMCloudManagedMachinePool roks-default (spec.workerUpdates.policy Manual) keeps its workers on their minor: " +
+				"set its spec.rollout.after to replace them onto the control plane's minor, or set its spec.workerUpdates.policy: " +
+				"Automatic"},
 			absent: []string{"IBM refuses", "minor(s) below"},
 			in: func() ControlPlaneVersionInput {
 				in := roksOn422(fx, "5.0")
-				in.Workers = append(in.Workers, controlPlaneWorker("w-421", "4.21.40_1540_openshift"))
+				lagging := controlPlaneWorker("w-421", "4.21.40_1540_openshift")
+				lagging.PoolID = "p-roks"
+				in.Workers = append(in.Workers, lagging)
+				in.Pools = []ControlPlaneSkewPool{{Name: "roks-default", PoolID: "p-roks", Policy: infrav1.WorkerUpdatePolicyManual}}
 				return in
 			}},
 		{name: "OpenShift 4.22 to 4.23 while a worker runs 4.21 is allowed (IBM's one-minor rule within a major)",
