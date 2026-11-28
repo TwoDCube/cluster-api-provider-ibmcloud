@@ -202,7 +202,8 @@ func TestClusterServiceDeleteCluster(t *testing.T) {
 			g := NewWithT(t)
 			fake := newFakeIBM(t)
 
-			err := fake.clusterService("rg-e2e").DeleteCluster(context.Background(), "c0aaaaaaaaaaaaaaaaaa", tc.options)
+			// The listing is not scoped: the DELETE carries the cluster's own resource group, never the listing's.
+			err := fake.clusterService("").DeleteCluster(context.Background(), "c0aaaaaaaaaaaaaaaaaa", "rg-e2e", tc.options)
 
 			g.Expect(err).NotTo(HaveOccurred())
 			requests := fake.recorded()
@@ -223,7 +224,7 @@ func TestClusterServiceDeleteClusterRefusesAnInvalidStorageChoiceWithoutARequest
 			g := NewWithT(t)
 			fake := newFakeIBM(t)
 
-			err := fake.clusterService("").DeleteCluster(context.Background(), "c0aaaaaaaaaaaaaaaaaa",
+			err := fake.clusterService("").DeleteCluster(context.Background(), "c0aaaaaaaaaaaaaaaaaa", "rg-e2e",
 				kubernetesservice.DeleteClusterOptions{PersistentStorage: storage})
 
 			g.Expect(err).To(MatchError(ContainSubstring(fmt.Sprintf(`the persistent storage choice %q is neither "Retain" `+
@@ -239,7 +240,7 @@ func TestClusterServiceDeleteClusterRefusesAnInvalidRegistryBucketChoiceWithoutA
 			g := NewWithT(t)
 			fake := newFakeIBM(t)
 
-			err := fake.clusterService("").DeleteCluster(context.Background(), "c0aaaaaaaaaaaaaaaaaa",
+			err := fake.clusterService("").DeleteCluster(context.Background(), "c0aaaaaaaaaaaaaaaaaa", "rg-e2e",
 				kubernetesservice.DeleteClusterOptions{PersistentStorage: kubernetesservice.DeletePersistentStorage,
 					RegistryBucket: bucket})
 
@@ -256,11 +257,32 @@ func TestClusterServiceDeleteClusterRefusesNamesWithoutARequest(t *testing.T) {
 			g := NewWithT(t)
 			fake := newFakeIBM(t)
 
-			err := fake.clusterService("").DeleteCluster(context.Background(), value,
+			err := fake.clusterService("").DeleteCluster(context.Background(), value, "rg-e2e",
 				kubernetesservice.DeleteClusterOptions{PersistentStorage: kubernetesservice.RetainPersistentStorage})
 
 			g.Expect(err).To(MatchError(ContainSubstring("is not an IBM cluster ID")))
 			g.Expect(err).To(MatchError(ContainSubstring("never by name")))
+			g.Expect(fake.recorded()).To(BeEmpty())
+		})
+	}
+}
+
+// TestClusterServiceDeleteClusterRefusesAnEmptyResourceGroupWithoutARequest pins that a DELETE never goes out without
+// the cluster's resource group, which IBM needs on every request that names a cluster, Confirmed by the IKS API team
+// (2026-11-28), not even from a client whose listing is scoped to a group.
+func TestClusterServiceDeleteClusterRefusesAnEmptyResourceGroupWithoutARequest(t *testing.T) {
+	for _, scope := range []string{"", "rg-e2e"} {
+		t.Run(fmt.Sprintf("listing scope %q", scope), func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIBM(t)
+
+			err := fake.clusterService(scope).DeleteCluster(context.Background(), "c0aaaaaaaaaaaaaaaaaa", "",
+				kubernetesservice.DeleteClusterOptions{PersistentStorage: kubernetesservice.DeletePersistentStorage})
+
+			g.Expect(err).To(MatchError("DeleteCluster: the resource group of cluster c0aaaaaaaaaaaaaaaaaa is empty; pass the " +
+				"ResourceGroupID that ListClusters returned for it, which IBM needs as X-Auth-Resource-Group on every request " +
+				"that names a cluster"))
+			g.Expect(IsNotFound(err)).To(BeFalse(), "a refused request is never a cluster that is gone")
 			g.Expect(fake.recorded()).To(BeEmpty())
 		})
 	}
@@ -282,7 +304,7 @@ func TestClusterServiceDeleteClusterErrors(t *testing.T) {
 			fake := newFakeIBM(t)
 			fake.deleteStatus["c0aaaaaaaaaaaaaaaaaa"] = tc.status
 
-			err := fake.clusterService("").DeleteCluster(context.Background(), "c0aaaaaaaaaaaaaaaaaa",
+			err := fake.clusterService("").DeleteCluster(context.Background(), "c0aaaaaaaaaaaaaaaaaa", "rg-e2e",
 				kubernetesservice.DeleteClusterOptions{PersistentStorage: kubernetesservice.RetainPersistentStorage,
 					RegistryBucket: kubernetesservice.DeleteRegistryBucket})
 

@@ -68,11 +68,13 @@ type ClusterLister interface {
 // ClusterAPI is what the janitor needs from IBM Cloud Kubernetes Service. ClusterService implements it.
 type ClusterAPI interface {
 	ClusterLister
-	// DeleteCluster deletes one cluster by its IBM cluster ID; a name is refused (see ValidateClusterID). options are
-	// what the DELETE asks IBM to delete with the cluster: its persistent storage (Retain or Delete, see
+	// DeleteCluster deletes one cluster by its IBM cluster ID; a name is refused (see ValidateClusterID).
+	// resourceGroupID is the cluster's resource group from the listing, sent as X-Auth-Resource-Group, which IBM needs
+	// on every request that names a cluster, Confirmed by the IKS API team (2026-11-28); an empty one is refused.
+	// options are what the DELETE asks IBM to delete with the cluster: its persistent storage (Retain or Delete, see
 	// deleteResourcesQuery) and, for a ROKS cluster, its registry bucket (Retain or Delete; NoRegistryBucket for IKS,
 	// see registryBucketQuery); any other value is refused.
-	DeleteCluster(ctx context.Context, clusterID string, options kubernetesservice.DeleteClusterOptions) error
+	DeleteCluster(ctx context.Context, clusterID, resourceGroupID string, options kubernetesservice.DeleteClusterOptions) error
 }
 
 // PersistentStorageVariable is the e2e configuration variable that the managed flavor templates read into the control
@@ -193,7 +195,7 @@ func ValidateClusterID(id string) error {
 type ClusterService struct {
 	// sdk is the generated SDK client, built with the explicit URL, authenticator and HTTP client.
 	sdk *kubernetesserviceapiv1.KubernetesServiceApiV1
-	// resourceGroupID is sent as X-Auth-Resource-Group when not empty.
+	// resourceGroupID scopes ListClusters (sent as X-Auth-Resource-Group, and the answer filtered) when not empty.
 	resourceGroupID string
 }
 
@@ -259,12 +261,15 @@ func (s *ClusterService) ListClusters(ctx context.Context) ([]Cluster, error) {
 }
 
 // DeleteCluster implements ClusterAPI with DELETE /v1/clusters/{clusterID}?deleteResources=<false|true>, plus
-// deleteOpenShiftRegistryCOSBucket=<false|true> when options carry a registry bucket choice (a ROKS cluster). It
-// refuses, without a request, every value that is not an IBM cluster ID (ValidateClusterID) and every choice that is not
-// one of IBM's (deleteResourcesQuery, registryBucketQuery). On VPC, deleteResources=true asks IBM to delete only the
-// cluster's persistent storage, so the VPC resources stay either way and the inventory diff reports what IBM leaves
-// behind; deleteOpenShiftRegistryCOSBucket=true asks IBM to delete the registry bucket and its service key, which the
-// ROKS lane's bucket check verifies.
+// deleteOpenShiftRegistryCOSBucket=<false|true> when options carry a registry bucket choice (a ROKS cluster), and the
+// cluster's resource group as X-Auth-Resource-Group: IBM needs it on every request that names a cluster, Confirmed by
+// the IKS API team (2026-11-28), whatever group, if any, scopes the listing; without it IBM answered requests for a
+// live cluster with the 404 A0006 it also answers for a deleted one, which the janitor would take for a cluster already
+// gone. It refuses, without a request, every value that is not an IBM cluster ID (ValidateClusterID), an empty resource
+// group, and every choice that is not one of IBM's (deleteResourcesQuery, registryBucketQuery). On VPC,
+// deleteResources=true asks IBM to delete only the cluster's persistent storage, so the VPC resources stay either way
+// and the inventory diff reports what IBM leaves behind; deleteOpenShiftRegistryCOSBucket=true asks IBM to delete the
+// registry bucket and its service key, which the ROKS lane's bucket check verifies.
 //
 // COMPAT(container-services-go-sdk@61af133): RemoveClusterOptions has no deleteOpenShiftRegistryCOSBucket, although
 // IBM's published API description has the query parameter on the same operation. So DeleteCluster sends the SDK's own
@@ -277,11 +282,16 @@ func (s *ClusterService) ListClusters(ctx context.Context) ([]Cluster, error) {
 // Parameters:
 //   - ctx bounds the request.
 //   - clusterID is the IBM cluster ID from a ListClusters result, never its name.
+//   - resourceGroupID is the cluster's resource group from the same ListClusters result (Cluster.ResourceGroupID).
 //   - options are the deletion choices: PersistentStorage sends deleteResources (Retain false, Delete true),
 //     RegistryBucket sends deleteOpenShiftRegistryCOSBucket (Retain false, Delete true, NoRegistryBucket nothing).
-func (s *ClusterService) DeleteCluster(ctx context.Context, clusterID string, options kubernetesservice.DeleteClusterOptions) error {
+func (s *ClusterService) DeleteCluster(ctx context.Context, clusterID, resourceGroupID string, options kubernetesservice.DeleteClusterOptions) error {
 	if err := ValidateClusterID(clusterID); err != nil {
 		return err
+	}
+	if resourceGroupID == "" {
+		return fmt.Errorf("DeleteCluster: the resource group of cluster %s is empty; pass the ResourceGroupID that ListClusters "+
+			"returned for it, which IBM needs as X-Auth-Resource-Group on every request that names a cluster", clusterID)
 	}
 	deleteResources, err := deleteResourcesQuery(options.PersistentStorage)
 	if err != nil {
@@ -300,9 +310,7 @@ func (s *ClusterService) DeleteCluster(ctx context.Context, clusterID string, op
 	for name, value := range common.GetSdkHeaders("kubernetes_service_api", "V1", "RemoveCluster") {
 		builder.AddHeader(name, value)
 	}
-	if s.resourceGroupID != "" {
-		builder.AddHeader("X-Auth-Resource-Group", s.resourceGroupID)
-	}
+	builder.AddHeader("X-Auth-Resource-Group", resourceGroupID)
 	builder.AddQuery("deleteResources", deleteResources)
 	if sendBucket {
 		builder.AddQuery("deleteOpenShiftRegistryCOSBucket", deleteBucket)

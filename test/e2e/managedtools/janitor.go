@@ -294,7 +294,7 @@ func ExecutePlan(ctx context.Context, api ClusterAPI, plan DeletionPlan, dryRun 
 			report.Deleted = append(report.Deleted, cluster)
 			continue
 		}
-		err := api.DeleteCluster(ctx, cluster.ID, plan.deleteOptions(cluster))
+		err := api.DeleteCluster(ctx, cluster.ID, cluster.ResourceGroupID, plan.deleteOptions(cluster))
 		switch {
 		case err == nil:
 			report.Deleted = append(report.Deleted, cluster)
