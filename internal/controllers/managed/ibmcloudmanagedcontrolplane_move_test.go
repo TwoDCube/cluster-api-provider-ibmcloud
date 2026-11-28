@@ -17,6 +17,7 @@ limitations under the License.
 package managed
 
 import (
+	"context"
 	"net/http"
 	"testing"
 	"time"
@@ -85,7 +86,7 @@ func withMovedStatus(objs *cpObjects, moved *corev1.Secret) {
 
 // expectCAForProof expects the getCACert call of the proof (IKS: cluster CA trust), answered with ca.
 func (f *cpFixture) expectCAForProof(ca *testClusterCA) *gomock.Call {
-	return f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: ca.pem}, nil)
+	return f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(&kubernetesservice.CACertificate{PEM: ca.pem}, nil)
 }
 
 func TestControlPlaneMoveBinding(t *testing.T) {
@@ -300,10 +301,12 @@ func tokenKubeconfigValue(t *testing.T) []byte {
 func TestControlPlaneDeleteStoredKubeconfigProbe(t *testing.T) {
 	// notVisible is the IBMClusterNotVisible message of the test cluster; it names the credentials only by the
 	// description of the identity CAPIBM acts as.
-	notVisible := "The credentials of the CAPIBM controller identity cannot see IBM cluster iksclusterid00000001 in account " +
-		cpTestAccount + ", but its kubeconfig Secret still authenticates against it; check the account and IAM scope of those " +
-		"credentials. CAPIBM keeps the finalizer ibmcloudmanagedcontrolplane.controlplane.cluster.x-k8s.io and never deletes a " +
-		"cluster it cannot see; remove the finalizer by hand to orphan the IBM cluster"
+	notVisible := "The credentials of the CAPIBM controller identity cannot see IBM cluster iksclusterid00000001 in resource " +
+		"group " + testResourceGroupID + " of account " + cpTestAccount + ", but its kubeconfig Secret still authenticates " +
+		"against it; check that the cluster is in that resource group (spec.resourceGroup.id of the IBMCloudManagedCluster), " +
+		"and the account and IAM scope of those credentials. CAPIBM keeps the finalizer " +
+		"ibmcloudmanagedcontrolplane.controlplane.cluster.x-k8s.io and never deletes a cluster it cannot see; remove the " +
+		"finalizer by hand to orphan the IBM cluster"
 
 	for _, tc := range []struct {
 		name  string
@@ -316,29 +319,36 @@ func TestControlPlaneDeleteStoredKubeconfigProbe(t *testing.T) {
 			withMovedStatus(objs, moved)
 		}},
 	} {
-		t.Run(tc.name+"_404_while_the_stored_kubeconfig_authenticates_keeps_the_finalizer", func(t *testing.T) {
-			g := NewWithT(t)
-			creds := newKubeconfigCredentials(t, time.Hour)
-			objs := newDeletingCPObjects()
-			tc.setup(objs, movedSecret(t, creds))
-			f := newCPFixture(t, objs)
-			prober := &kubeconfigProber{t: t, answer: alwaysPassing("v1.36.5+IKS")}
-			f.r.Prober = prober
-			f.expectGetByID(nil) // 404; no DeleteCluster, no lookup by name
+		// The lookup by ID carries the resource group, and IBM answers 404 G0004 or A0006 alike for a cluster that is gone
+		// and for one it does not find in that group: either code goes through the stored-kubeconfig check.
+		for _, code := range []string{"G0004", "A0006"} {
+			t.Run(tc.name+"_404_"+code+"_while_the_stored_kubeconfig_authenticates_keeps_the_finalizer", func(t *testing.T) {
+				g := NewWithT(t)
+				creds := newKubeconfigCredentials(t, time.Hour)
+				objs := newDeletingCPObjects()
+				tc.setup(objs, movedSecret(t, creds))
+				f := newCPFixture(t, objs)
+				prober := &kubeconfigProber{t: t, answer: alwaysPassing("v1.36.5+IKS")}
+				f.r.Prober = prober
+				// 404; no DeleteCluster, no lookup by name.
+				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).
+					Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusNotFound, code))
+				f.expectListed()
 
-			result, err := f.reconcile()
+				result, err := f.reconcile()
 
-			g.Expect(err).NotTo(HaveOccurred())
-			expectRequeue(g, result, 15*time.Minute)
-			condition := expectCondition(g, expectDeleting(g, f, controlplanev1.IBMCloudManagedControlPlaneDeletingIBMClusterNotVisibleReason),
-				controlplanev1.IBMCloudManagedControlPlaneDeletingCondition, metav1.ConditionTrue,
-				controlplanev1.IBMCloudManagedControlPlaneDeletingIBMClusterNotVisibleReason)
-			g.Expect(condition.Message).To(Equal(notVisible))
-			expectNoIdentityDetails(g, condition.Message) // no IAM ID, e-mail or key fingerprint
-			g.Expect(f.events()).To(BeEmpty(), "no LeftoverResources for a cluster that may still exist")
-			g.Expect(prober.calls()).To(HaveLen(1))
-			g.Expect(prober.calls()[0].server).To(Equal(cpTestServer), "the stored kubeconfig against its stored server")
-		})
+				g.Expect(err).NotTo(HaveOccurred())
+				expectRequeue(g, result, 15*time.Minute)
+				condition := expectCondition(g, expectDeleting(g, f, controlplanev1.IBMCloudManagedControlPlaneDeletingIBMClusterNotVisibleReason),
+					controlplanev1.IBMCloudManagedControlPlaneDeletingCondition, metav1.ConditionTrue,
+					controlplanev1.IBMCloudManagedControlPlaneDeletingIBMClusterNotVisibleReason)
+				g.Expect(condition.Message).To(Equal(notVisible))
+				expectNoIdentityDetails(g, condition.Message) // no IAM ID, e-mail or key fingerprint
+				g.Expect(f.events()).To(BeEmpty(), "no LeftoverResources for a cluster that may still exist")
+				g.Expect(prober.calls()).To(HaveLen(1))
+				g.Expect(prober.calls()[0].server).To(Equal(cpTestServer), "the stored kubeconfig against its stored server")
+			})
+		}
 	}
 
 	t.Run("a_kubeconfig_that_no_longer_authenticates_removes_the_finalizer_with_the_warning", func(t *testing.T) {
@@ -350,7 +360,7 @@ func TestControlPlaneDeleteStoredKubeconfigProbe(t *testing.T) {
 		f.r.Prober = &kubeconfigProber{t: t, answer: func(probedKubeconfig) (workloadprobe.Result, error) {
 			return workloadprobe.Result{}, probeFailure(workloadprobe.FailureUnauthorized, "SelfSubjectReview")
 		}}
-		gomock.InOrder(f.expectGetByID(nil), f.expectLookupByName(nil))
+		gomock.InOrder(f.expectGetByID(nil), f.expectListed(), f.expectLookupByName(nil))
 
 		_, err := f.reconcile()
 
@@ -371,6 +381,7 @@ func TestControlPlaneDeleteStoredKubeconfigProbe(t *testing.T) {
 		prober := &kubeconfigProber{t: t, answer: alwaysPassing("v1.36.5+IKS")}
 		f.r.Prober = prober
 		f.expectGetByID(nil)
+		f.expectListed()
 
 		result, err := f.reconcile()
 
@@ -380,6 +391,9 @@ func TestControlPlaneDeleteStoredKubeconfigProbe(t *testing.T) {
 			controlplanev1.IBMCloudManagedControlPlaneDeletingCondition, metav1.ConditionTrue,
 			controlplanev1.IBMCloudManagedControlPlaneDeletingIBMClusterNotVisibleReason)
 		g.Expect(condition.Message).To(HaveSuffix(". CAPIBM requested its deletion at 2026-11-16T02:59:30Z; this clears once IBM has removed its master"))
+		// After CAPIBM's own DELETE the 404 is expected, so the deletion records no run of 404 answers.
+		g.Expect(f.controlPlane().Annotations).NotTo(HaveKey(managedscope.ControlPlaneIBMClusterNotFoundSinceAnnotation))
+		g.Expect(f.controlPlane().Annotations).NotTo(HaveKey(managedscope.ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation))
 
 		// The master is gone a minute later: the finalizer goes with the leftovers named (no same-named lookup after
 		// CAPIBM's own DELETE).
@@ -388,6 +402,7 @@ func TestControlPlaneDeleteStoredKubeconfigProbe(t *testing.T) {
 		})
 		f.clock.SetTime(cpTestStart.Add(time.Minute))
 		f.expectGetByID(nil)
+		f.expectListed()
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(f.controlPlane()).To(BeNil())
@@ -407,6 +422,7 @@ func TestControlPlaneDeleteStoredKubeconfigProbe(t *testing.T) {
 		f := newCPFixture(t, objs)
 		f.r.Prober = &kubeconfigProber{t: t, answer: unreachable}
 		f.expectGetByID(nil) // no DeleteCluster, no lookup by name
+		f.expectListed()
 
 		result, err := f.reconcile()
 
@@ -416,16 +432,21 @@ func TestControlPlaneDeleteStoredKubeconfigProbe(t *testing.T) {
 		waiting := controlplanev1.IBMCloudManagedControlPlaneDeletingWaitingForIBMDeletionReason
 		condition := expectCondition(g, expectDeleting(g, f, waiting), controlplanev1.IBMCloudManagedControlPlaneDeletingCondition,
 			metav1.ConditionTrue, waiting)
+		// The grace period runs from this first check of the run (03:05:30), not from the deletionTimestamp (03:04:30).
 		g.Expect(condition.Message).To(Equal("IBM answers 404 for cluster iksclusterid00000001, and its kubeconfig Secret could not be " +
 			"checked against it (SelfSubjectReview failed (Unreachable)), so CAPIBM cannot yet tell a cluster that the credentials of " +
 			"the CAPIBM controller identity cannot see from one that is gone; it checks again every minute until " +
-			"2026-11-16T03:34:30Z and then counts the cluster as gone"))
+			"2026-11-16T03:35:30Z and then counts the cluster as gone"))
+		g.Expect(f.controlPlane().Annotations).To(HaveKeyWithValue(managedscope.ControlPlaneIBMClusterNotFoundSinceAnnotation,
+			"2026-11-16T03:05:30Z"))
+		g.Expect(f.controlPlane().Annotations).NotTo(HaveKey(managedscope.ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation))
 		g.Expect(f.events()).To(BeEmpty(), "no LeftoverResources for a cluster that may still exist")
 
 		// The grace period has passed and the master never answered: a cluster deleted out of band, whose finalizer goes as
-		// for row 4 proper.
+		// for row 4 proper. No reconcile ran in between, as when the controller was stopped: time without a reconcile ends
+		// no series and counts, the residual risk the book's trust model names.
 		f.clock.SetTime(cpTestStart.Add(30 * time.Minute))
-		gomock.InOrder(f.expectGetByID(nil), f.expectLookupByName(nil))
+		gomock.InOrder(f.expectGetByID(nil), f.expectListed(), f.expectLookupByName(nil))
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(f.controlPlane()).To(BeNil(), "the finalizer is removed")
@@ -442,21 +463,26 @@ func TestControlPlaneDeleteStoredKubeconfigProbe(t *testing.T) {
 		f.r.Prober = prober
 		notVisible := controlplanev1.IBMCloudManagedControlPlaneDeletingIBMClusterNotVisibleReason
 		f.expectGetByID(nil)
+		f.expectListed()
 		_, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
-		expectDeleting(g, f, notVisible)
+		annotations := expectDeleting(g, f, notVisible).Annotations
+		g.Expect(annotations).To(HaveKeyWithValue(managedscope.ControlPlaneIBMClusterNotFoundSinceAnnotation, "2026-11-16T03:05:30Z"))
+		g.Expect(annotations).To(HaveKeyWithValue(managedscope.ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation,
+			"2026-11-16T03:05:30Z"))
 
 		// Long after the grace period, the API server does not answer: the cluster may still run, so the finalizer stays.
 		prober.setAnswer(unreachable)
 		f.clock.SetTime(cpTestStart.Add(2 * time.Hour))
 		f.expectGetByID(nil)
+		f.expectListed()
 		result, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		expectRequeue(g, result, 15*time.Minute)
 		condition := expectCondition(g, expectDeleting(g, f, notVisible), controlplanev1.IBMCloudManagedControlPlaneDeletingCondition,
 			metav1.ConditionTrue, notVisible)
 		g.Expect(condition.Message).To(Equal(managedscope.IBMClusterNotCheckedMessage("the CAPIBM controller identity",
-			cpIKSClusterID, cpTestAccount, "SelfSubjectReview failed (Unreachable)")))
+			cpIKSClusterID, testResourceGroupID, cpTestAccount, "SelfSubjectReview failed (Unreachable)")))
 		expectNoIdentityDetails(g, condition.Message) // no IAM ID, e-mail or key fingerprint
 		g.Expect(f.events()).To(BeEmpty())
 
@@ -466,10 +492,341 @@ func TestControlPlaneDeleteStoredKubeconfigProbe(t *testing.T) {
 			return workloadprobe.Result{}, probeFailure(workloadprobe.FailureUnauthorized, "SelfSubjectReview")
 		})
 		f.clock.SetTime(cpTestStart.Add(2*time.Hour + 15*time.Minute))
-		gomock.InOrder(f.expectGetByID(nil), f.expectLookupByName(nil))
+		gomock.InOrder(f.expectGetByID(nil), f.expectListed(), f.expectLookupByName(nil))
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(f.controlPlane()).To(BeNil())
+	})
+
+	// The record of the run of 404 answers (ControlPlaneIBMClusterNotFoundSinceAnnotation and
+	// ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation) is the deletion's memory, not the Deleting reason, which the
+	// other reports of the deletion replace.
+	t.Run("a_PermissionDenied_between_two_404s_does_not_erase_that_the_kubeconfig_authenticated", func(t *testing.T) {
+		g := NewWithT(t)
+		creds := newKubeconfigCredentials(t, time.Hour)
+		objs := newDeletingCPObjects()
+		objs.extra = append(objs.extra, movedSecret(t, creds))
+		f := newCPFixture(t, objs)
+		prober := &kubeconfigProber{t: t, answer: alwaysPassing("v1.36.5+IKS")}
+		f.r.Prober = prober
+		notVisible := controlplanev1.IBMCloudManagedControlPlaneDeletingIBMClusterNotVisibleReason
+		f.expectGetByID(nil)
+		f.expectListed()
+		_, err := f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		expectDeleting(g, f, notVisible)
+
+		// IBM refuses the account-wide listing (403): PermissionDenied replaces IBMClusterNotVisible, not the record.
+		f.clock.SetTime(cpTestStart.Add(40 * time.Minute))
+		f.expectGetByID(nil)
+		f.kube.EXPECT().ListClusters(gomock.Any()).Return(nil, ibmError(kubernetesservice.OpListClusters, http.StatusForbidden, ""))
+		_, err = f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		cp := expectDeleting(g, f, controlplanev1.IBMCloudManagedControlPlaneDeletingPermissionDeniedReason)
+		g.Expect(cp.Annotations).To(HaveKey(managedscope.ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation))
+		g.Expect(cp.Annotations).NotTo(HaveKey(managedscope.ControlPlaneIBMClusterNotFoundSinceAnnotation),
+			"a reconcile without a check ends the series of checks")
+
+		// Past the grace period the listing works again and the API server does not answer once: the kubeconfig
+		// authenticated in this run, so the finalizer stays and no LeftoverResources claims a deletion.
+		prober.setAnswer(unreachable)
+		f.clock.SetTime(cpTestStart.Add(45 * time.Minute))
+		f.expectGetByID(nil)
+		f.expectListed()
+		result, err := f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		expectRequeue(g, result, 15*time.Minute)
+		condition := expectCondition(g, expectDeleting(g, f, notVisible), controlplanev1.IBMCloudManagedControlPlaneDeletingCondition,
+			metav1.ConditionTrue, notVisible)
+		g.Expect(condition.Message).To(Equal(managedscope.IBMClusterNotCheckedMessage("the CAPIBM controller identity",
+			cpIKSClusterID, testResourceGroupID, cpTestAccount, "SelfSubjectReview failed (Unreachable)")))
+		g.Expect(f.controlPlane().Annotations).To(HaveKeyWithValue(managedscope.ControlPlaneIBMClusterNotFoundSinceAnnotation,
+			"2026-11-16T03:50:30Z"), "the check starts a new series")
+		g.Expect(f.events()).To(BeEmpty())
+	})
+
+	// Every way a reconcile of the deletion can end without a check of the stored kubeconfig while IBM answers 404: each
+	// ends the series of checks, so that DeleteLookupGracePeriod is made of consecutive checks only. The cases run the
+	// round-3 review's scenario: one inconclusive probe, 30 minutes and more of something else, one more inconclusive
+	// probe; before the fix the second probe removed the finalizer and claimed the live cluster deleted.
+	for _, tc := range []struct {
+		name string
+		// arrange expects the IBM calls of one reconcile without a check; the func it returns undoes what it changed.
+		arrange func(t *testing.T, f *cpFixture) (undo func())
+		// reported is the Deleting reason of that reconcile; a transient failure keeps the one before.
+		reported string
+		// transient is true when the reconcile returns the failure for controller-runtime's backoff.
+		transient bool
+	}{
+		{name: "a_GetCluster_403", reported: controlplanev1.IBMCloudManagedControlPlaneDeletingPermissionDeniedReason,
+			arrange: func(_ *testing.T, f *cpFixture) func() {
+				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).
+					Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusForbidden, ""))
+				return func() {}
+			}},
+		{name: "a_GetCluster_401", reported: controlplanev1.IBMCloudManagedControlPlaneDeletingPermissionDeniedReason,
+			arrange: func(_ *testing.T, f *cpFixture) func() {
+				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).
+					Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusUnauthorized, ""))
+				return func() {}
+			}},
+		{name: "a_ListClusters_403", reported: controlplanev1.IBMCloudManagedControlPlaneDeletingPermissionDeniedReason,
+			arrange: func(_ *testing.T, f *cpFixture) func() {
+				f.expectGetByID(nil)
+				f.kube.EXPECT().ListClusters(gomock.Any()).Return(nil, ibmError(kubernetesservice.OpListClusters, http.StatusForbidden, ""))
+				return func() {}
+			}},
+		{name: "a_listing_that_still_shows_the_cluster", reported: controlplanev1.IBMCloudManagedControlPlaneDeletingOwnershipNotProvenReason,
+			arrange: func(_ *testing.T, f *cpFixture) func() {
+				f.expectGetByID(nil)
+				f.expectListed(kubernetesservice.ListedCluster{ID: cpIKSClusterID, Name: cpTestName, ResourceGroupID: testResourceGroupID,
+					State: "normal"})
+				return func() {}
+			}},
+		{name: "a_missing_IBMCloudManagedCluster", reported: controlplanev1.IBMCloudManagedControlPlaneDeletingWaitingForInfrastructureReason,
+			arrange: func(t *testing.T, f *cpFixture) func() {
+				t.Helper()
+				g := NewWithT(t)
+				// The fixture's IBMCloudManagedCluster, read back from the fake API server.
+				infra := newCPObjects().infra
+				g.Expect(f.client.Get(context.Background(), client.ObjectKeyFromObject(infra), infra)).To(Succeed())
+				g.Expect(f.client.Delete(context.Background(), infra.DeepCopy())).To(Succeed())
+				return func() {
+					infra.ResourceVersion = ""
+					g.Expect(f.client.Create(context.Background(), infra)).To(Succeed())
+				}
+			}},
+		{name: "a_transient_GetCluster_500", reported: controlplanev1.IBMCloudManagedControlPlaneDeletingWaitingForIBMDeletionReason,
+			transient: true, arrange: func(_ *testing.T, f *cpFixture) func() {
+				f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).
+					Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusInternalServerError, ""))
+				return func() {}
+			}},
+	} {
+		t.Run(tc.name+"_between_two_inconclusive_probes_starts_the_grace_period_again", func(t *testing.T) {
+			g := NewWithT(t)
+			creds := newKubeconfigCredentials(t, time.Hour)
+			objs := newDeletingCPObjects()
+			objs.extra = append(objs.extra, movedSecret(t, creds))
+			f := newCPFixture(t, objs)
+			prober := &kubeconfigProber{t: t, answer: unreachable}
+			f.r.Prober = prober
+			waiting := controlplanev1.IBMCloudManagedControlPlaneDeletingWaitingForIBMDeletionReason
+			f.expectGetByID(nil)
+			f.expectListed()
+			_, err := f.reconcile()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(expectDeleting(g, f, waiting).Annotations).To(HaveKeyWithValue(managedscope.ControlPlaneIBMClusterNotFoundSinceAnnotation,
+				"2026-11-16T03:05:30Z"))
+
+			for _, minute := range []time.Duration{1, 31} {
+				f.clock.SetTime(cpTestStart.Add(minute * time.Minute))
+				undo := tc.arrange(t, f)
+				_, err = f.reconcile()
+				undo()
+				if tc.transient {
+					g.Expect(err).To(HaveOccurred(), "a transient failure goes to controller-runtime's backoff")
+				} else {
+					g.Expect(err).NotTo(HaveOccurred())
+				}
+				cp := expectDeleting(g, f, tc.reported)
+				g.Expect(cp.Annotations).NotTo(HaveKey(managedscope.ControlPlaneIBMClusterNotFoundSinceAnnotation),
+					"no check ran at minute %d, so the series of checks ended", minute)
+			}
+
+			// 45 minutes after the first check, one more inconclusive probe: only the first check of a new series.
+			f.clock.SetTime(cpTestStart.Add(45 * time.Minute))
+			f.expectGetByID(nil)
+			f.expectListed()
+			result, err := f.reconcile()
+			g.Expect(err).NotTo(HaveOccurred())
+			expectRequeue(g, result, time.Minute)
+			condition := expectCondition(g, expectDeleting(g, f, waiting), controlplanev1.IBMCloudManagedControlPlaneDeletingCondition,
+				metav1.ConditionTrue, waiting)
+			g.Expect(condition.Message).To(HaveSuffix("it checks again every minute until 2026-11-16T04:20:30Z and then counts " +
+				"the cluster as gone"))
+			g.Expect(f.controlPlane().Annotations).To(HaveKeyWithValue(managedscope.ControlPlaneIBMClusterNotFoundSinceAnnotation,
+				"2026-11-16T03:50:30Z"))
+			g.Expect(prober.calls()).To(HaveLen(2))
+			g.Expect(f.events()).To(BeEmpty(), "no LeftoverResources for a cluster that may still exist")
+
+			// The new series reaches 30 minutes of checks: the cluster counts as deleted out of band.
+			f.clock.SetTime(cpTestStart.Add(75 * time.Minute))
+			gomock.InOrder(f.expectGetByID(nil), f.expectListed(), f.expectLookupByName(nil))
+			_, err = f.reconcile()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(f.controlPlane()).To(BeNil(), "the finalizer is removed")
+			g.Expect(f.events()).To(ConsistOf(HavePrefix("Warning LeftoverResources IBM cluster iksclusterid00000001 is deleted.")))
+		})
+	}
+
+	// A pause between two inconclusive probes, through the Cluster or the control plane's own annotation. A paused
+	// control plane returns from Reconcile at Cluster API's EnsurePausedCondition, before the delete flow, so no
+	// reconcile of the pause can end the series of checks; the first check after the unpause starts a new one. This is
+	// the round-3 verify review's scenario: before the fix the first check after an unpause at +35 was the second probe
+	// in total and removed the finalizer with LeftoverResources, as if 35 minutes of checks had passed.
+	for _, tc := range []struct {
+		name string
+		// pause pauses (true) or unpauses (false) the test control plane.
+		pause func(t *testing.T, f *cpFixture, paused bool)
+	}{
+		{name: "a_paused_Cluster", pause: func(t *testing.T, f *cpFixture, paused bool) {
+			t.Helper()
+			g := NewWithT(t)
+			cluster := newCPObjects().cluster
+			g.Expect(f.client.Get(context.Background(), client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+			cluster.Spec.Paused = ptr.To(paused)
+			g.Expect(f.client.Update(context.Background(), cluster)).To(Succeed())
+		}},
+		{name: "the_paused_annotation_on_the_control_plane", pause: func(t *testing.T, f *cpFixture, paused bool) {
+			t.Helper()
+			g := NewWithT(t)
+			cp := f.controlPlane()
+			if paused {
+				metav1.SetMetaDataAnnotation(&cp.ObjectMeta, clusterv1.PausedAnnotation, "")
+			} else {
+				delete(cp.Annotations, clusterv1.PausedAnnotation)
+			}
+			g.Expect(f.client.Update(context.Background(), cp)).To(Succeed())
+		}},
+	} {
+		t.Run(tc.name+"_between_two_inconclusive_probes_starts_the_grace_period_again", func(t *testing.T) {
+			g := NewWithT(t)
+			creds := newKubeconfigCredentials(t, time.Hour)
+			objs := newDeletingCPObjects()
+			objs.extra = append(objs.extra, movedSecret(t, creds))
+			f := newCPFixture(t, objs)
+			prober := &kubeconfigProber{t: t, answer: unreachable}
+			f.r.Prober = prober
+			waiting := controlplanev1.IBMCloudManagedControlPlaneDeletingWaitingForIBMDeletionReason
+			f.expectGetByID(nil)
+			f.expectListed()
+			_, err := f.reconcile()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(expectDeleting(g, f, waiting).Annotations).To(HaveKeyWithValue(managedscope.ControlPlaneIBMClusterNotFoundSinceAnnotation,
+				"2026-11-16T03:05:30Z"))
+
+			// Paused from +1 to +35: no reconcile reaches the delete flow (gomock fails on any IBM call, the prober counts).
+			tc.pause(t, f, true)
+			for _, minute := range []time.Duration{1, 2, 16, 31} {
+				f.clock.SetTime(cpTestStart.Add(minute * time.Minute))
+				_, err = f.reconcile()
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+			cp := f.controlPlane()
+			g.Expect(conditions.IsTrue(cp, clusterv1.PausedCondition)).To(BeTrue())
+			g.Expect(cp.Annotations).To(HaveKeyWithValue(managedscope.ControlPlaneIBMClusterNotFoundSinceAnnotation,
+				"2026-11-16T03:05:30Z"), "a pause writes nothing but Cluster API's own condition")
+			g.Expect(prober.calls()).To(HaveLen(1))
+
+			// The unpause: one reconcile flips Paused to False and requeues, still without the delete flow.
+			tc.pause(t, f, false)
+			f.clock.SetTime(cpTestStart.Add(35 * time.Minute))
+			_, err = f.reconcile()
+			g.Expect(err).NotTo(HaveOccurred())
+			f.alignPausedTransition(t, f.clock.Now())
+
+			// The first check after the unpause is the first of a new series: 30 more minutes before the cluster counts as gone.
+			f.expectGetByID(nil)
+			f.expectListed()
+			result, err := f.reconcile()
+			g.Expect(err).NotTo(HaveOccurred())
+			expectRequeue(g, result, time.Minute)
+			condition := expectCondition(g, expectDeleting(g, f, waiting), controlplanev1.IBMCloudManagedControlPlaneDeletingCondition,
+				metav1.ConditionTrue, waiting)
+			g.Expect(condition.Message).To(HaveSuffix("it checks again every minute until 2026-11-16T04:10:30Z and then counts " +
+				"the cluster as gone"))
+			g.Expect(f.controlPlane().Annotations).To(HaveKeyWithValue(managedscope.ControlPlaneIBMClusterNotFoundSinceAnnotation,
+				"2026-11-16T03:40:30Z"))
+			g.Expect(prober.calls()).To(HaveLen(2))
+			g.Expect(f.events()).To(BeEmpty(), "no LeftoverResources for a cluster that may still exist")
+
+			// The next check keeps the new series: the unpause lies in it.
+			f.clock.SetTime(cpTestStart.Add(50 * time.Minute))
+			f.expectGetByID(nil)
+			f.expectListed()
+			_, err = f.reconcile()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(expectDeleting(g, f, waiting).Annotations).To(HaveKeyWithValue(managedscope.ControlPlaneIBMClusterNotFoundSinceAnnotation,
+				"2026-11-16T03:40:30Z"))
+			g.Expect(f.events()).To(BeEmpty())
+
+			// The new series reaches 30 minutes of checks: the cluster counts as deleted out of band.
+			f.clock.SetTime(cpTestStart.Add(65 * time.Minute))
+			gomock.InOrder(f.expectGetByID(nil), f.expectListed(), f.expectLookupByName(nil))
+			_, err = f.reconcile()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(f.controlPlane()).To(BeNil(), "the finalizer is removed")
+			g.Expect(f.events()).To(ConsistOf(HavePrefix("Warning LeftoverResources IBM cluster iksclusterid00000001 is deleted.")))
+		})
+	}
+
+	t.Run("a_first_404_long_after_the_deletion_began_is_checked_again_for_the_grace_period_from_that_404", func(t *testing.T) {
+		g := NewWithT(t)
+		creds := newKubeconfigCredentials(t, time.Hour)
+		objs := newDeletingCPObjects()
+		// The deletion began two hours ago (it waited for its worker pools, or in PermissionDenied) and meets its first
+		// 404 now, with an API server that does not answer once.
+		objs.cp.DeletionTimestamp = ptr.To(metav1.NewTime(cpTestStart.Add(-2 * time.Hour)))
+		objs.extra = append(objs.extra, movedSecret(t, creds))
+		f := newCPFixture(t, objs)
+		f.r.Prober = &kubeconfigProber{t: t, answer: unreachable}
+		f.expectGetByID(nil)
+		f.expectListed()
+
+		result, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		expectRequeue(g, result, time.Minute)
+		waiting := controlplanev1.IBMCloudManagedControlPlaneDeletingWaitingForIBMDeletionReason
+		condition := expectCondition(g, expectDeleting(g, f, waiting), controlplanev1.IBMCloudManagedControlPlaneDeletingCondition,
+			metav1.ConditionTrue, waiting)
+		g.Expect(condition.Message).To(HaveSuffix("it checks again every minute until 2026-11-16T03:35:30Z and then counts the " +
+			"cluster as gone"))
+		g.Expect(f.events()).To(BeEmpty())
+
+		f.clock.SetTime(cpTestStart.Add(30 * time.Minute))
+		gomock.InOrder(f.expectGetByID(nil), f.expectListed(), f.expectLookupByName(nil))
+		_, err = f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(f.controlPlane()).To(BeNil(), "the finalizer goes once the grace period from the first 404 is over")
+	})
+
+	t.Run("a_recorded_start_this_deletion_did_not_write_is_replaced_by_the_time_of_the_check", func(t *testing.T) {
+		for _, value := range []string{"yesterday", "2026-11-16T05:00:00Z", "2026-11-16T01:00:00Z"} {
+			g := NewWithT(t)
+			creds := newKubeconfigCredentials(t, time.Hour)
+			objs := newDeletingCPObjects() // deleting since 03:04:30
+			objs.cp.Annotations = map[string]string{managedscope.ControlPlaneIBMClusterNotFoundSinceAnnotation: value}
+			objs.extra = append(objs.extra, movedSecret(t, creds))
+			f := newCPFixture(t, objs)
+			f.r.Prober = &kubeconfigProber{t: t, answer: unreachable}
+			f.expectGetByID(nil)
+			f.expectListed()
+			_, err := f.reconcile()
+			g.Expect(err).NotTo(HaveOccurred())
+			cp := expectDeleting(g, f, controlplanev1.IBMCloudManagedControlPlaneDeletingWaitingForIBMDeletionReason)
+			g.Expect(cp.Annotations).To(HaveKeyWithValue(managedscope.ControlPlaneIBMClusterNotFoundSinceAnnotation,
+				"2026-11-16T03:05:30Z"), "value %q", value)
+		}
+	})
+
+	t.Run("a_lookup_that_finds_the_cluster_ends_the_run", func(t *testing.T) {
+		g := NewWithT(t)
+		objs := newDeletingCPObjects()
+		objs.cp.Annotations = map[string]string{
+			managedscope.ControlPlaneIBMClusterNotFoundSinceAnnotation:         "2026-11-16T03:05:00Z",
+			managedscope.ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation: "2026-11-16T03:05:00Z",
+		}
+		f := newCPFixture(t, objs) // failIfCalledProber
+		gomock.InOrder(f.expectGetByID(cpCluster("normal")), f.expectDelete(nil))
+
+		_, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		cp := expectDeleting(g, f, controlplanev1.IBMCloudManagedControlPlaneDeletingDeletionRequestedReason)
+		g.Expect(cp.Annotations).NotTo(HaveKey(managedscope.ControlPlaneIBMClusterNotFoundSinceAnnotation))
+		g.Expect(cp.Annotations).NotTo(HaveKey(managedscope.ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation))
 	})
 
 	t.Run("a user-provided Secret is not probed and the finalizer goes", func(t *testing.T) {
@@ -481,7 +838,7 @@ func TestControlPlaneDeleteStoredKubeconfigProbe(t *testing.T) {
 		objs := newDeletingCPObjects()
 		objs.extra = append(objs.extra, userProvided)
 		f := newCPFixture(t, objs) // failIfCalledProber
-		gomock.InOrder(f.expectGetByID(nil), f.expectLookupByName(nil))
+		gomock.InOrder(f.expectGetByID(nil), f.expectListed(), f.expectLookupByName(nil))
 
 		_, err := f.reconcile()
 
@@ -493,7 +850,7 @@ func TestControlPlaneDeleteStoredKubeconfigProbe(t *testing.T) {
 		g := NewWithT(t)
 		creds := newKubeconfigCredentials(t, time.Hour)
 		f, _ := newKubeconfigFixture(t, func(objs *cpObjects) { withMovedStatus(objs, movedSecret(t, creds)) })
-		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).
+		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID, testResourceGroupID).
 			Return(nil, ibmError(kubernetesservice.OpGetCACertificate, http.StatusForbidden, "")))
 
 		_, err := f.reconcile()
@@ -516,7 +873,7 @@ func TestControlPlaneDeleteStoredKubeconfigProbe(t *testing.T) {
 			objs.cp.DeletionTimestamp = ptr.To(metav1.NewTime(cpTestStart.Add(-time.Minute)))
 		})
 		// No DeleteCluster expectation: gomock fails the test if the DELETE is sent.
-		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).
+		gomock.InOrder(f.expectObserve(cpCluster("normal")), f.kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID, testResourceGroupID).
 			Return(nil, ibmError(kubernetesservice.OpGetCACertificate, http.StatusForbidden, "")))
 
 		result, err := f.reconcile()
@@ -531,6 +888,31 @@ func TestControlPlaneDeleteStoredKubeconfigProbe(t *testing.T) {
 		expectNoIdentityDetails(g, condition.Message)
 		g.Expect(prober.calls()).To(BeEmpty(), "nothing is probed without the CA")
 	})
+}
+
+// alignPausedTransition sets the lastTransitionTime of the persisted control plane's Paused condition to at. Cluster
+// API's EnsurePausedCondition stamps a flip with the wall clock (conditions.Set uses metav1.Now), while the reconciler
+// of these tests runs on a fake clock; in production both are the controller's wall clock, which this restores for
+// the flip that just happened.
+//
+// Parameters:
+//   - t is the running test.
+//   - at is the fake clock's time of the flip.
+func (f *cpFixture) alignPausedTransition(t *testing.T, at time.Time) {
+	t.Helper()
+	g := NewWithT(t)
+	cp := f.controlPlane()
+	aligned := false
+	// conditions.Set keeps the lastTransitionTime of a condition whose status does not change, so the slice element is
+	// written directly.
+	for i := range cp.Status.Conditions {
+		if cp.Status.Conditions[i].Type == clusterv1.PausedCondition {
+			cp.Status.Conditions[i].LastTransitionTime = metav1.NewTime(at)
+			aligned = true
+		}
+	}
+	g.Expect(aligned).To(BeTrue(), "EnsurePausedCondition set the Paused condition")
+	g.Expect(f.client.Status().Update(context.Background(), cp)).To(Succeed())
 }
 
 // TestControlPlaneEnvtestMove runs the target side of clusterctl move against the real API server: the control plane
@@ -576,8 +958,8 @@ func TestControlPlaneEnvtestMove(t *testing.T) {
 	r.Prober = &kubeconfigProber{t: t, answer: alwaysPassing("v1.36.5+IKS")}
 	c := cpCluster("normal")
 	gomock.InOrder(
-		kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(c, nil),
-		kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil),
+		kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(c, nil),
+		kube.EXPECT().GetCACertificate(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(&kubernetesservice.CACertificate{PEM: creds.ca.pem}, nil),
 		// The master version step of the now initialized control plane reads IBM's upgrade path (nothing to move to).
 		kube.EXPECT().ListMasterUpgrades(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(cpNoUpgrades(), nil),
 	)

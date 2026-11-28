@@ -23,9 +23,11 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 
+	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/util/conditions"
 	"sigs.k8s.io/cluster-api/util/secret"
 
@@ -139,7 +141,7 @@ func (s *ControlPlaneScope) probeOwnership(ctx context.Context, clients *control
 		in := managedkubeconfig.Input{ClusterName: s.Cluster.Name, Server: server, Trust: trust, Credential: credential}
 		if trust == managedkubeconfig.ClusterCA {
 			if ca == nil {
-				answer, err := clients.kubernetes.GetCACertificate(ctx, c.ID)
+				answer, err := clients.kubernetes.GetCACertificate(ctx, c.ID, s.InfraCluster.Spec.ResourceGroup.ID)
 				if err != nil {
 					return "", "", &controlPlaneCallError{identity: clients.identity, op: kubernetesservice.OpGetCACertificate,
 						action: "fetching the CA of IBM cluster " + c.ID + " for the ownership proof", err: err}
@@ -170,17 +172,54 @@ func (s *ControlPlaneScope) probeOwnership(ctx context.Context, clients *control
 
 // The delete flow's stored-kubeconfig probe: a 404 from IBM alone does not prove that a known cluster is gone.
 
+// The annotations of a deleting control plane whose stored kubeconfig is checked because IBM answers its known IBM
+// cluster ID with 404 (keepWhileKubeconfigAuthenticates): the deletion's memory of that run of 404 answers. The Deleting
+// reason cannot be that memory, because the other reports of the same deletion replace it: a 401 or 403 to the lookup
+// or to the account-wide listing reports PermissionDenied (deleteCallProblem), a listing that still shows the cluster
+// reports OwnershipNotProven (keepWhileListedAlive), and a missing IBMCloudManagedCluster reports
+// WaitingForInfrastructure. A controller restart and every other report leave the authenticated record alone; the start
+// of the series of checks goes with every deletion reconcile that does not check (endNotFoundSeriesUnlessChecked), and
+// the first check after a pause replaces it (cpNotFoundSince). They
+// are annotations, like controlplanev1.CreateHoldAnnotation, so that no status field is spent on them; the reconcile's
+// patch persists them. Only keepWhileKubeconfigAuthenticates writes them, before CAPIBM's own DELETE, and the delete
+// flow removes both once a lookup no longer answers 404 for a known ID (actOnDeleteBinding, forgetClusterNotFound),
+// which ends the run. Anyone who can edit the control plane can change them, as they can remove the finalizer: an
+// edited start only ever lengthens the wait (cpNotFoundSince), and removing the authenticated record lets the grace
+// period decide again.
+const (
+	// ControlPlaneIBMClusterNotFoundSinceAnnotation is the start of the current series of checks (RFC 3339, UTC): the
+	// first of the consecutive deletion reconciles that each checked the stored kubeconfig because IBM answered 404,
+	// since a lookup last found the cluster and since the control plane was last paused. DeleteLookupGracePeriod runs
+	// from it, not from the deletionTimestamp, so that a deletion that waited long before its first 404 (for its worker
+	// pools, or in PermissionDenied) still gives the API server the whole grace period to answer, and not from the first
+	// 404 of the run, so that the time of a reconcile that did not check (another report, a transient failure) and of a
+	// pause does not count towards the grace period. Time in which the controller does not reconcile the control plane
+	// at all (stopped, or not the leader) ends no series and still counts: nothing runs then that could record it.
+	ControlPlaneIBMClusterNotFoundSinceAnnotation = "ibmcloudmanaged.controlplane.cluster.x-k8s.io/ibm-cluster-not-found-since"
+	// ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation is when the stored kubeconfig first authenticated against the
+	// cluster in the run (RFC 3339, UTC). Its presence keeps the finalizer while the kubeconfig cannot be checked,
+	// whatever its value, until the kubeconfig is rejected, a lookup finds the cluster again or a human removes the
+	// finalizer; the end of a series of checks keeps it.
+	ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation = "ibmcloudmanaged.controlplane.cluster.x-k8s.io/ibm-cluster-not-found-kubeconfig-authenticated-at"
+)
+
 // keepWhileKubeconfigAuthenticates keeps the finalizer of a deleting control plane whose IBM cluster ID IBM answers
 // with 404 (binding row 4, and the 404 of a later poll after CAPIBM's own DELETE) while the CAPIBM-owned kubeconfig
-// Secret recorded for that ID still authenticates against its stored server. IBM may answer 404 instead of 403 when
-// the credentials CAPIBM acts with cannot see the cluster (another account or IAM scope, for example after a
-// clusterctl move to a management cluster with other credentials; not yet verified against IBM Cloud), and removing
-// the finalizer then would orphan a live cluster: Deleting is IBMClusterNotVisible, which names the identity by its
-// Description, never by an IAM ID, and the account recorded on the Secret, and no DELETE is sent. It applies whether
-// the ID came from status.clusterID (the trusted ID, row 1) or from the Secret's cluster-id with empty status (row 2).
-// A probe that fails is judged by DecideNotFoundProbe: only an answer that the kubeconfig no longer authenticates
-// removes the finalizer at once, unless CAPIBM's own DELETE preceded the 404 (keepWhileProbeInconclusive). kept is
-// false when the finalizer may go; the caller then removes it as before.
+// Secret recorded for that ID still authenticates against its stored server. IBM may answer 404 instead of 403 when the
+// credentials CAPIBM acts with cannot see the cluster (another account or IAM scope, for example after a clusterctl
+// move to a management cluster with other credentials; not yet verified against IBM Cloud), and IBM answers 404 for a
+// cluster it does not find in the resource group the lookup sends as X-Auth-Resource-Group, which every lookup sends,
+// Confirmed by the IKS API team (2026-11-28); IBM's codes do not tell that from a cluster that is gone. Removing the
+// finalizer then would orphan a live cluster: Deleting is IBMClusterNotVisible, which names the identity by its
+// Description, never by an IAM ID, the resource group and the account recorded on the Secret, and no DELETE is sent. It
+// applies whether the ID came from status.clusterID (the trusted ID, row 1) or from the Secret's cluster-id with empty
+// status (row 2). A probe that fails is judged by DecideNotFoundProbe: only an answer that the kubeconfig no longer
+// authenticates removes the finalizer at once, unless CAPIBM's own DELETE preceded the 404
+// (keepWhileProbeInconclusive). Before CAPIBM's own DELETE the check records the run of 404 answers on the control
+// plane (ControlPlaneIBMClusterNotFoundSinceAnnotation, and ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation once
+// the kubeconfig authenticated), so that neither a later report of the deletion nor a controller restart erases what it
+// saw, and marks this reconcile as a check (notFoundChecked), which keeps the series of checks going; after that DELETE
+// the record would decide nothing. kept is false when the finalizer may go; the caller then removes it as before.
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -199,12 +238,27 @@ func (s *ControlPlaneScope) keepWhileKubeconfigAuthenticates(ctx context.Context
 	if !storedKubeconfigFor(stored, s.ControlPlane, clusterID) {
 		return Outcome{}, false
 	}
+	now := s.params.Clock.Now()
+	// After CAPIBM's own DELETE the 404 is the expected answer, and DecideNotFoundProbe counts every failed probe as gone
+	// without the record, so no run is recorded: the common deletion writes no annotation.
+	deleteRequested := !s.ControlPlane.Status.DeletionRequestTime.IsZero()
+	var since time.Time
+	if !deleteRequested {
+		since = s.cpNotFoundSince(now)
+		s.notFoundChecked = true
+	}
 	if _, err := s.params.Prober.Probe(ctx, stored.Data[secret.KubeconfigDataName]); err != nil {
 		logProbeFailure(ctx, "stored kubeconfig of a cluster IBM reports as not found", err)
-		return s.keepWhileProbeInconclusive(clients, clusterID, stored, err)
+		return s.keepWhileProbeInconclusive(clients, clusterID, stored, err, since)
+	}
+	if _, recorded := s.ControlPlane.Annotations[ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation]; !recorded && !deleteRequested {
+		// The first authentication of the run is kept, so that later checks do not rewrite the control plane.
+		metav1.SetMetaDataAnnotation(&s.ControlPlane.ObjectMeta, ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation,
+			bindingTime(now))
 	}
 	reason := controlplanev1.IBMCloudManagedControlPlaneDeletingIBMClusterNotVisibleReason
-	message := IBMClusterNotVisibleMessage(clients.identity.Description, clusterID, recordedAccount(stored))
+	message := IBMClusterNotVisibleMessage(clients.identity.Description, clusterID, s.InfraCluster.Spec.ResourceGroup.ID,
+		recordedAccount(stored))
 	interval := IntervalTerminalRecheck
 	if requested := s.ControlPlane.Status.DeletionRequestTime; !requested.IsZero() {
 		// CAPIBM's own DELETE preceded the 404: IBM was observed to answer 404 about 5 minutes after it, and the master
@@ -217,6 +271,89 @@ func (s *ControlPlaneScope) keepWhileKubeconfigAuthenticates(ctx context.Context
 	return NotDone(interval, reason), true
 }
 
+// cpNotFoundSince returns the start of the current series of checks of the stored kubeconfig of a known IBM cluster
+// that IBM answers with 404 (ControlPlaneIBMClusterNotFoundSinceAnnotation), and starts a series at now, to the second,
+// when none is on record: at the first check of a run, and at the first check after a deletion reconcile that did not
+// check (endNotFoundSeriesUnlessChecked). It also starts one when the control plane was paused after the recorded
+// start (pausedAfter): a paused control plane returns from Reconcile before its scope exists, so no reconcile during
+// the pause can end the series, and the time of the pause would otherwise count as checks. A value that does not
+// parse, lies after now, or lies before the control plane's deletionTimestamp was not written by this deletion
+// (CAPIBM writes it only while the control plane is deleted): it is replaced by now, so that an edited value can only
+// lengthen the wait, never shorten it below DeleteLookupGracePeriod from a check that saw the 404. now is the clock's
+// time.
+func (s *ControlPlaneScope) cpNotFoundSince(now time.Time) time.Time {
+	cp := s.ControlPlane
+	since, err := time.Parse(time.RFC3339, cp.Annotations[ControlPlaneIBMClusterNotFoundSinceAnnotation])
+	var deleted time.Time
+	if cp.DeletionTimestamp != nil {
+		deleted = cp.DeletionTimestamp.Truncate(time.Second)
+	}
+	if err == nil && !since.After(now) && !since.Before(deleted) && !pausedAfter(cp, since) {
+		return since
+	}
+	since = now.UTC().Truncate(time.Second)
+	metav1.SetMetaDataAnnotation(&cp.ObjectMeta, ControlPlaneIBMClusterNotFoundSinceAnnotation, bindingTime(since))
+	return since
+}
+
+// pausedAfter reports whether obj was paused after since: its Paused condition (clusterv1.PausedCondition) last changed
+// after since. A paused object (Cluster.spec.paused, or the cluster.x-k8s.io/paused annotation on obj) returns from
+// Reconcile at Cluster API's util/paused EnsurePausedCondition, which sets the condition with a new lastTransitionTime
+// and persists it at each flip, before the scope exists; no reconcile of the pause runs any CAPIBM code, so the pause
+// leaves no other trace. A scope only runs for an object that is not paused, so a change after since is an unpause
+// (or the first time the condition was set) after the series began, and the time in between was not checked. The
+// series of 404 checks of a deletion (cpNotFoundSince here, poolNotFoundSince for a pool) starts again then, so that a
+// pause, which Cluster API offers exactly to stop a controller while someone looks at an object, never counts towards
+// DeleteLookupGracePeriod. The condition is read, never written, so a pause writes nothing on top of Cluster API's own
+// condition, and a restart in the middle of a pause loses nothing: the condition is on the object.
+//
+// The condition's time comes from the wall clock of the process that flipped it (EnsurePausedCondition uses time.Now),
+// and since from this scope's clock; in production both are the controller's wall clock (clock.RealClock) and the
+// flip happens in this controller. Both are kept to the second, so the check right after an unpause, in the same
+// second, starts a series that the next check keeps. An object without the condition (a scope test) counts as not
+// paused.
+//
+// Parameters:
+//   - obj is the deleting object (control plane or pool).
+//   - since is the start of the series on record.
+func pausedAfter(obj conditions.Getter, since time.Time) bool {
+	paused := conditions.Get(obj, clusterv1.PausedCondition)
+	return paused != nil && paused.LastTransitionTime.After(since)
+}
+
+// endNotFoundSeriesUnlessChecked ends the series of checks of a run of 404 answers at the end of a deletion reconcile
+// that did not check the stored kubeconfig (notFoundChecked): it removes ControlPlaneIBMClusterNotFoundSinceAnnotation
+// and keeps ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation, so that the next check starts the grace period again
+// (cpNotFoundSince). ReconcileDelete defers it.
+//
+// The probe of the stored kubeconfig is the only evidence of the control plane's delete flow, and only the check sends
+// it. A reconcile that reports something else probes nothing: PermissionDenied after a 401 or 403, OwnershipNotProven
+// while IBM's listing shows the cluster or the proof waits, WaitingForInfrastructure, WaitingForWorkersDeletion, the
+// wait for a create IBM does not list yet. Neither does one that ends with a transient failure, which keeps the
+// Deleting reason (deleteTransient), so that the reason cannot tell such a reconcile from a check.
+// DeleteLookupGracePeriod must not be made of that time: one inconclusive probe before and one after 30 minutes of
+// PermissionDenied would otherwise count a cluster as gone that the credentials only cannot see. So each such
+// reconcile ends the series where it happens, and its deferred patch persists the end, so that a restart keeps it. The
+// annotation goes once, at the first reconcile without a check, and the next check writes the new start once: a long
+// interruption writes the object twice, not on every reconcile. Ending the series only ever lengthens the wait;
+// transient failures every few checks keep the finalizer until IBM answers steadily, which is the safe side for a
+// cluster CAPIBM cannot see. A paused control plane never gets here (Reconcile returns before the scope exists), so a
+// pause ends the series from the Paused condition instead (pausedAfter in cpNotFoundSince).
+func (s *ControlPlaneScope) endNotFoundSeriesUnlessChecked() {
+	if s.notFoundChecked {
+		return
+	}
+	delete(s.ControlPlane.Annotations, ControlPlaneIBMClusterNotFoundSinceAnnotation)
+}
+
+// forgetClusterNotFound removes the record of a run of 404 answers (ControlPlaneIBMClusterNotFoundSinceAnnotation and
+// ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation): the delete flow calls it once a lookup no longer answers 404
+// for a known ID, which ends the run, so that a later 404 starts a new one with its own grace period.
+func (s *ControlPlaneScope) forgetClusterNotFound() {
+	delete(s.ControlPlane.Annotations, ControlPlaneIBMClusterNotFoundSinceAnnotation)
+	delete(s.ControlPlane.Annotations, ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation)
+}
+
 // NotFoundProbeVerdict is what a failed probe of the stored kubeconfig means for a known IBM cluster that IBM answers
 // with 404 in the delete flow (binding row 4, and the 404 of a later poll after CAPIBM's own DELETE).
 type NotFoundProbeVerdict string
@@ -227,12 +364,14 @@ const (
 	// preceded the 404, after which an API server that does not answer is the expected sign that IBM removed the master
 	// (IBM was observed to answer 404 about 5 minutes after the DELETE).
 	NotFoundProbeGone NotFoundProbeVerdict = "Gone"
-	// NotFoundProbeStillNotVisible means: the kubeconfig authenticated against the cluster in an earlier reconcile
-	// (IBMClusterNotVisible) and cannot be checked now. The cluster may still run, so the finalizer stays until the
-	// kubeconfig is rejected or a human removes it.
+	// NotFoundProbeStillNotVisible means: the kubeconfig authenticated against the cluster earlier in the run of 404
+	// answers (ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation) and cannot be checked now. The cluster may still
+	// run, so the finalizer stays until the kubeconfig is rejected, a lookup finds the cluster again or a human removes
+	// it.
 	NotFoundProbeStillNotVisible NotFoundProbeVerdict = "StillNotVisible"
 	// NotFoundProbeRecheck means: the kubeconfig could not be checked yet; within DeleteLookupGracePeriod of the start of
-	// the deletion CAPIBM checks again at deletePoll before it counts the cluster as gone.
+	// the current series of checks (ControlPlaneIBMClusterNotFoundSinceAnnotation) CAPIBM checks again at deletePoll
+	// before it counts the cluster as gone.
 	NotFoundProbeRecheck NotFoundProbeVerdict = "Recheck"
 )
 
@@ -241,14 +380,23 @@ const (
 // Cloud), so a probe that says nothing about the credential, because the API server did not answer (Unreachable: a
 // timeout, a DNS failure) or did not answer with success (Other: a 5xx, a 429), must not orphan that cluster on a
 // single network blip. Such an inconclusive probe keeps the finalizer when the kubeconfig was seen authenticating
-// before, and otherwise while the deletion is younger than DeleteLookupGracePeriod; a cluster that was deleted out of
-// band, whose master never answers again, then still loses its finalizer after that grace period.
+// earlier in the run of 404 answers, and otherwise while the current series of checks, which a deletion reconcile
+// without a check ends (endNotFoundSeriesUnlessChecked) and a pause ends (cpNotFoundSince), is younger than
+// DeleteLookupGracePeriod; a cluster that was deleted out of band, whose API server never answers again, then still
+// loses its finalizer after that grace period. Each reconcile probes the API server itself, so the probe that fails
+// after the grace period is this controller's own try, also right after a restart (the pool's ClusterCache needs a try
+// of its own, DecidePoolClusterNotFound). Time in which the controller does not reconcile the control plane at all
+// (stopped, crash-looping, or without the leader lease) is not interrupted by anything that could be recorded and
+// counts towards the grace period: after such a stop of DeleteLookupGracePeriod or more, the first inconclusive probe
+// ends the deletion of a cluster that was never seen authenticating.
 //
 // Parameters:
 //   - failure is the probe failure's class (workloadprobe.ReasonOf).
 //   - deleteRequested is true when CAPIBM's own DELETE preceded the 404 (status.deletionRequestTime is set).
-//   - seenAuthenticating is true when an earlier reconcile reported IBMClusterNotVisible (the Deleting reason as read).
-//   - withinGrace is true while the control plane's deletionTimestamp is less than DeleteLookupGracePeriod ago.
+//   - seenAuthenticating is true when the kubeconfig authenticated earlier in the run
+//     (ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation is on the control plane).
+//   - withinGrace is true while the current series of checks began less than DeleteLookupGracePeriod ago
+//     (ControlPlaneIBMClusterNotFoundSinceAnnotation).
 func DecideNotFoundProbe(failure workloadprobe.FailureReason, deleteRequested, seenAuthenticating, withinGrace bool) NotFoundProbeVerdict {
 	inconclusive := failure == workloadprobe.FailureUnreachable || failure == workloadprobe.FailureOther
 	switch {
@@ -265,29 +413,29 @@ func DecideNotFoundProbe(failure workloadprobe.FailureReason, deleteRequested, s
 
 // keepWhileProbeInconclusive applies DecideNotFoundProbe to a failed probe of the stored kubeconfig and reports a kept
 // finalizer in Deleting: IBMClusterNotVisible (rechecked at terminalRecheck, like a passing probe) when the kubeconfig
-// was seen authenticating, and WaitingForIBMDeletion with the end of the grace period (rechecked at deletePoll) when it
-// was not yet. kept is false when the finalizer may go.
+// was seen authenticating in the run of 404 answers, and WaitingForIBMDeletion with the end of the grace period
+// (rechecked at deletePoll) when it was not yet. kept is false when the finalizer may go.
 //
 // Parameters:
 //   - clients are this reconcile's IBM clients.
 //   - clusterID is the known IBM cluster ID.
 //   - stored is the kubeconfig Secret.
 //   - probeErr is the probe's error.
+//   - since is the start of the current series of checks (cpNotFoundSince); zero after CAPIBM's own DELETE, which
+//     DecideNotFoundProbe judges before the grace period.
 func (s *ControlPlaneScope) keepWhileProbeInconclusive(clients *controlPlaneClients, clusterID string, stored *corev1.Secret,
-	probeErr error) (Outcome, bool) {
+	probeErr error, since time.Time) (Outcome, bool) {
 	cp := s.ControlPlane
 	notVisible := controlplanev1.IBMCloudManagedControlPlaneDeletingIBMClusterNotVisibleReason
-	// The control plane is read uncached (APIReader), so its Deleting reason is the report of the latest reconcile.
-	seen := conditions.GetReason(cp, controlplanev1.IBMCloudManagedControlPlaneDeletingCondition) == notVisible
-	var graceEnds time.Time
-	if cp.DeletionTimestamp != nil {
-		graceEnds = cp.DeletionTimestamp.Add(DeleteLookupGracePeriod)
-	}
+	// The record of the run, not the Deleting reason: other reports of the deletion replace the reason.
+	_, seen := cp.Annotations[ControlPlaneIBMClusterNotFoundAuthenticatedAnnotation]
+	graceEnds := since.Add(DeleteLookupGracePeriod)
 	withinGrace := s.params.Clock.Now().Before(graceEnds)
 	identity := clients.identity.Description
 	switch DecideNotFoundProbe(workloadprobe.ReasonOf(probeErr), !cp.Status.DeletionRequestTime.IsZero(), seen, withinGrace) {
 	case NotFoundProbeStillNotVisible:
-		s.setDeleting(notVisible, IBMClusterNotCheckedMessage(identity, clusterID, recordedAccount(stored), probeFailureText(probeErr)))
+		s.setDeleting(notVisible, IBMClusterNotCheckedMessage(identity, clusterID, s.InfraCluster.Spec.ResourceGroup.ID,
+			recordedAccount(stored), probeFailureText(probeErr)))
 		return NotDone(IntervalTerminalRecheck, notVisible), true
 	case NotFoundProbeRecheck:
 		waiting := controlplanev1.IBMCloudManagedControlPlaneDeletingWaitingForIBMDeletionReason
@@ -310,17 +458,19 @@ func (s *ControlPlaneScope) keepWhileProbeInconclusive(clients *controlPlaneClie
 // Parameters:
 //   - identity is the Description of the identity CAPIBM acts with.
 //   - clusterID is the known IBM cluster ID.
+//   - resourceGroupID is the resource group the lookup sent (spec.resourceGroup.id of the IBMCloudManagedCluster).
 //   - accountID is the recorded account; "" when none is recorded.
 //   - probeText is probeFailureText of the failed probe.
-func IBMClusterNotCheckedMessage(identity, clusterID, accountID, probeText string) string {
+func IBMClusterNotCheckedMessage(identity, clusterID, resourceGroupID, accountID, probeText string) string {
 	account := "its IBM Cloud account"
 	if accountID != "" {
 		account = "account " + accountID
 	}
-	return fmt.Sprintf("The credentials of %s cannot see IBM cluster %s in %s; its kubeconfig Secret authenticated against it "+
-		"before but cannot be checked now (%s); check the account and IAM scope of those credentials. CAPIBM keeps the "+
-		"finalizer %s and never deletes a cluster it cannot see; remove the finalizer by hand to orphan the IBM cluster",
-		identity, clusterID, account, probeText, controlplanev1.IBMCloudManagedControlPlaneFinalizer)
+	return fmt.Sprintf("The credentials of %s cannot see IBM cluster %s in resource group %s of %s; its kubeconfig Secret "+
+		"authenticated against it before but cannot be checked now (%s); check that the cluster is in that resource group "+
+		"(spec.resourceGroup.id of the IBMCloudManagedCluster), and the account and IAM scope of those credentials. CAPIBM "+
+		"keeps the finalizer %s and never deletes a cluster it cannot see; remove the finalizer by hand to orphan the IBM "+
+		"cluster", identity, clusterID, resourceGroupID, account, probeText, controlplanev1.IBMCloudManagedControlPlaneFinalizer)
 }
 
 // storedKubeconfigFor reports whether stored is a kubeconfig Secret CAPIBM owns, recorded for clusterID, with a
@@ -355,20 +505,23 @@ func recordedAccount(stored *corev1.Secret) string {
 
 // IBMClusterNotVisibleMessage is the Deleting message of a known IBM cluster that IBM answers with 404 while the stored
 // kubeconfig still authenticates against it. It names the identity only by its Description, never by an IAM ID or
-// e-mail address, and the account from the Secret's account-id annotation, which CAPIBM read from the cluster CRN, and
-// the two ways out.
+// e-mail address, the resource group the lookup sent, the account from the Secret's account-id annotation, which
+// CAPIBM read from the cluster CRN, what to check (IBM may answer 404 also for a cluster outside that resource group)
+// and the two ways out.
 //
 // Parameters:
 //   - identity is the Description of the identity CAPIBM acts with.
 //   - clusterID is the known IBM cluster ID.
+//   - resourceGroupID is the resource group the lookup sent (spec.resourceGroup.id of the IBMCloudManagedCluster).
 //   - accountID is the recorded account; "" when none is recorded.
-func IBMClusterNotVisibleMessage(identity, clusterID, accountID string) string {
+func IBMClusterNotVisibleMessage(identity, clusterID, resourceGroupID, accountID string) string {
 	account := "its IBM Cloud account"
 	if accountID != "" {
 		account = "account " + accountID
 	}
-	return fmt.Sprintf("The credentials of %s cannot see IBM cluster %s in %s, but its kubeconfig Secret still authenticates "+
-		"against it; check the account and IAM scope of those credentials. CAPIBM keeps the finalizer %s and never deletes a "+
-		"cluster it cannot see; remove the finalizer by hand to orphan the IBM cluster", identity, clusterID, account,
-		controlplanev1.IBMCloudManagedControlPlaneFinalizer)
+	return fmt.Sprintf("The credentials of %s cannot see IBM cluster %s in resource group %s of %s, but its kubeconfig "+
+		"Secret still authenticates against it; check that the cluster is in that resource group (spec.resourceGroup.id of "+
+		"the IBMCloudManagedCluster), and the account and IAM scope of those credentials. CAPIBM keeps the finalizer %s and "+
+		"never deletes a cluster it cannot see; remove the finalizer by hand to orphan the IBM cluster", identity, clusterID,
+		resourceGroupID, account, controlplanev1.IBMCloudManagedControlPlaneFinalizer)
 }
