@@ -809,7 +809,9 @@ func TestControlPlaneReconcileCredentials(t *testing.T) {
 					metav1.Condition{Type: controlplanev1.IBMCloudManagedControlPlaneAvailableCondition, Status: metav1.ConditionFalse,
 						Reason: controlplanev1.IBMCloudManagedControlPlaneAvailableWaitingForIBMClusterReason, LastTransitionTime: metav1.NewTime(cpTestStart)})
 			},
-			lookup: func(f *cpFixture) *gomock.Call { return f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "") },
+			lookup: func(f *cpFixture) *gomock.Call {
+				return f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID)
+			},
 		},
 		{
 			// clusterctl move keeps the spec and the kubeconfig Secret with its cluster-id annotation, not the status: the
@@ -822,7 +824,9 @@ func TestControlPlaneReconcileCredentials(t *testing.T) {
 					Annotations: map[string]string{controlplanev1.KubeconfigClusterIDAnnotation: cpIKSClusterID},
 				}})
 			},
-			lookup: func(f *cpFixture) *gomock.Call { return f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "") },
+			lookup: func(f *cpFixture) *gomock.Call {
+				return f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID)
+			},
 		},
 		{
 			name: "initialized and available",
@@ -835,7 +839,9 @@ func TestControlPlaneReconcileCredentials(t *testing.T) {
 					metav1.Condition{Type: controlplanev1.IBMCloudManagedControlPlaneAvailableCondition, Status: metav1.ConditionTrue,
 						Reason: controlplanev1.IBMCloudManagedControlPlaneAvailableReason, LastTransitionTime: metav1.NewTime(cpTestStart)})
 			},
-			lookup:      func(f *cpFixture) *gomock.Call { return f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "") },
+			lookup: func(f *cpFixture) *gomock.Call {
+				return f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID)
+			},
 			provisioned: true,
 			wantUnknown: true,
 		},
@@ -939,7 +945,7 @@ func TestControlPlaneReconcileCredentials(t *testing.T) {
 		objs.cp.Status.ClusterID = cpIKSClusterID
 		objs.cp.Status.Initialization.ControlPlaneInitialized = ptr.To(true)
 		f := newCPFixture(t, objs)
-		f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").
+		f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).
 			Return(nil, ibmErrorWithIncident(kubernetesservice.OpGetCluster, http.StatusForbidden, "E3200", "incident-a"))
 		_, err := f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
@@ -950,7 +956,7 @@ func TestControlPlaneReconcileCredentials(t *testing.T) {
 		patches := len(f.patches())
 
 		f.clock.SetTime(cpTestStart.Add(15 * time.Minute))
-		f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").
+		f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).
 			Return(nil, ibmErrorWithIncident(kubernetesservice.OpGetCluster, http.StatusForbidden, "E3200", "incident-b"))
 		_, err = f.reconcile()
 
@@ -1935,7 +1941,7 @@ func TestControlPlaneCreate(t *testing.T) {
 		}
 
 		// The next reconcile observes the cluster by ID (row 1), which clears the intent.
-		f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(cpCluster("deploying"), nil)
+		f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(cpCluster("deploying"), nil)
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(f.controlPlane().Status.CreateIntent).To(BeZero())
@@ -1971,7 +1977,7 @@ func TestControlPlaneCreate(t *testing.T) {
 		// Once the cluster exists, Provisioned is True and still names the codes.
 		observed := cpCluster("normal")
 		observed.ID = live.ClusterID
-		f.kube.EXPECT().GetCluster(gomock.Any(), live.ClusterID, "").Return(observed, nil)
+		f.kube.EXPECT().GetCluster(gomock.Any(), live.ClusterID, testResourceGroupID).Return(observed, nil)
 		_, err = f.reconcile()
 		g.Expect(err).NotTo(HaveOccurred())
 		condition = expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition,
@@ -3147,7 +3153,7 @@ func TestControlPlaneObserve(t *testing.T) {
 			objs := newCPObjects()
 			objs.cp.Status.ClusterID = cpIKSClusterID
 			f := newCPFixture(t, objs)
-			f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, "").Return(tc.cluster(), nil)
+			f.kube.EXPECT().GetCluster(gomock.Any(), cpIKSClusterID, testResourceGroupID).Return(tc.cluster(), nil)
 
 			result, err := f.reconcile()
 
@@ -3321,7 +3327,7 @@ func TestControlPlaneEnvtestCreationMarkerWakesTheControlPlane(t *testing.T) {
 
 		var lookups, creates atomic.Int64
 		kube := ksmock.NewMockKubernetesService(gomock.NewController(t))
-		kube.EXPECT().GetCluster(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		kube.EXPECT().GetCluster(gomock.Any(), gomock.Any(), testResourceGroupID).DoAndReturn(
 			func(_ context.Context, idOrName, _ string) (*kubernetesservice.Cluster, error) {
 				if idOrName == cpIKSClusterID {
 					return cpCluster("deploying"), nil // the bound cluster, observed by ID after the create
@@ -3396,7 +3402,7 @@ func TestControlPlaneEnvtestMachinePoolScaleWakesTheControlPlane(t *testing.T) {
 	var lookups, creates, sentPerZone, cosListings atomic.Int64
 	var sentCOS atomic.Value
 	kube := ksmock.NewMockKubernetesService(gomock.NewController(t))
-	kube.EXPECT().GetCluster(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+	kube.EXPECT().GetCluster(gomock.Any(), gomock.Any(), testResourceGroupID).DoAndReturn(
 		func(_ context.Context, idOrName, _ string) (*kubernetesservice.Cluster, error) {
 			if idOrName == cpIKSClusterID {
 				// The bound cluster, observed by ID after the create, as IBM lists a ROKS cluster it is deploying.
