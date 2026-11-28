@@ -529,6 +529,17 @@ type Worker struct {
 	// DesiredOperatingSystem is lifecycle.desiredOperatingSystem, the operating system IBM provisions the worker with.
 	// The pinned SDK does not model it; ListWorkers decodes it from the raw answer.
 	DesiredOperatingSystem string
+	// Message is lifecycle.message, IBM's free-text note on the worker's state, for example "Infrastructure instance
+	// status is 'starting'" or "Attempting to provision worker (attempt 21)" (observed on IBM Cloud). CAPIBM shows it
+	// only where a condition must explain why IBM's new worker of a surge failed or is stuck (trimmed to one line), never
+	// in a message that is rewritten on every reconcile.
+	Message string
+	// MessageDetails is lifecycle.messageDetails, IBM's free-text reason behind Message. It carries what Message leaves
+	// out: observed on IBM Cloud 2026-11-29 (eu-de, IKS 1.36.5_1540) a worker whose subnet had no free address stayed
+	// provision_pending for 30 minutes with Message "Attempting to provision worker (attempt N)" and MessageDetails
+	// "The subnet '<id>' has no available IPv4 addresses.", which once flipped to "The back-end service is temporarily
+	// unavailable." for one attempt. CAPIBM shows it next to Message, under the same rules.
+	MessageDetails string
 }
 
 // entitlementOCPEntitled is the one worker-pool entitlement besides none: the customer brings its own OpenShift

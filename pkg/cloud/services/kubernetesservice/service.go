@@ -836,6 +836,8 @@ func workersFromSDK(workers []kubernetesserviceapiv1.GetWorkerResponse) []Worker
 		if worker.Lifecycle != nil {
 			w.ActualState = core.StringNilMapper(worker.Lifecycle.ActualState)
 			w.PendingOperation = core.StringNilMapper(worker.Lifecycle.PendingOperation)
+			w.Message = core.StringNilMapper(worker.Lifecycle.Message)
+			w.MessageDetails = core.StringNilMapper(worker.Lifecycle.MessageDetails)
 		}
 		if worker.Health != nil {
 			w.HealthState = core.StringNilMapper(worker.Health.State)
