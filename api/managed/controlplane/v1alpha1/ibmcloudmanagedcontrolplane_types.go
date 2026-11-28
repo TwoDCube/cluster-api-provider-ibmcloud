@@ -473,8 +473,9 @@ type CertificateAuthoritySpec struct {
 	// one at a time and drained, with IBM's update. It replaces no worker of a Manual pool (the default) on its own:
 	// such a pool reports its workers (WorkersUpToDate CARotationWaitingForRollout, status.caRotation),
 	// CertificateAuthorityUpToDate names it (WaitingForWorkerRollout while nothing else moves), and setting the pool's
-	// spec.rollout.after to a time after the cutoff (status.certificateAuthority.rotation.replaceWorkersCreatedBefore)
-	// replaces them the same way. A replacement deletes the worker before IBM creates the new one, so a 1-worker
+	// spec.rollout.after to a time after the one the messages name (the cutoff,
+	// status.certificateAuthority.rotation.replaceWorkersCreatedBefore, or the later time of CAPIBM's listing of the
+	// workers, status.certificateAuthority.rotation.workers.listTime) replaces them the same way. A replacement deletes the worker before IBM creates the new one, so a 1-worker
 	// cluster has no worker meanwhile. Once every pool reports its workers replaced, CAPIBM asks IBM to rotate to the
 	// new CA (IBM's "ca rotate", 30 to 45 minutes), which removes the old CA and invalidates every certificate it
 	// issued. A whole rotation takes two to three hours plus the worker replacements. CAPIBM refreshes the kubeconfig
@@ -858,11 +859,22 @@ type CertificateAuthorityRotation struct {
 	CreateAttempts int32 `json:"createAttempts,omitempty"`
 
 	// replaceWorkersCreatedBefore is the cutoff of the worker replacement: every worker of the Cluster's
-	// IBMCloudManagedMachinePools whose Node was created before it is replaced. It is the end of IBM's create step
-	// (IBM's actionCompletedDate while IBM reports ready_for_rotation), because a worker created during the step may
-	// still carry certificates of the old CA.
+	// IBMCloudManagedMachinePools that IBM created before it is replaced, whether or not it ever joined the cluster as
+	// a Node. It is the start of IBM's create step (IBM's actionTriggerDate while IBM reports ready_for_rotation), the
+	// date IBM's rotate compares every worker it lists with. Which workers IBM created before it is told by their
+	// Nodes and by workers (IBM's listing of the cluster's workers at the start of the rotation); the cutoff is recorded
+	// together with that listing. A worker IBM creates during the create step is not replaced: IBM's rotate does not ask
+	// for it (whether it keeps working once the rotate has removed the old CA is not yet verified against IBM Cloud; its
+	// pool's spec.rollout.after replaces it should it not).
 	// +optional
 	ReplaceWorkersCreatedBefore metav1.Time `json:"replaceWorkersCreatedBefore,omitempty,omitzero"`
+
+	// workers is IBM's listing of the cluster's workers that CAPIBM took for this rotation. IBM reports no creation
+	// date for a worker, and its rotate waits for every worker it lists that it created before
+	// replaceWorkersCreatedBefore, also one that never joined the cluster as a Node: the listing tells the pools which
+	// workers IBM had created by then. Absent until CAPIBM has listed them.
+	// +optional
+	Workers CertificateAuthorityRotationWorkers `json:"workers,omitempty,omitzero"`
 
 	// rotateRequestTime is when CAPIBM last asked IBM to rotate to the new CA. IBM refuses the rotate until every worker
 	// of the cluster has been replaced; CAPIBM asks again five minutes after the last request.
@@ -879,6 +891,37 @@ type CertificateAuthorityRotation struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=32
 	Step string `json:"step,omitempty"`
+}
+
+// CertificateAuthorityRotationWorkers is IBM's listing of a cluster's workers that CAPIBM took for a CA rotation.
+// +kubebuilder:validation:MinProperties=1
+type CertificateAuthorityRotationWorkers struct {
+	// listTime is when CAPIBM listed the workers: IBM created every listed worker before it. A Manual pool's
+	// spec.rollout.after replaces the listed workers that only the listing places before the cutoff when it lies at or
+	// after the later of listTime and the cutoff.
+	// +required
+	ListTime metav1.Time `json:"listTime,omitempty,omitzero"`
+
+	// step is IBM's CA rotation status when CAPIBM listed the workers. create_in_progress: CAPIBM listed them while IBM
+	// created the new CA, at its first look at that step (seconds after the cutoff when CAPIBM asked for the new CA,
+	// later when it saw the step later), so every listed worker counts as created before the cutoff (one IBM created in
+	// between is replaced once more than needed in an Automatic pool). ready_for_rotation: CAPIBM did not see the create
+	// step (it was not running, or the status was lost in a clusterctl move), so a listed worker counts as created before
+	// the cutoff only when it never joined the cluster as a Node and IBM no longer creates it; every other worker counts
+	// by its Node.
+	// +required
+	// +kubebuilder:validation:Enum=create_in_progress;ready_for_rotation
+	Step string `json:"step,omitempty"`
+
+	// ids are the IDs of the workers IBM listed and did not report deleted, sorted; empty when IBM listed none. A
+	// listing of more workers than this field holds is recorded without IDs, and the pools then tell the workers IBM
+	// created before the cutoff by their Nodes alone.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=1000
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=128
+	IDs []string `json:"ids,omitempty"`
 }
 
 // MasterStatus holds stable IBM master tokens (the master version is status.distributionVersion).

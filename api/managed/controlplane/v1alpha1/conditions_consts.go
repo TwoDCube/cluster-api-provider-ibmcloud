@@ -275,8 +275,9 @@ const (
 	IBMCloudManagedControlPlaneMasterVersionUpToDateUnparsableMasterVersionReason = "UnparsableMasterVersion"
 
 	// IBMCloudManagedControlPlaneMasterVersionUpToDateBlockedByCARotationReason surfaces while a CA rotation blocks the
-	// update: in every step before rotation_complete, as IBM holds master updates then, and for a CA rotation status
-	// CAPIBM does not know. The message names the step and what comes next: CAPIBM drives the rotation to its end while
+	// update: in every step before rotation_complete, because IBM refuses control plane minor updates during a CA
+	// rotation (it applies patches meanwhile), and for a CA rotation status CAPIBM does not know. The message
+	// names the step, IBM's refusal and what comes next: CAPIBM drives the rotation to its end while
 	// spec.certificateAuthority.rotateAfter asks for it (CertificateAuthorityUpToDate reports its progress).
 	IBMCloudManagedControlPlaneMasterVersionUpToDateBlockedByCARotationReason = "BlockedByCARotation"
 
@@ -322,9 +323,10 @@ const (
 	// the message names it and the time to set rotateAfter to so that CAPIBM does.
 	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotationCompleteReason = "RotationComplete"
 
-	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForMasterUpdateReason surfaces while a master update
-	// is in flight and the rotation has not started: a requested master update goes first, and IBM holds master updates
-	// during a CA rotation.
+	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForMasterUpdateReason surfaces while a control plane
+	// minor update is in flight and the rotation has not started: a requested minor update goes first, because IBM
+	// refuses minor updates during a CA rotation. A patch IBM applies on its own holds nothing: IBM applies patches during
+	// a CA rotation too.
 	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForMasterUpdateReason = "WaitingForMasterUpdate"
 
 	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCreatingCertificateAuthorityReason surfaces from CAPIBM's
@@ -333,17 +335,20 @@ const (
 
 	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateReplacingWorkersReason surfaces while IBM waits for the
 	// workers to be replaced (ready_for_rotation) and the Cluster's IBMCloudManagedMachinePools still replace workers
-	// whose Nodes are older than the new CA; the message counts the workers left per pool, names the Manual pools among
-	// them that wait for their owner's spec.rollout.after (WaitingForWorkerRollout) and names a master update IBM shows
-	// meanwhile (the pools wait only for one IBM applies now: IBM holds a queued one until the rotation completes).
+	// IBM created before the rotation began, those that never joined the cluster as a Node included; the message counts
+	// the workers left per pool, names the Manual pools among them that wait for their owner's spec.rollout.after
+	// (WaitingForWorkerRollout) and names a control plane update other than a patch that IBM shows meanwhile (the pools
+	// wait only for one IBM applies now: IBM holds a queued one until the rotation completes, and a patch, which IBM
+	// applies during a rotation, holds nothing).
 	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateReplacingWorkersReason = "ReplacingWorkers"
 
 	// IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForWorkerRolloutReason surfaces while IBM waits for
 	// the workers to be replaced (ready_for_rotation) and every IBMCloudManagedMachinePool that still has workers older
 	// than the new CA keeps the Manual policy with a spec.rollout.after that does not ask for them: CAPIBM replaces no
 	// worker of a Manual pool on its own, so nothing moves until the owner sets the pool's spec.rollout.after to a time
-	// after the cutoff (or its spec.workerUpdates.policy to Automatic). The message names the pools, their workers left
-	// and the cutoff. While another pool still replaces workers the reason is ReplacingWorkers, whose message names the
+	// after the one the message names: the cutoff, or the later time at which CAPIBM listed the cluster's workers for the
+	// rotation (or the owner sets its spec.workerUpdates.policy to Automatic). The message names the pools, their workers
+	// left and that time. While another pool still replaces workers the reason is ReplacingWorkers, whose message names the
 	// waiting pools the same way.
 	IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForWorkerRolloutReason = "WaitingForWorkerRollout"
 
