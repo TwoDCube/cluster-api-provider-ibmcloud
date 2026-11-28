@@ -848,6 +848,17 @@ func (r *poolRemoval) observation(ctx context.Context) (DisruptionObservation, e
 	if operation == "" {
 		operation = infrav1.WorkerDisruptionOperationDeletePool
 	}
+	if operation == infrav1.WorkerDisruptionOperationSurge {
+		// A surge cycle is handed over as a removal of chosen workers by name. Before its first cordon (Surging) and after
+		// its victims are gone (WaitingForReplacement, or WaitingForRemoval without victims) nothing of it is drained,
+		// so the deletion starts at its own Gated step; from Draining on its cordons are kept and the deletion restarts
+		// at Draining (StepHandOver, handOver drops the cycle's record and annotation).
+		operation = infrav1.WorkerDisruptionOperationScaleDown
+		if disruption.Phase == infrav1.WorkerDisruptionPhaseSurging || len(disruption.WorkerIDs) == 0 ||
+			disruption.Phase == infrav1.WorkerDisruptionPhaseWaitingForReplacement {
+			disruption.Phase = ""
+		}
+	}
 	tokenStatus, err := r.token.Status(ctx)
 	if err != nil {
 		return DisruptionObservation{}, err
@@ -967,9 +978,12 @@ func (r *poolRemoval) drainProgress(ctx context.Context, o DisruptionObservation
 // start to detach once they are, so a detach wait counted from the earlier, smaller removal could end before theirs
 // began. The detach wait of the whole pool begins anew when it reaches WaitingForVolumeDetach, which can only make the
 // wait of the earlier victims longer. phase is the decision's phase: Draining for a removal in flight, "" when nothing
-// was cordoned yet.
+// was cordoned yet. A surge cycle's record (status.disruption.surge) and its surge-cycle annotation go with the
+// hand-over: the pool deletion drains and removes every worker, the cycle's own ones too, so nothing is left for them to
+// resume.
 func (r *poolRemoval) handOver(phase infrav1.WorkerDisruptionPhase) {
 	disruption := &r.s.Pool.Status.Disruption
+	delete(r.s.Pool.Annotations, infrav1.SurgeCycleAnnotation)
 	if phase == "" {
 		*disruption = infrav1.WorkerDisruptionStatus{}
 		return
@@ -978,6 +992,7 @@ func (r *poolRemoval) handOver(phase infrav1.WorkerDisruptionPhase) {
 	disruption.Phase = phase
 	disruption.WorkerIDs = slices.Clone(r.victims)
 	disruption.VolumeDetachStartTime = metav1.Time{}
+	disruption.Surge = infrav1.SurgeCycleStatus{}
 }
 
 // apply carries out the decision of this reconcile (the DecideDisruptionStep steps, as the pool deletion uses them).

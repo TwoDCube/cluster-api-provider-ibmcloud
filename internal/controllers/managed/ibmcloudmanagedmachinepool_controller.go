@@ -118,7 +118,7 @@ type IBMCloudManagedMachinePoolReconciler struct {
 // +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=ibmcloudmanagedclusters,verbs=get;list;watch
 // +kubebuilder:rbac:groups=controlplane.cluster.x-k8s.io,resources=ibmcloudmanagedcontrolplanes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=machinepools;clusters,verbs=get;list;watch
-// The disruption token, which allows one worker removal at a time per Cluster, is a Lease per Cluster; the drain
+// The disruption token, which lets one pool of a Cluster remove workers at a time, is a Lease per Cluster; the drain
 // itself runs in the workload cluster with its admin credential, which needs no management-cluster RBAC.
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;create;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
