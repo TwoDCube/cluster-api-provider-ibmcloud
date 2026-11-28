@@ -231,7 +231,8 @@ const (
 // and the pool's operating system. It is not part of the Ready summary.
 const (
 	// IBMCloudManagedMachinePoolWorkersUpToDateCondition is True when no worker is due for replacement, none has an
-	// update available, and every worker runs the operating system IBM records for the pool. It is also False (reason
+	// update available, every worker runs the operating system IBM records for the pool, and no CA rotation of the
+	// control plane waits for a worker of the pool (CARotationWaitingForRollout). It is also False (reason
 	// RollingOut) while a change of the pool's operating system that CAPIBM requested is not yet in IBM's pool listing,
 	// was not taken by IBM yet, or waits for a cluster state that allows it: the replacements follow once IBM's pool
 	// shows the new operating system.
@@ -254,10 +255,21 @@ const (
 	IBMCloudManagedMachinePoolWorkersUpToDateMinorUpdateAvailableReason = "MinorUpdateAvailable"
 
 	// IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemUpdateAvailableReason surfaces while workers of the pool
-	// run another operating system than IBM records for the pool and spec.operatingSystem does not name the pool's (it is
-	// omitted, which is no opinion, or IBM's pool does not show the requested one): CAPIBM replaces workers for their
-	// operating system only for the one spec.operatingSystem names. The message names the operating systems and the fix.
+	// run another operating system than IBM records for the pool and CAPIBM does not replace them for it: either
+	// spec.operatingSystem does not name the pool's (it is omitted, which is no opinion, or IBM's pool does not show the
+	// requested one), since CAPIBM replaces workers for their operating system only for the one spec.operatingSystem
+	// names, or the pool keeps the Manual policy, under which CAPIBM replaces no worker on its own and the owner's
+	// spec.rollout.after replaces them. The message names the operating systems and the fix.
 	IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemUpdateAvailableReason = "OperatingSystemUpdateAvailable"
+
+	// IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason surfaces under the Manual policy while
+	// the control plane rotates the cluster's CA and workers of the pool whose Node was created before the rotation's
+	// cutoff (status.caRotation.workersCreatedBefore) are not replaced yet: CAPIBM replaces no worker of a Manual pool on
+	// its own, for a CA rotation neither, and IBM rotates to the new CA only once every such worker is replaced. The
+	// message counts them, names the cutoff, and says to set spec.rollout.after to a time after it (which replaces them,
+	// one at a time and drained, with IBM's update) or spec.workerUpdates.policy to Automatic; with a spec.rollout.after
+	// ahead it names when that replaces them. status.caRotation.workersToReplace counts them for the control plane.
+	IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason = "CARotationWaitingForRollout"
 
 	// IBMCloudManagedMachinePoolWorkersUpToDateOperatingSystemNotAppliedReason surfaces while a worker whose Node joined
 	// after IBM's pool showed its operating system (status.operatingSystemObservedTime) runs another one: IBM did not give
@@ -294,12 +306,10 @@ const (
 	// plane version is not known yet, before a replacement starts: a replacement already draining is not held by it.
 	IBMCloudManagedMachinePoolWorkersUpToDateWaitingForControlPlaneUpgradeReason = "WaitingForControlPlaneUpgrade"
 
-	// IBMCloudManagedMachinePoolWorkersUpToDateWaitingForCapacityReason surfaces when the pool is too small for a rolling
-	// replacement; the message names the MachinePool size that allows it.
-	IBMCloudManagedMachinePoolWorkersUpToDateWaitingForCapacityReason = "WaitingForCapacity"
-
 	// IBMCloudManagedMachinePoolWorkersUpToDateWaitingForClusterMinimumReason surfaces when IBM answered the replace with
-	// E1437; the Node stays cordoned.
+	// E1437; the Node stays cordoned. CAPIBM itself never holds a replacement for IBM's cluster minimum: a replace deletes
+	// a worker and creates its replacement in the same pool, so the cluster may run below the minimum (a 1-worker cluster
+	// without a worker) until the replacement is up. This reason is the fallback should IBM ever refuse a replace for it.
 	IBMCloudManagedMachinePoolWorkersUpToDateWaitingForClusterMinimumReason = "WaitingForClusterMinimum"
 
 	// IBMCloudManagedMachinePoolWorkersUpToDateWaitingForSettledClusterReason surfaces while another disruption of the
