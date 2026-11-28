@@ -153,11 +153,13 @@ type RegistryBucketPolicy string
 
 const (
 	// RegistryBucketRetain asks IBM to keep the registry bucket: IBM's DELETE carries no
-	// deleteOpenShiftRegistryCOSBucket, the form IBM was observed to answer by keeping the bucket. It is also the meaning
-	// of an omitted deletion.registryBucket.
+	// deleteOpenShiftRegistryCOSBucket, and IBM's default without it keeps the bucket and its service key, the outcome
+	// of the IBM Cloud CLI's `cluster rm -f` without --delete-openshift-registry-cos-bucket. It is also the meaning of
+	// an omitted deletion.registryBucket.
 	RegistryBucketRetain RegistryBucketPolicy = "Retain"
 	// RegistryBucketDelete asks IBM to delete the registry bucket, with the images in it, and the service key IBM
-	// created for it (deleteOpenShiftRegistryCOSBucket=true). Deleted images cannot be recovered.
+	// created for it (deleteOpenShiftRegistryCOSBucket=true, what the IBM Cloud CLI's `cluster rm
+	// --delete-openshift-registry-cos-bucket` asks for). Deleted images cannot be recovered.
 	RegistryBucketDelete RegistryBucketPolicy = "Delete"
 )
 
@@ -345,7 +347,8 @@ type COSInstanceSource struct {
 // IBM cluster's resource group (IBMCloudManagedCluster spec.resourceGroup), and CAPIBM refuses a name that several of
 // them have, because IBM keeps instance names unique neither in an account nor in a resource group. An instance of
 // another resource group is referenced by crn or id. Whichever is used, the credentials of the Cluster need at least the
-// Viewer platform role on the instance to find it; IBM's registry needs the Administrator role on it anyway.
+// Viewer platform role on the instance to find it; IBM documents the Administrator platform role on it for the
+// registry anyway.
 // +kubebuilder:validation:MinProperties=1
 // +kubebuilder:validation:XValidation:rule="(has(self.crn) ? 1 : 0) + (has(self.id) ? 1 : 0) + (has(self.name) ? 1 : 0) == 1",message="exactly one of crn, id or name must be specified"
 type COSInstanceIdentifier struct {
@@ -444,12 +447,15 @@ type DeletionSpec struct {
 	// roks-<cluster ID>-<suffix>, in the Cloud Object Storage instance of openShift.imageRegistry.cos, together with a
 	// service key for it. OpenShift only: an IKS cluster has no registry bucket, and the field is refused with
 	// distribution Kubernetes.
-	// Retain asks IBM to keep the bucket: CAPIBM sends IBM's DELETE without deleteOpenShiftRegistryCOSBucket, and
-	// without it IBM was observed to keep the bucket (ROKS 4.22, 2026-11-26, with either persistentStorage value). The
-	// bucket, the images in it and its service key then stay in the instance, and the bucket is billed, until you
-	// delete them.
-	// Delete sends deleteOpenShiftRegistryCOSBucket=true: CAPIBM asks IBM to delete the bucket, with every image in
-	// it, and its service key, and deleted images cannot be recovered. Observed on IBM Cloud (ROKS 4.22, 2026-11-26):
+	// Retain asks IBM to keep the bucket: CAPIBM sends IBM's DELETE without deleteOpenShiftRegistryCOSBucket, which is
+	// IBM's default: without it IBM keeps the bucket and its service key. IBM's API has the same default as the IBM
+	// Cloud CLI (confirmed by the IKS API team, 2026-11-28), whose `cluster rm -f` (without prompts) keeps them unless
+	// --delete-openshift-registry-cos-bucket is also given, and IBM was observed to keep the bucket without the
+	// parameter (ROKS 4.22, 2026-11-26, with either persistentStorage value). The bucket, the images in it and its
+	// service key then stay in the instance, and the bucket is billed, until you delete them.
+	// Delete sends deleteOpenShiftRegistryCOSBucket=true, as the CLI's --delete-openshift-registry-cos-bucket does:
+	// CAPIBM asks IBM to delete the bucket, with every image in it, and its service key, and deleted images cannot be
+	// recovered. Observed on IBM Cloud (ROKS 4.22, 2026-11-26):
 	// after such a DELETE the instance listed no bucket at the first check, 8 and 15 minutes after IBM stopped listing
 	// the cluster; when IBM deletes it within that time was not measured.
 	// CAPIBM reads this field each time it sends IBM's DELETE, as persistentStorage, so set it before the Cluster is
