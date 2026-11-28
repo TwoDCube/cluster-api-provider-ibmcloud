@@ -203,11 +203,12 @@ func (s *ControlPlaneScope) controlPlaneInput(c *kubernetesservice.Cluster) Cont
 // in.UpgradePathProblem for the True message (upgradePathNote), and the VersionsCache holds the failure for
 // VersionsFailureHold (a 429 for IBM's Retry-After), so that an IBM outage is not called on every reconcile. The
 // message is the only place the failure shows while spec.version is not raised: the admission webhook admits a raise
-// only to a minor the list holds, so a path that can never be read (a private service endpoint host without IBM's
-// GraphQL API, for example) would otherwise block every upgrade without a reason in the object. A failed read that the
-// decision itself needs, after a raise of spec.version, ends the step before this runs and is reported in the condition
-// (controlPlaneInputFailed); both keep their value then too. Nothing is done when IBM's control plane version does not
-// parse: the decision reports that as Unknown, and what lies above an unknown version is unknown.
+// only to a minor the list holds, so a path that can never be read (a configured service URL whose host the management
+// cluster cannot reach, or a proxy that does not pass IBM's GraphQL path, for example) would
+// otherwise block every upgrade without a reason in the object. A failed read that the decision itself needs, after a
+// raise of spec.version, ends the step before this runs and is reported in the condition (controlPlaneInputFailed);
+// both keep their value then too. Nothing is done when IBM's control plane version does not parse: the decision reports
+// that as Unknown, and what lies above an unknown version is unknown.
 //
 // Parameters:
 //   - ctx is the reconcile context.

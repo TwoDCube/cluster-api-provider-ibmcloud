@@ -153,6 +153,24 @@ func roksOn422(fx controlPlaneFixtures, desired string) ControlPlaneVersionInput
 	return in
 }
 
+// roksOn50 returns the ROKS input moved to OpenShift 5.0, the new major after 4.22: the control plane on
+// 5.0.2_1560_openshift, its workers on that minor, and IBM's upgrade path listing 5.1 (synthetic: no OpenShift 5 is
+// generally available as of 2026-11-28).
+//
+// Parameters:
+//   - fx: the loaded fixtures.
+//   - desired: spec.version.
+func roksOn50(fx controlPlaneFixtures, desired string) ControlPlaneVersionInput {
+	in := fx.roks(desired)
+	in.Cluster.ControlPlaneKubeVersion, in.Cluster.TargetVersion = "5.0.2_1560_openshift", "5.0.2_1560_openshift"
+	for i := range in.Workers {
+		in.Workers[i].KubeVersionActual, in.Workers[i].KubeVersionTarget = "5.0.2_1560_openshift", "5.0.2_1560_openshift"
+	}
+	in.UpgradePath = controlPlaneUpgrades(kubernetesservice.ControlPlaneUpgradeVersion{Major: 5, Minor: 1, Patch: 1, Build: 1570,
+		Flavor: "openshift"})
+	return in
+}
+
 // controlPlaneUpgrades returns an upgrade path that lists versions, a fresh copy for each input, so that a test case
 // may change it. No versions gives IBM's empty list (a control plane with nothing to move to), never nil.
 func controlPlaneUpgrades(versions ...kubernetesservice.ControlPlaneUpgradeVersion) *kubernetesservice.ControlPlaneUpgrades {
@@ -806,6 +824,18 @@ func TestDecideControlPlaneAction(t *testing.T) {
 		{name: "OpenShift 4.22 forks: a minor beyond both names both", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason,
 			message: []string{"lists 4.23, 5.0 above the control plane's minor 4.22, not spec.version 5.1", "set spec.version to one of 4.23, 5.0 first"},
 			in:      func() ControlPlaneVersionInput { return roksOn422(fx, "5.1") }},
+		// Which listed minor is on the way is IBM's order of minors (belowInIBMOrder), not ibmversion order: 4.23 is one
+		// minor below 5.1 in CAPIBM's default count between 4.23 and OpenShift 5 (not yet verified against IBM Cloud;
+		// MinorsApart), so a path that lists only 4.23 is a skip for 5.1. For 5.0 it is not (row 8 below).
+		{name: "OpenShift 4.22 with only 4.23 listed: 4.23 is on the way to 5.1",
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason,
+			message: []string{"lists 4.23 above the control plane's minor 4.22, not spec.version 5.1", "set spec.version to 4.23 first"},
+			in: func() ControlPlaneVersionInput {
+				in := roksOn422(fx, "5.1")
+				in.UpgradePath = controlPlaneUpgrades(kubernetesservice.ControlPlaneUpgradeVersion{Major: 4, Minor: 23, Patch: 3, Build: 1560,
+					Flavor: "openshift"})
+				return in
+			}},
 
 		// Row 8: IBM's upgrade path lists nothing on the way to spec.version.
 		{name: "a control plane on the newest version lists nothing (the live answer)",
@@ -834,6 +864,21 @@ func TestDecideControlPlaneAction(t *testing.T) {
 				in.UpgradePath = controlPlaneUpgrades(kubernetesservice.ControlPlaneUpgradeVersion{Major: 4, Minor: 23, Patch: 1, Build: 1540})
 				return in
 			}},
+		// OpenShift 4.22 forks into 4.23 and 5.0, which IBM counts as the same distance from 4.22 (confirmed by the IKS
+		// API team, 2026-11-28), so 4.23 is not on the way to 5.0 although ibmversion orders it below: a path that lists
+		// 4.23 alone does not offer 5.0, and CAPIBM does not send the control plane onto the 4.23 branch, from which IBM
+		// need not list 5.0 at all.
+		{name: "ROKS 4.22 with only 4.23 listed does not offer 5.0, and 4.23 is no step to it",
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionNotAvailableReason,
+			message: []string{"IBM's upgrade path for IBM cluster roksclusterid0000002 does not list Red Hat OpenShift 5.0 for its " +
+				"control plane, which runs 4.22.16_1540_openshift (IBM lists: 4.23)"},
+			absent: []string{"first"},
+			in: func() ControlPlaneVersionInput {
+				in := roksOn422(fx, "5.0")
+				in.UpgradePath = controlPlaneUpgrades(kubernetesservice.ControlPlaneUpgradeVersion{Major: 4, Minor: 23, Patch: 3, Build: 1560,
+					Flavor: "openshift"})
+				return in
+			}},
 		{name: "the offered versions of new clusters do not count", reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionNotAvailableReason,
 			in: func() ControlPlaneVersionInput {
 				// IBM offers 1.37 for new clusters (/versions), but its upgrade path for this control plane lists
@@ -852,18 +897,19 @@ func TestDecideControlPlaneAction(t *testing.T) {
 			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
 			message: []string{"CAPIBM requests the control plane update from 4.22.16_1540_openshift to 5.0"},
 			in:      func() ControlPlaneVersionInput { return roksOn422(fx, "5.0") }},
-		{name: "OpenShift 4.22 to 5.0 while a worker runs 4.21 blocks (across a major the control plane's minor is the lowest)",
+		// IBM counts OpenShift 5.0 as one minor above 4.22, in 4.23's place (confirmed by the IKS API team, 2026-11-28),
+		// so the one-minor ROKS rule counts across the major as within it: 4.22 workers stay under a 5.0 control plane
+		// (the row above), 4.21 workers block 4.22 -> 5.0, and 4.22 workers block 5.0 -> 5.1.
+		{name: "OpenShift 4.22 to 5.0 while a worker runs 4.21 blocks (two minors in IBM's count)",
 			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByWorkerSkewReason,
-			// CAPIBM's own default across a major, named as such and with the minor it checks, never as IBM's refusal or
-			// as a count of minors across two majors, followed, as within a major, by what brings the pool's workers onto
-			// the control plane's minor under its policy (skewRemedy).
-			message: []string{"CAPIBM requests the control plane update to 5.0, a new major, only once every worker runs at least " +
-				"4.22, the control plane's minor (IBM documents no worker rule across a major, and CAPIBM never forces an update), " +
-				"and an older minor runs on worker w-421; the update waits until they run the control plane's minor: " +
-				"IBMCloudManagedMachinePool roks-default (spec.workerUpdates.policy Manual) keeps its workers on their minor: " +
-				"set its spec.rollout.after to replace them onto the control plane's minor, or set its spec.workerUpdates.policy: " +
-				"Automatic"},
-			absent: []string{"IBM refuses", "minor(s) below"},
+			// IBM's rule, with the note on how IBM counts across the major, followed, as within a major, by what brings
+			// the pool's workers onto the control plane's minor under its policy (skewRemedy).
+			message: []string{"IBM refuses a control plane update to 5.0 while a worker runs more than 1 minor(s) below it (IBM " +
+				"counts OpenShift 5.0 as one minor above 4.22, as it counts 4.23): worker w-421; CAPIBM never forces it, so " +
+				"the update waits until they run the control plane's minor: IBMCloudManagedMachinePool roks-default " +
+				"(spec.workerUpdates.policy Manual) keeps its workers on their minor: set its spec.rollout.after to replace " +
+				"them onto the control plane's minor, or set its spec.workerUpdates.policy: Automatic"},
+			absent: []string{"CAPIBM cannot count", "IBM documents no worker rule"},
 			in: func() ControlPlaneVersionInput {
 				in := roksOn422(fx, "5.0")
 				lagging := controlPlaneWorker("w-421", "4.21.40_1540_openshift")
@@ -872,12 +918,56 @@ func TestDecideControlPlaneAction(t *testing.T) {
 				in.Pools = []ControlPlaneSkewPool{{Name: "roks-default", PoolID: "p-roks", Policy: infrav1.WorkerUpdatePolicyManual}}
 				return in
 			}},
-		{name: "OpenShift 4.22 to 4.23 while a worker runs 4.21 is allowed (IBM's one-minor rule within a major)",
+		{name: "OpenShift 4.22 to 4.23 while a worker runs 4.22 is allowed (IBM's one-minor rule within a major)",
 			request: true, rolling: true, attempts: 1,
 			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
 			in: func() ControlPlaneVersionInput {
 				in := roksOn422(fx, "4.23")
 				in.Workers = append(in.Workers, controlPlaneWorker("w-422", "4.22.17_1545_openshift"))
+				return in
+			}},
+		{name: "OpenShift 5.0 to 5.1 while a worker runs 4.22 blocks (two minors in IBM's count)",
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByWorkerSkewReason,
+			message: []string{"IBM refuses a control plane update to 5.1 while a worker runs more than 1 minor(s) below it (IBM " +
+				"counts OpenShift 5.0 as one minor above 4.22, as it counts 4.23): worker w-422; CAPIBM never forces it"},
+			in: func() ControlPlaneVersionInput {
+				in := roksOn50(fx, "5.1")
+				in.Workers = append(in.Workers, controlPlaneWorker("w-422", "4.22.17_1545_openshift"))
+				return in
+			}},
+		// 4.23 -> 5.1 is one minor in CAPIBM's default count between 4.23 and OpenShift 5 (MinorsApart; not yet verified
+		// against IBM Cloud): should IBM count two, it refuses the request, VersionUpdateCallOutcome reports its code,
+		// and CAPIBM never forces it.
+		{name: "OpenShift 5.0 to 5.1 while a worker runs 4.23 is allowed (one minor in CAPIBM's default count)",
+			request: true, rolling: true, attempts: 1,
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			message: []string{"CAPIBM requests the control plane update from 5.0.2_1560_openshift to 5.1"},
+			in: func() ControlPlaneVersionInput {
+				in := roksOn50(fx, "5.1")
+				in.Workers = append(in.Workers, controlPlaneWorker("w-423", "4.23.3_1560_openshift"))
+				return in
+			}},
+		{name: "OpenShift 5.0 to 5.1 with every worker on 5.0 is requested", request: true, rolling: true, attempts: 1,
+			reason:  controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateUpgradePendingReason,
+			message: []string{"CAPIBM requests the control plane update from 5.0.2_1560_openshift to 5.1"},
+			in:      func() ControlPlaneVersionInput { return roksOn50(fx, "5.1") }},
+		// A major IBM has not placed in its order of minors (none exists as of 2026-11-28): CAPIBM's own default holds a
+		// worker below the control plane's minor and says so, never as IBM's refusal.
+		{name: "OpenShift 5.9 to a listed 6.0 while a worker runs 5.8 blocks by CAPIBM's default",
+			reason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateBlockedByWorkerSkewReason,
+			message: []string{"CAPIBM cannot count how many minors IBM puts between a worker of another major and 6.0, so it " +
+				"requests the update to 6.0 only once every worker runs at least 5.9, the control plane's minor (CAPIBM " +
+				"never forces an update), and an older minor runs on worker w-58; the update waits until they run the " +
+				"control plane's minor: "},
+			absent: []string{"IBM refuses"},
+			in: func() ControlPlaneVersionInput {
+				in := fx.roks("6.0")
+				in.Cluster.ControlPlaneKubeVersion, in.Cluster.TargetVersion = "5.9.1_1600_openshift", "5.9.1_1600_openshift"
+				for i := range in.Workers {
+					in.Workers[i].KubeVersionActual, in.Workers[i].KubeVersionTarget = "5.9.1_1600_openshift", "5.9.1_1600_openshift"
+				}
+				in.Workers = append(in.Workers, controlPlaneWorker("w-58", "5.8.4_1600_openshift"))
+				in.UpgradePath = controlPlaneUpgrades(kubernetesservice.ControlPlaneUpgradeVersion{Major: 6, Minor: 0, Patch: 1, Build: 1600})
 				return in
 			}},
 
@@ -1981,14 +2071,17 @@ func TestControlPlaneUpgradePathFailure(t *testing.T) {
 				"the control plane update to 5.0 waits (CAPIBM requests only a version that path lists); CAPIBM asks again with " +
 				"backoff" + log},
 		{
-			// The GraphQL API's host comes from the service URL; that IBM serves it on its private hosts is not yet
-			// verified, so the condition names where CAPIBM asked.
+			// The GraphQL API's host follows the configured service URL (public by default, a private service endpoint only
+			// when configured; IBM serves the GraphQL API on both, confirmed by the IKS API team, 2026-11-28), so the
+			// condition names where CAPIBM asked. Here a proxy in front of the default host that does not pass IBM's
+			// GraphQL path answers 404: CAPIBM cannot tell that answer from IBM's own, so the message attributes it to
+			// IBM, and the URL is what lets the operator check the proxy and the configured host.
 			name: "the URL of the request is named", in: iks,
-			err: &kubernetesservice.UpgradePathError{URL: "https://private.eu-de.containers.cloud.ibm.com/unsafe/graphql",
+			err: &kubernetesservice.UpgradePathError{URL: "https://containers.cloud.ibm.com/unsafe/graphql",
 				Err: apiErr(http.StatusNotFound, "")},
 			wantReason: controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
 			wantMessage: "CAPIBM cannot read IBM's upgrade path for IBM cluster iksclusterid00000001 at " +
-				"https://private.eu-de.containers.cloud.ibm.com/unsafe/graphql: IBM answered HTTP 404" + waits +
+				"https://containers.cloud.ibm.com/unsafe/graphql: IBM answered HTTP 404" + waits +
 				"; CAPIBM asks again at the next poll of the control plane" + log},
 	}
 	for _, tc := range testCases {
@@ -2239,29 +2332,31 @@ func TestVersionUpdateRefusalIsKept(t *testing.T) {
 
 // TestControlPlaneVersionSkipRowIsNotKeptAsIBMsRefusal follows row 7 written while a request for spec.version is on
 // record:
-// CAPIBM requested 5.0 for an OpenShift 4.22 control plane, IBM never took it, and the next read of IBM's upgrade path
-// lists 4.23 only. Row 7's VersionSkipNotAllowed must not be read back as IBM's version-skip refusal (which the refusal
-// row keeps until the spec changes): the path is read again on the next reconcile, and once IBM lists 5.0 again the
-// update is requested. IBM's own refusal, by contrast, is kept.
+// CAPIBM requested 1.38 for an IKS 1.36 control plane, IBM never took it, and the next read of IBM's upgrade path
+// lists 1.37 only. Row 7's VersionSkipNotAllowed must not be read back as IBM's version-skip refusal (which the refusal
+// row keeps until the spec changes): the path is read again on the next reconcile, and once IBM lists 1.38 again the
+// update is requested. IBM's own refusal, by contrast, is kept. (The OpenShift 4.22 fork with 4.23 alone listed is no
+// row 7 for spec.version 5.0: TestControlPlaneForkPathWithoutSpecVersionIsNotHeld.)
 func TestControlPlaneVersionSkipRowIsNotKeptAsIBMsRefusal(t *testing.T) {
 	fx := loadControlPlaneFixtures(t)
-	// onRecord is the 4.22 fork with spec 5.0, a request for 5.0 sent 30 minutes ago that IBM never took, and path.
+	// onRecord is the IKS 1.36 control plane with spec 1.38, a request for 1.38 sent 30 minutes ago that IBM never
+	// took, and path.
 	onRecord := func(path *kubernetesservice.ControlPlaneUpgrades) ControlPlaneVersionInput {
-		in := roksOn422(fx, "5.0")
+		in := fx.iks("1.38")
 		in.Generation = controlPlaneGeneration
-		in.VersionUpdateRequest = controlPlaneRequested("5.0_openshift", 30*time.Minute, 1)
+		in.VersionUpdateRequest = controlPlaneRequested("1.38", 30*time.Minute, 1)
 		in.UpgradePath = path
 		return in
 	}
-	only423 := controlPlaneUpgrades(kubernetesservice.ControlPlaneUpgradeVersion{Major: 4, Minor: 23, Patch: 3, Build: 1560})
-	both := controlPlaneUpgrades(kubernetesservice.ControlPlaneUpgradeVersion{Major: 5, Minor: 0, Patch: 2, Build: 1560},
-		kubernetesservice.ControlPlaneUpgradeVersion{Major: 4, Minor: 23, Patch: 3, Build: 1560})
+	only137 := controlPlaneUpgrades(kubernetesservice.ControlPlaneUpgradeVersion{Major: 1, Minor: 37, Patch: 2, Build: 1530})
+	both := controlPlaneUpgrades(kubernetesservice.ControlPlaneUpgradeVersion{Major: 1, Minor: 38, Patch: 1, Build: 1540},
+		kubernetesservice.ControlPlaneUpgradeVersion{Major: 1, Minor: 37, Patch: 2, Build: 1530})
 
 	g := NewWithT(t)
-	first, err := DecideControlPlaneAction(onRecord(only423))
+	first, err := DecideControlPlaneAction(onRecord(only137))
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(first.UpToDate.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason))
-	g.Expect(first.UpToDate.Message).To(ContainSubstring("set spec.version to 4.23 first"))
+	g.Expect(first.UpToDate.Message).To(ContainSubstring("set spec.version to 1.37 first"))
 	g.Expect(first.RequestUpdate).To(BeFalse())
 
 	t.Run("row 7's condition is not held: the path is asked for again", func(t *testing.T) {
@@ -2280,7 +2375,7 @@ func TestControlPlaneVersionSkipRowIsNotKeptAsIBMsRefusal(t *testing.T) {
 		got, err := DecideControlPlaneAction(next)
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(got.RequestUpdate).To(BeTrue())
-		g.Expect(got.UpdateVersion).To(Equal("5.0_openshift"))
+		g.Expect(got.UpdateVersion).To(Equal("1.38"))
 		g.Expect(got.VersionUpdateRequest.Attempts).To(Equal(int32(2)))
 	})
 
@@ -2289,7 +2384,7 @@ func TestControlPlaneVersionSkipRowIsNotKeptAsIBMsRefusal(t *testing.T) {
 		next := onRecord(nil)
 		refused := versionUpdateOutcome(kubernetesservice.ClassVersionSkipNotAllowed, nil, next.VersionUpdateRequest,
 			"the CAPIBM controller identity")
-		g.Expect(refused.Message).To(HavePrefix(versionUpdateSkipPrefix("5.0_openshift")))
+		g.Expect(refused.Message).To(HavePrefix(versionUpdateSkipPrefix("1.38")))
 		next.CurrentUpToDate = controlPlaneCurrent(refused.Reason, refused.Message, controlPlaneGeneration)
 		got, err := DecideControlPlaneAction(next)
 		g.Expect(err).NotTo(HaveOccurred())
@@ -2301,6 +2396,48 @@ func TestControlPlaneVersionSkipRowIsNotKeptAsIBMsRefusal(t *testing.T) {
 		next.CurrentUpToDate = controlPlaneCurrent(first.UpToDate.Reason, first.UpToDate.Message, controlPlaneGeneration)
 		g.Expect(next.keptVersionSkip(controlPlaneVersionsOf(g, next))).To(BeFalse(), "row 7's condition is no kept refusal")
 	})
+}
+
+// TestControlPlaneForkPathWithoutSpecVersionIsNotHeld follows the OpenShift 4.22 fork while a request for 5.0 is on record:
+// CAPIBM requested 5.0, IBM never took it, and the next read of IBM's upgrade path lists 4.23 only. IBM counts 4.23
+// and 5.0 as the same distance from 4.22 (confirmed by the IKS API team, 2026-11-28), so 4.23 is no step on the way to
+// 5.0 and the decision is row 8's VersionNotAvailable, never a skip that sends the control plane onto the 4.23 branch.
+// That condition is not held either: the path is read again, and once IBM lists 5.0 again the update is requested.
+func TestControlPlaneForkPathWithoutSpecVersionIsNotHeld(t *testing.T) {
+	fx := loadControlPlaneFixtures(t)
+	onRecord := func(path *kubernetesservice.ControlPlaneUpgrades) ControlPlaneVersionInput {
+		in := roksOn422(fx, "5.0")
+		in.Generation = controlPlaneGeneration
+		in.VersionUpdateRequest = controlPlaneRequested("5.0_openshift", 30*time.Minute, 1)
+		in.UpgradePath = path
+		return in
+	}
+	only423 := controlPlaneUpgrades(kubernetesservice.ControlPlaneUpgradeVersion{Major: 4, Minor: 23, Patch: 3, Build: 1560})
+	both := controlPlaneUpgrades(kubernetesservice.ControlPlaneUpgradeVersion{Major: 5, Minor: 0, Patch: 2, Build: 1560},
+		kubernetesservice.ControlPlaneUpgradeVersion{Major: 4, Minor: 23, Patch: 3, Build: 1560})
+
+	g := NewWithT(t)
+	first, err := DecideControlPlaneAction(onRecord(only423))
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(first.UpToDate.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionNotAvailableReason))
+	g.Expect(first.UpToDate.Message).To(ContainSubstring("does not list Red Hat OpenShift 5.0"))
+	g.Expect(first.UpToDate.Message).To(ContainSubstring("(IBM lists: 4.23)"))
+	g.Expect(first.UpToDate.Message).NotTo(ContainSubstring("first"))
+	g.Expect(first.RequestUpdate).To(BeFalse())
+
+	next := onRecord(nil)
+	next.CurrentUpToDate = controlPlaneCurrent(first.UpToDate.Reason, first.UpToDate.Message, controlPlaneGeneration)
+	got, err := DecideControlPlaneAction(next)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(got.NeedsUpgradePath).To(BeTrue(), "row 8's condition is not held: the path is asked for again")
+
+	next = onRecord(both)
+	next.CurrentUpToDate = controlPlaneCurrent(first.UpToDate.Reason, first.UpToDate.Message, controlPlaneGeneration)
+	got, err = DecideControlPlaneAction(next)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(got.RequestUpdate).To(BeTrue())
+	g.Expect(got.UpdateVersion).To(Equal("5.0_openshift"))
+	g.Expect(got.VersionUpdateRequest.Attempts).To(Equal(int32(2)))
 }
 
 // controlPlaneVersionsOf returns the parsed versions of in.
@@ -2647,51 +2784,135 @@ func TestOneOf(t *testing.T) {
 	g.Expect(minorNames([]ibmversion.Minor{{Major: 4, Minor: 23}, {Major: 5, Minor: 0}})).To(Equal("4.23, 5.0"))
 }
 
-func TestLowestWorkerMinor(t *testing.T) {
+// TestWorkerMinorSkewed is the decision table of the worker skew rule shared by row 9 and the pools' report: IBM's
+// count (MinorsApart; OpenShift 5.0 is one minor above 4.22) against IBM's limit (IKS 2, ROKS 1), and CAPIBM's own
+// default only where IBM's count is unknown (a major IBM has not placed).
+func TestWorkerMinorSkewed(t *testing.T) {
+	minor := func(major, minor int) ibmversion.Minor { return ibmversion.Minor{Major: major, Minor: minor} }
 	testCases := []struct {
-		name         string
-		d            controlplanev1.Distribution
-		controlPlane string
-		target       ibmversion.Minor
-		want         ibmversion.Minor
+		name                    string
+		d                       controlplanev1.Distribution
+		current, target, worker ibmversion.Minor
+		wantSkewed, wantCounted bool
 	}{
-		{name: "IKS within a major: two minors", d: controlplanev1.DistributionKubernetes, controlPlane: "1.36.5_1537",
-			target: ibmversion.Minor{Major: 1, Minor: 37}, want: ibmversion.Minor{Major: 1, Minor: 35}},
-		{name: "ROKS within a major: one minor", d: controlplanev1.DistributionOpenShift, controlPlane: "4.22.16_1540_openshift",
-			target: ibmversion.Minor{Major: 4, Minor: 23}, want: ibmversion.Minor{Major: 4, Minor: 22}},
-		{name: "across a major: the control plane's own minor", d: controlplanev1.DistributionOpenShift, controlPlane: "4.22.16_1540_openshift",
-			target: ibmversion.Minor{Major: 5, Minor: 0}, want: ibmversion.Minor{Major: 4, Minor: 22}},
-		{name: "a control plane version that does not parse counts within the target's major", d: controlplanev1.DistributionOpenShift,
-			controlPlane: "garbage", target: ibmversion.Minor{Major: 5, Minor: 0}, want: ibmversion.Minor{Major: 5, Minor: -1}},
+		{name: "IKS: two minors below the target are allowed", d: controlplanev1.DistributionKubernetes,
+			current: minor(1, 36), target: minor(1, 37), worker: minor(1, 35), wantCounted: true},
+		{name: "IKS: three minors below the target block", d: controlplanev1.DistributionKubernetes,
+			current: minor(1, 36), target: minor(1, 37), worker: minor(1, 34), wantSkewed: true, wantCounted: true},
+		{name: "ROKS: one minor below the target is allowed", d: controlplanev1.DistributionOpenShift,
+			current: minor(4, 22), target: minor(4, 23), worker: minor(4, 22), wantCounted: true},
+		{name: "ROKS: two minors below the target block", d: controlplanev1.DistributionOpenShift,
+			current: minor(4, 22), target: minor(4, 23), worker: minor(4, 21), wantSkewed: true, wantCounted: true},
+		{name: "ROKS 4.22 workers under 4.22 -> 5.0 are one minor behind and allowed", d: controlplanev1.DistributionOpenShift,
+			current: minor(4, 22), target: minor(5, 0), worker: minor(4, 22), wantCounted: true},
+		{name: "ROKS 4.21 workers under 4.22 -> 5.0 are two minors behind and block", d: controlplanev1.DistributionOpenShift,
+			current: minor(4, 22), target: minor(5, 0), worker: minor(4, 21), wantSkewed: true, wantCounted: true},
+		{name: "ROKS 4.22 workers under 5.0 -> 5.1 are two minors behind and block", d: controlplanev1.DistributionOpenShift,
+			current: minor(5, 0), target: minor(5, 1), worker: minor(4, 22), wantSkewed: true, wantCounted: true},
+		// CAPIBM's default count between 4.23 and OpenShift 5, not yet verified against IBM Cloud (MinorsApart).
+		{name: "ROKS 4.23 workers under 5.0 -> 5.1 are one minor behind by CAPIBM's default and allowed",
+			d: controlplanev1.DistributionOpenShift, current: minor(5, 0), target: minor(5, 1), worker: minor(4, 23),
+			wantCounted: true},
+		{name: "ROKS 5.0 workers under 5.0 -> 5.1 are allowed", d: controlplanev1.DistributionOpenShift,
+			current: minor(5, 0), target: minor(5, 1), worker: minor(5, 0), wantCounted: true},
+		{name: "a major IBM has not placed: a worker on the control plane's minor is allowed",
+			d: controlplanev1.DistributionOpenShift, current: minor(5, 9), target: minor(6, 0), worker: minor(5, 9)},
+		{name: "a major IBM has not placed: a worker below the control plane's minor blocks",
+			d: controlplanev1.DistributionOpenShift, current: minor(5, 9), target: minor(6, 0), worker: minor(5, 8),
+			wantSkewed: true},
+		{name: "within a major IBM has not placed, IBM's limit counts", d: controlplanev1.DistributionOpenShift,
+			current: minor(6, 1), target: minor(6, 2), worker: minor(6, 0), wantSkewed: true, wantCounted: true},
+		{name: "an unknown distribution gets the stricter one minor", current: minor(1, 36), target: minor(1, 37),
+			worker: minor(1, 35), wantSkewed: true, wantCounted: true},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			in := ControlPlaneVersionInput{Distribution: tc.d, Cluster: &kubernetesservice.Cluster{ControlPlaneKubeVersion: tc.controlPlane}}
-			NewWithT(t).Expect(in.lowestWorkerMinor(tc.target)).To(Equal(tc.want))
+			g := NewWithT(t)
+			skewed, counted := workerMinorSkewed(tc.d, tc.current, tc.target, tc.worker)
+			g.Expect(skewed).To(Equal(tc.wantSkewed), "skewed")
+			g.Expect(counted).To(Equal(tc.wantCounted), "counted by IBM's rule")
 		})
 	}
 }
 
-func TestLowestWorkerMinorUnder(t *testing.T) {
+// TestBelowInIBMOrder pins the order row 7 and the pools' report use to tell which listed minor comes before another:
+// IBM's count (MinorsApart), where OpenShift 4.23 and 5.0 stand at the same place, and ibmversion order only where
+// IBM's count is unknown.
+func TestBelowInIBMOrder(t *testing.T) {
 	minor := func(major, minor int) ibmversion.Minor { return ibmversion.Minor{Major: major, Minor: minor} }
 	testCases := []struct {
-		name                 string
-		d                    controlplanev1.Distribution
-		controlPlane, target ibmversion.Minor
-		want                 ibmversion.Minor
+		name          string
+		d             controlplanev1.Distribution
+		lower, higher ibmversion.Minor
+		want          bool
 	}{
-		{name: "IKS: two minors below the target", d: controlplanev1.DistributionKubernetes, controlPlane: minor(1, 36),
-			target: minor(1, 37), want: minor(1, 35)},
-		{name: "ROKS: one minor below the target", d: controlplanev1.DistributionOpenShift, controlPlane: minor(4, 22),
-			target: minor(4, 23), want: minor(4, 22)},
-		{name: "across a major: the control plane's minor", d: controlplanev1.DistributionOpenShift, controlPlane: minor(4, 22),
-			target: minor(5, 0), want: minor(4, 22)},
-		{name: "an unknown distribution gets the stricter one minor", controlPlane: minor(1, 36), target: minor(1, 37),
-			want: minor(1, 36)},
+		{name: "IKS within its major", d: controlplanev1.DistributionKubernetes, lower: minor(1, 37), higher: minor(1, 38),
+			want: true},
+		{name: "a minor is not below itself", d: controlplanev1.DistributionKubernetes, lower: minor(1, 37),
+			higher: minor(1, 37)},
+		{name: "a higher minor is not below", d: controlplanev1.DistributionKubernetes, lower: minor(1, 38),
+			higher: minor(1, 37)},
+		{name: "4.22 is below 5.0", d: controlplanev1.DistributionOpenShift, lower: minor(4, 22), higher: minor(5, 0),
+			want: true},
+		// The pair ibmversion orders and IBM's count does not (CAPIBM's default count between 4.23 and OpenShift 5).
+		{name: "4.23 is not below 5.0, they stand at the same place", d: controlplanev1.DistributionOpenShift,
+			lower: minor(4, 23), higher: minor(5, 0)},
+		{name: "5.0 is not below 4.23 either", d: controlplanev1.DistributionOpenShift, lower: minor(5, 0),
+			higher: minor(4, 23)},
+		{name: "4.23 is below 5.1", d: controlplanev1.DistributionOpenShift, lower: minor(4, 23), higher: minor(5, 1),
+			want: true},
+		{name: "a major IBM has not placed follows ibmversion order", d: controlplanev1.DistributionOpenShift,
+			lower: minor(5, 9), higher: minor(6, 0), want: true},
+		{name: "a Kubernetes major follows ibmversion order", d: controlplanev1.DistributionKubernetes, lower: minor(2, 0),
+			higher: minor(1, 37)},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			NewWithT(t).Expect(lowestWorkerMinorUnder(tc.d, tc.controlPlane, tc.target)).To(Equal(tc.want))
+			NewWithT(t).Expect(belowInIBMOrder(tc.d, tc.lower, tc.higher)).To(Equal(tc.want))
+		})
+	}
+}
+
+// TestSkewedWorkers checks which workers row 9 holds and which rule its message must name: the unparsable fail-safe,
+// IBM's count across OpenShift's major (acrossMajor), and CAPIBM's default for a major IBM has not placed (uncounted).
+func TestSkewedWorkers(t *testing.T) {
+	versions := func(observed, desired ibmversion.Minor) controlPlaneVersions {
+		return controlPlaneVersions{observed: observed, desired: desired, controlPlaneParsed: true}
+	}
+	testCases := []struct {
+		name    string
+		v       controlPlaneVersions
+		workers []kubernetesservice.Worker
+		want    workerSkew
+	}{
+		{name: "4.22 workers under 4.22 -> 5.0 hold nothing",
+			v:       versions(ibmversion.Minor{Major: 4, Minor: 22}, ibmversion.Minor{Major: 5}),
+			workers: []kubernetesservice.Worker{controlPlaneWorker("w-422", "4.22.17_1545_openshift")}},
+		{name: "4.22 workers under 5.0 -> 5.1 are held by IBM's count across the major",
+			v: versions(ibmversion.Minor{Major: 5}, ibmversion.Minor{Major: 5, Minor: 1}),
+			workers: []kubernetesservice.Worker{controlPlaneWorker("w-b", "4.22.17_1545_openshift"),
+				controlPlaneWorker("w-a", "4.22.17_1545_openshift"), controlPlaneWorker("w-50", "5.0.3_1550_openshift")},
+			want: workerSkew{ids: []string{"w-a", "w-b"}, acrossMajor: true}},
+		{name: "a worker whose version does not parse is held (fail safe), without naming a rule",
+			v:       versions(ibmversion.Minor{Major: 4, Minor: 22}, ibmversion.Minor{Major: 4, Minor: 23}),
+			workers: []kubernetesservice.Worker{controlPlaneWorker("w-x", "garbage")},
+			want:    workerSkew{ids: []string{"w-x"}}},
+		{name: "deleted and provisioning workers are left out",
+			v: versions(ibmversion.Minor{Major: 4, Minor: 22}, ibmversion.Minor{Major: 4, Minor: 23}),
+			workers: func() []kubernetesservice.Worker {
+				deleted := controlPlaneWorker("w-del", "4.20.1_1500_openshift")
+				deleted.ActualState = WorkerStateDeleted
+				return []kubernetesservice.Worker{deleted, controlPlaneWorker("w-new", "")}
+			}()},
+		{name: "a major IBM has not placed: CAPIBM's default holds a worker below the control plane's minor",
+			v:       versions(ibmversion.Minor{Major: 5, Minor: 9}, ibmversion.Minor{Major: 6}),
+			workers: []kubernetesservice.Worker{controlPlaneWorker("w-58", "5.8.1_1500_openshift"), controlPlaneWorker("w-59", "5.9.1_1500_openshift")},
+			want:    workerSkew{ids: []string{"w-58"}, uncounted: true}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := ControlPlaneVersionInput{Distribution: controlplanev1.DistributionOpenShift, Workers: tc.workers}
+			NewWithT(t).Expect(in.skewedWorkers(tc.v)).To(Equal(tc.want))
 		})
 	}
 }

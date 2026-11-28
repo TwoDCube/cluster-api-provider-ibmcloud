@@ -68,27 +68,31 @@ type KubernetesService interface {
 	// IBMCloudManagedCluster's resource group is not listed alive in another one. SDK VpcGetClustersWithContext (GET
 	// /v2/vpc/getClusters?provider=vpc-gen2).
 	ListClusters(ctx context.Context) ([]ListedCluster, error)
-	// UpdateControlPlaneVersion requests a control plane minor update to version ("1.37", "4.22_openshift"; that IBM
-	// accepts a minor without a patch here is not yet verified against IBM Cloud); force is never set, so IBM's own
-	// checks stay in force. IBM answers 409 when the version is already requested (ClassVersionUpdateAlreadyRequested),
-	// and, observed on IBM Cloud 2026-11-26, 409 E27fd during a CA rotation (ClassCARotationInProgress) and 400 Ef9cc
-	// while the control plane is not deployed (ClassControlPlaneNotDeployed), both without taking the request. Classify
-	// makes a 403 ClassPermissionDenied, most likely a missing Kubernetes Service IAM role, because CAPIBM requests
-	// only a version that IBM's upgrade path lists for the cluster (ListControlPlaneUpgrades) and so never provokes
-	// IBM's version-skip refusal; only an IBM code recorded as identifying that refusal (none observed yet) makes a 403
+	// UpdateControlPlaneVersion requests a control plane minor update to version, in IBM's minor-only form ("1.37",
+	// "4.22_openshift", "5.0_openshift"), and IBM picks the patch: confirmed by the IKS API team (2026-11-23, and
+	// 2026-11-28 for "5.0_openshift") and observed on IBM Cloud 2026-11-17 (the citations are on
+	// managed.UpdateRequestVersion, which builds the string). force is never set, so IBM's own checks stay in force.
+	// IBM answers 409 when the version is already requested (ClassVersionUpdateAlreadyRequested), and, observed on IBM
+	// Cloud 2026-11-26, 409 E27fd during a CA rotation (ClassCARotationInProgress) and 400 Ef9cc while the control
+	// plane is not deployed (ClassControlPlaneNotDeployed), both without taking the request. Classify makes a 403
+	// ClassPermissionDenied, most likely a missing Kubernetes Service IAM role, because CAPIBM requests only a version
+	// that IBM's upgrade path lists for the cluster (ListControlPlaneUpgrades) and so never provokes IBM's version-skip
+	// refusal; only an IBM code recorded as identifying that refusal (none observed yet) makes a 403
 	// ClassVersionSkipNotAllowed. resourceGroupID is required and sent as X-Auth-Resource-Group. SDK
 	// V2UpdateMasterWithContext (POST /v2/updateMaster).
 	UpdateControlPlaneVersion(ctx context.Context, clusterID, resourceGroupID, version string) error
 	// ListControlPlaneUpgrades returns the versions IBM lists for the cluster's control plane to be updated to, IBM's
 	// upgrade path of that one cluster (possibleUpgrades of IBM's GraphQL API, the request behind `ibmcloud ks
 	// experimental cluster master update-versions`): the versions of the next minors IBM allows, which after OpenShift
-	// 4.22 are 4.23 and 5.0, and (not yet verified against IBM Cloud) a newer patch of the control plane's minor; empty
-	// when IBM lists none. It is the only source of the version a control plane update may request
-	// (Confirmed by the IKS API team, 2026-11-23: "Everything should use that endpoint for determining the next
-	// version"). resourceGroupID is required and sent as X-Auth-Resource-Group. IBM answers a cluster it does not know
-	// with no node (ErrUpgradePathClusterNotFound, ClassNotFound) and a query it cannot complete with GraphQL errors
-	// (*GraphQLError). Every error of a request it sends is an *UpgradePathError, which names the URL it was sent to
-	// and unwraps to the error itself. A compat function (POST /unsafe/graphql, compat_upgradepath.go).
+	// 4.22 are 4.23 and 5.0, and the newer patches of the control plane's own minor (Confirmed by the IKS API team,
+	// 2026-11-28:
+	// "possibleUpgrades lists newer patch of own minor"); empty when IBM lists none. It is the only source of the
+	// version a control plane update may request (Confirmed by the IKS API team, 2026-11-23: "Everything should use
+	// that endpoint for determining the next version"). resourceGroupID is required and sent as
+	// X-Auth-Resource-Group. IBM answers a cluster it does not know with no node (ErrUpgradePathClusterNotFound,
+	// ClassNotFound) and a query it cannot complete with GraphQL errors (*GraphQLError). Every error of a request it
+	// sends is an *UpgradePathError, which names the URL it was sent to and unwraps to the error itself. A compat
+	// function (POST /unsafe/graphql, compat_upgradepath.go).
 	ListControlPlaneUpgrades(ctx context.Context, clusterID, resourceGroupID string) (*ControlPlaneUpgrades, error)
 	// ListVersions returns the offered Kubernetes and OpenShift versions, which are the versions a NEW cluster can be
 	// created with; where an existing control plane can go is ListControlPlaneUpgrades'. SDK GetVersionsWithContext

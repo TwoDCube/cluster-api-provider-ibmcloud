@@ -362,6 +362,10 @@ func TestListControlPlaneUpgradesRefusedBeforeSending(t *testing.T) {
 	})
 }
 
+// TestGraphQLURL checks that the GraphQL API's host follows the configured service URL and nothing else: the public
+// host for the default service URL, a private service endpoint host only when the service URL names one (IBM serves
+// the GraphQL API there as well, but the management cluster need not run in IBM Cloud; confirmed by the IKS API team,
+// 2026-11-28).
 func TestGraphQLURL(t *testing.T) {
 	testCases := []struct {
 		serviceURL, want, wantErr string
@@ -401,6 +405,31 @@ func TestControlPlaneUpgradeVersionString(t *testing.T) {
 	g.Expect(ControlPlaneUpgradeVersion{Major: 1, Minor: 37, Patch: 1, Build: 1517}.String()).To(Equal("1.37.1_1517"))
 	g.Expect(ControlPlaneUpgradeVersion{Major: 5, Minor: 0, Patch: 2, Build: 1560, Flavor: "openshift"}.String()).
 		To(Equal("5.0.2_1560 (openshift)"))
+}
+
+// TestGraphQLErrorClasses pins the one table that classifies IBM's GraphQL error codes, and that classifyGraphQL reads
+// nothing else: fitting the classification to the codes IBM's live answers carry changes graphQLErrorClasses and the
+// want map below, and nothing more. A code outside the table, and an error without a code, stay ClassUnknown.
+func TestGraphQLErrorClasses(t *testing.T) {
+	g := NewWithT(t)
+	want := map[string]ErrorClass{
+		"UNAUTHENTICATED":           ClassUnauthorized,
+		"FORBIDDEN":                 ClassPermissionDenied,
+		"NOT_FOUND":                 ClassNotFound,
+		"BAD_USER_INPUT":            ClassBadRequest,
+		"GRAPHQL_VALIDATION_FAILED": ClassBadRequest,
+		"GRAPHQL_PARSE_FAILED":      ClassBadRequest,
+		"INTERNAL_SERVER_ERROR":     ClassTransient,
+	}
+	g.Expect(graphQLErrorClasses).To(Equal(want))
+	for code, class := range graphQLErrorClasses {
+		g.Expect(code).NotTo(BeEmpty(), "an error without a code is never classified by the table")
+		g.Expect(classifyGraphQL(&GraphQLError{Code: code})).To(Equal(class), "code %s", code)
+	}
+	g.Expect(classifyGraphQL(&GraphQLError{Code: "SOMETHING_ELSE"})).To(Equal(ClassUnknown))
+	g.Expect(classifyGraphQL(&GraphQLError{})).To(Equal(ClassUnknown))
+	g.Expect(classifyGraphQL(&GraphQLError{Code: "unauthenticated"})).To(Equal(ClassUnknown),
+		"codes are matched exactly, as IBM sends them")
 }
 
 func TestFirstGraphQLError(t *testing.T) {

@@ -1406,9 +1406,68 @@ func TestUpdateRequestVersion(t *testing.T) {
 	g := NewWithT(t)
 	g.Expect(UpdateRequestVersion(controlplanev1.DistributionKubernetes, ibmversion.Minor{Major: 1, Minor: 37})).To(Equal("1.37"))
 	g.Expect(UpdateRequestVersion(controlplanev1.DistributionOpenShift, ibmversion.Minor{Major: 4, Minor: 22})).To(Equal("4.22_openshift"))
-	// A new major, which IBM's upgrade path lists after OpenShift 4.22, takes the same minor-only form.
+	// A new major, which IBM's upgrade path lists after OpenShift 4.22, takes the same minor-only form (confirmed by the
+	// IKS API team, 2026-11-28).
 	g.Expect(UpdateRequestVersion(controlplanev1.DistributionOpenShift, ibmversion.Minor{Major: 5, Minor: 0})).To(Equal("5.0_openshift"))
 	g.Expect(UpdateRequestVersion("Other", ibmversion.Minor{Major: 1, Minor: 37})).To(BeEmpty(), "an unknown distribution sends nothing")
+}
+
+// TestMinorsApart pins IBM's count of minors, which the worker skew rule uses: within one major the difference of the
+// minors, and across OpenShift's major OpenShift 5.0 in the place of 4.23, one minor above 4.22 (confirmed by the IKS
+// API team, 2026-11-28). The rows between 4.23 or a later OpenShift 4 minor and OpenShift 5 pin CAPIBM's default, not
+// yet verified against IBM Cloud (MinorsApart names the fallback). A count across a major IBM has not placed is
+// refused, never guessed.
+func TestMinorsApart(t *testing.T) {
+	minor := func(major, minor int) ibmversion.Minor { return ibmversion.Minor{Major: major, Minor: minor} }
+	testCases := []struct {
+		name     string
+		d        controlplanev1.Distribution
+		from, to ibmversion.Minor
+		want     int
+		wantOK   bool
+	}{
+		{name: "IKS within its major", d: controlplanev1.DistributionKubernetes, from: minor(1, 35), to: minor(1, 37),
+			want: 2, wantOK: true},
+		{name: "the same minor", d: controlplanev1.DistributionKubernetes, from: minor(1, 37), to: minor(1, 37), wantOK: true},
+		{name: "downwards is negative", d: controlplanev1.DistributionKubernetes, from: minor(1, 37), to: minor(1, 36),
+			want: -1, wantOK: true},
+		{name: "ROKS within OpenShift 4", d: controlplanev1.DistributionOpenShift, from: minor(4, 21), to: minor(4, 23),
+			want: 2, wantOK: true},
+		{name: "ROKS within OpenShift 5", d: controlplanev1.DistributionOpenShift, from: minor(5, 0), to: minor(5, 2),
+			want: 2, wantOK: true},
+		{name: "4.22 to 5.0 is one minor, as 4.22 to 4.23 is", d: controlplanev1.DistributionOpenShift, from: minor(4, 22),
+			to: minor(5, 0), want: 1, wantOK: true},
+		{name: "4.22 to 5.1 is two minors", d: controlplanev1.DistributionOpenShift, from: minor(4, 22), to: minor(5, 1),
+			want: 2, wantOK: true},
+		{name: "4.21 to 5.0 is two minors", d: controlplanev1.DistributionOpenShift, from: minor(4, 21), to: minor(5, 0),
+			want: 2, wantOK: true},
+		// CAPIBM's default, not yet verified against IBM Cloud.
+		{name: "4.23 and 5.0 stand at the same place (default)", d: controlplanev1.DistributionOpenShift,
+			from: minor(4, 23), to: minor(5, 0), want: 0, wantOK: true},
+		{name: "4.23 to 5.1 is one minor (default)", d: controlplanev1.DistributionOpenShift, from: minor(4, 23),
+			to: minor(5, 1), want: 1, wantOK: true},
+		{name: "4.24 stands where 5.1 does (default)", d: controlplanev1.DistributionOpenShift, from: minor(4, 24),
+			to: minor(5, 1), want: 0, wantOK: true},
+		{name: "5.0 down to 4.22 is negative", d: controlplanev1.DistributionOpenShift, from: minor(5, 0), to: minor(4, 22),
+			want: -1, wantOK: true},
+		{name: "OpenShift 6 has no place yet", d: controlplanev1.DistributionOpenShift, from: minor(5, 9), to: minor(6, 0)},
+		{name: "OpenShift 3 has no place", d: controlplanev1.DistributionOpenShift, from: minor(3, 11), to: minor(4, 1)},
+		{name: "Kubernetes has no count across a major", d: controlplanev1.DistributionKubernetes, from: minor(1, 40),
+			to: minor(2, 0)},
+		{name: "OpenShift numbers under another distribution are not placed", d: controlplanev1.DistributionKubernetes,
+			from: minor(4, 22), to: minor(5, 0)},
+		{name: "an unknown distribution counts within one major only", d: "Other", from: minor(4, 22), to: minor(5, 0)},
+		{name: "an unknown distribution within one major", d: "Other", from: minor(4, 21), to: minor(4, 22), want: 1,
+			wantOK: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			got, ok := MinorsApart(tc.d, tc.from, tc.to)
+			g.Expect(ok).To(Equal(tc.wantOK))
+			g.Expect(got).To(Equal(tc.want))
+		})
+	}
 }
 
 // TestControlPlaneAcceptsUpdate checks in which control plane states CAPIBM sends updateMaster: not while IBM refreshes
