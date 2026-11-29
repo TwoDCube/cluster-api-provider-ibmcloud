@@ -1486,7 +1486,7 @@ func TestListWorkers(t *testing.T) {
 			`"message":"Insufficient IP addresses in subnet"}},{"id":"w2","poolID":"p1","lifecycle":{"actualState":"deployed"}}]`)
 		fake := newFakeIKS(t, reply(http.StatusOK, body))
 		service, _ := newTestService(t, fake)
-		workers, err := service.ListWorkers(context.Background(), testIKSClusterID)
+		workers, err := service.ListWorkers(context.Background(), testIKSClusterID, testResourceGroupID)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(workers).To(Equal([]Worker{
 			{ID: "w1", PoolID: "p1", ActualState: "provision_failed", Message: "Insufficient IP addresses in subnet"},
@@ -1499,7 +1499,7 @@ func TestListWorkers(t *testing.T) {
 		fake := newFakeIKS(t, servePath("/global/v2/vpc/getWorkers", http.StatusOK,
 			fixture(t, "iks-getWorkers-provision-pending-no-subnet-addresses.json")))
 		service, _ := newTestService(t, fake)
-		workers, err := service.ListWorkers(context.Background(), testIKSClusterID)
+		workers, err := service.ListWorkers(context.Background(), testIKSClusterID, testResourceGroupID)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(workers).To(ConsistOf(SatisfyAll(
 			HaveField("ID", "kube-"+testIKSClusterID+"-exampletest-addrpro-00000f08"),
