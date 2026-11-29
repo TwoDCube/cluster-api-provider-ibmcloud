@@ -247,8 +247,10 @@ func (s InventoryScope) NeedsClusterIDs() bool {
 // (ibm-vpc-block-csi-driver, pkg/ibmcsidriver/controller_helper.go, getVolumeParameters and overrideParams), but the
 // add-ons IBM installs were observed on IBM Cloud 2026-11-26 (ROKS 4.22 in eu-de, vpc-block-csi-driver 5.1 and
 // vpc-file-csi-driver 2.0) to tag every volume and file share with clusterid:<clusterID>, besides pvc:, namespace: and
-// reclaimpolicy:, while VPC Block snapshots carried no tags; the tag was not checked on IKS. A lane that creates claims
-// would select its volumes and file shares by that tag.
+// reclaimpolicy:, while VPC Block snapshots carried no tags; and observed on IBM Cloud 2026-11-29 (eu-de, IKS
+// 1.36.5_1540 cx2.2x4, vpc-block-csi-driver v5.1.65_iks) on IKS as well: clusterid:<clusterID>, namespace:,
+// provisioner:, pv:, pvc:, reclaimpolicy: and storageclass:, and a Global Search for tags:"clusterid:<clusterID>" found
+// exactly that volume. A lane that creates claims would select its volumes and file shares by that tag.
 // Unknown kinds are left out for the same reason: nothing proves they are the lane's.
 //
 // Parameters:

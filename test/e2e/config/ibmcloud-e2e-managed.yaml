@@ -86,7 +86,8 @@ variables:
   #     named "<E2E_NAME_PREFIX>-<E2E_RUN_ID>-..." and the load balancers, VPE gateways and security groups of the VPC
   #     IBMCLOUD_VPC_NAME, so every concurrent run needs a run ID and a VPC of its own. Volumes are not checked in the
   #     lane scope: IKS and ROKS create them only for PersistentVolumeClaims (the lanes create none), named pvc-<uid>
-  #     and tagged with nothing that names the cluster, so they must be checked account-wide after all runs. The same
+  #     and tagged clusterid:<cluster ID> by IBM's CSI driver (observed on IBM Cloud on ROKS and IKS), so a run that shares
+  #     the account checks them account-wide after all runs, or by that tag. The same
   #     switch scopes the ROKS lane's bucket check (COS_INSTANCE_CRN below): "account" fails on every new bucket of the
   #     COS instance that is not the run's registry bucket; "lane" fails on none of them and only names them in the log
   #     as not attributed to the run, because only a registry bucket's name says which cluster it belongs to.
