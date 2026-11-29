@@ -136,11 +136,21 @@ it, so while the list is empty no raise is admitted.
   names the URL CAPIBM asked when the read fails
   ([Troubleshooting](./troubleshooting.md#the-control-plane-upgrade-does-not-happen) says what each answer points to).
 * An OpenShift (ROKS) cluster is answered by the same request as an IKS cluster: in IBM's API an OpenShift cluster is
-  a Kubernetes cluster too (confirmed by IBM's IKS API team).
-* Which version numbers IBM's upgrade path carries for a ROKS control plane (OpenShift's own, such as 4.23, as every
-  other IBM answer about a ROKS control plane) is not yet verified. If IBM numbers them as Kubernetes versions, CAPIBM
-  does not read that as "nothing newer": the note says "it lists \<version\>, and CAPIBM reads the path of a Red Hat
-  OpenShift control plane only as OpenShift versions (not 1.x)", and a raise waits with `IBMAPIError` saying the same.
+  a Kubernetes cluster too (confirmed by IBM's IKS API team, and observed on IBM Cloud).
+* What IBM's upgrade path lists (observed on IBM Cloud 2026-11-29): for a control plane one minor below the newest, one
+  entry, the next minor at IBM's newest patch of it (an IKS control plane on 1.36.5_1537 listed 1.37.1_1517, a ROKS one
+  on 4.21.35_1537_openshift listed 4.22.16_1526 in OpenShift's own numbers); for a control plane on IBM's newest
+  version, nothing. It lists control plane versions only, never the version the control plane runs or the versions its
+  workers run. Should IBM ever list a ROKS version in Kubernetes numbers, CAPIBM does not read that as "nothing newer":
+  the note says "it lists \<version\>, and CAPIBM reads the path of a Red Hat OpenShift control plane only as OpenShift
+  versions (not 1.x)", and a raise waits with `IBMAPIError` saying the same.
+* IBM's upgrade path still lists the next minor during a CA rotation, although IBM refuses minor updates until the
+  rotation completes (observed on IBM Cloud 2026-11-29); CAPIBM holds such an update itself (`BlockedByCARotation`).
+* The upgrade path does not depend on the resource group: IBM's GraphQL API does not read the resource group CAPIBM
+  sends (observed on IBM Cloud 2026-11-29), so a wrong `spec.resourceGroup.id` of the `IBMCloudManagedCluster` never
+  shows here (the control plane shows it as `IBMClusterNotFound`). IBM's GraphQL API answers a token it does not
+  accept with HTTP 200 and IBM's code `E1f3f` instead of HTTP 401; CAPIBM treats it as a 401 and rebuilds its
+  credentials.
 
 ### When IBM does not take the update
 
@@ -431,7 +441,7 @@ is replaced when any of them makes it due:
 | `MinorBehind` | the worker's minor is below the control plane minor | under `Automatic` (under `Manual` only reported: `MinorUpdateAvailable`) |
 | `OperatingSystemChanged` | the worker runs another operating system than IBM records for its pool, after a [change of the pool's operating system](./worker-pools.md#changing-the-operating-system-of-a-pool) | under `Automatic`, when `spec.operatingSystem` names the pool's operating system and the worker's Node joined before IBM's pool showed it; never while a worker created since runs another one ([`OperatingSystemNotApplied`](./worker-pools.md#when-a-replacement-does-not-get-the-operating-system)); under `Manual` only reported (`OperatingSystemUpdateAvailable`) |
 | `PatchAvailable` | same minor, and IBM offers another fix pack for it | under `Automatic` (under `Manual` only reported: `PatchUpdateAvailable`) |
-| `CARotationRequested` | the control plane rotates the cluster's CA ([`spec.certificateAuthority.rotateAfter`](./kubeconfig-and-security.md#ca-rotation)) and IBM created the worker before its create step began (by the worker's Node, or by the control plane's listing of the cluster's workers at the rotation's start, which also holds workers without a Node) | under `Automatic` (under `Manual` only reported: `CARotationWaitingForRollout`, until a `spec.rollout.after` after the cutoff) |
+| `CARotationRequested` | the control plane rotates the cluster's CA ([`spec.certificateAuthority.rotateAfter`](./kubeconfig-and-security.md#ca-rotation)) and IBM created the worker before its create step ended (by the worker's Node, or by the control plane's listing of the cluster's workers at the rotation's start, which also holds workers without a Node) | under `Automatic` (under `Manual` only reported: `CARotationWaitingForRollout`, until a `spec.rollout.after` after the cutoff) |
 | `RolloutRequested` | `spec.rollout.after` has passed and the worker's Node was created before it, or a CA rotation waits for the worker (it was created before the rotation's cutoff) and `rollout.after` is at or after that cutoff | always: under `Manual` the only class that replaces a worker |
 | `UpToDate` | none of the above | never |
 

@@ -83,16 +83,17 @@ at the next step boundary: it sends nothing more, and IBM finishes the step it r
    (`status.certificateAuthority.rotation.workers`): IBM reports no creation date for a worker, and the listing tells
    which workers IBM had created when the rotation began.
 2. Once IBM reports the new CA ready (`ready_for_rotation`), every worker of the Cluster's IBMCloudManagedMachinePools
-   that IBM created before its create step began (the cutoff, `replaceWorkersCreatedBefore`, IBM's create trigger) must
-   be replaced, so that it carries certificates of the new CA. That is the date IBM's own check compares the workers
-   with, and the check counts every worker IBM lists, also one that never joined the cluster as a Node (both confirmed
-   by IBM's IKS API team). CAPIBM counts a worker as created before the cutoff when its Node is older or when the
-   listing holds it; a worker IBM created later (a replacement, a scale-up) is not replaced for the rotation, except one
-   IBM created between the trigger and the listing, which an `Automatic` pool replaces once more than IBM needs (the
-   listing comes seconds after the trigger, or as late as CAPIBM first saw the create step, for example after the
-   controller was down). A worker IBM creates during the create step is not replaced, because IBM's check does not ask
-   for it; whether it keeps working once the rotate has removed the old CA is not yet verified against IBM Cloud, and
-   should one fail, its pool's `spec.rollout.after` replaces it. A worker that never joined is replaced too, first of
+   that IBM created before its create step ended (the cutoff, `replaceWorkersCreatedBefore`, IBM's `actionCompletedDate`)
+   must be replaced, so that it carries certificates of the new CA. IBM's own check counts every worker IBM lists, also
+   one that never joined the cluster as a Node (confirmed by IBM's IKS API team), and also one IBM created during the
+   create step: a worker a resize created 3 minutes after the step began kept IBM's rotate refused until it was removed
+   (observed on IBM Cloud 2026-11-29). So CAPIBM replaces the workers IBM created before the step ended, which covers
+   a worker that a scale-up, an autoscaler or another rollout created during the 30 to 50 minutes of the step. CAPIBM
+   counts a worker as created before the cutoff when its Node is older or when the listing holds it; a worker IBM
+   created later (a replacement, a scale-up after the step) is not replaced for the rotation. A worker IBM created during
+   the step after CAPIBM's listing and whose Node joined only after the step ended, or never, is not counted; should IBM
+   count it, IBM refuses the rotate with `Effc1`, which the condition quotes (see
+   [Troubleshooting](./troubleshooting.md#the-ca-rotation-does-not-finish)). A worker that never joined is replaced too, first of
    its pool, because it adds no capacity, and no replace of the pool waits for such a worker, so several of them in one
    pool do not hold each other. A *replacement* that never joins is different: an in-place replace (`maxSurge: 0`)
    waits until its Node is Ready, which holds the pool's other replacements and the rotate, and CAPIBM does not replace
@@ -117,12 +118,12 @@ at the next step boundary: it sends nothing more, and IBM finishes the step it r
      rotation neither. The pool reports them, `WorkersUpToDate=False`, reason `CARotationWaitingForRollout`: "2 of 3
      workers of pool default (workers w1, w2) were created before 2026-11-27T09:40:00Z, the cutoff of the control
      plane's CA rotation, which IBM finishes only once they are replaced; under the Manual policy CAPIBM replaces none
-     of them on its own: set spec.rollout.after to a time after 2026-11-27T09:40:05Z (when CAPIBM listed the cluster's
-     workers for the rotation; the cutoff is 2026-11-27T09:40:00Z) to replace them, drained, as spec.rollout.strategy
-     says, with IBM's update (onto the control plane's minor and IBM's newest fix pack of it), or set
-     spec.workerUpdates.policy: Automatic". The time to set it after is the cutoff, or the time of CAPIBM's listing when
-     that is later (it is, by seconds, when CAPIBM asked for the new CA itself): the listing places a worker only before
-     its own time, and `spec.rollout.after` never replaces a worker IBM created after it. `status.caRotation` counts
+     of them on its own: set spec.rollout.after to a time after 2026-11-27T09:40:00Z to replace them, drained, as
+     spec.rollout.strategy says, with IBM's update (onto the control plane's minor and IBM's newest fix pack of it), or
+     set spec.workerUpdates.policy: Automatic". The time to set it after is the cutoff, or the time of CAPIBM's listing
+     when that is later (only when CAPIBM first saw the rotation after IBM's create step, for example after
+     `clusterctl move`; the message then names both): the listing places a worker only before its own time, and
+     `spec.rollout.after` never replaces a worker IBM created after it. `status.caRotation` counts
      them, and the control plane's
      `CertificateAuthorityUpToDate` names the pool ("\<pool\>: 2 workers, waiting for its spec.rollout.after (Manual
      policy)"), with reason `WaitingForWorkerRollout` while no other pool replaces workers. Set the pool's
@@ -176,11 +177,15 @@ known yet) but replaces no worker, as for every worker operation there.
 (`create_in_progress`, `rotating`) and while a CA request CAPIBM has just sent is not shown by IBM yet
 (`OutboundTrafficProtectionUpToDate` `WaitingForCluster`); while the pools replace workers (`ready_for_rotation`) it goes
 out. When IBM answers a CA request as busy (`E27fd`, `Ef9cc` or another 409, for example while it refreshes the control
-plane for another change), it took nothing: `CertificateAuthorityUpToDate` is `WaitingForIBM` with IBM's status, code
-and description, and CAPIBM asks again ten minutes after a `createCA` or five after a `rotateCACert`, not an hour later
-as after a refusal. The same holds for a 404 although CAPIBM's `GetCluster` found the cluster in the same reconcile (for
+plane for another change), or says that the rotation is in another step than the request needs, it took nothing. IBM
+answers the latter with a 400 and one of these codes (observed on IBM Cloud 2026-11-29): `E4474` ("Still in phase 1")
+and `E0413` ("Still in phase 3") to a `createCA` while IBM creates the new CA or rotates to it, `E1955` to a `createCA`
+while IBM waits for the workers, `E0ade` to a `rotateCACert` while IBM still creates the new CA, and `Ed6a3` to a second
+`rotateCACert` while IBM rotates; a request sent again after its answer was lost meets them. In both cases `CertificateAuthorityUpToDate` is `WaitingForIBM` with IBM's status, code and
+description, and CAPIBM asks again ten minutes after a `createCA` or five after a `rotateCACert`, not an hour later as
+after a refusal. The same holds for a 404 although CAPIBM's `GetCluster` found the cluster in the same reconcile (for
 example `A0006`, which IBM answered for a `createCA` without the cluster's resource group), a 401, a 429 and another 4xx
-CAPIBM has no rule for (a 400, 403 or 422 without IBM's code `Effc1`, `Ef9cc` or `E27fd` is `RotationRefused`, below):
+CAPIBM has no rule for (a 400, 403 or 422 without one of the codes above or `Effc1` is `RotationRefused`, below):
 IBM took nothing, the condition quotes IBM's answer until the next request, and such an answer does not hold the change
 of `spec.outboundTrafficProtection` (after a 429, the change waits for IBM's `Retry-After`). A 5xx or a lost answer may
 have reached IBM: the condition stays `CreatingCertificateAuthority` or `RotatingCertificateAuthority`, and the change
@@ -222,7 +227,7 @@ How the steps show:
 | empty | no CA rotation was ever started | `True` (`NoRotationRequested`, `RotationScheduled`, `RotationComplete` for a newer cluster) or `False` `CreatingCertificateAuthority` once CAPIBM asks (or `WaitingForVersionUpdate`, `WaitingForIBM`, `RotationRefused`); `Unknown` `UnknownRotationStatus` when IBM reported a step before (IBM's error path) | from the probe | allowed | steady |
 | `create_in_progress` | IBM creates the new CA and refreshes the control plane (30 to 50 minutes); CAPIBM lists the cluster's workers once; worker replacements wait (`WaitingForControlPlaneUpgrade`) | `False` `CreatingCertificateAuthority` | from the probe, note `CARotationInProgress`; a failure is `Unknown`, `CARotationInProgress` | held (`BlockedByCARotation`) | every minute |
 | `ready_for_rotation` | the new CA is in use; the workers are replaced (by CAPIBM in `Automatic` pools, by `spec.rollout.after` in `Manual` ones), then CAPIBM asks IBM to rotate | `False` `ReplacingWorkers` (also while a listing of the pools fails: the pools go on replacing; and while CAPIBM still lists the cluster's workers for a rotation whose create step it did not see, or that listing fails: the pools replace no worker for the rotation until it is on record), `WaitingForWorkerRollout` while only `Manual` pools that wait for their `spec.rollout.after` are left, then `RotatingCertificateAuthority`; `WaitingForUnmanagedWorkers` or `WaitingForIBM` while IBM answers `Effc1` or its state holds the rotate | from the probe, note `CARotationWaiting`; a failure is `False` | held | steady |
-| `rotating` | IBM removes the old CA (30 to 45 minutes); certificates it issued stop working; worker replacements wait | `False` `RotatingCertificateAuthority` | from the probe, note `CARotationInProgress`; a failure is `Unknown`, `CARotationInProgress` | held | every minute |
+| `rotating` | IBM removes the old CA (30 to 45 minutes, about 50 when IBM first finishes a refresh of the control plane it was running when CAPIBM asked, observed on IBM Cloud 2026-11-29); certificates it issued stop working; worker replacements wait | `False` `RotatingCertificateAuthority` | from the probe, note `CARotationInProgress`; a failure is `Unknown`, `CARotationInProgress` | held | every minute |
 | `rotation_complete` | done; IBM keeps this status until the next rotation | `True` `RotationComplete` when the request is satisfied; otherwise (a `rotateAfter` later than the last rotation's start) `False` `CreatingCertificateAuthority` once CAPIBM asks for the next rotation, or `WaitingForVersionUpdate`, `WaitingForIBM` or `RotationRefused` while something holds that request | from the probe | allowed | steady |
 | any other value | a status CAPIBM does not know; CAPIBM sends nothing | `Unknown` `UnknownRotationStatus` | from the probe, note `CARotationStatusUnknown` | held | steady |
 
@@ -241,7 +246,7 @@ working is still refreshed after a 401.
 
 CAPIBM records the rotation in `status.certificateAuthority.rotation`: the `rotateAfter` it serves, when IBM's create
 step began (`startTime`), CAPIBM's requests (`createRequestTime`, `createAttempts`, `rotateRequestTime`), the worker
-cutoff (`replaceWorkersCreatedBefore`, the same time as `startTime`, recorded only together with the listing), IBM's
+cutoff (`replaceWorkersCreatedBefore`, the end of IBM's create step, recorded only together with the listing), IBM's
 listing of the cluster's workers (`workers`: when and in which step CAPIBM listed them, and their IDs), the completion (`completionTime`) and IBM's last step. A
 request is written before it is sent, so a request whose answer was lost is not sent again for ten minutes (the create)
 or five (the rotate), and neither is a request IBM refused in a way CAPIBM retries on its own (`WaitingForIBM`, above);

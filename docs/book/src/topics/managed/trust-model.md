@@ -63,9 +63,10 @@ acts on an existing IBM cluster because of something a namespace user can write:
   adopt that cluster into a namespace they control. The proof may later be tightened to IBM's admin group
   `ibm-admins`; it never depends on which IAM identity fetched the credential.
 * Residual risk: Cluster API lets `Cluster.spec.infrastructureRef` be pointed at another `IBMCloudManagedCluster`. If
-  that one names another resource group than the IBM cluster's, IBM may answer CAPIBM's lookups with 404 (not yet
-  verified). A deletion then relies on IBM's account-wide cluster listing, which IBM's API description says covers every
-  resource group the credentials can see (not yet verified across resource groups either), and on a CAPIBM kubeconfig
+  that one names another resource group than the IBM cluster's, IBM answers CAPIBM's lookups with 404, as for a cluster
+  that is gone (observed on IBM Cloud for a group the credentials cannot see). A deletion then relies on IBM's
+  account-wide cluster listing, which IBM's API description says covers every resource group the credentials can see
+  (observed to work with credentials scoped to one resource group; not yet verified across resource groups), and on a CAPIBM kubeconfig
   of the cluster: when the listing does not show the cluster and no such kubeconfig authenticates, the control plane's
   finalizer goes without a DELETE, and the IBM cluster keeps running. Keep `infrastructureRef` on the
   `IBMCloudManagedCluster` of the cluster's resource group.
