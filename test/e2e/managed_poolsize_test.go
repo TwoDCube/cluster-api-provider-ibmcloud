@@ -50,10 +50,11 @@ const (
 	poolSizeFinalWait  = 5 * time.Second
 )
 
-// poolLister lists the pools and the workers of an IBM cluster; CAPIBM's kubernetesservice.KubernetesService is one.
+// poolLister lists the pools and the workers of an IBM cluster; CAPIBM's kubernetesservice.KubernetesService is one. Both
+// requests name the cluster, so they carry its resource group as X-Auth-Resource-Group, as CAPIBM sends it.
 type poolLister interface {
-	ListWorkerPools(ctx context.Context, clusterID string) ([]kubernetesservice.WorkerPool, error)
-	ListWorkers(ctx context.Context, clusterID string) ([]kubernetesservice.Worker, error)
+	ListWorkerPools(ctx context.Context, clusterID, resourceGroupID string) ([]kubernetesservice.WorkerPool, error)
+	ListWorkers(ctx context.Context, clusterID, resourceGroupID string) ([]kubernetesservice.Worker, error)
 }
 
 // poolSizeSampler samples one pool in the background until it is stopped.
@@ -69,24 +70,26 @@ type poolSizeSampler struct {
 	readErrors int
 }
 
-// startPoolSizeSampler starts sampling the IBM pool poolName of cluster clusterID.
+// startPoolSizeSampler starts sampling the IBM pool poolName of cluster clusterID in resource group resourceGroupID.
 //
 // Parameters:
 //   - ctx bounds the sampler (the step's context); stopAndExpect ends it before.
 //   - ibm reads IBM's pools and workers; the lanes pass CAPIBM's own client.
 //   - workload is the workload cluster's client.
 //   - clusterID is the IBM cluster ID; poolName the IBM pool's name (the pool's spec.poolName).
-func startPoolSizeSampler(ctx context.Context, ibm poolLister, workload client.Client, clusterID, poolName string) *poolSizeSampler {
+//   - resourceGroupID is the cluster's resource group (the lane's IBMCLOUD_RESOURCE_GROUP_ID, which the
+//     IBMCloudManagedCluster names), sent with every read.
+func startPoolSizeSampler(ctx context.Context, ibm poolLister, workload client.Client, clusterID, resourceGroupID, poolName string) *poolSizeSampler {
 	sampling, cancel := context.WithCancel(ctx)
 	s := &poolSizeSampler{cancel: cancel, done: make(chan struct{})}
-	s.final = func() bool { return s.sample(ctx, ibm, workload, clusterID, poolName) }
+	s.final = func() bool { return s.sample(ctx, ibm, workload, clusterID, resourceGroupID, poolName) }
 	go func() {
 		defer GinkgoRecover()
 		defer close(s.done)
 		ticker := time.NewTicker(poolSizeSampleInterval)
 		defer ticker.Stop()
 		for {
-			s.sample(sampling, ibm, workload, clusterID, poolName)
+			s.sample(sampling, ibm, workload, clusterID, resourceGroupID, poolName)
 			select {
 			case <-sampling.Done():
 				return
@@ -99,8 +102,8 @@ func startPoolSizeSampler(ctx context.Context, ibm poolLister, workload client.C
 
 // sample takes one sample, or counts a failed read and takes none: a partial sample would read as a shrunk zone. It
 // reports whether it took one.
-func (s *poolSizeSampler) sample(ctx context.Context, ibm poolLister, workload client.Client, clusterID, poolName string) bool {
-	pools, err := ibm.ListWorkerPools(ctx, clusterID)
+func (s *poolSizeSampler) sample(ctx context.Context, ibm poolLister, workload client.Client, clusterID, resourceGroupID, poolName string) bool {
+	pools, err := ibm.ListWorkerPools(ctx, clusterID, resourceGroupID)
 	if err != nil {
 		s.failed()
 		return false
@@ -111,7 +114,7 @@ func (s *poolSizeSampler) sample(ctx context.Context, ibm poolLister, workload c
 			pool = &pools[i]
 		}
 	}
-	workers, err := ibm.ListWorkers(ctx, clusterID)
+	workers, err := ibm.ListWorkers(ctx, clusterID, resourceGroupID)
 	if err != nil || pool == nil {
 		s.failed()
 		return false
