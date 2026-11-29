@@ -293,7 +293,16 @@ func TestControlPlaneResolveCOSInstance(t *testing.T) {
 		{name: "a deleted instance pending reclamation needs a human", reference: controlplanev1.COSInstanceIdentifier{CRN: cosTestCRN(cosTestGUID)},
 			get:        map[string]cosAnswer{cosTestGUID: {instance: withState("pending_reclamation"), status: http.StatusOK}},
 			wantReason: inactive, wantKind: OutcomeTerminal, wantGets: []string{cosTestGUID},
-			wantMessage: []string{"is pending_reclamation, not active", "ibmcloud resource reclamation-restore"}},
+			wantMessage: []string{"is pending_reclamation, not active", "it was deleted and IBM has not reclaimed it yet, so " +
+				"restore it with ibmcloud resource reclamation-restore, or reference another one in a new control plane"}},
+		// IBM answers a reclaimed instance with HTTP 200 and state removed, never 404 (observed on IBM Cloud 2026-11-29):
+		// nothing restores it, so the message asks for another instance only.
+		{name: "a reclaimed instance needs another instance", reference: controlplanev1.COSInstanceIdentifier{CRN: cosTestCRN(cosTestGUID)},
+			get:        map[string]cosAnswer{cosTestGUID: {instance: withState("removed"), status: http.StatusOK}},
+			wantReason: inactive, wantKind: OutcomeTerminal, wantGets: []string{cosTestGUID},
+			wantMessage: []string{"is removed, not active; IBM stores the registry only in an active instance: it was deleted " +
+				"and IBM has reclaimed it, so it cannot be restored; reference another one in a new control plane " +
+				"(imageRegistry is immutable)"}},
 		{name: "an instance without a state needs a human", reference: controlplanev1.COSInstanceIdentifier{ID: cosTestGUID},
 			get:        map[string]cosAnswer{cosTestGUID: {instance: withState(""), status: http.StatusOK}},
 			wantReason: inactive, wantKind: OutcomeTerminal, wantGets: []string{cosTestGUID},
@@ -661,6 +670,11 @@ func TestCOSInstanceAssumptions(t *testing.T) {
 	g.Expect(COSInstanceTransitionalStates()).To(ConsistOf(resourcecontrollerv2.ResourceInstanceStateProvisioningConst,
 		resourcecontrollerv2.ResourceInstanceStatePreProvisioningConst))
 	g.Expect(COSInstanceTransitionalStates()).NotTo(ContainElement(cosInstanceActiveState))
+	// The states of a deleted instance (observed on IBM Cloud 2026-11-29) are the SDK's and are never waited for.
+	g.Expect(cosInstancePendingReclamationState).To(Equal(resourcecontrollerv2.ResourceInstanceStatePendingReclamationConst))
+	g.Expect(cosInstanceRemovedState).To(Equal(resourcecontrollerv2.ResourceInstanceStateRemovedConst))
+	g.Expect(COSInstanceTransitionalStates()).NotTo(ContainElement(cosInstancePendingReclamationState))
+	g.Expect(COSInstanceTransitionalStates()).NotTo(ContainElement(cosInstanceRemovedState))
 	// The role IBM documents for the registry (IBM's IAM roles page) is the one the 403 messages name, next to the
 	// Viewer role the lookup itself needs, so a change of the assumption reaches every message.
 	g.Expect(registryCOSRole).To(Equal("the Administrator platform role"))

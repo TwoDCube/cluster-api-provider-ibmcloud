@@ -224,7 +224,10 @@ func (s *ControlPlaneScope) cosInstanceByCRN(ctx context.Context, rc resourcecon
 }
 
 // cosInstanceByGUID reads one instance by its GUID. A 404 is COSInstanceNotFound; any other failure is reported by
-// cosCallProblem.
+// cosCallProblem. Observed on IBM Cloud 2026-11-29 (eu-de, Cloud Object Storage, Resource Controller v2): an unknown
+// well-formed GUID, an unknown instance CRN and a value that is no GUID at all were each answered 404 with error_code
+// RC-DatabaseErrorResponse, never 400 or 403; a deleted instance is no 404: IBM answers 200 with state
+// pending_reclamation, and with state removed once IBM reclaimed it, which checkCOSInstance reports.
 //
 // Parameters:
 //   - ctx carries the reconcile's logger.
@@ -249,7 +252,10 @@ func (s *ControlPlaneScope) cosInstanceByGUID(ctx context.Context, rc resourceco
 // cosInstanceByName lists the Cloud Object Storage instances named name in the IBM cluster's resource group, every
 // page, and returns the only one. Without a state filter the Resource Controller lists active and provisioning
 // instances only (its API documentation for ListResourceInstances), so a name that only inactive or removed instances
-// have reads as not found, which the message says. The filters are applied again to IBM's answer, so that an answer
+// have reads as not found, which the message says. Observed on IBM Cloud 2026-11-29 (eu-de, Cloud Object Storage
+// standard plan): such a listing also returned an instance in state pre_provisioning, for the seconds its create call
+// was in flight, and never one pending_reclamation or removed; a pre_provisioning match is waited for
+// (checkCOSInstance). The filters are applied again to IBM's answer, so that an answer
 // that ignored one cannot resolve the name to an instance of another service or resource group. IBM keeps instance
 // names unique neither in an account nor in a resource group, so more than one match is COSInstanceNameAmbiguous.
 //
@@ -335,7 +341,8 @@ func (s *ControlPlaneScope) cosInstanceByName(ctx context.Context, rc resourceco
 
 // checkCOSInstance checks that IBM can store the registry in the instance found: it is an instance of the Cloud Object
 // Storage service (COSServiceID), IBM reports its CRN, and it is active. An instance that is still being provisioned
-// (COSInstanceTransitionalStates) is waited for at the provisioning poll; any other state needs a human.
+// (COSInstanceTransitionalStates) is waited for at the provisioning poll; any other state needs a human, and the
+// message says what the human can do with it (cosInactiveRemedy).
 //
 // Parameters:
 //   - found is the instance the reference resolved to.
@@ -361,10 +368,29 @@ func (s *ControlPlaneScope) checkCOSInstance(found *resourcecontrollerv2.Resourc
 			message: fmt.Sprintf("%s is %s; CAPIBM creates the cluster once it is active, and checks every minute", label, state),
 			outcome: NotDone(IntervalClusterProvisioning, reason)}
 	}
-	message := fmt.Sprintf("%s is %s, not active; IBM stores the registry only in an active instance: restore or reactivate it "+
-		"(an instance pending reclamation is restored with ibmcloud resource reclamation-restore), or reference another one in "+
-		"a new control plane (imageRegistry is immutable)", label, cosLabel(state))
+	message := fmt.Sprintf("%s is %s, not active; IBM stores the registry only in an active instance: %s", label, cosLabel(state),
+		cosInactiveRemedy(state))
 	return &cpProblem{reason: reason, message: message, outcome: Terminal(reason, message)}
+}
+
+// cosInactiveRemedy says what the owner can do about an instance in an inactive state, to end checkCOSInstance's
+// message. A deleted instance waits for IBM's reclamation in state pending_reclamation and can be restored until then;
+// once IBM reclaimed it, it is removed and nothing restores it (cosInstanceRemovedState). Every other state may be
+// restored or reactivated. It is pure.
+//
+// Parameters:
+//   - state is the instance's Resource Controller state.
+func cosInactiveRemedy(state string) string {
+	const another = "reference another one in a new control plane (imageRegistry is immutable)"
+	switch state {
+	case cosInstancePendingReclamationState:
+		return "it was deleted and IBM has not reclaimed it yet, so restore it with ibmcloud resource reclamation-restore, or " +
+			another
+	case cosInstanceRemovedState:
+		return "it was deleted and IBM has reclaimed it, so it cannot be restored; " + another
+	default:
+		return "restore or reactivate it, or " + another
+	}
 }
 
 // cosAnswerWithoutCRN is the problem of an instance that IBM reported without its CRN. Every instance has a CRN (the

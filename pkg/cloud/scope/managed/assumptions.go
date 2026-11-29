@@ -318,12 +318,29 @@ const COSServiceID = "dff97f5c-bc5e-4455-b470-411c3edbe49c"
 // ResourceInstanceStateActiveConst (TestCOSInstanceAssumptions).
 const cosInstanceActiveState = "active"
 
+// cosInstancePendingReclamationState is the Resource Controller state of a deleted instance that IBM has not reclaimed
+// yet, which can be restored until then. Observed on IBM Cloud 2026-11-29 (eu-de, Cloud Object Storage standard plan):
+// right after DELETE /v2/resource_instances/<GUID> answered 204, GET by GUID answered HTTP 200 with this state (never
+// 404), and IBM's Cloud Object Storage API refused every request to the instance's bucket at once (403).
+// checkCOSInstance names the restore (cosInactiveRemedy).
+const cosInstancePendingReclamationState = "pending_reclamation"
+
+// cosInstanceRemovedState is the Resource Controller state of an instance IBM has reclaimed, which nothing restores.
+// Observed on IBM Cloud 2026-11-29 (eu-de, Cloud Object Storage standard and Lite plans): GET by GUID answered HTTP 200
+// with this state, never 404, about 15 seconds after the reclamation of a deleted instance was forced, and for an
+// instance whose create the service refused. checkCOSInstance asks for another instance (cosInactiveRemedy).
+const cosInstanceRemovedState = "removed"
+
 // COSInstanceTransitionalStates returns the Resource Controller states of an instance that is still being created,
 // for which CAPIBM waits, checking every minute, instead of asking a human: provisioning and pre_provisioning (the
-// states the Resource Controller API documents before active). Not yet verified against IBM Cloud: that a Cloud Object
-// Storage instance passes through them at all (the instances of the ROKS lanes were active at once) and leaves them
-// within minutes; default: wait at the provisioning poll with COSInstanceNotActive; fallback: treat them like every
-// other inactive state (Terminal, checked again every 15 minutes), by returning no state here.
+// states the Resource Controller API documents before active). Observed on IBM Cloud 2026-11-29 (eu-de, Cloud Object
+// Storage standard plan, instance location global): a new instance was listed by name in state pre_provisioning for
+// about 6 seconds while its create call was in flight, and was active from the create's answer (HTTP 201) on, in every
+// later read; provisioning was never seen (the instances of the ROKS lanes were active at once too). So a reader that
+// finds an instance someone else is creating can see pre_provisioning, and waiting at the provisioning poll is right.
+// Not yet verified against IBM Cloud: that an instance ever stays in provisioning (IBM's documentation names it);
+// default: wait for it as for pre_provisioning; fallback: treat it like every other inactive state (Terminal, checked
+// again every 15 minutes), by not returning it here.
 func COSInstanceTransitionalStates() []string {
 	return []string{"provisioning", "pre_provisioning"}
 }
