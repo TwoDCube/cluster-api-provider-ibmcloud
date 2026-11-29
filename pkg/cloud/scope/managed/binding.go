@@ -50,8 +50,10 @@ import (
 // the cluster is created, you can't change its resource group", IBM's "Creating VPC clusters" documentation) and
 // spec.resourceGroup.id is immutable, but Cluster.spec.infrastructureRef can be pointed at another
 // IBMCloudManagedCluster (Cluster API's Cluster webhook forbids only removing it), and an IBMCloudManagedCluster can be
-// re-created with another value where its admission webhook does not stop the deletion. What IBM answers a lookup by ID
-// whose header names another group than the cluster's is not yet verified against IBM Cloud. If IBM returns the
+// re-created with another value where its admission webhook does not stop the deletion. A lookup by ID whose header
+// names a group the credentials cannot see is answered 404 G0004, IBM's answer for a cluster it does not know
+// (observed on IBM Cloud 2026-11-29, eu-de, IKS 1.36.5_1537 cx2.2x4; assumptions.go "Binding:"); for a group they can
+// see that does not hold the cluster it is not yet verified against IBM Cloud (assumed the same). If IBM returns the
 // cluster, the candidate check of its resource group (candidateProblems) decides row 1b or 2b, which change nothing. If
 // IBM answers 404, the lookup decides row 3 or 4, which change nothing in the normal flow; in delete mode, though, the
 // finalizer would go after row 4 without a DELETE and leave a live cluster running unmanaged, so the delete flow lets it
