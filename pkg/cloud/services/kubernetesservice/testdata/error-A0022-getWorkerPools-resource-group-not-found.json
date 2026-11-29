@@ -1,0 +1,7 @@
+{
+  "incidentID": "00000000-0000-4000-8000-0000000000a1",
+  "code": "A0022",
+  "description": "The specified resource group cannot be found.",
+  "type": "Authentication",
+  "recoveryCLI": "To list available resource groups, run 'ibmcloud resource groups'. Make sure that your cluster and the other IBM Cloud resources that you are trying to use are in the same resource group. Verify that you have permissions to work with the resource group. If you think that the resource group is set up correctly and you still cannot use it, contact IBM Cloud support."
+}
