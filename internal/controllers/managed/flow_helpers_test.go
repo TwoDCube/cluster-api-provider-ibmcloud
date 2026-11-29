@@ -1227,8 +1227,8 @@ func (w *flowWorkload) cordoned(t *testing.T) map[string]string {
 // workers, UpdateMaster sets the master's target version, ReplaceWorker deletes the worker and, once it is deleted,
 // provisions its successor, with update=true on the newest fix pack of the master minor (confirmed by the IKS API team,
 // 2026-11-27) and with update=false on the version the worker ran (observed on IBM Cloud 2026-11-27), CreateCA and
-// RotateCACertificate run IBM's two CA rotation steps (Effc1 while a worker IBM created before the create's trigger is
-// left, with or without a Node),
+// RotateCACertificate run IBM's two CA rotation steps (Effc1 while a worker IBM created before the end of the create step
+// is left, with or without a Node),
 // DeleteCluster deletes the cluster. progress moves each of those one step. It is safe for concurrent use.
 type flowIBM struct {
 	t        *testing.T
@@ -1263,9 +1263,10 @@ type flowIBM struct {
 	workerCreated map[string]time.Time
 	// caRounds counts the progress steps left in the CA rotation step IBM works on (create_in_progress, rotating).
 	caRounds int
-	// caCutoff is the start of IBM's last create step, its trigger: rotateCACert answers Effc1 while a worker IBM created
-	// before it is left, also one without a Node (Confirmed by the IKS API team, 2026-11-28: IBM's Effc1 check compares
-	// with the create trigger and counts every worker IBM lists).
+	// caCutoff is the end of IBM's last create step: rotateCACert answers Effc1 while a worker IBM created before it is
+	// left, also one without a Node. IBM's check counts every worker IBM lists (Confirmed by the IKS API team, 2026-11-28)
+	// and counted a worker IBM created during the create step (observed on IBM Cloud 2026-11-29), so the simulation counts
+	// every worker IBM created before the step ended, the most IBM can ask for. The zero time until a create step ended.
 	caCutoff time.Time
 	// patchRounds counts the progress steps left until IBM has applied the control plane patch of its own that
 	// queueMasterPatch started; IBM reports masterState updating meanwhile, also during a CA rotation.
@@ -1276,6 +1277,14 @@ type flowIBM struct {
 	// withheldNodes counts the next workers IBM deploys whose Node never joins the workload cluster (withholdNodes): IBM
 	// lists them deployed and healthy, as it did for the workers that never joined (H10).
 	withheldNodes int
+}
+
+// extendCAStep makes the CA rotation step IBM works on take rounds more progress steps, as IBM's create step of 30 to 50
+// minutes does next to a pool change that takes a few minutes. rounds is the number of steps added.
+func (ibm *flowIBM) extendCAStep(rounds int) {
+	ibm.mu.Lock()
+	defer ibm.mu.Unlock()
+	ibm.caRounds += rounds
 }
 
 // withholdNodes makes the next n workers IBM deploys never join the workload cluster as a Node, for example the
@@ -1735,13 +1744,14 @@ func (ibm *flowIBM) createCA(_ context.Context, clusterID, resourceGroupID strin
 	if refusal := ibm.nextCARefusal(kubernetesservice.OpCreateCA); refusal != nil {
 		return refusal
 	}
-	ibm.caCutoff = ibm.clock.Now()
-	ibm.setCAStep(managedscope.CARotationStatusCreateInProgress, ibm.caCutoff, time.Time{})
+	ibm.caCutoff = time.Time{}
+	ibm.setCAStep(managedscope.CARotationStatusCreateInProgress, ibm.clock.Now(), time.Time{})
 	return nil
 }
 
 // rotateCACertificate starts IBM's rotate step, as observed on IBM Cloud 2026-11-26: 400 Effc1 while a worker IBM
-// created before the create's trigger is left, whether or not it has a Node (IBM's check counts every worker it lists),
+// created before the end of the create step is left (caCutoff), whether or not it has a Node (IBM's check counts every
+// worker it lists),
 // rotating otherwise. A request without the cluster's resource group
 // is answered like createCA's (resourceGroupRefusal). A refusal a flow queued (refuseNextCA) comes before the Effc1
 // check, and IBM takes nothing then.
@@ -1831,7 +1841,7 @@ func (ibm *flowIBM) setCAStep(status string, trigger, completed time.Time) {
 }
 
 // progressCA moves a CA rotation step IBM works on one step: after flowCASteps, create_in_progress ends in
-// ready_for_rotation (its start, the trigger, is the cutoff of the Effc1 check) and rotating in rotation_complete; the
+// ready_for_rotation (its end is the cutoff of the Effc1 check, caCutoff) and rotating in rotation_complete; the
 // caller holds mu.
 func (ibm *flowIBM) progressCA() {
 	if !managedscope.IsCARotationInProgress(ibm.cluster.CARotationStatus) {
@@ -1843,6 +1853,7 @@ func (ibm *flowIBM) progressCA() {
 	}
 	now := ibm.clock.Now()
 	if ibm.cluster.CARotationStatus == managedscope.CARotationStatusCreateInProgress {
+		ibm.caCutoff = now
 		ibm.setCAStep(managedscope.CARotationStatusReadyForRotation, time.Time{}, now)
 		return
 	}
