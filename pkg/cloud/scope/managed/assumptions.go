@@ -1116,9 +1116,12 @@ const controlPlaneStateRefreshing = "updating"
 // during the step. Observed on IBM Cloud 2026-11-26 (IKS 1.36 and ROKS 4.22 in eu-de): in every 30-second round of
 // those steps in which IBM reported masterState "updating" (263 on IKS, 177 on ROKS), the admin certificate
 // getKubeconfig had returned at the start of the step authenticated, masterHealth was "normal" and masterURL unchanged;
-// without this rule IsControlPlaneReady would report the control plane not ready for 33 to 50 minutes per step. Any
-// other masterState, for example a failed refresh, is not accepted. A refresh that is not part of a CA rotation is not
-// accepted here (IsControlPlaneReady stays false); for a control plane CAPIBM has initialized,
+// without this rule IsControlPlaneReady would report the control plane not ready for 33 to 50 minutes per step.
+// Observed on IBM Cloud 2026-11-29 (eu-de, IKS cx2.2x4/1.36.5_1537): at the end of a rotate, for about 3.5 minutes
+// while the status was still rotating, getCluster reported masterState "updating" with masterStatus "Ready", a pair
+// this rule accepts by masterState, and IBM's getCluster showed each step's end 2.5 to 6 minutes after IBM's own dates.
+// Any other masterState, for example a failed refresh, is not accepted. A refresh that is not part of a CA rotation is
+// not accepted here (IsControlPlaneReady stays false); for a control plane CAPIBM has initialized,
 // IsControlPlaneUpdatingInService covers it (see its not-yet-verified default and fallback). nil is not refreshing.
 //
 // Parameters:
