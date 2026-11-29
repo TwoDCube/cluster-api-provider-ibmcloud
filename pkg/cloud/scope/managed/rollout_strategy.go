@@ -698,6 +698,11 @@ type SurgeVictimsInput struct {
 	// clusterctl move, or one sent back to Surging after a drain. A marked worker that is due or the cycle's own is
 	// preferred in its zone (it is already drained); every other marked worker goes to Unchosen.
 	Marked []string
+	// ReplacedWithoutNode are the pool's due workers that never joined the cluster as a Node and that the control
+	// plane's CA rotation counts and replaces anyway (RolloutSummary.ReplacedWithoutNode). They never held capacity,
+	// so the availability bound does not count them among the workers the pool must keep available
+	// (surgeAvailabilityFloor). Optional.
+	ReplacedWithoutNode []string
 }
 
 // SurgeVictims is SelectSurgeVictims' answer.
@@ -714,7 +719,8 @@ type SurgeVictims struct {
 	// Unchosen are marked workers that are not victims, sorted: the flow uncordons them.
 	Unchosen []string
 	// Blocked is true when removing every zone's excess would take the pool's available workers below the desired
-	// workers minus maxUnavailable; Unavailable then names the workers that are not available, sorted.
+	// workers minus maxUnavailable (surgeAvailabilityFloor); Unavailable then names the workers that are not available,
+	// sorted, except those of ReplacedWithoutNode, which the bound does not wait for.
 	Blocked     bool
 	Unavailable []string
 }
@@ -725,7 +731,8 @@ type SurgeVictims struct {
 // newest first. Then up to MaxUnavailable more due workers across the pool (Extras), unavailable ones first, then one
 // zone at a time in turn. One availability bound covers the whole set, as Deployment's does
 // (scaleDownOldReplicaSetsForRollingUpdate): the pool's available workers that are not victims must stay at or above
-// BaseSizePerZone x zones - MaxUnavailable. Extras are taken only while it holds; when every zone's excess alone breaks
+// BaseSizePerZone x zones - MaxUnavailable, less the workers of ReplacedWithoutNode that the pool holds, which never
+// held capacity (surgeAvailabilityFloor). Extras are taken only while it holds; when every zone's excess alone breaks
 // it (a worker that is not due became unavailable while the cycle waited), no victim is chosen (Blocked). An unavailable
 // victim costs the bound nothing, which is why unavailable due workers go first. A worker that is neither due nor the
 // cycle's own is never a victim. It is pure.
@@ -740,7 +747,8 @@ func SelectSurgeVictims(in SurgeVictimsInput) (SurgeVictims, error) {
 	}
 	sel := newSurgeSelector(in)
 	result := sel.takeExcess()
-	floor := in.BaseSizePerZone*int64(len(in.Zones)) - in.MaxUnavailable
+	floor := surgeAvailabilityFloor(in.BaseSizePerZone, in.Zones, in.MaxUnavailable, in.Workers, in.PoolID,
+		in.ReplacedWithoutNode, sel.available)
 	stay := sel.availableStaying()
 	if stay < floor {
 		return sel.blocked(), nil
@@ -881,16 +889,49 @@ func (sel *surgeSelector) availableStaying() int64 {
 }
 
 // blocked is the answer when every zone's excess alone breaks the availability bound: no victim, the unavailable
-// workers named, every marked worker unchosen.
+// workers named (not those of ReplacedWithoutNode, which the bound does not wait for and the rollout replaces), every
+// marked worker unchosen.
 func (sel *surgeSelector) blocked() SurgeVictims {
 	result := SurgeVictims{Blocked: true, Unchosen: sortedCopy(sel.in.Marked)}
 	for _, w := range sel.live {
-		if !sel.available(w) && !sel.chosen[w.ID] {
+		if !sel.available(w) && !sel.chosen[w.ID] && !slices.Contains(sel.in.ReplacedWithoutNode, w.ID) {
 			result.Unavailable = append(result.Unavailable, w.ID)
 		}
 	}
 	slices.Sort(result.Unavailable)
 	return result
+}
+
+// surgeAvailabilityFloor is the availability bound of a surge cycle's removal, which SelectSurgeVictims applies when it
+// chooses the victims and victimsStillWanted again before the IBM call: the pool's available workers that are not
+// victims must stay at or above the desired workers (base x zones) minus maxUnavailable, less every live worker of the
+// pool in its zones that is in replacedWithoutNode and not available. Such a worker never joined the cluster as a Node,
+// and the control plane's CA rotation counts it and has the rollout replace it (RolloutSummary.ReplacedWithoutNode,
+// because IBM's rotate counts every worker IBM lists, Confirmed by the IKS API team (2026-11-28)): it never held
+// capacity, so the bound keeps the capacity the pool had before the cycle, as Deployment's bound does (an unhealthy old
+// Pod does not count toward minAvailable). Counted among the desired workers, it would block every cycle for good,
+// because it never becomes available: two such workers in one zone with maxSurge 1, or one more than maxUnavailable
+// across the pool, would hold the rollout, and with it IBM's rotate, which waits for them; the in-place path waits for
+// none of them either (ReplaceProgressInput.ReplacedWithoutNode). It is pure.
+//
+// Parameters:
+//   - base: the cycle's base workers per zone (status.disruption.surge.baseSizePerZone).
+//   - zones: the pool's zones.
+//   - maxUnavailable: the strategy's resolved maxUnavailable.
+//   - workers: every worker of the cluster from one ListWorkers call.
+//   - poolID: the IBM pool ID.
+//   - replacedWithoutNode: RolloutSummary.ReplacedWithoutNode.
+//   - available: the availability predicate (workerAvailable with the cycle's Node readiness).
+func surgeAvailabilityFloor(base int64, zones []string, maxUnavailable int64, workers []kubernetesservice.Worker, poolID string,
+	replacedWithoutNode []string, available func(kubernetesservice.Worker) bool) int64 {
+	floor := base*int64(len(zones)) - maxUnavailable
+	for _, w := range workers {
+		if w.PoolID == poolID && liveWorker(w) && slices.Contains(zones, w.Zone) && slices.Contains(replacedWithoutNode, w.ID) &&
+			!available(w) {
+			floor--
+		}
+	}
+	return floor
 }
 
 // surgeExtras returns, in the order SelectSurgeVictims takes them, the due workers that are not victims yet and that

@@ -270,8 +270,8 @@ func testRolloutPreCallAutobalance(t *testing.T) {
 
 		f.ibmPool.Zones[0].AutobalanceEnabled = true
 		gomock.InOrder(append(f.expect(),
-			f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w0", true).Return(nil),
-			f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w1", true).Return(nil))...)
+			f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0", true).Return(nil),
+			f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w1", true).Return(nil))...)
 		f.clock.Step(time.Minute)
 		f.reconcile()
 		g.Expect(f.pool.Status.Disruption.IBMRequestTime.Time).To(Equal(f.clock.Now()))
@@ -384,14 +384,14 @@ func testRolloutBatchOfTwo(t *testing.T) {
 	g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach))
 
 	// 3. WaitingForIBM is persisted, then one ReplaceWorker(update=true) per victim, in ID order, in the same reconcile.
-	persisted := func(context.Context, string, string, bool) error {
+	persisted := func(context.Context, string, string, string, bool) error {
 		g.Expect(f.persisted).NotTo(BeEmpty(), "status is persisted before the call")
 		g.Expect(f.persisted[len(f.persisted)-1].Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM))
 		return nil
 	}
 	gomock.InOrder(append(f.expect(),
-		f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w0", true).DoAndReturn(persisted),
-		f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w1", true).DoAndReturn(persisted))...)
+		f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0", true).DoAndReturn(persisted),
+		f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w1", true).DoAndReturn(persisted))...)
 	f.clock.Step(20 * time.Second)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonReplacingWorker))))
 	g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForRemoval))
@@ -445,8 +445,8 @@ func testRolloutBatchPartlyTaken(t *testing.T) {
 	inPlaceBatchOf(f, 2)
 	batchInPhase(f, infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 	gomock.InOrder(append(f.expect(),
-		f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w0", true).Return(nil),
-		f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w1", true).Return(
+		f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0", true).Return(nil),
+		f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w1", true).Return(
 			apiError(kubernetesservice.OpReplaceWorker, http.StatusInternalServerError, "")))...)
 	f.reconcile()
 	sent := f.pool.Status.Disruption.IBMRequestTime.Time
@@ -469,7 +469,7 @@ func testRolloutBatchPartlyTaken(t *testing.T) {
 
 	// w0 is replaced and its replacement deployed: only w1 is sent, and the batch then waits for IBM to remove both.
 	f.workers = append(withState(f.workers, WorkerStateDeleted, "w0"), poolWorker("w4", "us-south-1", WorkerStateDeployed, "normal"))
-	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w1", true).Return(nil))...)
+	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w1", true).Return(nil))...)
 	f.clock.Step(time.Minute)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonReplacingWorker))))
 	g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForRemoval))
@@ -487,8 +487,8 @@ func testRolloutBatchRetakesA404(t *testing.T) {
 	inPlaceBatchOf(f, 2)
 	batchInPhase(f, infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
 	gomock.InOrder(append(f.expect(),
-		f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w0", true).Return(nil),
-		f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w1", true).Return(
+		f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0", true).Return(nil),
+		f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w1", true).Return(
 			apiError(kubernetesservice.OpReplaceWorker, http.StatusNotFound, "E0011")))...)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonReplacingWorker))))
 	g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForRemoval))
@@ -500,7 +500,7 @@ func testRolloutBatchRetakesA404(t *testing.T) {
 	g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM), "back before the call for w1")
 
 	f.workers = append(withState(f.workers, WorkerStateDeleted, "w0"), poolWorker("w4", "us-south-1", WorkerStateDeployed, "normal"))
-	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w1", true).Return(nil))...)
+	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w1", true).Return(nil))...)
 	f.clock.Step(time.Minute)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonReplacingWorker))))
 	g.Expect(f.pool.Status.Disruption.IBMRequestTime.Time).To(Equal(poolTestNow.Add(DisruptionSettleDelay + time.Minute)))
@@ -526,7 +526,7 @@ func testRolloutBatchNarrows(t *testing.T) {
 		"no longer due and IBM did not take its replace; the replace goes on with worker w0"))
 	g.Expect(f.lease()).NotTo(BeNil(), "the token stays with the batch")
 
-	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, "w0", true).Return(nil))...)
+	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0", true).Return(nil))...)
 	f.clock.Step(20 * time.Second)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonReplacingWorker))))
 	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0"}))

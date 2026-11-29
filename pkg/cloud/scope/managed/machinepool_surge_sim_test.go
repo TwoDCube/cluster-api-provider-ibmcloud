@@ -28,8 +28,10 @@ import (
 	. "github.com/onsi/gomega"
 	"go.uber.org/mock/gomock"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	controlplanev1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/controlplane/v1alpha1"
 	infrav1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/v1alpha1"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
 )
@@ -89,10 +91,10 @@ func newIBMSimulation(t *testing.T, f *rolloutFixture, seed uint64) *ibmSimulati
 	t.Helper()
 	sim := &ibmSimulation{t: t, f: f, rng: rand.New(rand.NewPCG(seed, seed*7+1)), //nolint:gosec // G404: reproducible test inputs
 		pending: map[string]int{}, due: []string{"w0", "w1", "w2", "w3"}}
-	f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, gomock.Any()).DoAndReturn(
-		func(_ context.Context, _, _ string, size int64) error { return sim.resize(size) }).AnyTimes()
-	f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, gomock.Any()).DoAndReturn(
-		func(_ context.Context, _, id string) error { return sim.remove(id) }).AnyTimes()
+	f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, gomock.Any()).DoAndReturn(
+		func(_ context.Context, _, _, _ string, size int64) error { return sim.resize(size) }).AnyTimes()
+	f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, gomock.Any()).DoAndReturn(
+		func(_ context.Context, _, _, id string) error { return sim.remove(id) }).AnyTimes()
 	return sim
 }
 
@@ -436,4 +438,72 @@ func TestSurgeRolloutEndsAtTheBase(t *testing.T) {
 				f.ended(g)
 			})
 	}
+}
+
+// TestSurgeCARotationWithWorkersThatNeverJoined runs a CA rotation's replacements through the default strategy (maxSurge
+// 1, maxUnavailable 0) against the simulated IBM pool, with both workers of us-south-1 listed by IBM but never joined
+// to the workload cluster as a Node (Confirmed by the IKS API team (2026-11-28): IBM's rotate counts every worker it
+// lists). The control plane's listing at the rotation's start places them before the cutoff, so an Automatic pool
+// replaces them with the other two, and a Manual pool's spec.rollout.after set after the listing does the same. They
+// never held capacity, so the availability bound does not wait for them (surgeAvailabilityFloor): without that rule
+// the first cycle removes one of them and the second keeps every later choice Blocked in WorkersNotReady for good, and
+// with it IBM's rotate. The rollout ends with every old worker removed, at the base, and the available workers never
+// drop below the two the pool had.
+func TestSurgeCARotationWithWorkersThatNeverJoined(t *testing.T) {
+	for _, policy := range []infrav1.WorkerUpdatePolicy{infrav1.WorkerUpdatePolicyAutomatic, infrav1.WorkerUpdatePolicyManual} {
+		for seed := uint64(1); seed <= 5; seed++ {
+			t.Run(fmt.Sprintf("%s/seed %d", policy, seed), func(t *testing.T) {
+				testSurgeCARotationWithWorkersThatNeverJoined(t, policy, seed)
+			})
+		}
+	}
+}
+
+// testSurgeCARotationWithWorkersThatNeverJoined is one run of TestSurgeCARotationWithWorkersThatNeverJoined.
+//
+// Parameters:
+//   - t: the test.
+//   - policy: the pool's spec.workerUpdates.policy; Manual also sets spec.rollout.after a minute after the control
+//     plane's listing of the workers, which replaces the listed workers.
+//   - seed: the seed of the simulation's randomness.
+func testSurgeCARotationWithWorkersThatNeverJoined(t *testing.T, policy infrav1.WorkerUpdatePolicy, seed uint64) {
+	t.Helper()
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	f.pool.Spec.Rollout.After = metav1.Time{}
+	f.pool.Spec.WorkerUpdates.Policy = policy
+	withCACutoff(f.cp)
+	rotation := &f.cp.Status.CertificateAuthority.Rotation
+	rotation.Workers = controlplanev1.CertificateAuthorityRotationWorkers{
+		ListTime: metav1.NewTime(rotation.ReplaceWorkersCreatedBefore.Add(time.Second)),
+		Step:     CARotationStatusCreateInProgress, IDs: []string{"w0", "w1", "w2", "w3"}}
+	if policy == infrav1.WorkerUpdatePolicyManual {
+		f.pool.Spec.Rollout.After = metav1.NewTime(rotation.Workers.ListTime.Add(time.Minute))
+	}
+	for _, id := range []string{"w0", "w2"} {
+		g.Expect(f.workload.Delete(context.Background(), &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: sdNodeName(id)}})).
+			To(Succeed())
+	}
+	sim := newIBMSimulation(t, f, seed)
+	for sim.step < 24*60 && !sim.rolledOut() {
+		sim.tick()
+		f.step(time.Minute)
+		f.events()
+		sim.checkP4(3)
+		if available := sim.available(); available < 2 {
+			sim.violations = append(sim.violations, fmt.Sprintf("step %d: %d workers available, fewer than the 2 the pool "+
+				"had (4 desired, 2 never joined, maxUnavailable 0)", sim.step, available))
+		}
+	}
+	g.Expect(sim.violations).To(BeEmpty(), "IBM calls: %v", sim.calls)
+	g.Expect(sim.rolledOut()).To(BeTrue(), "not rolled out after a day: %+v; %s", f.pool.Status.Disruption,
+		f.upToDate().Message)
+	f.step(time.Minute)
+	g.Expect(f.ibmPool.SizePerZone).To(Equal(int64(2)))
+	for _, z := range sim.zones() {
+		g.Expect(sim.live(z)).To(HaveLen(2), "zone %s ends at the base; IBM calls: %v", z, sim.calls)
+	}
+	f.ended(g)
+	g.Expect(f.pool.Status.CARotation.WorkersToReplace).To(HaveValue(BeZero()),
+		"no worker IBM created before the cutoff is left, also none without a Node")
 }

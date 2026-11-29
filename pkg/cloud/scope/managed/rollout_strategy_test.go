@@ -497,7 +497,9 @@ func TestSelectSurgeVictims(t *testing.T) {
 		u        int64
 		notReady []string
 		marked   []string
-		want     SurgeVictims
+		// withoutNode is SurgeVictimsInput.ReplacedWithoutNode: due workers that never joined, which the CA rotation replaces.
+		withoutNode []string
+		want        SurgeVictims
 	}{
 		{name: "each zone gives up its due worker", workers: grown, due: []string{"kube-c-p-aa", "kube-c-p-ab", "kube-c-p-ac", "kube-c-p-ad"},
 			want: SurgeVictims{Victims: []string{"kube-c-p-aa", "kube-c-p-ab"}, DueVictims: []string{"kube-c-p-aa", "kube-c-p-ab"}}},
@@ -527,6 +529,25 @@ func TestSelectSurgeVictims(t *testing.T) {
 				OwnSurplus: []string{"kube-c-p-bb"}, Unchosen: []string{"kube-c-p-ad"}}},
 		{name: "victims removed before a move leave nothing to remove", workers: withState(grown, WorkerStateDeleted, "kube-c-p-aa", "kube-c-p-ab"),
 			due: []string{"kube-c-p-ac", "kube-c-p-ad"}, want: SurgeVictims{}},
+		// A CA rotation through the strategy: both workers of us-south-1 never joined as a Node, and the CA rotation counts and replaces
+		// them. They never held capacity, so the bound does not wait for them: without the rule the second one would block
+		// every cycle for good (maxSurge 1 takes one per zone), and with it IBM's rotate.
+		{name: "two workers of one zone that never joined and that the CA rotation replaces do not block", workers: grown,
+			due: []string{"kube-c-p-aa", "kube-c-p-ab", "kube-c-p-ac", "kube-c-p-ad"}, notReady: []string{"kube-c-p-aa", "kube-c-p-ac"},
+			withoutNode: []string{"kube-c-p-aa", "kube-c-p-ac"},
+			want:        SurgeVictims{Victims: []string{"kube-c-p-aa", "kube-c-p-ab"}, DueVictims: []string{"kube-c-p-aa", "kube-c-p-ab"}}},
+		{name: "the same workers unavailable for another reason block, as for any broken worker", workers: grown,
+			due: []string{"kube-c-p-aa", "kube-c-p-ab", "kube-c-p-ac", "kube-c-p-ad"}, notReady: []string{"kube-c-p-aa", "kube-c-p-ac"},
+			want: SurgeVictims{Blocked: true, Unavailable: []string{"kube-c-p-ac"}}},
+		{name: "with maxUnavailable 1 the second worker that never joined goes as an extra, costing the bound nothing",
+			workers: grown, u: 1, due: []string{"kube-c-p-aa", "kube-c-p-ab", "kube-c-p-ac", "kube-c-p-ad"},
+			notReady: []string{"kube-c-p-aa", "kube-c-p-ac"}, withoutNode: []string{"kube-c-p-aa", "kube-c-p-ac"},
+			want: SurgeVictims{Victims: []string{"kube-c-p-aa", "kube-c-p-ab", "kube-c-p-ac"},
+				DueVictims: []string{"kube-c-p-aa", "kube-c-p-ab", "kube-c-p-ac"}, Extras: []string{"kube-c-p-ac"}}},
+		{name: "a block names the broken workers, not those that never joined and that the rollout replaces", workers: grown,
+			due: []string{"kube-c-p-aa", "kube-c-p-ac"}, notReady: []string{"kube-c-p-aa", "kube-c-p-ab", "kube-c-p-ac", "kube-c-p-ad"},
+			withoutNode: []string{"kube-c-p-aa", "kube-c-p-ac"},
+			want:        SurgeVictims{Blocked: true, Unavailable: []string{"kube-c-p-ab", "kube-c-p-ad"}}},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -537,7 +558,7 @@ func TestSelectSurgeVictims(t *testing.T) {
 			}
 			got, err := SelectSurgeVictims(SurgeVictimsInput{Workers: tc.workers, PoolID: poolTestPoolID, Zones: zones,
 				BaseSizePerZone: 2, NewestWorkerBefore: "kube-c-p-ad", Due: surgeTestPicks(tc.workers, tc.due...),
-				MaxUnavailable: tc.u, ReadySince: ready, Now: poolTestNow, Marked: tc.marked})
+				MaxUnavailable: tc.u, ReadySince: ready, Now: poolTestNow, Marked: tc.marked, ReplacedWithoutNode: tc.withoutNode})
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(got).To(Equal(tc.want))
 		})

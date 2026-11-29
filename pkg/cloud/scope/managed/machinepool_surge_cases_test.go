@@ -766,8 +766,8 @@ func testSurgeInPlaceMaxUnavailableTwo(t *testing.T) {
 	f := newSurgeFixture(t)
 	f.withStrategy("0", "2")
 	var replaced []string
-	f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, gomock.Any(), true).DoAndReturn(
-		func(_ context.Context, _, id string, _ bool) error { replaced = append(replaced, id); return nil }).AnyTimes()
+	f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, gomock.Any(), true).DoAndReturn(
+		func(_ context.Context, _, _, id string, _ bool) error { replaced = append(replaced, id); return nil }).AnyTimes()
 	for range 8 {
 		f.step(20 * time.Second)
 		g.Expect(f.upToDate().Message).NotTo(ContainSubstring("one worker at a time"))
@@ -787,8 +787,8 @@ func testSurgeInPlaceBatchesSwitchedOff(t *testing.T) {
 	f := newSurgeFixture(t)
 	f.withStrategy("0", "2")
 	var replaced []string
-	f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, gomock.Any(), true).DoAndReturn(
-		func(_ context.Context, _, id string, _ bool) error { replaced = append(replaced, id); return nil }).AnyTimes()
+	f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, gomock.Any(), true).DoAndReturn(
+		func(_ context.Context, _, _, id string, _ bool) error { replaced = append(replaced, id); return nil }).AnyTimes()
 	noted := 0
 	for range 8 {
 		f.step(20 * time.Second)
@@ -876,8 +876,8 @@ func testSurgeMaxSurgeZeroWhileSurging(t *testing.T) {
 	f := newSurgeFixture(t)
 	calls := f.recordSurgeCalls()
 	var replaced []string
-	f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, gomock.Any(), true).DoAndReturn(
-		func(_ context.Context, _, id string, _ bool) error { replaced = append(replaced, id); return nil }).AnyTimes()
+	f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, gomock.Any(), true).DoAndReturn(
+		func(_ context.Context, _, _, id string, _ bool) error { replaced = append(replaced, id); return nil }).AnyTimes()
 	f.step(0)
 	f.ibmPool = ibmPool("workers", 3, "us-south-1", "us-south-2")
 	f.addSurgeWorkers("provisioning", time.Time{})

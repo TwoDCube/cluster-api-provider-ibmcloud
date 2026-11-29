@@ -608,7 +608,7 @@ func (c *surgeCycle) sendGrowth(ctx context.Context, size int64, first bool) Out
 	}
 	clusterID := s.ControlPlane.Status.ClusterID
 	rec := c.record()
-	err := ro.clients.kubernetes.ResizeWorkerPool(ctx, clusterID, ro.pool.ID, size)
+	err := ro.clients.kubernetes.ResizeWorkerPool(ctx, clusterID, s.InfraCluster.Spec.ResourceGroup.ID, ro.pool.ID, size)
 	// A 429's Retry-After holds the next request (GrowthResendTime); any other answer lifts it.
 	rec.RateLimitRetryTime = rateLimitRetryTime(err, c.now)
 	if err == nil {
@@ -1114,7 +1114,8 @@ func (c *surgeCycle) victimsInput() SurgeVictimsInput {
 	ro, rec := c.ro, c.record()
 	return SurgeVictimsInput{Workers: ro.workers, PoolID: ro.pool.ID, Zones: c.zones, BaseSizePerZone: int64(rec.BaseSizePerZone),
 		NewestWorkerBefore: rec.NewestWorkerBefore, Due: c.due, MaxUnavailable: c.strategy.MaxUnavailable,
-		ReadySince: c.readySince, MinReadySeconds: c.minReady, Now: c.now, Marked: ro.marked}
+		ReadySince: c.readySince, MinReadySeconds: c.minReady, Now: c.now, Marked: ro.marked,
+		ReplacedWithoutNode: ro.summary.ReplacedWithoutNode}
 }
 
 // ownOnlyInput is SelectSurgeVictims' input for a removal of the cycle's own workers only (a give-back, or the round
@@ -1264,7 +1265,7 @@ func surgeRemovalRefusalMessage(reason DisruptionReason) string {
 // cycle's own new workers that its zone gives back.
 func (c *surgeCycle) removeCall(victims []string) removalCall {
 	s, ro := c.s, c.ro
-	clusterID, kubernetes := s.ControlPlane.Status.ClusterID, ro.clients.kubernetes
+	clusterID, resourceGroupID, kubernetes := s.ControlPlane.Status.ClusterID, s.InfraCluster.Spec.ResourceGroup.ID, ro.clients.kubernetes
 	why := map[string]string{}
 	for _, pick := range c.due {
 		why[pick.Worker.ID] = string(pick.Decision.DueBecause)
@@ -1277,7 +1278,7 @@ func (c *surgeCycle) removeCall(victims []string) removalCall {
 				if !slices.Contains(victims, w.ID) || WorkerBeingRemoved(w) {
 					continue
 				}
-				err := kubernetes.RemoveWorker(ctx, clusterID, w.ID)
+				err := kubernetes.RemoveWorker(ctx, clusterID, resourceGroupID, w.ID)
 				if err != nil && kubernetesservice.Classify(kubernetesservice.OpRemoveWorker, err) != kubernetesservice.ClassNotFound {
 					return err
 				}
@@ -1418,8 +1419,9 @@ func (c *surgeCycle) observation(ctx context.Context, runner *removalRunner, cho
 }
 
 // victimsStillWanted is the trigger of the cycle's removal before its IBM call: every victim is still due or the cycle's
-// own, and removing them keeps the pool's available workers at or above the desired workers minus maxUnavailable
-// (SelectSurgeVictims' bound, read from this listing). False sends the cycle back to Surging (applyRemoval, StepAbort).
+// own, and removing them keeps the pool's available workers at or above the desired workers minus maxUnavailable, less
+// the workers that never joined and that the CA rotation replaces anyway (SelectSurgeVictims' bound,
+// surgeAvailabilityFloor, read from this listing). False sends the cycle back to Surging (applyRemoval, StepAbort).
 //
 // The bound applies as the victims were chosen with it: a removal of the cycle's own workers only (a give-back, or the
 // round for workers IBM added after the cycle's removal) was chosen without it (ownOnlyInput), because those workers
@@ -1447,7 +1449,9 @@ func (c *surgeCycle) victimsStillWanted() bool {
 			stay++
 		}
 	}
-	return stay >= int64(rec.BaseSizePerZone)*int64(len(c.zones))-c.strategy.MaxUnavailable
+	available := func(w kubernetesservice.Worker) bool { return workerAvailable(w, c.readySince, c.minReady, c.now) }
+	return stay >= surgeAvailabilityFloor(int64(rec.BaseSizePerZone), c.zones, c.strategy.MaxUnavailable, ro.workers, ro.pool.ID,
+		ro.summary.ReplacedWithoutNode, available)
 }
 
 // ownOnly reports whether every one of victims is the cycle's own worker (a give-back, or the extra round of
@@ -1660,7 +1664,7 @@ func (c *surgeCycle) resizeBack(ctx context.Context) Outcome {
 		return Transient(err)
 	}
 	clusterID := s.ControlPlane.Status.ClusterID
-	err := ro.clients.kubernetes.ResizeWorkerPool(ctx, clusterID, ro.pool.ID, target)
+	err := ro.clients.kubernetes.ResizeWorkerPool(ctx, clusterID, s.InfraCluster.Spec.ResourceGroup.ID, ro.pool.ID, target)
 	rec.RateLimitRetryTime = rateLimitRetryTime(err, c.now)
 	if err == nil {
 		rec.LastResizeError = ""
