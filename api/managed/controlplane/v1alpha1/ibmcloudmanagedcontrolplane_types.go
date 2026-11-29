@@ -182,7 +182,7 @@ const (
 // a new cluster can be created with is IBM's list of offered versions, which the controller checks before it creates.
 // +kubebuilder:validation:XValidation:rule="self.distribution == 'Kubernetes' ? (self.version.startsWith('1.') && !has(self.openShift)) : (!self.version.startsWith('1.') && has(self.openShift))",message="distribution Kubernetes needs a 1.x version and no openShift; distribution OpenShift needs an OpenShift version (not a 1.x Kubernetes version) and openShift.imageRegistry.cos"
 // +kubebuilder:validation:XValidation:rule="has(self.ibmCloudClusterName) == has(oldSelf.ibmCloudClusterName)",message="ibmCloudClusterName cannot be added or removed after creation"
-// +kubebuilder:validation:XValidation:rule="(has(self.endpoints) && has(self.endpoints.publicServiceEndpoint) ? self.endpoints.publicServiceEndpoint : 'Enabled') == (has(oldSelf.endpoints) && has(oldSelf.endpoints.publicServiceEndpoint) ? oldSelf.endpoints.publicServiceEndpoint : 'Enabled')",message="endpoints.publicServiceEndpoint is immutable: IBM cannot switch a cluster between public and private-only"
+// +kubebuilder:validation:XValidation:rule="(has(self.endpoints) && has(self.endpoints.publicServiceEndpoint) ? self.endpoints.publicServiceEndpoint : 'Enabled') == (has(oldSelf.endpoints) && has(oldSelf.endpoints.publicServiceEndpoint) ? oldSelf.endpoints.publicServiceEndpoint : 'Enabled')",message="endpoints.publicServiceEndpoint is immutable: CAPIBM does not switch it after creation; IBM switches it only with a refresh of the control plane that moves IBM's masterURL, which Cluster API copied into the Cluster once"
 // +kubebuilder:validation:XValidation:rule="(has(self.endpoints) && has(self.endpoints.management) ? self.endpoints.management : 'Default') == (has(oldSelf.endpoints) && has(oldSelf.endpoints.management) ? oldSelf.endpoints.management : 'Default')",message="endpoints.management is immutable: Cluster API copies spec.controlPlaneEndpoint into the Cluster only once, so the endpoint CAPIBM manages the cluster through is chosen at creation"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.controlPlaneEndpoint) || has(self.controlPlaneEndpoint)",message="controlPlaneEndpoint cannot be removed once set: it marks the IBM cluster as existing"
 // +kubebuilder:validation:XValidation:rule="!has(self.openShift) || !has(self.openShift.networkPlugin) || self.openShift.networkPlugin != 'OVNKubernetes' || self.version.matches('^4[.]([2-9][0-9]|[1-9][0-9]{2,})$') || self.version.matches('^([5-9]|[1-9][0-9]+)[.]')",message="openShift.networkPlugin OVNKubernetes needs OpenShift 4.20 or later in version: IBM offers OVN-Kubernetes from 4.20 on, with RHCOS workers only"
@@ -386,7 +386,10 @@ type EndpointsSpec struct {
 	// VPC. For OpenShift, the private master URL was observed to serve a publicly trusted certificate and to accept
 	// IBM's admin certificate from inside the cluster's VPC, but CAPIBM managing a private-only OpenShift cluster end to
 	// end, and the other ways to reach the private URL, are not yet verified. Immutable (spec-level rule compares
-	// effective values).
+	// effective values): IBM can switch the public service endpoint of a VPC cluster off and on after creation, but the
+	// switch takes effect only with a refresh of the control plane of about 20 minutes, after which IBM's masterURL
+	// names the other endpoint (observed on IBM Cloud for IKS), and with the Default management endpoint that URL is
+	// the endpoint Cluster API copied into the Cluster once; CAPIBM does not make that switch.
 	// +optional
 	PublicServiceEndpoint PublicServiceEndpointPolicy `json:"publicServiceEndpoint,omitempty"`
 
@@ -866,12 +869,11 @@ type CertificateAuthorityRotation struct {
 
 	// replaceWorkersCreatedBefore is the cutoff of the worker replacement: every worker of the Cluster's
 	// IBMCloudManagedMachinePools that IBM created before it is replaced, whether or not it ever joined the cluster as
-	// a Node. It is the start of IBM's create step (IBM's actionTriggerDate while IBM reports ready_for_rotation), the
-	// date IBM's rotate compares every worker it lists with. Which workers IBM created before it is told by their
-	// Nodes and by workers (IBM's listing of the cluster's workers at the start of the rotation); the cutoff is recorded
-	// together with that listing. A worker IBM creates during the create step is not replaced: IBM's rotate does not ask
-	// for it (whether it keeps working once the rotate has removed the old CA is not yet verified against IBM Cloud; its
-	// pool's spec.rollout.after replaces it should it not).
+	// a Node. It is the end of IBM's create step (IBM's actionCompletedDate while IBM reports ready_for_rotation): IBM's
+	// rotate also counts a worker IBM created during the create step (observed on IBM Cloud), so such a worker is
+	// replaced too. Which workers IBM created before it is told by their Nodes and by workers (IBM's listing of the
+	// cluster's workers at the start of the rotation); the cutoff is recorded together with that listing. A worker IBM
+	// creates during the create step after that listing is replaced when its Node joined before the step ended.
 	// +optional
 	ReplaceWorkersCreatedBefore metav1.Time `json:"replaceWorkersCreatedBefore,omitempty,omitzero"`
 

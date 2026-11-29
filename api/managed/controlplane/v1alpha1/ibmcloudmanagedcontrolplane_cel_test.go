@@ -42,7 +42,7 @@ const (
 	versionMessage             = "version must be MAJOR.MINOR"
 	clusterNamePresenceMessage = "ibmCloudClusterName cannot be added or removed after creation"
 	clusterNameRuleMessage     = "ibmCloudClusterName must start with a letter (a-z or A-Z) and contain only letters, digits, '-', '_' and '.'"
-	publicEndpointMessage      = "endpoints.publicServiceEndpoint is immutable"
+	publicEndpointMessage      = "endpoints.publicServiceEndpoint is immutable: CAPIBM does not switch it after creation"
 	managementEndpointMessage  = "endpoints.management is immutable"
 	endpointRemovalMessage     = "controlPlaneEndpoint cannot be removed once set"
 	registryBucketIKSMessage   = "deletion.registryBucket is only valid with distribution OpenShift: IKS clusters have no registry bucket"
