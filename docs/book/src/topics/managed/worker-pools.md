@@ -532,8 +532,8 @@ Events: `DrainStarted`, `DrainCompleted`, `NodeUncordoned`, `WorkerReplaceReques
   drain in `DrainBlocked` either way. Use the HA topology for clusters whose rollouts must not wait for that.
 * A CA rotation of the control plane (`spec.certificateAuthority.rotateAfter`,
   [CA rotation](./kubeconfig-and-security.md#ca-rotation)) needs every worker of every pool that IBM created before its
-  create step began replaced, also one that never joined the cluster as a Node: IBM's own check counts every worker IBM
-  lists. IBM reports no creation date for a worker, so CAPIBM tells them by their Node and by the control plane's
+  create step ended replaced, also one that never joined the cluster as a Node: IBM's own check counts every worker IBM
+  lists, also one IBM created during the create step (observed on IBM Cloud 2026-11-29). IBM reports no creation date for a worker, so CAPIBM tells them by their Node and by the control plane's
   listing of the cluster's workers at the start of the rotation (`status.certificateAuthority.rotation.workers`). Under
   `Automatic` CAPIBM replaces them, through the same checks and the same disruption token as above (one pool of the
   Cluster at a time), as the pool's `spec.rollout.strategy` says: by default through surge cycles, whose
@@ -547,9 +547,9 @@ Events: `DrainStarted`, `DrainCompleted`, `NodeUncordoned`, `WorkerReplaceReques
   `workersCreatedBefore`), and the control plane rotates only once every pool reports none. A worker in that listing
   without a Node is counted and replaced too (first of its pool, since it adds no capacity; no replace of the pool
   waits for it, so several of them do not hold each other); under `Manual` your `spec.rollout.after` at or after the
-  listing's time replaces it, because IBM created it before the listing. A worker IBM created after the listing (a
-  replacement, a scale-up) is not the rotation's; one it created between the cutoff and the listing is replaced once
-  more than IBM needs under `Automatic`. A replacement that never joins holds the pool's rollout, and with it the
+  listing's time replaces it, because IBM created it before the listing. A worker IBM created after the listing is counted by
+  its Node: one whose Node joined before the create step ended (a scale-up during the step) is replaced too, one created
+  later (a replacement, a scale-up after the step) is not the rotation's. A replacement that never joins holds the pool's rollout, and with it the
   rotation: an in-place replace waits until its Node is Ready, and a surge cycle gives its new workers back an hour
   after the growth (`SurgeWorkerStuck`) and grows the pool again with backoff
   ([Troubleshooting](./troubleshooting.md#the-ca-rotation-does-not-finish)). IBM pools that no

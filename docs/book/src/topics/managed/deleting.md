@@ -106,8 +106,8 @@ kubectl get volumesnapshotcontent -o custom-columns=NAME:.metadata.name,POLICY:.
 ```
 
 After the deletion, when the workload cluster can no longer be asked, the volumes and file shares can still be found
-by a tag: IBM's storage drivers also tagged each of them `clusterid:<clusterID>` (observed on ROKS 4.22; not checked on
-IKS). The VPC Block snapshots carried no tags, so only the listing made before the deletion names them.
+by a tag: IBM's storage drivers also tagged each of them `clusterid:<clusterID>` (observed on IBM Cloud on ROKS 4.22 and,
+for a VPC Block volume, on IKS 1.36). The VPC Block snapshots carried no tags, so only the listing made before the deletion names them.
 
 A VPC File share that remains keeps its mount target, a network interface in the cluster's security group
 `kube-<clusterID>` and in the subnet, so IBM cannot remove the cluster's security groups
@@ -167,7 +167,8 @@ the bucket and the service key.
 
 What IBM did, observed on IBM Cloud with ROKS 4.22 on 2026-11-26: after a `DELETE` with
 `deleteOpenShiftRegistryCOSBucket=true`, the instance listed no bucket at the first check, 8 minutes and 15 minutes
-after IBM stopped listing the cluster; without the parameter the bucket stayed, whatever `deleteResources` said. Not
+after IBM stopped listing the cluster; without the parameter the bucket stayed, whatever `deleteResources` said. With
+ROKS 4.21 on 2026-11-29 the instance listed no bucket 12 seconds after IBM first answered 404 for the cluster. Not
 yet verified:
 
 * when IBM deletes the bucket, before or after it stops listing the cluster. If the bucket is still listed shortly
@@ -179,6 +180,13 @@ yet verified:
   check that role for the CAPIBM service ID and for the owner of the
   [infrastructure key](./prerequisites.md#the-infrastructure-key-of-a-region-and-resource-group) of the cluster's
   region and resource group.
+
+Delete the Cloud Object Storage instance only after the cluster is gone. IBM does not stop you earlier: observed on IBM
+Cloud 2026-11-29, IBM accepted the deletion of an instance that still held a bucket with objects (HTTP 204), the
+bucket was unreachable at once (HTTP 403), and once IBM reclaimed the instance the bucket's name stayed taken for at
+least 44 minutes. A running ROKS cluster whose instance is deleted loses its registry storage at once. A bucket you
+kept with `Retain` goes with its instance when IBM reclaims the instance; delete the bucket yourself first if you
+want its name back soon.
 
 The field is mutable; the templates of the ROKS flavors set it from `DELETION_REGISTRY_BUCKET` (default `Retain`).
 CAPIBM reads it each time it sends the `DELETE`, as it reads `persistentStorage`, so set it **before** you delete the

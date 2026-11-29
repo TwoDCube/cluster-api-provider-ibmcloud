@@ -136,7 +136,8 @@ ibmcloud resource service-instance <name-or-GUID>                               
   `crn` or `id`.
 * `COSInstanceWrongService`: the GUID or CRN belongs to another service; reference the Cloud Object Storage instance.
 * `COSInstanceNotActive`: an instance `pending_reclamation` was deleted and can be restored during IBM's reclamation
-  period (`ibmcloud resource reclamations`, then `ibmcloud resource reclamation-restore <reclamation ID>`);
+  period (`ibmcloud resource reclamations`, then `ibmcloud resource reclamation-restore <reclamation ID>`); a `removed`
+  instance was deleted and reclaimed and cannot be restored: reference another one in a new control plane;
   `provisioning` and `pre_provisioning` end on their own.
 
 `imageRegistry` is immutable: when the reference itself is wrong, delete the control plane with its Cluster (no IBM
@@ -261,7 +262,7 @@ on record, binds the cluster as soon as IBM lists it, and asks IBM again about e
 | `BindingMismatch` | `status.clusterID` names an IBM cluster whose name, resource group, distribution or provider differ from this control plane | nothing is changed; check whether the spec or the IBM cluster was edited |
 | `OwnershipNotProven` | the Secret's `cluster-id` names a cluster, but its credential does not pass the cluster-admin check there | [Recovering from OwnershipNotProven](./clusterctl-move.md#recovering-from-ownershipnotproven) |
 | `OwnershipNotProven` (message "... but IBM does not report the cluster's \<field\> yet (IBM sets it once the master is deployed), so the proof has not run ...") | with [`spec.endpoints.management`](./kubeconfig-and-security.md#the-management-endpoint) `Private` or `VirtualPrivateEndpoint`, the proof goes only to the URL that value selects, and IBM does not report it yet | nothing: it is a wait, not a failed proof, and CAPIBM checks every minute; a new Secret does not help |
-| `IBMClusterNotFound` | a known cluster ID or the endpoint exists, but IBM returns 404 in the resource group CAPIBM sends | CAPIBM never re-creates a cluster that existed and changes nothing in IBM Cloud; if the cluster was deleted, delete the Cluster. IBM may answer the same 404 for a live cluster outside the resource group of `spec.resourceGroup.id` of the `IBMCloudManagedCluster`, so if the cluster still exists, check that field. IBM never moves a cluster to another resource group, and the field cannot change, but the `IBMCloudManagedCluster` CAPIBM reads can name another group: `Cluster.spec.infrastructureRef` was pointed at another `IBMCloudManagedCluster`, the `IBMCloudManagedCluster` was re-created with another value, or (when the ID comes from the kubeconfig Secret's `cluster-id`, for example for a newly created `IBMCloudManagedCluster` that adopts a cluster) it never named the cluster's group. The credentials' account and IAM scope can also hide a live cluster. If the message says that IBM accepted the create request, IBM has not listed the new cluster yet (no documented maximum delay; an IBM incident can queue a create): CAPIBM checks every 15 minutes and goes on once IBM lists it; open an IBM support case if it does not appear |
+| `IBMClusterNotFound` | a known cluster ID or the endpoint exists, but IBM returns 404 in the resource group CAPIBM sends | CAPIBM never re-creates a cluster that existed and changes nothing in IBM Cloud; if the cluster was deleted, delete the Cluster. IBM answers the same 404 (`G0004`) for a live cluster outside the resource group of `spec.resourceGroup.id` of the `IBMCloudManagedCluster` (observed on IBM Cloud for a group the credentials cannot see), so if the cluster still exists, check that field; the pools then report `PermissionDenied` with IBM code `A0022` ("The specified resource group cannot be found."), never a missing pool. IBM never moves a cluster to another resource group, and the field cannot change, but the `IBMCloudManagedCluster` CAPIBM reads can name another group: `Cluster.spec.infrastructureRef` was pointed at another `IBMCloudManagedCluster`, the `IBMCloudManagedCluster` was re-created with another value, or (when the ID comes from the kubeconfig Secret's `cluster-id`, for example for a newly created `IBMCloudManagedCluster` that adopts a cluster) it never named the cluster's group. The credentials' account and IAM scope can also hide a live cluster. If the message says that IBM accepted the create request, IBM has not listed the new cluster yet (no documented maximum delay; an IBM incident can queue a create): CAPIBM checks every 15 minutes and goes on once IBM lists it; open an IBM support case if it does not appear |
 | `DeletedOutOfBand` | IBM shows the cluster as deleting or deleted while the Cluster is not being deleted | delete the Cluster |
 | `CreateFailed` | IBM reports `create_failed` or `deploy_failed` | delete this Cluster and create it again; CAPIBM never deletes the failed cluster on its own |
 
@@ -437,7 +438,15 @@ the worker replacements; these are the cases that need you:
   rotation), a worker IBM was creating when the rotation began and whose Node joined after the cutoff is counted by its
   Node only and missed: find it with `ibmcloud ks worker ls --cluster <id>` (one of the oldest worker IDs whose Node, in
   `kubectl get nodes`, is newer than the cutoff) and set its pool's `spec.rollout.after` to a time just after that
-  Node's `creationTimestamp`. CAPIBM asks again every five minutes.
+  Node's `creationTimestamp`. The same holds for a worker IBM created during the create step after CAPIBM's listing
+  whose Node joined only after the step ended: IBM's rotate counted a worker created during the create step (observed
+  on IBM Cloud 2026-11-29), and the cutoff, the end of the step, catches such a worker by its Node only when the Node
+  joined in time. A worker that never joins is replaced with `ibmcloud ks worker replace --cluster <id> --worker
+  <worker>`. CAPIBM asks again every five minutes.
+* **`WaitingForIBM` with `E4474`, `E0413`, `E1955`, `E0ade` or `Ed6a3`**: IBM's answer that the rotation is in another
+  step than CAPIBM's request needs, for example to a request sent again after its answer was lost (observed on IBM
+  Cloud 2026-11-29). IBM took nothing; CAPIBM follows IBM's step and sends the request again only if that step still calls for
+  it, ten minutes after a `createCA` or five after a `rotateCACert`. Nothing to do.
 * **`WaitingForIBM` naming a state**: CAPIBM sends no CA request while the control plane is not `deployed` (or updating
   for a patch of IBM's own, which holds nothing) or the cluster is in a state that holds control plane updates (IBM's
   steps: creating, deleting, `unavailable`, `updating` for an update that is not a patch); `warning` and `critical` do
@@ -507,6 +516,11 @@ held, until `rotateAfter` is set again.
   manual, so CAPIBM replaces these workers only once you set `spec.rollout.after` to a time after the one the message
   names (or set `spec.workerUpdates.policy: Automatic`). A CA rotation waits for them (`CertificateAuthorityUpToDate`
   `WaitingForWorkerRollout`, [above](#the-ca-rotation-does-not-finish)).
+* **`PermissionDenied` with IBM code `A0022`** ("The specified resource group cannot be found."): IBM does not find the
+  resource group CAPIBM sends with every request (`spec.resourceGroup.id` of the `IBMCloudManagedCluster`), or the
+  credentials cannot see it; IBM answered so for the worker, pool and kubeconfig requests and the cluster listing
+  (observed on IBM Cloud 2026-11-29). Check that the field names the cluster's resource group and that the credentials
+  have access to that group. CAPIBM never reads this answer as a missing cluster, pool or worker.
 * **`DrainBlocked`** (`Draining` condition): a PodDisruptionBudget refuses an eviction; the message lists the pods and
   budgets. Add capacity, fix the budget, or set `nodeDrainTimeoutSeconds` on the `MachinePool`. CAPIBM never forces.
 * **`WaitingForVolumeDetach`** (`Draining` condition): the drained Nodes still have volumes attached; the message lists

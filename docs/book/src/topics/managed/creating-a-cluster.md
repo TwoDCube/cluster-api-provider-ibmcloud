@@ -330,7 +330,7 @@ is `False`, `status.cosInstance` is cleared, and nothing is created:
 | `COSInstanceNotFound` | no instance has the CRN or GUID, or no active or provisioning instance of the resource group has the name, or the credentials cannot see it | every 15 minutes |
 | `COSInstanceNameAmbiguous` | several instances of the resource group have the name | every 15 minutes |
 | `COSInstanceWrongService` | the CRN or GUID names an instance of another service | every 15 minutes |
-| `COSInstanceNotActive` | the instance is `provisioning` or `pre_provisioning` (waited for), or in another state than `active`, for example `inactive` or `pending_reclamation` (a deleted instance, which `ibmcloud resource reclamation-restore` restores during IBM's reclamation period) | every minute while it provisions, else every 15 minutes |
+| `COSInstanceNotActive` | the instance is `provisioning` or `pre_provisioning` (waited for; IBM lists a new instance as `pre_provisioning` for seconds, observed on IBM Cloud), or in another state than `active`, for example `inactive`, `pending_reclamation` (a deleted instance, which `ibmcloud resource reclamation-restore` restores during IBM's reclamation period) or `removed` (a deleted instance IBM reclaimed, which nothing restores: reference another one) | every minute while it provisions, else every 15 minutes |
 | `PermissionDenied` | IBM answered 403: the credentials need the Viewer role on the instance (`status.cosInstance` is kept) | every 15 minutes |
 
 `imageRegistry` is immutable, because IBM attaches the instance only when it creates the cluster: fix the instance in
@@ -344,8 +344,12 @@ life of the cluster. `status.cosInstance` stays empty for a control plane that b
 
 `spec.endpoints.publicServiceEndpoint: Disabled` creates a cluster without a public master endpoint. The management
 cluster must then reach the private master URL (VPN, Direct Link, Transit Gateway, or running inside IBM Cloud;
-[Prerequisites](./prerequisites.md#network)). The setting is immutable: IBM cannot switch a cluster between public and
-private-only.
+[Prerequisites](./prerequisites.md#network)). The setting is immutable. IBM can switch the public service endpoint of a
+VPC cluster off and on after creation, but only together with a refresh of the control plane: observed on IBM Cloud
+2026-11-29 (IKS), IBM took each switch at once as a flag only, and the endpoint changed with the next refresh, about 17
+to 20 minutes, after which IBM's `masterURL` named the other endpoint (the public one stopped answering after the
+disable); the workers needed no update. With the `Default` management endpoint that URL is the endpoint Cluster API
+copied into the Cluster once, so CAPIBM does not make that switch.
 
 Verified on IBM Cloud: a private-only IKS cluster created, managed and deleted by CAPIBM running on an IKS management
 cluster in another zone and subnet of the same VPC. IBM's `masterURL` named the private service endpoint with its port,
