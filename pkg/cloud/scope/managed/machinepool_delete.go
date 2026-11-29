@@ -221,8 +221,9 @@ func (s *MachinePoolScope) observeClusterForDelete(ctx context.Context, clients 
 
 // clusterGoneForDelete decides a pool deletion whose GetCluster IBM answered with 404 (ClassNotFound). The request named
 // the IBMCloudManagedCluster's resource group, and IBM's 404 codes do not tell a cluster that is gone from one IBM does
-// not find in that resource group (IBM may answer 404 also for a cluster of another resource group, and for one the
-// credentials cannot see; neither is verified against IBM Cloud yet), so the 404 alone does not prove that the IBM pool
+// not find in that resource group (IBM answers 404 G0004 also for a live cluster asked for with a resource group the
+// credentials cannot see, observed on IBM Cloud 2026-11-29, eu-de, IKS 1.36.5_1537 cx2.2x4; for a cluster the
+// credentials cannot see at all it is not yet verified against IBM Cloud), so the 404 alone does not prove that the IBM pool
 // went with its cluster. The workload cluster confirms it, as the stored kubeconfig does in the control plane's delete
 // flow (DecidePoolClusterNotFound): while the ClusterCache is connected to the workload cluster, its API server accepted
 // the Cluster's kubeconfig within Cluster API's health probes (Cluster API disconnects at once on a 401 and after
