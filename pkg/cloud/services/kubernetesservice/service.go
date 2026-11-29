@@ -157,8 +157,9 @@ func (o ServiceOptions) validate() error {
 // resourceGroupID is refused without a request (requireResourceGroup): IBM needs the header on every request that names
 // a cluster, Confirmed by the IKS API team (2026-11-28), and a lookup by name is scoped by it. IBM answers 404 both for
 // a cluster that is gone (observed on IBM Cloud 2026-11-17, IKS 1.36 in eu-de: G0004 for a deleted cluster, with the
-// header) and for one it does not find in the resource group the request names (which may be a live cluster of another
-// resource group; not yet verified against IBM Cloud), so a ClassNotFound alone never proves that a cluster is gone;
+// header) and for one it does not find in the resource group the request names (observed on IBM Cloud 2026-11-29, eu-de,
+// IKS 1.36.5_1537 cx2.2x4: G0004 with the same type and description for a live cluster asked for with a resource group
+// the credentials cannot see), so a ClassNotFound alone never proves that a cluster is gone;
 // the callers decide that (DecideBinding and the delete flows' confirmations).
 func (s *Service) GetCluster(ctx context.Context, idOrName, resourceGroupID string) (*Cluster, error) {
 	if idOrName == "" {

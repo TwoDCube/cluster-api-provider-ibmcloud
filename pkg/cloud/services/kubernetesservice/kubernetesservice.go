@@ -37,9 +37,12 @@ import (
 type KubernetesService interface {
 	// GetCluster returns a cluster by ID or name. resourceGroupID is required and sent as X-Auth-Resource-Group; it also
 	// scopes a name lookup. IBM's 404 codes do not tell a cluster that is gone from one IBM does not find in that
-	// resource group (IBM may answer 404 also for a cluster that lives in another resource group; not yet verified
-	// against IBM Cloud), so ClassNotFound never proves on its own that a cluster is gone. SDK VpcGetClusterWithContext
-	// (GET /v2/vpc/getCluster).
+	// resource group (observed on IBM Cloud 2026-11-29, eu-de, IKS 1.36.5_1537 cx2.2x4: a live cluster asked for with a
+	// resource group the credentials cannot see answered 404 G0004, the answer for an unknown ID; for a group they can
+	// see, not yet verified against IBM Cloud, the same is assumed), so ClassNotFound never proves on its own that a
+	// cluster is gone. Without the header IBM answered the same cluster exactly as with its own group, so a wrong header
+	// is worse than none for this read; CAPIBM sends the right one. SDK VpcGetClusterWithContext (GET
+	// /v2/vpc/getCluster).
 	GetCluster(ctx context.Context, idOrName, resourceGroupID string) (*Cluster, error)
 	// CreateCluster creates a VPC Gen2 cluster. Never retried by the client: a failed POST is reported once and the
 	// caller decides. A 201 may carry non-critical errors (observed on IBM Cloud), returned in the result, never as an

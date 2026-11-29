@@ -90,8 +90,11 @@ const (
 	// a deleted cluster about 5 minutes after the DELETE. IBM's code does not tell a cluster that is gone from one it does
 	// not find in the resource group of X-Auth-Resource-Group: observed on IBM Cloud 2026-11-17 (IKS 1.36 in eu-de), for
 	// a deleted cluster and with its resource group, getCluster answered G0004 and getWorkerPools A0006, the code IBM also
-	// answered createCA without the header with for a live cluster (2026-11-27). So the class alone never proves a cluster
-	// gone; the callers confirm that (DecideBinding, the delete flows).
+	// answered createCA without the header with for a live cluster (2026-11-27); and observed on IBM Cloud 2026-11-29
+	// (eu-de, IKS 1.36.5_1537 cx2.2x4), getCluster of a live cluster, by ID and by name, with a header naming a resource
+	// group the credentials cannot see answered G0004 with the same type and description as for an unknown ID. So the
+	// class alone never proves a cluster gone; the callers confirm that (DecideBinding, the delete flows). A 404 A0022
+	// (IBM does not find the resource group itself) is ClassPermissionDenied instead.
 	ClassNotFound ErrorClass = "NotFound"
 	// ClassClusterNameExists is code E0007 on CreateCluster: a cluster with that name exists, and this attempt
 	// created nothing.
@@ -104,8 +107,9 @@ const (
 	// infrastructure key lacks permissions. That key may belong to another identity: IBM stores the key of whoever
 	// created the first cluster in the region and resource group, or last ran "ibmcloud ks api-key reset" there.
 	ClassInfrastructureKeyDenied ErrorClass = "InfrastructureKeyDenied"
-	// ClassBadRequest is a 400 or 422 without a more specific row (for example P4102 subnet not found, or E7278 ROKS
-	// without COS, both observed on IBM Cloud), and every request this package refused to send (ErrInvalidRequest).
+	// ClassBadRequest is a 400 or 422 without a more specific row (for example P4102 subnet not found, E7278 ROKS
+	// without COS, or A0020 for an X-Auth-Resource-Group value that is no resource group ID, all observed on IBM Cloud),
+	// and every request this package refused to send (ErrInvalidRequest).
 	ClassBadRequest ErrorClass = "BadRequest"
 	// ClassUnauthorized is a 401 from IBM Cloud Kubernetes Service, or IAM rejecting the credentials before the
 	// request was sent (ErrCredentialsRejected). The caller invalidates that identity's authenticator.
@@ -197,6 +201,16 @@ const (
 	codeWorkersNotReplaced = "Effc1"
 	// codeInternalError is IBM's generic internal-error code; it comes with a 5xx.
 	codeInternalError = "E0004"
+	// codeResourceGroupNotFound is IBM's "The specified resource group cannot be found." code (404, type
+	// Authentication). Observed on IBM Cloud 2026-11-29 (eu-de, IKS 1.36.5_1537 cx2.2x4): getWorkers, getWorkerPools,
+	// getKubeconfig and getClusters answered it for an X-Auth-Resource-Group that names a well-formed resource group ID
+	// the credentials cannot see (getCluster answered G0004 instead, see ClassNotFound).
+	codeResourceGroupNotFound = "A0022"
+	// codeResourceGroupInvalid is IBM's "Unable to validate the request with resource group manager." code (400, type
+	// Authentication). Observed on IBM Cloud 2026-11-29 (eu-de, IKS 1.36.5_1537 cx2.2x4): getCluster, getWorkers,
+	// getWorkerPools and getKubeconfig answered it for an X-Auth-Resource-Group value that is no resource group ID. The
+	// API's pattern of spec.resourceGroup.id keeps such a value out of every request CAPIBM sends.
+	codeResourceGroupInvalid = "A0020"
 	// codePoolNameExists is IBM's "worker pool name already exists" code on createWorkerPool (409).
 	codePoolNameExists = "E0d39"
 	// codeClusterMinimum is IBM's "below the cluster's minimum workers" code (400, observed on IBM Cloud).
@@ -531,11 +545,24 @@ func classifyCARequest(op Operation, apiErr *APIError) ErrorClass {
 	}
 }
 
-// classifyStatus applies the status-code rows that hold for every operation to apiErr.
+// classifyStatus applies the rows that hold for every operation to apiErr: two codes of IBM's that mean the same on
+// every operation, then the status codes.
+//
+// A0022 (codeResourceGroupNotFound, a 404) is ClassPermissionDenied, never ClassNotFound: IBM does not find the
+// resource group of X-Auth-Resource-Group, or the credentials cannot see it, so the answer says nothing about the
+// cluster or pool the request names, and no caller may count it toward "gone" (the pool, kubeconfig and delete paths
+// read ClassNotFound so). Its cause is spec.resourceGroup.id or the credentials' access to that group, the two things
+// a PermissionDenied message names. A0020 (codeResourceGroupInvalid, a 400) is ClassBadRequest, as its status gives;
+// it is listed so that the table states what was observed. Observed on IBM Cloud 2026-11-29 (eu-de, IKS 1.36.5_1537
+// cx2.2x4; codeResourceGroupNotFound and codeResourceGroupInvalid say which calls).
 func classifyStatus(apiErr *APIError) ErrorClass {
 	switch {
 	case apiErr.Code == codeInternalError, apiErr.StatusCode >= http.StatusInternalServerError:
 		return ClassTransient
+	case apiErr.Code == codeResourceGroupNotFound:
+		return ClassPermissionDenied
+	case apiErr.Code == codeResourceGroupInvalid:
+		return ClassBadRequest
 	case apiErr.StatusCode == http.StatusNotFound:
 		return ClassNotFound
 	case apiErr.StatusCode == http.StatusBadRequest, apiErr.StatusCode == http.StatusUnprocessableEntity:

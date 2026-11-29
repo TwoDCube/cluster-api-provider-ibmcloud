@@ -1,0 +1,7 @@
+{
+  "incidentID": "00000000-0000-4000-8000-0000000000a3",
+  "code": "G0004",
+  "description": "The specified cluster could not be found. If applicable, make sure that you target the correct account and resource group.",
+  "type": "General",
+  "recoveryCLI": "To list the clusters you have access to, run 'ibmcloud ks cluster ls'. To list the resource groups that you have access to, run 'ibmcloud resource groups'. To target the resource group, run 'ibmcloud target -g <resource_group>'."
+}
