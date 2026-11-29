@@ -129,15 +129,15 @@ func TestIBMCloudManagedMachinePoolSurgeRolloutEnvtest(t *testing.T) {
 	pods.settle()
 
 	mock := ksmock.NewMockKubernetesService(gomock.NewController(t))
-	mock.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID).DoAndReturn(func(context.Context, string) ([]kubernetesservice.WorkerPool, error) {
+	mock.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID, testResourceGroupID).DoAndReturn(func(context.Context, string, string) ([]kubernetesservice.WorkerPool, error) {
 		return []kubernetesservice.WorkerPool{ibm.pool(zones)}, nil
 	}).AnyTimes()
-	mock.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID).DoAndReturn(func(context.Context, string) ([]kubernetesservice.Worker, error) {
+	mock.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID, testResourceGroupID).DoAndReturn(func(context.Context, string, string) ([]kubernetesservice.Worker, error) {
 		return ibm.list(), nil
 	}).AnyTimes()
 	var calls []string
-	mock.EXPECT().ResizeWorkerPool(gomock.Any(), mpTestClusterID, mpTestPoolID, gomock.Any()).DoAndReturn(
-		func(_ context.Context, _, _ string, size int64) error {
+	mock.EXPECT().ResizeWorkerPool(gomock.Any(), mpTestClusterID, testResourceGroupID, mpTestPoolID, gomock.Any()).DoAndReturn(
+		func(_ context.Context, _, _, _ string, size int64) error {
 			persisted := stored()
 			g.Expect(persisted.Annotations).To(HaveKey(infrav1.SurgeCycleAnnotation), "the annotation is stored before every resize")
 			disruption := persisted.Status.Disruption
@@ -163,7 +163,7 @@ func TestIBMCloudManagedMachinePoolSurgeRolloutEnvtest(t *testing.T) {
 			phases = append(phases, phase)
 		}
 	}
-	mock.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, gomock.Any()).DoAndReturn(func(_ context.Context, _, id string) error {
+	mock.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, testResourceGroupID, gomock.Any()).DoAndReturn(func(_ context.Context, _, _, id string) error {
 		notePhase(stored().Status.Disruption.Phase)
 		g.Expect(stored().Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM), "persisted before the call")
 		g.Expect(pods.on(rolloutEnvtestNodeName(rolloutEnvtestIndex(id)))).To(BeEmpty(), "the victim's pods are gone before the call")

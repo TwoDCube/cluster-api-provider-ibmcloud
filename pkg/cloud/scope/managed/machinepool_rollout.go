@@ -1212,7 +1212,8 @@ func (ro *workerRollout) newRunner() (*removalRunner, error) {
 // preceded by the persisted ibmRequestTime of the runner's sendCall, so a restart never sends one twice within
 // DisruptionSettleDelay. Each replace IBM accepted is announced (WorkerReplaceRequested) with why the worker is due.
 func (ro *workerRollout) replaceCall() removalCall {
-	clusterID, kubernetes, s := ro.s.ControlPlane.Status.ClusterID, ro.clients.kubernetes, ro.s
+	clusterID, resourceGroupID := ro.s.ControlPlane.Status.ClusterID, ro.s.InfraCluster.Spec.ResourceGroup.ID
+	kubernetes, s := ro.clients.kubernetes, ro.s
 	return removalCall{op: kubernetesservice.OpReplaceWorker,
 		action: fmt.Sprintf("replacing %s of IBM cluster %s", listWorkers(ro.victims), clusterID),
 		send: func(ctx context.Context) error {
@@ -1220,7 +1221,7 @@ func (ro *workerRollout) replaceCall() removalCall {
 				// update=true always: the worker comes back on IBM's newest fix pack of the control plane's minor. No replace
 				// of CAPIBM's keeps a worker's version: under Automatic the pool takes IBM's updates anyway, and under Manual
 				// only the owner's spec.rollout.after makes a worker due, which asks for the update.
-				err := kubernetes.ReplaceWorker(ctx, clusterID, id, true)
+				err := kubernetes.ReplaceWorker(ctx, clusterID, resourceGroupID, id, true)
 				switch {
 				case err == nil:
 					s.params.Recorder.Eventf(s.Pool, corev1.EventTypeNormal, EventWorkerReplaceRequested,

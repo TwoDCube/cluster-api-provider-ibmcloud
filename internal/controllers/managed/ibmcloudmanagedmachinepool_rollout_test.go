@@ -1104,8 +1104,8 @@ func testRolloutSurgeCycle(t *testing.T) {
 	r := f.reconciler()
 	ibm := newRoIBM(f)
 
-	f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), mpTestClusterID, mpTestPoolID, int64(3)).DoAndReturn(
-		func(context.Context, string, string, int64) error {
+	f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), mpTestClusterID, testResourceGroupID, mpTestPoolID, int64(3)).DoAndReturn(
+		func(context.Context, string, string, string, int64) error {
 			stored := f.stored()
 			g.Expect(stored.Annotations).To(HaveKey(infrav1.SurgeCycleAnnotation), "the annotation is stored before the growth")
 			g.Expect(stored.Status.Disruption.Operation).To(Equal(infrav1.WorkerDisruptionOperationSurge))
@@ -1131,7 +1131,7 @@ func testRolloutSurgeCycle(t *testing.T) {
 
 	removed := 0
 	for _, id := range []string{"w0", "w1"} {
-		f.ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, id).DoAndReturn(func(context.Context, string, string) error {
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, testResourceGroupID, id).DoAndReturn(func(context.Context, string, string, string) error {
 			stored := f.stored()
 			g.Expect(stored.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM), "stored before the call")
 			g.Expect(stored.Status.Disruption.IBMRequestTime.Time).To(BeTemporally("==", f.clock.Now()))
@@ -1155,8 +1155,8 @@ func testRolloutSurgeCycle(t *testing.T) {
 	ibm.setState("w0", "deleted")
 	ibm.setState("w1", "deleted")
 	resizedBack := false
-	f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), mpTestClusterID, mpTestPoolID, int64(2)).DoAndReturn(
-		func(context.Context, string, string, int64) error {
+	f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), mpTestClusterID, testResourceGroupID, mpTestPoolID, int64(2)).DoAndReturn(
+		func(context.Context, string, string, string, int64) error {
 			stored := f.stored()
 			g.Expect(stored.Status.LastDisruptionTime.Time).To(BeTemporally("==", f.clock.Now()), "the resize back is stored before it is sent")
 			g.Expect(stored.Annotations).To(HaveKey(infrav1.SurgeCycleAnnotation))
@@ -1200,15 +1200,15 @@ func testRolloutInPlaceBatch(t *testing.T) {
 	r := f.reconciler()
 	f.addSparePool(t)
 	newRoIBM(f, "w0", "w1", "w2", "w3", "o0", "o1")
-	persisted := func(context.Context, string, string, bool) error {
+	persisted := func(context.Context, string, string, string, bool) error {
 		disruption := f.stored().Status.Disruption
 		g.Expect(disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM), "persisted before the call")
 		g.Expect(disruption.WorkerIDs).To(Equal([]string{"w0", "w1"}))
 		return nil
 	}
 	gomock.InOrder(
-		f.ibm.EXPECT().ReplaceWorker(gomock.Any(), mpTestClusterID, "w0", true).DoAndReturn(persisted),
-		f.ibm.EXPECT().ReplaceWorker(gomock.Any(), mpTestClusterID, "w1", true).DoAndReturn(persisted))
+		f.ibm.EXPECT().ReplaceWorker(gomock.Any(), mpTestClusterID, testResourceGroupID, "w0", true).DoAndReturn(persisted),
+		f.ibm.EXPECT().ReplaceWorker(gomock.Any(), mpTestClusterID, testResourceGroupID, "w1", true).DoAndReturn(persisted))
 
 	phases := make([]infrav1.WorkerDisruptionPhase, 0, 3)
 	for _, step := range []time.Duration{0, 20 * time.Second, 20 * time.Second} {

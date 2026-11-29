@@ -108,13 +108,13 @@ func (f *rolloutFixture) recordSurgeCalls() *surgeCalls {
 		call.persists, call.at = len(f.snapshots), f.clock.Now()
 		calls.calls = append(calls.calls, call)
 	}
-	f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, gomock.Any()).DoAndReturn(
-		func(_ context.Context, _, _ string, size int64) error {
+	f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, gomock.Any()).DoAndReturn(
+		func(_ context.Context, _, _, _ string, size int64) error {
 			record(surgeCall{op: "resize", size: size})
 			return calls.refuseResize
 		}).AnyTimes()
-	f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, gomock.Any()).DoAndReturn(
-		func(_ context.Context, _, id string) error {
+	f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, gomock.Any()).DoAndReturn(
+		func(_ context.Context, _, _, id string) error {
 			record(surgeCall{op: "remove", worker: id})
 			return calls.refuseRemoval
 		}).AnyTimes()

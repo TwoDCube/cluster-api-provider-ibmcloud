@@ -90,7 +90,7 @@ func TestIBMCloudManagedMachinePoolSurgeEnvtest(t *testing.T) {
 	setSurgeEnvtestBudget(t, client.ObjectKeyFromObject(pdb), 0)
 
 	ibm := ksmock.NewMockKubernetesService(gomock.NewController(t))
-	ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID).DoAndReturn(func(context.Context, string) ([]kubernetesservice.WorkerPool, error) {
+	ibm.EXPECT().ListWorkerPools(gomock.Any(), mpTestClusterID, testResourceGroupID).DoAndReturn(func(context.Context, string, string) ([]kubernetesservice.WorkerPool, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		pool := kubernetesservice.WorkerPool{ID: mpTestPoolID, Name: "workers", Flavor: mpTestFlavor, SizePerZone: sizePerZone}
@@ -99,7 +99,7 @@ func TestIBMCloudManagedMachinePoolSurgeEnvtest(t *testing.T) {
 		}
 		return []kubernetesservice.WorkerPool{pool}, nil
 	}).AnyTimes()
-	ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID).DoAndReturn(func(context.Context, string) ([]kubernetesservice.Worker, error) {
+	ibm.EXPECT().ListWorkers(gomock.Any(), mpTestClusterID, testResourceGroupID).DoAndReturn(func(context.Context, string, string) ([]kubernetesservice.Worker, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		return append([]kubernetesservice.Worker(nil), workers...), nil
@@ -117,8 +117,8 @@ func TestIBMCloudManagedMachinePoolSurgeEnvtest(t *testing.T) {
 		return pods.Items
 	}
 	var resizes []int64
-	ibm.EXPECT().ResizeWorkerPool(gomock.Any(), mpTestClusterID, mpTestPoolID, gomock.Any()).DoAndReturn(
-		func(_ context.Context, _, _ string, size int64) error {
+	ibm.EXPECT().ResizeWorkerPool(gomock.Any(), mpTestClusterID, testResourceGroupID, mpTestPoolID, gomock.Any()).DoAndReturn(
+		func(_ context.Context, _, _, _ string, size int64) error {
 			persisted := stored()
 			g.Expect(persisted.Annotations).To(HaveKey(infrav1.SurgeCycleAnnotation), "the annotation is stored before every resize")
 			g.Expect(persisted.Status.Disruption.Operation).To(Equal(infrav1.WorkerDisruptionOperationSurge))
@@ -137,7 +137,7 @@ func TestIBMCloudManagedMachinePoolSurgeEnvtest(t *testing.T) {
 			return nil
 		}).Times(2)
 	var removed []string
-	ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, gomock.Any()).DoAndReturn(func(_ context.Context, _, id string) error {
+	ibm.EXPECT().RemoveWorker(gomock.Any(), mpTestClusterID, testResourceGroupID, gomock.Any()).DoAndReturn(func(_ context.Context, _, _, id string) error {
 		g.Expect(stored().Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM), "persisted before the call")
 		g.Expect(podsOn(surgeEnvtestNode(id))).To(BeEmpty(), "the victim's pod is gone before the IBM call")
 		removed = append(removed, id)

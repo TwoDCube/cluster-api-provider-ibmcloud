@@ -2046,7 +2046,8 @@ const ResizeAddsWorkersOnMasterMinor = true
 // plane): a growth creates its workers on the control plane's minor (ResizeAddsWorkersOnMasterMinor), as a replacement
 // with update=true does. Confirmed by the IKS API team (2026-11-28) for G5: a replacement may take the cluster below
 // its minimum, which only the in-place path does; a surge never takes the pool's available workers below the desired
-// workers minus maxUnavailable.
+// workers minus maxUnavailable, less the workers that never joined the cluster as a Node and that a CA rotation replaces
+// (surgeAvailabilityFloor: they never held capacity).
 //
 // The live probes of round 3 settled the rest. Observed on IBM Cloud 2026-11-29 (eu-de, cx2.2x4/IKS 1.36.5_1540, a
 // pool of 1 worker per zone in three zones):

@@ -223,8 +223,8 @@ func TestMachinePoolScopeSurge(t *testing.T) {
 func testSurgeCycle(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
-	grow := f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(3)).DoAndReturn(
-		func(context.Context, string, string, int64) error {
+	grow := f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(3)).DoAndReturn(
+		func(context.Context, string, string, string, int64) error {
 			g.Expect(f.persisted).NotTo(BeEmpty(), "the cycle is persisted before the growth")
 			last := f.persisted[len(f.persisted)-1]
 			g.Expect(last.Operation).To(Equal(infrav1.WorkerDisruptionOperationSurge))
@@ -282,13 +282,13 @@ func testSurgeCycle(t *testing.T) {
 
 	// 5. The victims are removed by name, after a persist.
 	callAt := f.clock.Now().Add(20 * time.Second)
-	remove0 := f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w0").DoAndReturn(func(context.Context, string, string) error {
+	remove0 := f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0").DoAndReturn(func(context.Context, string, string, string) error {
 		last := f.persisted[len(f.persisted)-1]
 		g.Expect(last.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM))
 		g.Expect(last.IBMRequestTime.Time).To(Equal(callAt))
 		return nil
 	})
-	remove1 := f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w1").Return(nil)
+	remove1 := f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w1").Return(nil)
 	gomock.InOrder(append(f.expect(), remove0, remove1)...)
 	f.clock.Step(20 * time.Second)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonReplacingWorker))))
@@ -309,7 +309,7 @@ func testSurgeCycle(t *testing.T) {
 		"the cycle keeps its number after it counted itself, and the removed victims count as replaced")
 
 	// 7. The settle delay passed: the pool is resized back to 2, which removes no worker.
-	resizeBack := f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(2)).Return(nil)
+	resizeBack := f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(2)).Return(nil)
 	gomock.InOrder(append(f.expect(), resizeBack)...)
 	f.clock.Step(2 * time.Minute)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonSettlingPoolSize))))
@@ -328,8 +328,8 @@ func testSurgeCycle(t *testing.T) {
 		"maxUnavailable 0); cycle 2 starts once the cluster has settled"))
 
 	// 9. Once the cluster has settled, cycle 2 takes the two workers still due, numbered from the count of the first.
-	grow2 := f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(3)).DoAndReturn(
-		func(context.Context, string, string, int64) error {
+	grow2 := f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(3)).DoAndReturn(
+		func(context.Context, string, string, string, int64) error {
 			last := f.persisted[len(f.persisted)-1]
 			g.Expect(last.Surge.Cycle).To(Equal(int32(2)), "the next cycle's number")
 			g.Expect(last.Surge.NewestWorkerBefore).To(Equal("w5"))
@@ -352,7 +352,7 @@ func testSurgeRefused(t *testing.T) {
 	f := newSurgeFixture(t)
 	quota := &kubernetesservice.APIError{Operation: kubernetesservice.OpResizeWorkerPool, StatusCode: http.StatusBadRequest,
 		Code: "E3d61", Description: "The worker quota of the account is reached.", IncidentID: "abc"}
-	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(3)).Return(quota))...)
+	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(3)).Return(quota))...)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonSurgeRefused))))
 	g.Expect(f.pool.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
 	g.Expect(f.pool.Annotations).NotTo(HaveKey(infrav1.SurgeCycleAnnotation))
@@ -373,7 +373,7 @@ func testSurgeRefused(t *testing.T) {
 
 	// A change of the owner's rollout inputs ends the hold at once; maxSurge 2 grows each zone by its 2 due workers.
 	f.pool.Spec.Rollout.Strategy = strategyOf("2", "")
-	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(4)).Return(nil))...)
+	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(4)).Return(nil))...)
 	f.clock.Step(time.Second)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonSurging))))
 }
@@ -440,7 +440,7 @@ func testSurgeStatusIdle(t *testing.T) {
 func testSurgeDropped(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
-	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(3)).Return(nil))...)
+	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(3)).Return(nil))...)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonSurging))))
 	f.pool.Spec.Rollout.After = metav1.NewTime(poolTestNow.Add(time.Hour))
 	f.expect()
@@ -459,7 +459,7 @@ func testSurgeDropped(t *testing.T) {
 func testSurgeGiveBack(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
-	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(3)).Return(nil))...)
+	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(3)).Return(nil))...)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonSurging))))
 
 	f.ibmPool = ibmPool("workers", 3, "us-south-1", "us-south-2")
@@ -529,7 +529,7 @@ func testSurgeRefillIgnoresUnrelatedWorker(t *testing.T) {
 	g.Expect(f.events()).To(ContainElement(HavePrefix("Normal SurgeCompleted")))
 
 	// The next cycle takes the due workers w2 and w3, the broken w3 among them.
-	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(3)).Return(nil))...)
+	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(3)).Return(nil))...)
 	f.clock.Step(time.Hour)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonSurging))))
 	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w2", "w3"}))
@@ -605,7 +605,7 @@ func testSurgeRefillDeadline(t *testing.T) {
 func testSurgeShortZoneGivesBack(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
-	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(3)).Return(nil))...)
+	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(3)).Return(nil))...)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonSurging))))
 
 	f.ibmPool = ibmPool("workers", 3, "us-south-1", "us-south-2")
@@ -634,7 +634,7 @@ func testSurgeShortZoneGivesBack(t *testing.T) {
 	g.Expect(f.cordoned()).NotTo(ContainElements(sdNodeName("w0"), sdNodeName("w1")), "no due worker is drained")
 
 	// w4's Node runs no pod: the removal by name follows the volume detach wait.
-	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, "w4").Return(nil))...)
+	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w4").Return(nil))...)
 	f.clock.Step(20 * time.Second)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonReplacingWorker))))
 
@@ -644,7 +644,7 @@ func testSurgeShortZoneGivesBack(t *testing.T) {
 	f.clock.Step(time.Minute)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonSettlingPoolSize))))
 	g.Expect(f.pool.Status.Rollout.RemovedWorkers).To(HaveValue(BeZero()), "a give-back removes no due worker")
-	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(2)).Return(nil))...)
+	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(2)).Return(nil))...)
 	f.clock.Step(2 * time.Minute)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonSettlingPoolSize))))
 	f.ibmPool = ibmPool("workers", 2, "us-south-1", "us-south-2")
@@ -663,7 +663,7 @@ func testSurgeShortZoneGivesBack(t *testing.T) {
 func testSurgeGiveBackWaitsForListing(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
-	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(3)).Return(nil))...)
+	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(3)).Return(nil))...)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonSurging))))
 
 	f.ibmPool = ibmPool("workers", 3, "us-south-1", "us-south-2")
@@ -690,14 +690,14 @@ func testSurgeSettleCountsNothing(t *testing.T) {
 	hold := infrav1.PoolSurgeHold{Reason: infrav1.PoolSurgeHoldSurgeRefused, Attempts: 4, InputsHash: SurgeInputsHash(f.pool.Spec),
 		LastAttemptTime: metav1.NewTime(poolTestNow.Add(-2 * time.Hour)), RetryTime: metav1.NewTime(poolTestNow.Add(-time.Hour))}
 	f.pool.Status.Rollout.SurgeHold = hold
-	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(3)).Return(nil))...)
+	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(3)).Return(nil))...)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonSurging))))
 	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0", "w1"}), "the planned victims")
 
 	f.ibmPool = ibmPool("workers", 3, "us-south-1", "us-south-2")
 	f.workers = append(f.workers, poolWorker("w4", "us-south-1", WorkerStateDeleted, "normal"),
 		poolWorker("w5", "us-south-2", WorkerStateDeleted, "normal"))
-	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(2)).Return(nil))...)
+	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(2)).Return(nil))...)
 	f.clock.Step(5 * time.Minute)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonSettlingPoolSize))))
 	g.Expect(f.pool.Status.Rollout.RemovedWorkers).To(HaveValue(BeZero()), "w0 and w1 are still listed and due")
@@ -710,7 +710,7 @@ func testSurgeSettleCountsNothing(t *testing.T) {
 func testSurgeRefusedNewBaseKeepsHold(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
-	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(3)).Return(nil))...)
+	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(3)).Return(nil))...)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonSurging))))
 
 	f.ibmPool = ibmPool("workers", 3, "us-south-1", "us-south-2")
@@ -718,7 +718,7 @@ func testSurgeRefusedNewBaseKeepsHold(t *testing.T) {
 	f.machinePool.Spec.Replicas = ptr.To[int32](6)
 	quota := &kubernetesservice.APIError{Operation: kubernetesservice.OpResizeWorkerPool, StatusCode: http.StatusBadRequest,
 		Code: "E3d61", Description: "The worker quota of the account is reached."}
-	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(4)).Return(quota))...)
+	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(4)).Return(quota))...)
 	f.clock.Step(5 * time.Minute)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonSurgeRefused))))
 	hold := f.pool.Status.Rollout.SurgeHold
@@ -738,7 +738,7 @@ func testSurgeRefusedNewBaseKeepsHold(t *testing.T) {
 func testSurgeFixPackPublishedDuringCycle(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
-	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(3)).Return(nil))...)
+	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(3)).Return(nil))...)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonSurging))))
 	g.Expect(f.pool.Status.Disruption.Surge.TargetWorkerVersion).To(Equal("1.36.5_1540"), "the newest version when the cycle began")
 
@@ -764,7 +764,7 @@ func testSurgeFixPackPublishedDuringCycle(t *testing.T) {
 func testSurgeAddressStarvedWorker(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
-	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, poolTestPoolID, int64(3)).Return(nil))...)
+	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ResizeWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID, int64(3)).Return(nil))...)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonSurging))))
 
 	f.ibmPool = ibmPool("workers", 3, "us-south-1", "us-south-2")
