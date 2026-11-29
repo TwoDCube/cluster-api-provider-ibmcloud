@@ -1665,7 +1665,9 @@ func (s *ControlPlaneScope) caRotationPools(ctx context.Context, c *kubernetesse
 }
 
 // caRotationWorkers lists the cluster's workers for the record of a rotation CAPIBM drives (one ListWorkers call,
-// NeedsWorkers). It returns the failure when the listing failed (caRotationListingFailed handles it).
+// NeedsWorkers). The request carries the cluster's resource group (spec.resourceGroup.id of the IBMCloudManagedCluster)
+// as X-Auth-Resource-Group, as IBM needs on every request that names a cluster, Confirmed by the IKS API team
+// (2026-11-28). It returns the failure when the listing failed (caRotationListingFailed handles it).
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -1675,7 +1677,7 @@ func (s *ControlPlaneScope) caRotationWorkers(ctx context.Context, c *kubernetes
 	if err != nil {
 		return CARotationClusterWorkers{}, &caListingFailure{err: err}
 	}
-	workers, err := clients.kubernetes.ListWorkers(ctx, c.ID)
+	workers, err := clients.kubernetes.ListWorkers(ctx, c.ID, s.InfraCluster.Spec.ResourceGroup.ID)
 	if err != nil {
 		return CARotationClusterWorkers{}, &caListingFailure{call: &controlPlaneCallError{identity: clients.identity,
 			op: kubernetesservice.OpListWorkers, action: fmt.Sprintf("listing the workers of IBM cluster %s for the CA rotation",

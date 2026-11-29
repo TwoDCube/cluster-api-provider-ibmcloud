@@ -2016,7 +2016,7 @@ func TestCARotationWorkersListing(t *testing.T) {
 	t.Run("the first look at the create step records the listing", func(t *testing.T) {
 		g := NewWithT(t)
 		kube := ksmock.NewMockKubernetesService(gomock.NewController(t))
-		kube.EXPECT().ListWorkers(gomock.Any(), "iksclusterid00000001").Return(caWorkers(t).IBM, nil)
+		kube.EXPECT().ListWorkers(gomock.Any(), "iksclusterid00000001", "rg-1").Return(caWorkers(t).IBM, nil)
 		scope, _ := caScope(t, kube, inCreate, nil, nil)
 
 		scope.reconcileCARotation(context.Background(), caCapture(t, "create_in_progress"), Done())
@@ -2051,7 +2051,7 @@ func TestCARotationWorkersListing(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
 			kube := ksmock.NewMockKubernetesService(gomock.NewController(t))
-			kube.EXPECT().ListWorkers(gomock.Any(), "iksclusterid00000001").Return(nil, tc.err)
+			kube.EXPECT().ListWorkers(gomock.Any(), "iksclusterid00000001", "rg-1").Return(nil, tc.err)
 			scope, _ := caScope(t, kube, inCreate, nil, nil)
 
 			scope.reconcileCARotation(context.Background(), caCapture(t, "create_in_progress"), Done())
@@ -2105,9 +2105,9 @@ func TestCARotationLateWorkersListing(t *testing.T) {
 		g := NewWithT(t)
 		kube := ksmock.NewMockKubernetesService(gomock.NewController(t))
 		gomock.InOrder(
-			kube.EXPECT().ListWorkers(gomock.Any(), "iksclusterid00000001").Return(caWorkers(t).IBM, nil),
-			kube.EXPECT().ListWorkerPools(gomock.Any(), "iksclusterid00000001").Return(caPools(caDone()).IBM, nil),
-			kube.EXPECT().ListWorkerPools(gomock.Any(), "iksclusterid00000001").Return(caPools(caDone()).IBM, nil),
+			kube.EXPECT().ListWorkers(gomock.Any(), "iksclusterid00000001", "rg-1").Return(caWorkers(t).IBM, nil),
+			kube.EXPECT().ListWorkerPools(gomock.Any(), "iksclusterid00000001", "rg-1").Return(caPools(caDone()).IBM, nil),
+			kube.EXPECT().ListWorkerPools(gomock.Any(), "iksclusterid00000001", "rg-1").Return(caPools(caDone()).IBM, nil),
 			kube.EXPECT().RotateCACertificate(gomock.Any(), "iksclusterid00000001", "rg-1").Return(nil),
 		)
 		scope, _ := caScope(t, kube, missed, nil, nil)
@@ -2162,7 +2162,7 @@ func TestCARotationLateWorkersListing(t *testing.T) {
 			g := NewWithT(t)
 			kube := ksmock.NewMockKubernetesService(gomock.NewController(t))
 			// Only the failed ListWorkers: gomock fails the test on a ListWorkerPools or a CA request.
-			kube.EXPECT().ListWorkers(gomock.Any(), "iksclusterid00000001").Return(nil, tc.err)
+			kube.EXPECT().ListWorkers(gomock.Any(), "iksclusterid00000001", "rg-1").Return(nil, tc.err)
 			scope, _ := caScope(t, kube, missed, nil, nil)
 			caManagedPool(t, scope, infrav1.PoolCARotationStatus{})
 
@@ -2192,9 +2192,9 @@ func TestCARotationLateWorkersListing(t *testing.T) {
 		never = append(never, kubernetesservice.Worker{ID: "kube-iksclusterid00000001-never-joined", PoolID: "pool-default",
 			ActualState: WorkerStateDeployed, HealthState: "normal"})
 		gomock.InOrder(
-			kube.EXPECT().ListWorkers(gomock.Any(), "iksclusterid00000001").Return(nil, listingErr(http.StatusInternalServerError, "")),
-			kube.EXPECT().ListWorkers(gomock.Any(), "iksclusterid00000001").Return(never, nil),
-			kube.EXPECT().ListWorkerPools(gomock.Any(), "iksclusterid00000001").Return(caPools(caDone()).IBM, nil),
+			kube.EXPECT().ListWorkers(gomock.Any(), "iksclusterid00000001", "rg-1").Return(nil, listingErr(http.StatusInternalServerError, "")),
+			kube.EXPECT().ListWorkers(gomock.Any(), "iksclusterid00000001", "rg-1").Return(never, nil),
+			kube.EXPECT().ListWorkerPools(gomock.Any(), "iksclusterid00000001", "rg-1").Return(caPools(caDone()).IBM, nil),
 		)
 		scope, _ := caScope(t, kube, missed, nil, nil)
 		caManagedPool(t, scope, infrav1.PoolCARotationStatus{})
