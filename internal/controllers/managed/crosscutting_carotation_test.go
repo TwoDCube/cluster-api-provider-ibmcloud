@@ -27,6 +27,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
 	"sigs.k8s.io/cluster-api/util/conditions"
 
 	controlplanev1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/controlplane/v1alpha1"
@@ -80,10 +82,13 @@ func TestCARotationFlow(t *testing.T) {
 		return f.ibm.caStatus() == managedscope.CARotationStatusReadyForRotation
 	})
 	cutoff := f.controlPlane().Status.CertificateAuthority.Rotation.ReplaceWorkersCreatedBefore
-	// The control plane listed the workers at its first look at the create step, a round after its createCA: a Manual
-	// pool's spec.rollout.after must lie at or after that listing (H10), and the messages name its time.
+	// The control plane listed the workers at its first look at the create step, a round after its createCA, before the
+	// cutoff, the end of the step: a Manual pool's spec.rollout.after must lie after the cutoff, and the messages name it
+	// alone.
 	listed := f.controlPlane().Status.CertificateAuthority.Rotation.Workers.ListTime
-	g.Expect(listed.Time).To(BeTemporally(">", cutoff.Time))
+	g.Expect(listed.Time).To(BeTemporally("<", cutoff.Time))
+	g.Expect(cutoff.Time).To(BeTemporally(">", f.controlPlane().Status.CertificateAuthority.Rotation.StartTime.Time),
+		"the cutoff is the end of the create step, not its trigger")
 
 	// CAPIBM replaces the Automatic pool's workers and waits for the owner of the Manual pool.
 	waitingForTheOwner := func() bool {
@@ -103,8 +108,7 @@ func TestCARotationFlow(t *testing.T) {
 	g.Expect(conditions.GetReason(manual, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCondition)).To(
 		Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason))
 	g.Expect(conditions.GetMessage(manual, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCondition)).To(
-		ContainSubstring("set spec.rollout.after to a time after " + listed.UTC().Format(time.RFC3339) + " (when CAPIBM listed the " +
-			"cluster's workers for the rotation; the cutoff is " + cutoff.UTC().Format(time.RFC3339) + ")"))
+		ContainSubstring("set spec.rollout.after to a time after " + cutoff.UTC().Format(time.RFC3339) + " to replace them"))
 	g.Expect(manual.Status.CARotation.WorkersToReplace).To(Equal(ptr.To[int32](2)), "the Manual pool counts its waiting workers")
 	g.Expect(conditions.GetMessage(f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition)).To(
 		ContainSubstring("left: " + flowSparePool + ": 2 workers, waiting for its spec.rollout.after (Manual policy)"))
@@ -436,7 +440,8 @@ func TestCARotationFlowWithWorkersThatNeverJoined(t *testing.T) {
 	record := f.controlPlane().Status.CertificateAuthority.Rotation
 	g.Expect(record.Workers.Step).To(Equal(managedscope.CARotationStatusCreateInProgress), "listed at the first look at the create step")
 	g.Expect(record.Workers.IDs).To(ConsistOf(append(slices.Clone(automaticBefore), manualBefore...)))
-	g.Expect(record.ReplaceWorkersCreatedBefore.Time).To(BeTemporally("==", record.StartTime.Time), "the cutoff is the create's trigger")
+	g.Expect(record.ReplaceWorkersCreatedBefore.Time).To(BeTemporally(">", record.Workers.ListTime.Time),
+		"the cutoff is the end of the create step, after the listing")
 
 	f.drive("the Automatic pool's workers are replaced and the Manual pool waits for its owner", 80, func() bool {
 		return conditions.GetReason(f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition) ==
@@ -647,7 +652,7 @@ func TestCARotationFlowWhoseCreateStepCAPIBMDidNotSee(t *testing.T) {
 	record := f.controlPlane().Status.CertificateAuthority.Rotation
 	g.Expect(record.Workers.Step).To(Equal(managedscope.CARotationStatusReadyForRotation), "listed once IBM waited for the workers")
 	g.Expect(record.Workers.IDs).To(ConsistOf(before))
-	g.Expect(record.ReplaceWorkersCreatedBefore.Time).To(BeTemporally("==", record.StartTime.Time))
+	g.Expect(record.ReplaceWorkersCreatedBefore.Time).To(BeTemporally(">", record.StartTime.Time), "the end of the create step")
 	f.drive("the CA rotation is complete", 150, func() bool {
 		return conditions.GetReason(f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition) ==
 			controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotationCompleteReason
@@ -657,6 +662,69 @@ func TestCARotationFlowWhoseCreateStepCAPIBMDidNotSee(t *testing.T) {
 	g.Expect(f.ibm.callsOf("ReplaceWorker")).To(Equal([]string{"ReplaceWorker " + before[1], "ReplaceWorker " + before[0]}),
 		"both workers once, the one that never joined first")
 	g.Expect(f.ibm.callsOf("RotateCACertificate")).To(HaveLen(1))
+}
+
+// TestCARotationFlowWithAWorkerCreatedDuringTheCreateStep drives a CA rotation during whose create step the Automatic
+// pool grows: IBM creates the new worker after the trigger and after CAPIBM's listing of the workers, and its Node joins
+// before the step ends. IBM's Effc1 check counted such a worker (observed on IBM Cloud 2026-11-29, eu-de, IKS
+// cx2.2x4/1.36.5_1537: a worker created by a resize 3 minutes after actionTriggerDate kept the rotate refused until it
+// was removed), and the simulated IBM counts every worker it created before the create step ended. CAPIBM's cutoff is
+// that end (managed.CARotationReplaceWorkersCutoff), so the pool replaces the new worker as well and one rotateCACert
+// completes the rotation; with the trigger as the cutoff the new worker would be left and the rotate would wait on Effc1
+// for good (mutation check: returning actionTriggerDate makes this flow time out).
+func TestCARotationFlowWithAWorkerCreatedDuringTheCreateStep(t *testing.T) {
+	g := NewWithT(t)
+	f := newManagedFlow(t, flowOptions{namespace: "ca-grown-in-create", replicas: 1})
+	f.declare(f.poolManifest(flowDefaultPool, "default", infrav1.PoolCreationWithCluster, infrav1.WorkerUpdatePolicyAutomatic))
+	f.reapply()
+	f.drive("the pool is ready", 20, f.clusterReady)
+	before := f.ibm.liveWorkerIDsOf(flowClusterID + "-default")
+	g.Expect(before).To(HaveLen(1))
+	for range 5 {
+		f.round() // the request must come later than the cluster's creation plus the clock skew (CARotationStartSkew)
+	}
+
+	cp := f.controlPlaneManifest("1.36")
+	cp.Spec.CertificateAuthority.RotateAfter = metav1.NewTime(f.clock.Now())
+	f.declare(cp)
+	f.reapply()
+	f.afterReconcile = func() { f.expectOnlyTokenHolderCordons() }
+	f.drive("CAPIBM lists the cluster's workers during IBM's create step", 10, func() bool {
+		return f.ibm.caStatus() == managedscope.CARotationStatusCreateInProgress &&
+			!f.controlPlane().Status.CertificateAuthority.Rotation.Workers.ListTime.IsZero()
+	})
+
+	// IBM's create step takes 30 to 50 minutes; the owner grows the MachinePool meanwhile, so IBM creates a worker in it.
+	f.ibm.extendCAStep(10)
+	f.declare(f.machinePoolManifest(flowDefaultPool, 2))
+	f.reapply()
+	var grown []string
+	f.drive("IBM creates a worker during the create step and its Node joins", 9, func() bool {
+		grown = slices.DeleteFunc(f.ibm.liveWorkerIDsOf(flowClusterID+"-default"), func(id string) bool {
+			return slices.Contains(before, id)
+		})
+		return len(grown) == 1 && f.workload.raw.Get(ctx, client.ObjectKey{Name: flowNodeName(grown[0])}, &corev1.Node{}) == nil
+	})
+	g.Expect(f.ibm.caStatus()).To(Equal(managedscope.CARotationStatusCreateInProgress), "the worker came during the create step")
+
+	f.drive("IBM waits for the workers", 20, func() bool {
+		return f.ibm.caStatus() == managedscope.CARotationStatusReadyForRotation
+	})
+	record := f.controlPlane().Status.CertificateAuthority.Rotation
+	g.Expect(record.Workers.Step).To(Equal(managedscope.CARotationStatusCreateInProgress))
+	g.Expect(record.Workers.IDs).To(ConsistOf(before), "the listing predates the new worker")
+	g.Expect(record.ReplaceWorkersCreatedBefore.Time).To(BeTemporally(">", record.Workers.ListTime.Time),
+		"the cutoff is the end of the create step")
+
+	f.drive("the CA rotation is complete", 150, func() bool {
+		return conditions.GetReason(f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateCondition) ==
+			controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotationCompleteReason
+	})
+	f.afterReconcile = nil
+	g.Expect(f.ibm.callsOf("CreateCA")).To(HaveLen(1))
+	g.Expect(f.ibm.callsOf("RotateCACertificate")).To(HaveLen(1), "one rotate, once every worker IBM counts was replaced")
+	g.Expect(f.ibm.callsOf("ReplaceWorker")).To(ConsistOf("ReplaceWorker "+before[0], "ReplaceWorker "+grown[0]),
+		"the worker IBM created during the create step is replaced too, once")
 }
 
 // TestCARotationFlowStartsBeforeAMinorThatWaitsForAPatch pins the order of two requests the owner makes together while

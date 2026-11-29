@@ -312,14 +312,13 @@ func classifyWorker(in workerClassification) (WorkerUpdateDecision, error) {
 // created before the cutoff, also one that never joined the cluster as a Node (Confirmed by the IKS API team,
 // 2026-11-28); the listing is CAPIBM's record of which workers IBM had created when the rotation began.
 type CARotationListing struct {
-	// DuringCreate is true when the control plane listed the workers while IBM ran the rotation's create step, after the
-	// cutoff (the create's trigger date): every worker in the listing then counts as created before the cutoff, so that a
-	// worker IBM was creating when the rotation began, whose Node joined after the cutoff, is replaced too. The control
-	// plane lists at its first look at the create step: seconds after the trigger when it sent the createCA itself,
-	// later when it first sees the step later (the controller was down, the first listings failed, or the rotation was
-	// started outside CAPIBM, which it drives once it sees it). A worker IBM created between the trigger and the listing
-	// (ListTime) is therefore replaced once more than IBM needs in an Automatic pool; a Manual pool's spec.rollout.after
-	// replaces it only when it lies at or after ListTime (CreatedBefore).
+	// DuringCreate is true when the control plane listed the workers while IBM ran the rotation's create step, before the
+	// cutoff (the end of the create step, CARotationReplaceWorkersCutoff): every worker in the listing then counts as
+	// created before the cutoff, so that a worker IBM was creating when the rotation began, whose Node joined after the
+	// cutoff or never, is replaced too. The control plane lists at its first look at the create step: seconds after IBM's
+	// trigger when it sent the createCA itself, later when it first sees the step later (the controller was down, the
+	// first listings failed, or the rotation was started outside CAPIBM, which it drives once it sees it). A Manual pool's
+	// spec.rollout.after replaces a listed worker only when it lies at or after ListTime (CreatedBefore).
 	DuringCreate bool
 
 	// ListTime is when the control plane listed the workers (status.certificateAuthority.rotation.workers.listTime):
@@ -353,10 +352,12 @@ func (l CARotationListing) CreatedBefore(id string, t time.Time) bool {
 //
 //  1. no cutoff, or a worker IBM lists as deleted: no;
 //  2. its Node was created before the cutoff: yes (a Node joins after IBM created its worker);
-//  3. the listing does not hold the worker: no (IBM created it after the listing, which was taken after the cutoff);
-//  4. the listing was taken during the create step (DuringCreate): yes, whatever its Node (also for a worker IBM
-//     created between the cutoff and the listing, which IBM's rotate does not count: replacing it once costs less than
-//     missing a worker IBM was creating at the cutoff, which would stall the rotation on IBM's Effc1);
+//  3. the listing does not hold the worker: no (IBM created it after the listing; when the listing was taken during the
+//     create step and IBM created the worker before the step ended, its Node, if it joined by then, decided above,
+//     and one that joins later or never is not counted, CARotationReplaceWorkersCutoff);
+//  4. the listing was taken during the create step (DuringCreate), before the cutoff (the end of the step): yes,
+//     whatever its Node (IBM created every listed worker before the cutoff, also one it was creating when the rotation
+//     began, whose Node joined after the cutoff or never, which would otherwise stall the rotation on IBM's Effc1);
 //  5. otherwise (a listing taken once IBM waited for the workers, because CAPIBM did not see the create step): yes only
 //     for a worker that never joined, that is one without a Node (nodesListed) that IBM is no longer creating
 //     (IsWorkerTransitional false: deployed without ever joining, or failed for good). Such a worker may also have been
