@@ -98,6 +98,16 @@ func TestClassify(t *testing.T) {
 		{name: "RotateCACertificate any other 409 is OperationInProgress", op: OpRotateCACertificate, err: apiError(OpRotateCACertificate, http.StatusConflict, "E9999"), expected: ClassOperationInProgress},
 		{name: "CreateCA 403 is PermissionDenied", op: OpCreateCA, err: apiError(OpCreateCA, http.StatusForbidden, ""), expected: ClassPermissionDenied},
 		{name: "Effc1 on CreateCA has no meaning of its own", op: OpCreateCA, err: apiError(OpCreateCA, http.StatusBadRequest, "Effc1"), expected: ClassBadRequest},
+		// IBM's answers to a CA request that meets the rotation in another step (observed on IBM Cloud 2026-11-29, each a
+		// 400 that changed nothing): wait and read the status again, never a terminal BadRequest.
+		{name: "CreateCA 400 E4474 in create_in_progress is CARotationInProgress", op: OpCreateCA, err: apiError(OpCreateCA, http.StatusBadRequest, "E4474"), expected: ClassCARotationInProgress},
+		{name: "CreateCA 400 E1955 in ready_for_rotation is CARotationInProgress", op: OpCreateCA, err: apiError(OpCreateCA, http.StatusBadRequest, "E1955"), expected: ClassCARotationInProgress},
+		{name: "CreateCA 400 E0413 in rotating is CARotationInProgress", op: OpCreateCA, err: apiError(OpCreateCA, http.StatusBadRequest, "E0413"), expected: ClassCARotationInProgress},
+		{name: "RotateCACertificate 400 E0ade in create_in_progress is CARotationInProgress", op: OpRotateCACertificate, err: apiError(OpRotateCACertificate, http.StatusBadRequest, "E0ade"), expected: ClassCARotationInProgress},
+		{name: "RotateCACertificate 400 Ed6a3 in rotating is CARotationInProgress", op: OpRotateCACertificate, err: apiError(OpRotateCACertificate, http.StatusBadRequest, "Ed6a3"), expected: ClassCARotationInProgress},
+		{name: "a CA step code is matched whatever the status", op: OpCreateCA, err: apiError(OpCreateCA, http.StatusConflict, "E4474"), expected: ClassCARotationInProgress},
+		{name: "a CA step code on another operation is only its status", op: OpUpdateControlPlaneVersion, err: apiError(OpUpdateControlPlaneVersion, http.StatusBadRequest, "E4474"), expected: ClassBadRequest},
+		{name: "a 5xx E0004 on a CA request stays Transient", op: OpCreateCA, err: apiError(OpCreateCA, http.StatusInternalServerError, "E0004"), expected: ClassTransient},
 		{name: "A0656 on another operation is only its status", op: OpGetCluster, err: apiError(OpGetCluster, http.StatusForbidden, "A0656"), expected: ClassPermissionDenied},
 
 		{name: "409 E0d39 on CreateWorkerPool", op: OpCreateWorkerPool, err: apiError(OpCreateWorkerPool, http.StatusConflict, "E0d39"), expected: ClassPoolNameExists},
@@ -166,6 +176,21 @@ func TestClassify(t *testing.T) {
 		{name: "UpdateControlPlaneVersion 409 is VersionUpdateAlreadyRequested", op: OpUpdateControlPlaneVersion, err: apiError(OpUpdateControlPlaneVersion, http.StatusConflict, ""), expected: ClassVersionUpdateAlreadyRequested},
 		{name: "UpdateControlPlaneVersion 409 E27fd is CARotationInProgress", op: OpUpdateControlPlaneVersion, err: apiError(OpUpdateControlPlaneVersion, http.StatusConflict, "E27fd"), expected: ClassCARotationInProgress},
 		{name: "UpdateControlPlaneVersion 400 Ef9cc is ControlPlaneNotDeployed", op: OpUpdateControlPlaneVersion, err: apiError(OpUpdateControlPlaneVersion, http.StatusBadRequest, "Ef9cc"), expected: ClassControlPlaneNotDeployed},
+		// IBM's answer while an update it accepted is pending (observed on IBM Cloud 2026-11-29 with 409).
+		{name: "UpdateControlPlaneVersion 409 E0118 is VersionUpdateAlreadyRequested", op: OpUpdateControlPlaneVersion, err: apiError(OpUpdateControlPlaneVersion, http.StatusConflict, "E0118"), expected: ClassVersionUpdateAlreadyRequested},
+		{name: "UpdateControlPlaneVersion E0118 is matched whatever the status", op: OpUpdateControlPlaneVersion, err: apiError(OpUpdateControlPlaneVersion, http.StatusBadRequest, "E0118"), expected: ClassVersionUpdateAlreadyRequested},
+		{name: "E0118 on another operation is only its status", op: OpCreateCA, err: apiError(OpCreateCA, http.StatusBadRequest, "E0118"), expected: ClassBadRequest},
+		// A0022 on every other operation (observed on IBM Cloud 2026-11-29 for getWorkers, getWorkerPools, getKubeconfig and
+		// getClusters): never a missing cluster, pool or worker, which the pool, removal and delete paths would act on.
+		{name: "404 A0022 on ListWorkerPools is PermissionDenied", op: OpListWorkerPools, err: apiError(OpListWorkerPools, http.StatusNotFound, "A0022"), expected: ClassPermissionDenied},
+		{name: "404 A0022 on ListWorkers is PermissionDenied", op: OpListWorkers, err: apiError(OpListWorkers, http.StatusNotFound, "A0022"), expected: ClassPermissionDenied},
+		{name: "404 A0022 on GetAdminKubeconfig is PermissionDenied", op: OpGetAdminKubeconfig, err: apiError(OpGetAdminKubeconfig, http.StatusNotFound, "A0022"), expected: ClassPermissionDenied},
+		{name: "404 A0022 on RemoveWorkerPool is PermissionDenied, never a pool that is gone", op: OpRemoveWorkerPool, err: apiError(OpRemoveWorkerPool, http.StatusNotFound, "A0022"), expected: ClassPermissionDenied},
+		{name: "404 A0022 on RemoveWorker is PermissionDenied, never a worker that is gone", op: OpRemoveWorker, err: apiError(OpRemoveWorker, http.StatusNotFound, "A0022"), expected: ClassPermissionDenied},
+		{name: "404 A0022 on DeleteCluster is PermissionDenied", op: OpDeleteCluster, err: apiError(OpDeleteCluster, http.StatusNotFound, "A0022"), expected: ClassPermissionDenied},
+		{name: "404 A0022 on CreateCA is PermissionDenied", op: OpCreateCA, err: apiError(OpCreateCA, http.StatusNotFound, "A0022"), expected: ClassPermissionDenied},
+		{name: "404 A0022 on UpdateControlPlaneVersion is PermissionDenied", op: OpUpdateControlPlaneVersion, err: apiError(OpUpdateControlPlaneVersion, http.StatusNotFound, "A0022"), expected: ClassPermissionDenied},
+		{name: "404 A0006 stays NotFound", op: OpListWorkerPools, err: apiError(OpListWorkerPools, http.StatusNotFound, "A0006"), expected: ClassNotFound},
 		{name: "E27fd on another operation has no meaning", op: OpReplaceWorker, err: apiError(OpReplaceWorker, http.StatusConflict, "E27fd"), expected: ClassUnknown},
 		// An UpdateControlPlaneVersion 403 is PermissionDenied unless its code is a recorded version-skip code (none
 		// observed yet); TestClassifyUpdateControlPlaneVersion shows where such a code maps.

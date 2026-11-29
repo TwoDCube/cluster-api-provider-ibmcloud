@@ -1,0 +1,6 @@
+{
+  "incidentID": "00000000-0000-4000-8000-0000000000a4",
+  "code": "E4474",
+  "description": "Still in phase 1. Please wait for current CA Cert to complete before creating a new one.",
+  "type": "BadRequest"
+}

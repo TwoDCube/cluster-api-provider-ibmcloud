@@ -1,0 +1,13 @@
+{
+  "data": {
+    "node": null
+  },
+  "errors": [
+    {
+      "message": "The authorization header is not specified.",
+      "extensions": {
+        "code": "E4548"
+      }
+    }
+  ]
+}

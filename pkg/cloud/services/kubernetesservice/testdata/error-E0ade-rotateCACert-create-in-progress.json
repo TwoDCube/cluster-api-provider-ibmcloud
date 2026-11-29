@@ -1,0 +1,7 @@
+{
+  "incidentID": "00000000-0000-4000-8000-0000000000a7",
+  "code": "E0ade",
+  "description": "The new CA certificate for this cluster is still processing. Wait a few minutes and try again.",
+  "type": "BadRequest",
+  "recoveryCLI": "To view the status of the new CA certificate, run 'ibmcloud ks cluster get --cluster <cluster>'"
+}

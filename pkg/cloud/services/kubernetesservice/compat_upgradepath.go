@@ -60,9 +60,11 @@ const UpgradePathGraphQLPath = "/unsafe/graphql"
 // KubernetesCluster.id is "The cluster's unique identifier". The one query serves both products: an OpenShift (ROKS)
 // cluster is a KubernetesCluster in IBM's GraphQL schema too, so its node matches the fragment "... on
 // KubernetesCluster" (Confirmed by the IKS API team, 2026-11-28: "In the API, openshift is a KubernetesCluster as
-// well"), as IBM's CLI, which sends the same query for both products, assumes. A node that the fragment does not match
-// would still come back without controlPlane, which decodeControlPlaneUpgrades turns into an error rather than an empty
-// list, so that no answer CAPIBM cannot read is ever taken for "nothing listed".
+// well"), as IBM's CLI, which sends the same query for both products, assumes. Observed on IBM Cloud 2026-11-29 (eu-de,
+// ROKS 4.21.35_1537_openshift, bx2.4x16): IBM answered the query for a ROKS cluster with its controlPlane, so the
+// fragment matched. A node that the fragment does not match would still come back without controlPlane, which
+// decodeControlPlaneUpgrades turns into an error rather than an empty list, so that no answer CAPIBM cannot read is
+// ever taken for "nothing listed".
 const controlPlaneUpgradesQuery = "query($id: ID!) {\n" +
 	"\tnode(id: $id) {\n" +
 	"\t\t... on KubernetesCluster {\n" +
@@ -87,19 +89,29 @@ const maxControlPlaneUpgradeNumber = 999_999_999
 type ControlPlaneUpgrades struct {
 	// Versions are the versions IBM lists for the control plane to be updated to, in IBM's order; empty when IBM lists
 	// none, which is what IBM answers for a control plane on the newest minor with no newer patch (observed on IBM
-	// Cloud 2026-11-28, eu-de: an IKS control plane on 1.37.1_1517 while IBM offered 1.37.1 as its newest version).
+	// Cloud 2026-11-28, eu-de: an IKS control plane on 1.37.1_1517 while IBM offered 1.37.1 as its newest version;
+	// again on 2026-11-29).
+	// Observed on IBM Cloud 2026-11-29 (eu-de, IKS 1.36.5_1537 cx2.2x4; ROKS 4.21.35_1537_openshift bx2.4x16): a control
+	// plane one minor below the newest lists exactly one entry, the next minor at IBM's newest patch of it (1.37.1_1517;
+	// 4.22.16_1526 with flavor "openshift"); IBM lists control plane versions only, never the version the control plane
+	// runs or the versions its workers run (1.36.5_1540, 4.21.40_1540_openshift); and a CA rotation in progress does not
+	// change the list (IBM still listed 1.37.1 during create_in_progress, although it refuses minor updates then), so
+	// the control plane controller holds a minor during a rotation on its own. A newer patch of the own minor (Confirmed
+	// by the IKS API team, 2026-11-28: "possibleUpgrades lists newer patch of own minor") was not observed: every
+	// control plane CAPIBM can create runs IBM's newest patch of its minor.
 	Versions []ControlPlaneUpgradeVersion
 }
 
 // ControlPlaneUpgradeVersion is one version of IBM's upgrade path (GraphQL type KubernetesControlPlaneVersion, "A
 // specific version of a Kubernetes control plane", from IBM's schema, read through introspection on 2026-11-28). The
-// numbers are passed on as IBM sends them; this package does not know the cluster's product.
-// Not yet verified against IBM Cloud which numbers IBM sends for an OpenShift (ROKS) control plane (only an IKS answer
-// was observed, and the schema describes a "Kubernetes control plane" with a flavor for "variant builds"). Default:
-// OpenShift's own numbers (4.23, 5.0), as in every other IBM answer about a ROKS control plane (masterKubeVersion,
-// targetVersion, /v2/getVersions). Fallback: the control plane controller refuses a path whose numbers belong to the
-// other product (a 1.x entry for an OpenShift control plane, or another major than 1 for a Kubernetes one) as an answer
-// it cannot read, which it reports, and requests nothing from it.
+// numbers are passed on as IBM sends them; this package does not know the cluster's product. For an OpenShift (ROKS)
+// control plane IBM sends OpenShift's own numbers, as in every other IBM answer about it (masterKubeVersion,
+// targetVersion, /v2/getVersions): observed on IBM Cloud 2026-11-29 (eu-de, ROKS 4.21.35_1537_openshift, bx2.4x16), IBM
+// listed {major 4, minor 22, patch 16, build 1526, flavor "openshift"}. The control plane controller still refuses a
+// path whose numbers belong to the other product (a 1.x entry for an OpenShift control plane, or another major than 1
+// for a Kubernetes one) as an answer it cannot read, which it reports, and requests nothing from it: a guard, never
+// observed. Builds are not ordered across minors: in the same answer the listed 4.22 build (1526) was lower than the
+// running 4.21 control plane's (1537), so nothing compares the builds of two minors.
 type ControlPlaneUpgradeVersion struct {
 	// Major is the major version ("The major version number", Int!).
 	Major int
@@ -111,9 +123,9 @@ type ControlPlaneUpgradeVersion struct {
 	// number", Int!).
 	Build int
 	// Flavor is IBM's "optional flavor string distinguishing variant builds" (String, nullable); "" when IBM sends
-	// null or nothing. Not yet verified against IBM Cloud which values IBM sends (no listed version was observed yet,
-	// see ControlPlaneUpgrades.Versions); CAPIBM decides nothing on it: the control plane's distribution, not the
-	// flavor, selects OpenShift.
+	// null or nothing. Observed on IBM Cloud 2026-11-29 (eu-de): null on every entry for IKS control planes (1.36.5_1537,
+	// cx2.2x4), "openshift" for a ROKS one (4.21.35_1537_openshift, bx2.4x16), the suffix of IBM's OpenShift version
+	// strings. CAPIBM decides nothing on it: the control plane's distribution, not the flavor, selects OpenShift.
 	Flavor string
 }
 
@@ -129,9 +141,14 @@ func (v ControlPlaneUpgradeVersion) String() string {
 
 // ErrUpgradePathClusterNotFound marks an upgrade path answer without the cluster: IBM's GraphQL API answers HTTP 200
 // with {"data": {"node": null}} for an ID it does not know (observed on IBM Cloud 2026-11-28, eu-de), where the REST
-// API answers 404. Not yet verified against IBM Cloud: whether IBM answers the same for an existing cluster of another
-// resource group than X-Auth-Resource-Group names (default: assumed, so the error names both causes). Classify maps it
-// to ClassNotFound.
+// API answers 404, with and without X-Auth-Resource-Group (observed on IBM Cloud 2026-11-29, eu-de, IKS 1.36.5_1537
+// cx2.2x4). The resource group is never the cause: IBM's GraphQL API does not read the header. Observed on IBM Cloud
+// 2026-11-29 (eu-de, IKS 1.36.5_1537 cx2.2x4): with a well-formed ID of no resource group, with a value that is no
+// resource group ID at all, and without the header, IBM answered an existing cluster's upgrade path exactly as with the
+// cluster's own group. Not yet verified against IBM Cloud: whether IBM also answers a null node for a cluster the
+// credentials cannot see (default: yes, so the error names that cause too). An answer without an Authorization header
+// carries a null node next to its error (E4548), so decodeControlPlaneUpgrades reads the errors first and such an
+// answer is a *GraphQLError, never this one. Classify maps it to ClassNotFound.
 var ErrUpgradePathClusterNotFound = errors.New("kubernetesservice: IBM's GraphQL API returned no cluster for the ID")
 
 // UpgradePathError is every error ListControlPlaneUpgrades returns for a request it sent, or tried to send, to IBM's
@@ -168,7 +185,8 @@ type GraphQLError struct {
 	// StatusCode is the HTTP status of the answer.
 	StatusCode int
 	// Code is extensions.code of the first error that has one, for example "GRAPHQL_VALIDATION_FAILED"; "" when none
-	// has. A GraphQL server's machine-readable error code; IBM's own codes are not yet verified against IBM Cloud.
+	// has. A GraphQL server's machine-readable error code: in a 2xx answer IBM sends codes of its own, for example
+	// "E1f3f" for a token IBM does not accept (graphQLErrorClasses lists the ones observed on IBM Cloud).
 	Code string
 	// Message is the first error's message: IBM free text for logs and events, never matched.
 	Message string
@@ -261,8 +279,10 @@ func (s *Service) ListControlPlaneUpgrades(ctx context.Context, clusterID, resou
 	if clusterID == "" {
 		return nil, invalidRequest(OpListControlPlaneUpgrades, "the cluster ID is empty; pass status.clusterID of the IBMCloudManagedControlPlane")
 	}
-	// The query names the cluster, so IBM needs its resource group as on every such request, Confirmed by the IKS API
-	// team (2026-11-28).
+	// The query names the cluster, so it carries the cluster's resource group as every such request does, Confirmed by
+	// the IKS API team (2026-11-28). IBM's GraphQL API does not read the header today (observed on IBM Cloud 2026-11-29,
+	// ErrUpgradePathClusterNotFound), so a wrong spec.resourceGroup.id never shows on this call; the header is sent all
+	// the same, as IBM asks.
 	if err := requireResourceGroup(OpListControlPlaneUpgrades, resourceGroupID); err != nil {
 		return nil, err
 	}
@@ -499,8 +519,11 @@ func decodeControlPlaneUpgrades(raw map[string]json.RawMessage, response *core.D
 	case data == nil:
 		return nil, unexpected("has no data")
 	case data.Node == nil:
-		return nil, fmt.Errorf("%w %s with X-Auth-Resource-Group %s: the cluster does not exist, or it is in another "+
-			"resource group", ErrUpgradePathClusterNotFound, clusterID, resourceGroupID)
+		// The header is named because it was sent, not as a cause: IBM's GraphQL API does not read it
+		// (ErrUpgradePathClusterNotFound).
+		return nil, fmt.Errorf("%w %s (sent with X-Auth-Resource-Group %s, which IBM's GraphQL API does not read): IBM "+
+			"does not know the cluster, or the credentials cannot see it", ErrUpgradePathClusterNotFound, clusterID,
+			resourceGroupID)
 	case data.Node.ControlPlane == nil:
 		return nil, unexpected("names a node without controlPlane (not a Kubernetes cluster, or controlPlane is null)")
 	case data.Node.ControlPlane.PossibleUpgrades == nil:
@@ -559,13 +582,27 @@ func controlPlaneUpgradeVersionFrom(entry *controlPlaneUpgradeVersionBody) (Cont
 // *APIError instead, classified by its HTTP status like every other operation's answer, whatever GraphQL code it
 // carries (graphQLCallError only copies the code into the error for logs and messages).
 //
-// Not yet verified against IBM Cloud: the codes are the ones GraphQL servers commonly send in extensions.code (the
-// Apollo Server set); no GraphQL error of IBM's has been observed yet, and the IKS API team does not list IBM's codes
-// (2026-11-28: "For graphql errors, just send a few requests, can't give out the entire list of error codes"), so the
-// table is to be fitted from live probes of IBM's answers. Default: these codes mean what they mean elsewhere.
-// Fallback: a code the table does not hold, and an error without a code, are ClassUnknown, which callers treat like
-// ClassTransient and report.
+// Observed on IBM Cloud 2026-11-29 (eu-de, IKS 1.36.5_1537 cx2.2x4): IBM's GraphQL API answers a request it does not
+// authenticate with HTTP 200 and an error that carries a code of IBM's own, never with HTTP 401 and never with an
+// Apollo code: graphQLCodeTokenNotValid for a token that is no token, for one whose signature was changed, and for one
+// 60 or 300 seconds past its expiry (IBM has no separate code for an expired token and gives no grace period), and
+// graphQLCodeNoAuthorization for a request without an Authorization header. Both are ClassUnauthorized, as the REST
+// API's HTTP 401 answers to the same requests are (G005a, Gfc9a for an expired token, G0001). CAPIBM's authenticator
+// renews its token before it expires, so the first reaches CAPIBM only through clock skew, a renewal that keeps
+// failing or a revoked token, and the second only through a bug. In the same probes a syntax error and an unknown
+// field were answered HTTP 400 with GRAPHQL_VALIDATION_FAILED (never GRAPHQL_PARSE_FAILED): an *APIError, ClassBadRequest
+// by its status, as a query IBM no longer serves should be. A missing variable was answered HTTP 200 with an error
+// without extensions (ClassUnknown; CAPIBM never sends one: it refuses an empty cluster ID before sending). The IKS API
+// team does not list IBM's codes (2026-11-28: "For graphql errors, just send a few requests, can't give out the entire
+// list of error codes"), so the table grows with what IBM is observed to send.
+//
+// Not yet verified against IBM Cloud: the Apollo Server codes of the table (UNAUTHENTICATED to INTERNAL_SERVER_ERROR),
+// which IBM sent in none of the probes. Default: they stay, meaning what they mean on other GraphQL servers, harmless
+// for an answer that never carries them. Fallback: a code the table does not hold, and an error without a code, are
+// ClassUnknown, which callers treat like ClassTransient and report.
 var graphQLErrorClasses = map[string]ErrorClass{
+	graphQLCodeTokenNotValid:    ClassUnauthorized,
+	graphQLCodeNoAuthorization:  ClassUnauthorized,
 	"UNAUTHENTICATED":           ClassUnauthorized,
 	"FORBIDDEN":                 ClassPermissionDenied,
 	"NOT_FOUND":                 ClassNotFound,
@@ -574,6 +611,16 @@ var graphQLErrorClasses = map[string]ErrorClass{
 	"GRAPHQL_PARSE_FAILED":      ClassBadRequest,
 	"INTERNAL_SERVER_ERROR":     ClassTransient,
 }
+
+// IBM's own codes in the errors of a successful (2xx) answer of its GraphQL API, as graphQLErrorClasses matches them.
+const (
+	// graphQLCodeTokenNotValid is IBM's "The provided authorization token is not valid." (observed on IBM Cloud
+	// 2026-11-29 for a malformed, a tampered and an expired IAM token; the answer has no data member).
+	graphQLCodeTokenNotValid = "E1f3f"
+	// graphQLCodeNoAuthorization is IBM's "The authorization header is not specified." (observed on IBM Cloud
+	// 2026-11-29; the answer also carries {"node": null}).
+	graphQLCodeNoAuthorization = "E4548"
+)
 
 // classifyGraphQL classifies a *GraphQLError by its code through graphQLErrorClasses: the table's class for a code it
 // holds, ClassUnknown for any other code and for an error without one.

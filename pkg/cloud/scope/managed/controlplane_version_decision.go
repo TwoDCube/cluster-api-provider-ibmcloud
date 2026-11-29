@@ -347,8 +347,8 @@ type controlPlaneVersions struct {
 //     the control plane:
 //     set spec.version back to the control plane's minor (row 2 clears the record), then raise it again.
 //   - Path numbering. IBM's upgrade path (UpgradePath) lists a version numbered for the other product
-//     (upgradePathNumbering; which numbers IBM sends for OpenShift is not yet verified against IBM Cloud): IBMAPIError,
-//     CAPIBM cannot read the path, and nothing is requested from it.
+//     (upgradePathNumbering; a guard: IBM was observed on IBM Cloud 2026-11-29 to send OpenShift's numbers for
+//     OpenShift): IBMAPIError, CAPIBM cannot read the path, and nothing is requested from it.
 //   - Row 7. IBM's upgrade path for the cluster (UpgradePath) does not list spec.version but lists a minor between the
 //     control plane's and spec.version, below spec.version in IBM's order of minors (belowInIBMOrder: OpenShift 4.23 is
 //     not on the way from 4.22 to 5.0): VersionSkipNotAllowed, naming the listed minors to set first.
@@ -776,10 +776,11 @@ const maxAvailablePatchLength = 64
 
 // upgradeVersions returns the versions of IBM's upgrade path as IBM versions of distribution d, with the "_openshift"
 // suffix for OpenShift, the form of every other IBM version CAPIBM reads and writes: IBM's path entries carry their
-// numbers without the suffix, and the distribution, not the entry's flavor, says which product it is. Not yet verified
-// against IBM Cloud that an OpenShift control plane's entries carry OpenShift's numbers (only an IKS answer was
-// observed); default: they do; fallback: a path whose numbers belong to the other product is refused before this is
-// called (upgradePathNumbering), so that it is reported instead of read as "nothing listed". nil gives nil. It is pure.
+// numbers without the suffix, and the distribution, not the entry's flavor, says which product it is. Observed on IBM
+// Cloud 2026-11-29 (eu-de, ROKS 4.21.35_1537_openshift, bx2.4x16): a ROKS control plane's entries carry OpenShift's
+// numbers ({4, 22, 16, build 1526}) and flavor "openshift"; IKS entries carry flavor null. A path whose numbers belong
+// to the other product is still refused before this is called (upgradePathNumbering), so that it would be reported
+// instead of read as "nothing listed". nil gives nil. It is pure.
 //
 // Parameters:
 //   - d: spec.distribution.
@@ -801,11 +802,12 @@ func upgradeVersions(d controlplanev1.Distribution, path *kubernetesservice.Cont
 // major than 1 for a Kubernetes control plane, the same split the API's distribution rule makes for spec.version. Such
 // an entry cannot be mapped to a version of the control plane's product: under an OpenShift 4.22 control plane a 1.35
 // entry would be dropped as "below the control plane's minor", and the path would silently read as "IBM lists nothing
-// newer". Not yet verified against IBM Cloud which numbers IBM sends for an OpenShift control plane (see
-// kubernetesservice.ControlPlaneUpgradeVersion); this check is the fallback that makes a wrong default visible: the
-// decision reports it (IBMAPIError) and requests nothing, and the True message names it (upgradePathNote). The text
-// completes "IBM's upgrade path ...", for example "lists 1.35.2_1520 (openshift), and CAPIBM reads the path of a Red
-// Hat OpenShift control plane only as OpenShift versions (not 1.x)". It is pure.
+// newer". IBM sends OpenShift's numbers for an OpenShift control plane (observed on IBM Cloud 2026-11-29, eu-de, ROKS
+// 4.21.35_1537_openshift, bx2.4x16; see kubernetesservice.ControlPlaneUpgradeVersion), so this check is a guard against
+// an answer IBM was never seen to send: the decision reports it (IBMAPIError) and requests nothing, and the True
+// message names it (upgradePathNote). The text completes "IBM's upgrade path ...", for example "lists
+// 1.35.2_1520 (openshift), and CAPIBM reads the path of a Red Hat OpenShift control plane only as OpenShift versions
+// (not 1.x)". It is pure.
 //
 // Parameters:
 //   - d: spec.distribution.
@@ -1104,9 +1106,8 @@ func (in ControlPlaneVersionInput) decideUpdate(v controlPlaneVersions, action C
 		return ControlPlaneAction{NeedsUpgradePath: true}
 	}
 	if problem := upgradePathNumbering(d, in.UpgradePath); problem != "" {
-		// A path CAPIBM cannot map to the control plane's product is no answer to decide on (not yet verified against
-		// IBM Cloud which numbers IBM sends for OpenShift): reported, never read as "nothing listed", and nothing is
-		// requested.
+		// A path CAPIBM cannot map to the control plane's product is no answer to decide on (IBM was observed to send each
+		// product's own numbers, upgradePathNumbering): reported, never read as "nothing listed", and nothing is requested.
 		action.UpToDate = controlPlaneCondition(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
 			fmt.Sprintf("CAPIBM cannot read IBM's upgrade path for IBM cluster %s: it %s, so the control plane update to %s waits "+
 				"(CAPIBM requests only a version that path lists); CAPIBM reads the path again within the hour",
@@ -1952,7 +1953,10 @@ func upgradePathAnswer(err error) string {
 	case errors.As(err, &graphQLErr):
 		return "IBM answered with GraphQL errors"
 	case errors.Is(err, kubernetesservice.ErrUpgradePathClusterNotFound):
-		return "IBM returned no cluster for its ID and resource group (spec.resourceGroup.id of the IBMCloudManagedCluster)"
+		// IBM's GraphQL API does not read X-Auth-Resource-Group (observed on IBM Cloud 2026-11-29), so the message does not
+		// send the owner to spec.resourceGroup.id.
+		return "IBM returned no cluster for its ID (IBM's GraphQL API does not read the resource group, so " +
+			"spec.resourceGroup.id is not the cause)"
 	case errors.Is(err, kubernetesservice.ErrCredentialsRejected):
 		return "the IAM token service rejected the credentials before the request was sent"
 	case errors.Is(err, kubernetesservice.ErrInvalidRequest):

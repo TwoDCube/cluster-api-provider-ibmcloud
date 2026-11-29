@@ -1,0 +1,17 @@
+{
+  "data": {
+    "node": {
+      "controlPlane": {
+        "possibleUpgrades": [
+          {
+            "build": 1526,
+            "flavor": "openshift",
+            "major": 4,
+            "minor": 22,
+            "patch": 16
+          }
+        ]
+      }
+    }
+  }
+}

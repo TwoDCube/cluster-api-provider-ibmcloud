@@ -1930,6 +1930,9 @@ func TestUpdateControlPlaneVersion(t *testing.T) {
 		// IBM's answers during a CA rotation, observed on IBM Cloud 2026-11-26: IBM took nothing with either.
 		{name: "live 409 E27fd during a CA rotation is CARotationInProgress", status: http.StatusConflict, body: fixture(t, "error-E27fd-updateMaster-ca-rotation.json"), expected: ClassCARotationInProgress},
 		{name: "live 400 Ef9cc while the control plane refreshes is ControlPlaneNotDeployed", status: http.StatusBadRequest, body: fixture(t, "error-Ef9cc-updateMaster-control-plane-not-deployed.json"), expected: ClassControlPlaneNotDeployed},
+		// IBM's answer to every updateMaster while an accepted update is pending, whatever the version (observed on IBM
+		// Cloud 2026-11-29): the pending update goes on.
+		{name: "live 409 E0118 while an update is pending is VersionUpdateAlreadyRequested", status: http.StatusConflict, body: fixture(t, "error-E0118-updateMaster-update-pending.json"), expected: ClassVersionUpdateAlreadyRequested},
 		// Description text never makes a 403 VersionSkipNotAllowed; only a recorded version-skip code would.
 		{name: "updateMaster 403 naming a version skip is PermissionDenied", status: http.StatusForbidden, body: []byte(`{"description":"The master is more than two versions behind the targeted version."}`), expected: ClassPermissionDenied},
 		{name: "404 is NotFound", status: http.StatusNotFound, body: nil, expected: ClassNotFound},

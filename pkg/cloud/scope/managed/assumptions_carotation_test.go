@@ -61,21 +61,27 @@ func TestParseCARotationDate(t *testing.T) {
 	g.Expect(err).To(HaveOccurred())
 }
 
-// TestCARotationReplaceWorkersCutoff pins the cutoff of the worker replacement: the start of IBM's create step
-// (actionTriggerDate at ready_for_rotation, Confirmed by the IKS API team, 2026-11-28: the date IBM's Effc1 check
-// compares the workers with), from the IKS and ROKS captures, and that it exists in no other step.
+// TestCARotationReplaceWorkersCutoff pins the cutoff of the worker replacement: the end of IBM's create step
+// (actionCompletedDate at ready_for_rotation), from the IKS and ROKS captures, and that it exists in no other step. IBM's
+// Effc1 check counted a worker created during the create step, after actionTriggerDate (observed on IBM Cloud
+// 2026-11-29), so the start of the step would leave such a worker unreplaced and the rotation waiting for good.
 func TestCARotationReplaceWorkersCutoff(t *testing.T) {
 	g := NewWithT(t)
 	iks := loadCluster(t, "iks-getCluster-ca-ready_for_rotation.json")
 	cutoff, err := CARotationReplaceWorkersCutoff(&iks)
 	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(cutoff).To(Equal(time.Date(2026, 11, 26, 0, 18, 14, 0, time.UTC)), "IKS: the create step began at 00:18:14Z, not "+
-		"its end at 00:51:41Z")
+	g.Expect(cutoff).To(Equal(time.Date(2026, 11, 26, 0, 51, 41, 0, time.UTC)), "IKS: the create step ended at 00:51:41Z; "+
+		"it began at 00:18:14Z")
 	roks := loadCluster(t, "roks-getCluster-ca-ready_for_rotation.json")
 	cutoff, err = CARotationReplaceWorkersCutoff(&roks)
 	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(cutoff).To(Equal(time.Date(2026, 11, 26, 0, 55, 26, 0, time.UTC)), "ROKS: the create step began at 00:55:26Z, "+
-		"not its end at 01:45:06Z")
+	g.Expect(cutoff).To(Equal(time.Date(2026, 11, 26, 1, 45, 6, 0, time.UTC)), "ROKS: the create step ended at 01:45:06Z; "+
+		"it began at 00:55:26Z")
+
+	unreadable := iks
+	unreadable.CARotationCompletedDate = "soon"
+	_, err = CARotationReplaceWorkersCutoff(&unreadable)
+	g.Expect(err).To(MatchError(ContainSubstring(`actionCompletedDate "soon"`)), "a date CAPIBM cannot read sets no cutoff")
 
 	for _, name := range []string{"iks-getCluster-ca-none.json", "iks-getCluster-ca-create_in_progress.json",
 		"iks-getCluster-ca-rotating.json", "iks-getCluster-ca-rotation_complete.json"} {
