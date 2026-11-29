@@ -322,9 +322,10 @@ type PoolRolloutStrategy struct {
 // With maxSurge above 0, CAPIBM grows IBM's pool by maxSurge workers in every zone (resizeWorkerPool), waits until the
 // new workers are deployed, healthy and their Nodes Ready for MachinePool spec.template.spec.minReadySeconds, then drains
 // and removes due workers by name (removeWorker), at most the workers each zone gained plus up to maxUnavailable more
-// across the pool, and never so many that fewer than the desired workers minus maxUnavailable stay available, and
-// resizes the pool back, which removes no worker. With maxSurge 0 it replaces due workers in place (replaceWorker with
-// update=true).
+// across the pool, and never so many that fewer than the desired workers minus maxUnavailable stay available (a worker
+// that never joined the cluster as a Node and that a CA rotation replaces counts as none of the desired workers: it
+// never held capacity), and resizes the pool back, which removes no worker. With maxSurge 0 it replaces due workers in
+// place (replaceWorker with update=true).
 // +kubebuilder:validation:MinProperties=1
 // +kubebuilder:validation:XValidation:rule="!(has(self.maxSurge) && (type(self.maxSurge) == int ? self.maxSurge == 0 : self.maxSurge.matches('^0+%$')) && (!has(self.maxUnavailable) || (type(self.maxUnavailable) == int ? self.maxUnavailable == 0 : self.maxUnavailable.matches('^0+%$'))))",message="maxSurge and maxUnavailable cannot both be 0 (an omitted maxUnavailable is 0, an omitted maxSurge is 1); set maxUnavailable to at least 1 to replace workers in place"
 type PoolRolloutStrategyRollingUpdate struct {
