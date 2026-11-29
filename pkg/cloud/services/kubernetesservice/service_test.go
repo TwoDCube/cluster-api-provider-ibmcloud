@@ -573,6 +573,23 @@ func TestGetCluster(t *testing.T) {
 		}))
 	})
 
+	t.Run("a live cluster asked for in a resource group the credentials cannot see is NotFound, like a cluster IBM does not know (live G0004)", func(t *testing.T) {
+		g := NewWithT(t)
+		// Observed on IBM Cloud 2026-11-29 (eu-de, IKS 1.36.5_1537 cx2.2x4): getCluster of a live cluster, by ID and by
+		// name, with a well-formed resource group ID the credentials cannot see answered G0004 with the type and the
+		// description of an unknown ID, so the class cannot tell "wrong group" from "gone" and never proves a cluster
+		// gone on its own (the binding and the delete flows confirm).
+		fake := newFakeIKS(t, reply(http.StatusNotFound, fixture(t, "error-G0004-cluster-in-resource-group-not-visible.json")))
+		service, _ := newTestService(t, fake)
+		_, err := service.GetCluster(context.Background(), testIKSClusterID, testResourceGroupID)
+		g.Expect(Classify(OpGetCluster, err)).To(Equal(ClassNotFound))
+		var apiErr *APIError
+		g.Expect(errors.As(err, &apiErr)).To(BeTrue())
+		g.Expect(apiErr.Code).To(Equal("G0004"))
+		g.Expect(apiErr.Description).To(Equal("The specified cluster could not be found. If applicable, make sure that " +
+			"you target the correct account and resource group."))
+	})
+
 	t.Run("an empty ID or name is refused before sending", func(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, reply(http.StatusOK, fixture(t, "iks-getCluster-normal.json")))

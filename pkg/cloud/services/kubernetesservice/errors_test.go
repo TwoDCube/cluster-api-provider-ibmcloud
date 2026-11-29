@@ -61,6 +61,14 @@ func TestClassify(t *testing.T) {
 		{name: "unexpected status", op: OpGetCluster, err: apiError(OpGetCluster, http.StatusTeapot, ""), expected: ClassUnknown},
 		{name: "409 on GetCluster has no meaning", op: OpGetCluster, err: apiError(OpGetCluster, http.StatusConflict, ""), expected: ClassUnknown},
 
+		// A wrong X-Auth-Resource-Group (observed on IBM Cloud 2026-11-29): A0022, a 404 that names the resource group, not
+		// the cluster or pool, is never NotFound on any operation; A0020 is a 400 like its status says.
+		{name: "404 A0022 on GetCluster is PermissionDenied", op: OpGetCluster, err: apiError(OpGetCluster, http.StatusNotFound, "A0022"), expected: ClassPermissionDenied},
+		{name: "404 A0022 on CreateCluster is PermissionDenied", op: OpCreateCluster, err: apiError(OpCreateCluster, http.StatusNotFound, "A0022"), expected: ClassPermissionDenied},
+		{name: "400 A0020 on GetCluster is BadRequest", op: OpGetCluster, err: apiError(OpGetCluster, http.StatusBadRequest, "A0020"), expected: ClassBadRequest},
+		{name: "404 G0004 on GetCluster stays NotFound", op: OpGetCluster, err: apiError(OpGetCluster, http.StatusNotFound, "G0004"), expected: ClassNotFound},
+		{name: "a 5xx with A0022 is still Transient", op: OpGetCluster, err: apiError(OpGetCluster, http.StatusServiceUnavailable, "A0022"), expected: ClassTransient},
+
 		{name: "A0656 on CreateCluster whatever the status", op: OpCreateCluster, err: apiError(OpCreateCluster, http.StatusBadRequest, "A0656"), expected: ClassInfrastructureKeyNotCreatable},
 		{name: "A0656 on CreateCluster with 401", op: OpCreateCluster, err: apiError(OpCreateCluster, http.StatusUnauthorized, "A0656"), expected: ClassInfrastructureKeyNotCreatable},
 		{name: "CreateCluster 403 without code is InfrastructureKeyDenied", op: OpCreateCluster, err: apiError(OpCreateCluster, http.StatusForbidden, ""), expected: ClassInfrastructureKeyDenied},
