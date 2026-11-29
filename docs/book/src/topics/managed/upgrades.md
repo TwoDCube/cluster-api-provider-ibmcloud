@@ -626,7 +626,8 @@ replacement gives), `SurgeExceedsPoolLimit` (not even one more worker per zone f
 own ([Troubleshooting](./troubleshooting.md#a-rolling-update-does-not-surge)). A cycle waits with `WorkersNotReady`
 when removing a due worker would leave fewer available workers than the desired workers minus `maxUnavailable` (a
 worker that is not due became unavailable); its new workers stay up and the Cluster's disruption token is released
-meanwhile.
+meanwhile. A worker that never joined the cluster as a Node and that a CA rotation replaces does not count among the
+desired workers there: it never held capacity.
 
 While a rollout runs, `WorkersUpToDate` carries the step (`DrainingNode`, `ReplacingWorker`, `WaitingForReplacement`)
 or `RollingOut` between workers, with a message such as "replaced 2 of 6; ...". During a change of the pool's

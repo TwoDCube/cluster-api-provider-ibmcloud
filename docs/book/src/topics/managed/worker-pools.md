@@ -245,7 +245,8 @@ spec:
   from a zone and turns IBM's auto-rebalance back on (observed on IBM Cloud on IKS and on ROKS, 2026-11-26 and
   2026-11-29). The available
   workers never fall below the desired workers minus `maxUnavailable`, so with the defaults never below the desired
-  workers. A 1-worker IKS pool goes 1 → 2 → 1, a 2-worker ROKS pool 2 → 3 → 2 per due worker, an HA pool (3 zones × 2)
+  workers; a worker that never joined the cluster as a Node and that a [CA rotation](./kubeconfig-and-security.md#ca-rotation)
+  replaces counts as none of them, because it never held capacity, so it does not hold a cycle back. A 1-worker IKS pool goes 1 → 2 → 1, a 2-worker ROKS pool 2 → 3 → 2 per due worker, an HA pool (3 zones × 2)
   2 → 3 → 2 per zone, replacing three workers per cycle.
 * **In place** (`maxSurge: 0` with `maxUnavailable` at least 1): each due worker is replaced with `replaceWorker`
   (`update=true`): IBM deletes it, then creates its replacement, so the pool runs short meanwhile

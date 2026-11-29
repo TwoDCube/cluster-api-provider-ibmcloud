@@ -408,18 +408,24 @@ the worker replacements; these are the cases that need you:
   every pool reports none left. While another pool still replaces workers the reason is `ReplacingWorkers`, and its
   message names the waiting pools the same way.
 * **`ReplacingWorkers` for long**: the message counts the workers left per pool. Look at each pool's `WorkersUpToDate`:
-  the replacements are ordinary drained replacements and wait for the same things (`DrainBlocked` for a
-  PodDisruptionBudget that allows no eviction, `WaitingForWorkloadCluster`, an autoscaled pool,
-  see [Workers do not roll or scale](#workers-do-not-roll-or-scale)). A pool "not counted yet" has not reconciled since
-  IBM created the new CA, or cannot read its Nodes. Workers that never joined the cluster as a Node and that IBM created
-  before the cutoff are replaced too, first in their pool, and no replace waits for them. A *replacement* that never
-  joins (the pool's `WorkersUpToDate` is `WaitingForReplacement` and names it "not yet deployed, normal and Ready")
-  holds its replace, and with it the pool's other replacements and the rotate, until its Node is Ready, as a
-  MachineDeployment rollout waits for a new Machine that never gets a Node. CAPIBM does not replace it again on its
-  own: IBM created it after the cutoff, so IBM's rotate does not count it, and a zone whose new workers cannot join
-  would loop. Check the worker (`ibmcloud ks worker get --cluster <id> --worker <worker>`) and the zone, repair what
-  keeps its Node from joining, or replace it yourself (`ibmcloud ks worker replace --cluster <id> --worker <worker>`);
-  the replace completes once its replacement's Node is Ready, and the rotation goes on.
+  the replacements are ordinary drained replacements, run as the pool's `spec.rollout.strategy` says, and wait for the
+  same things (`DrainBlocked` for a PodDisruptionBudget that allows no eviction, `WaitingForWorkloadCluster`, an
+  autoscaled pool, a surge that IBM refuses or does not fulfil, see [Workers do not roll or scale](#workers-do-not-roll-or-scale)
+  and [A rolling update does not surge](#a-rolling-update-does-not-surge)). A pool "not counted yet" has not reconciled
+  since IBM created the new CA, or cannot read its Nodes. Workers that never joined the cluster as a Node and that IBM
+  created before the cutoff are replaced too, first in their pool, and no replace waits for them: neither an in-place
+  replace nor a surge cycle, whose availability bound does not count them, because they never held capacity. With
+  `maxSurge: 0`, a *replacement* that never joins (the pool's `WorkersUpToDate` is `WaitingForReplacement` and names
+  it "not yet deployed, normal and Ready") holds its replace, and with it the pool's other replacements and the
+  rotate, until its Node is Ready, as a MachineDeployment rollout waits for a new Machine that never gets a Node.
+  CAPIBM does not replace it again on its own: IBM created it after the cutoff, so IBM's rotate does not count it, and
+  a zone whose new workers cannot join would loop. Check the worker
+  (`ibmcloud ks worker get --cluster <id> --worker <worker>`) and the zone, repair what keeps its Node from joining, or
+  replace it yourself (`ibmcloud ks worker replace --cluster <id> --worker <worker>`); the replace completes once its
+  replacement's Node is Ready, and the rotation goes on. Under the default surge strategy the new workers of a cycle
+  are the ones that must join: a new worker that is not available an hour after the growth makes the cycle give its
+  new workers back (`SurgeWorkerStuck`, which names the worker with IBM's state and message), and CAPIBM grows the
+  pool again with backoff while the rotate waits; check the zone the same way.
 * **`WaitingForUnmanagedWorkers`**: IBM refused the rotate with `Effc1` because the cluster has IBM pools no
   IBMCloudManagedMachinePool manages, which the message names with their worker counts (the Warning event
   `CARotationUnmanagedWorkers` says the same once). CAPIBM does not replace workers it does not manage: replace them
@@ -617,7 +623,9 @@ The default `spec.rollout.strategy` grows the pool by one worker per zone before
   names, and the cycle resizes the pool back once IBM lists it deleted.
 * **`WorkersNotReady`** during a cycle: removing a due worker now would leave fewer available workers than the desired
   workers minus `maxUnavailable`, because a worker that is not due became unavailable. The cycle's new workers stay up
-  and the Cluster's disruption token is released; repair or replace that worker, or raise `maxUnavailable`.
+  and the Cluster's disruption token is released; repair or replace that worker, or raise `maxUnavailable`. A worker
+  that never joined the cluster as a Node and that the control plane's CA rotation replaces is neither waited for nor
+  named: it never held capacity, and the cycle replaces it.
 * **`SurgeRefillIncomplete`** (Warning event): a cycle removed its workers and resized the pool back, but an hour later
   IBM had still not refilled a zone to the pool's size (`ReplacementNotCreated` reported it after 30 minutes) or a
   worker IBM re-created was not available. The cycle ended so as not to keep the Cluster's disruption token; the next
