@@ -105,7 +105,8 @@ func TestRunJanitorDeletesOnlyStalePrefixedClustersByID(t *testing.T) {
 func TestRunJanitorSendsEachClustersResourceGroup(t *testing.T) {
 	g := NewWithT(t)
 	fake := newFakeIBM(t)
-	old := ibmDate(janitorNow.Add(-5 * time.Hour))
+	// Older than JanitorMinimumAge, so that the janitor deletes each of them whatever the minimum is.
+	old := ibmDate(janitorNow.Add(-JanitorMinimumAge - time.Hour))
 	fake.clusters = []map[string]any{
 		ibmClusterInGroup("c0groupaaaaaaaaaaaaa", "capibm-e2e-old111-iks", old, "normal", "rg-a"),
 		ibmClusterInGroup("c0groupbbbbbbbbbbbbb", "capibm-e2e-old222-iks", old, "normal", "rg-b"),

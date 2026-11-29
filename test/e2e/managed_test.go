@@ -1241,7 +1241,7 @@ func (l *managedLane) upgrade(specCtx SpecContext) {
 	Expect(err).NotTo(HaveOccurred())
 	// The Automatic pool follows with the default strategy: one surge cycle for its 3 workers, 1 per zone.
 	follow := l.rolloutExpectation(ctx, c, initialPoolName, scaledDownReplicas)
-	sizes := startPoolSizeSampler(ctx, l.ibm.service, workload, cp.Status.ClusterID, initialPoolName)
+	sizes := startPoolSizeSampler(ctx, l.ibm.service, workload, cp.Status.ClusterID, l.ibm.resourceGroupID, initialPoolName)
 	Byf("Upgrading the control plane from %s to %s", cp.Spec.Version, target)
 	patch := client.MergeFrom(cp.DeepCopy())
 	cp.Spec.Version = target
@@ -1444,7 +1444,7 @@ func (l *managedLane) rolloutAfterWithBlockedDrain(specCtx SpecContext) {
 	Expect(pool.Status.Rollout.MaxSurgePerZone).To(HaveValue(Equal(int32(1))), "status.rollout.maxSurgePerZone")
 	Expect(pool.Status.Rollout.MaxUnavailable).To(HaveValue(Equal(int32(0))), "status.rollout.maxUnavailable")
 	recycle := l.rolloutExpectation(ctx, c, extraPoolName, extraPoolReplicas)
-	sizes := startPoolSizeSampler(ctx, l.ibm.service, workload, l.clusterID(ctx, c), extraPoolName)
+	sizes := startPoolSizeSampler(ctx, l.ibm.service, workload, l.clusterID(ctx, c), l.ibm.resourceGroupID, extraPoolName)
 	probe := startDisruptionProbe(ctx, workload)
 	after := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
 	Byf("Setting rollout.after of pool %s to %s", extraPoolName, after.Format(time.RFC3339))
@@ -1619,7 +1619,7 @@ func (l *managedLane) rolloutSurge(specCtx SpecContext) {
 	minor := l.controlPlaneMinorNow(ctx, c)
 	before := slices.Clone(pool.Spec.ProviderIDList)
 	surge := l.rolloutExpectation(ctx, c, rolloutPool.name, rolloutPool.replicas)
-	sizes := startPoolSizeSampler(ctx, l.ibm.service, workload, l.clusterID(ctx, c), rolloutPool.name)
+	sizes := startPoolSizeSampler(ctx, l.ibm.service, workload, l.clusterID(ctx, c), l.ibm.resourceGroupID, rolloutPool.name)
 	probe := startDisruptionProbe(ctx, workload)
 	after := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
 	Byf("Setting rollout.after of pool %s to %s with the default strategy", rolloutPool.name, after.Format(time.RFC3339))
@@ -1662,7 +1662,7 @@ func (l *managedLane) rolloutInPlace(specCtx SpecContext) {
 	before := slices.Clone(pool.Spec.ProviderIDList)
 	inPlace := l.rolloutExpectation(ctx, c, rolloutPool.name, rolloutPool.replicas)
 	inPlace.Surge, inPlace.MaxUnavailable = 0, 1
-	sizes := startPoolSizeSampler(ctx, l.ibm.service, workload, l.clusterID(ctx, c), rolloutPool.name)
+	sizes := startPoolSizeSampler(ctx, l.ibm.service, workload, l.clusterID(ctx, c), l.ibm.resourceGroupID, rolloutPool.name)
 	probe := startDisruptionProbe(ctx, workload)
 	after := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
 	Byf("Setting the in-place strategy (maxSurge 0, maxUnavailable 1) and rollout.after %s on pool %s",
@@ -1720,7 +1720,7 @@ func (l *managedLane) rolloutInPlaceTwo(specCtx SpecContext) {
 	clusterID := l.clusterID(ctx, c)
 	inPlace := l.rolloutExpectation(ctx, c, rolloutPool.name, rolloutPool.replicas)
 	inPlace.Surge, inPlace.MaxUnavailable = 0, 2
-	sizes := startPoolSizeSampler(ctx, l.ibm.service, workload, clusterID, rolloutPool.name)
+	sizes := startPoolSizeSampler(ctx, l.ibm.service, workload, clusterID, l.ibm.resourceGroupID, rolloutPool.name)
 	probe := startDisruptionProbe(ctx, workload)
 	after := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
 	Byf("Setting the in-place strategy (maxSurge 0, maxUnavailable 2) and rollout.after %s on pool %s",
@@ -1789,7 +1789,7 @@ func (l *managedLane) rolloutInPlaceTwo(specCtx SpecContext) {
 //   - clusterID is the IBM cluster.
 //   - ids are the worker IDs.
 func (l *managedLane) workerZones(ctx context.Context, g Gomega, clusterID string, ids []string) []string {
-	listed, err := l.ibm.service.ListWorkers(ctx, clusterID)
+	listed, err := l.ibm.service.ListWorkers(ctx, clusterID, l.ibm.resourceGroupID)
 	g.Expect(err).NotTo(HaveOccurred())
 	zones := make([]string, 0, len(ids))
 	for _, id := range ids {

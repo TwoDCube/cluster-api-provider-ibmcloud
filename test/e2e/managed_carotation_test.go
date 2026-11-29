@@ -310,7 +310,7 @@ func (l *managedLane) startCASurgeChecks(ctx context.Context, c client.Client, w
 			"(status.rollout.maxSurgePerZone)", pool.name)
 		Expect(want.MaxUnavailable).To(BeZero(), "pool %s keeps every worker available (status.rollout.maxUnavailable)", pool.name)
 		checks.expectations[pool.name] = want
-		checks.samplers[pool.name] = startPoolSizeSampler(ctx, l.ibm.service, workload, clusterID, pool.name)
+		checks.samplers[pool.name] = startPoolSizeSampler(ctx, l.ibm.service, workload, clusterID, l.ibm.resourceGroupID, pool.name)
 		checks.cycles[pool.name] = managedtools.NewSurgeCycles(pool.name)
 	}
 	return checks
