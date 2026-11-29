@@ -1,0 +1,11 @@
+{
+  "data": null,
+  "errors": [
+    {
+      "extensions": {
+        "code": "GRAPHQL_VALIDATION_FAILED"
+      },
+      "message": "input:7:1: Expected Name, found <EOF>\n"
+    }
+  ]
+}

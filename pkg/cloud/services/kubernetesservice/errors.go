@@ -115,7 +115,10 @@ const (
 	// request was sent (ErrCredentialsRejected). The caller invalidates that identity's authenticator.
 	ClassUnauthorized ErrorClass = "Unauthorized"
 	// ClassPermissionDenied is a 403 without a more specific row. That includes every 403 on UpdateMaster whose IBM
-	// code is not a recorded version-skip code (see ClassVersionSkipNotAllowed).
+	// code is not a recorded version-skip code (see ClassVersionSkipNotAllowed). It is also IBM's 404 A0022 on any
+	// operation (codeResourceGroupNotFound): the resource group of X-Auth-Resource-Group does not exist or the
+	// credentials cannot see it, a problem of spec.resourceGroup.id or of the credentials' access, never a cluster or
+	// pool that is gone.
 	ClassPermissionDenied ErrorClass = "PermissionDenied"
 	// ClassRateLimited is a 429; wait RateLimitBackoff before the next request.
 	ClassRateLimited ErrorClass = "RateLimited"
@@ -152,7 +155,11 @@ const (
 	ClassAutoscaled ErrorClass = "Autoscaled"
 	// ClassMasterUpdateAlreadyRequested is a 409 on UpdateMaster without a more specific code ("The specified value is
 	// already set on the cluster"): a re-POST before IBM shows the update as pending. Never an error; the caller keeps
-	// polling. A 409 E27fd is ClassCARotationInProgress instead: IBM took nothing then.
+	// polling. A 409 E27fd is ClassCARotationInProgress instead: IBM took nothing then. IBM's code for an update that is
+	// already pending is E0118 (codeMasterUpdatePending): observed on IBM Cloud 2026-11-29 (eu-de, IKS cx2.2x4/1.36.5_1537),
+	// IBM answered 409 E0118 "The master could not be updated. Wait a few minutes and try again." to every updateMaster
+	// after it had accepted one, whatever version was asked (the running minor too), and the pending update went on
+	// unchanged; so it is this class too, whatever its status.
 	ClassMasterUpdateAlreadyRequested ErrorClass = "MasterUpdateAlreadyRequested"
 	// ClassVersionSkipNotAllowed is a 403 on UpdateMaster whose IBM error code specifically identifies IBM's refusal
 	// to skip versions ("The master is more than two versions behind the targeted version"). No retry until the spec
@@ -164,7 +171,10 @@ const (
 	ClassVersionSkipNotAllowed ErrorClass = "VersionSkipNotAllowed"
 	// ClassCARotationInProgress is code E27fd on UpdateMaster (409, "The cluster master cannot be updated while a CA
 	// rotation is in progress."): IBM refuses a master update in every step of a CA rotation before rotation_complete
-	// (observed on IBM Cloud 2026-11-26, IKS 1.36 and ROKS 4.22). IBM took nothing, so it is never
+	// (observed on IBM Cloud 2026-11-26, IKS 1.36 and ROKS 4.22; observed on IBM Cloud 2026-11-29, eu-de, IKS
+	// cx2.2x4/1.36.5_1537, for an update to the next minor, which IBM offered, in create_in_progress,
+	// ready_for_rotation and rotating; on CreateCA and RotateCACertificate this class also takes IBM's answers that the
+	// rotation is in another step than the request needs, caRotationStepCodes). IBM took nothing, so it is never
 	// ClassMasterUpdateAlreadyRequested; the caller holds the update until the rotation completes. The same code on
 	// SetOutboundTrafficProtection, SetWorkerPoolOperatingSystem, CreateCA and RotateCACertificate is classified alike
 	// (not yet verified against IBM Cloud: whether IBM answers those operations with it); the caller asks again after a
@@ -172,7 +182,9 @@ const (
 	ClassCARotationInProgress ErrorClass = "CARotationInProgress"
 	// ClassMasterNotDeployed is code Ef9cc on UpdateMaster (400, "The master must be in the deployed state to perform and
 	// update."): IBM refuses a master update while the master is not deployed, for example while IBM refreshes it
-	// (observed on IBM Cloud 2026-11-26: masterState updating during a CA rotation step). IBM took nothing; the caller
+	// (observed on IBM Cloud 2026-11-26: masterState updating during a CA rotation step; and 2026-11-29, eu-de, IKS
+	// cx2.2x4/1.36.5_1537, for the next minor as for the own one, IBM checking the control plane's state before the CA
+	// rotation's). IBM took nothing; the caller
 	// requests the update again once IBM reports the master deployed. The same code on SetOutboundTrafficProtection,
 	// SetWorkerPoolOperatingSystem, CreateCA and RotateCACertificate is classified alike (not yet verified against IBM
 	// Cloud); the caller asks again after a wait.
@@ -221,6 +233,9 @@ const (
 	// codeMasterNotDeployed is IBM's "the master must be in the deployed state" code on updateMaster (400, observed on
 	// IBM Cloud 2026-11-26 while IBM refreshed the master).
 	codeMasterNotDeployed = "Ef9cc"
+	// codeMasterUpdatePending is IBM's "The master could not be updated. Wait a few minutes and try again." code on
+	// updateMaster while an update IBM accepted is pending (409, observed on IBM Cloud 2026-11-29).
+	codeMasterUpdatePending = "E0118"
 )
 
 // versionSkipRefusalCodes are the IBM error codes that specifically identify UpdateMaster's refusal to skip versions
@@ -228,6 +243,22 @@ const (
 // one is observed on IBM Cloud. Until then it is empty and every UpdateMaster 403 is ClassPermissionDenied. IBM's
 // description text is never a substitute for a code here. Read only: nothing assigns to it at run time.
 var versionSkipRefusalCodes []string
+
+// caRotationStepCodes are IBM's codes for a CA request that meets the rotation in another step than the request
+// needs. Observed on IBM Cloud 2026-11-29 (eu-de, IKS cx2.2x4/1.36.5_1537), each a 400 after which nothing had changed:
+//   - E4474 "Still in phase 1. Please wait for current CA Cert to complete before creating a new one.": createCA in
+//     create_in_progress (also createCA sent again after a 201 that was lost);
+//   - E0413 "Still in phase 3. ...": createCA in rotating;
+//   - E1955 "You must reload/update/replace all workers and download new certificates locally in order to revoke old CA
+//     Cert.": createCA in ready_for_rotation;
+//   - E0ade "The new CA certificate for this cluster is still processing. Wait a few minutes and try again.":
+//     rotateCACert in create_in_progress;
+//   - Ed6a3 "A CA certificate rotation is already in progress.": rotateCACert in rotating (also rotateCACert sent again
+//     after a 204 that was lost).
+//
+// None refuses the request's substance; each says to wait and read caCertRotationStatus again, so they are
+// ClassCARotationInProgress, never the terminal ClassBadRequest their status would give. Read only.
+var caRotationStepCodes = []string{"E4474", "E0413", "E1955", "E0ade", "Ed6a3"}
 
 // autoscaledPoolForbidden is the description IBM documents for a 403 on a resize or removal of an autoscaled pool. It
 // is the one row of Classify that matches description text, because a 403 on these operations has no code that tells
@@ -357,13 +388,14 @@ func Classify(op Operation, err error) ErrorClass {
 func classifyOperation(op Operation, apiErr *APIError) ErrorClass {
 	switch op {
 	case OpCreateCA, OpRotateCACertificate:
-		// A 404 is ClassNotFound like every 404, whatever its code: G0004 for a cluster IBM does not know (observed on IBM
-		// Cloud 2026-11-26), and A0006 for an existing cluster outside the account's default resource group when the
-		// request lacked X-Auth-Resource-Group (observed on IBM Cloud 2026-11-27). The class does not tell the two apart,
-		// so a caller does not read a 404 to a CA request as a missing cluster: its own GetCluster says whether the
-		// cluster exists. IBM's answer to a createCA while a rotation runs is not yet verified against IBM Cloud; CAPIBM
-		// sends createCA only for a cluster without a rotation or after rotation_complete, and classifies any refusal by
-		// its status after the rows of classifyCARequest.
+		// A 404 is ClassNotFound like every 404 but A0022, whatever its code: G0004 for a cluster IBM does not know
+		// (observed on IBM Cloud 2026-11-26), and A0006 for an existing cluster outside the account's default resource
+		// group when the request lacked X-Auth-Resource-Group (observed on IBM Cloud 2026-11-27). The class does not tell
+		// the two apart, so a caller does not read a 404 to a CA request as a missing cluster: its own GetCluster says
+		// whether the cluster exists. CAPIBM sends createCA only for a cluster without a rotation or after
+		// rotation_complete, but a createCA sent again after a lost 201, or a rotateCACert after a lost 204, meets the
+		// rotation's next step: IBM's answers then (caRotationStepCodes, observed on IBM Cloud 2026-11-29) are rows of
+		// classifyCARequest.
 		return classifyCARequest(op, apiErr)
 	case OpCreateCluster:
 		return classifyCreateCluster(apiErr)
@@ -386,9 +418,10 @@ func classifyOperation(op Operation, apiErr *APIError) ErrorClass {
 }
 
 // classifyUpdateMaster applies the UpdateMaster rows to apiErr. The live swagger documents a 409 and a 403 for
-// updateMaster only. The two codes observed on IBM Cloud 2026-11-26 come first, whatever the status: E27fd (409, a CA
-// rotation is in progress) and Ef9cc (400, the master is not deployed); IBM took nothing with either. Any other 409
-// is matched by operation and status; the 403 only together with a version-skip code.
+// updateMaster only. The codes observed on IBM Cloud come first, whatever the status: E27fd (409, a CA rotation is in
+// progress) and Ef9cc (400, the master is not deployed), 2026-11-26 and 2026-11-29, with which IBM took nothing, and
+// E0118 (409, an update IBM accepted is pending), 2026-11-29. Any other 409 is matched by operation and status; the
+// 403 only together with a version-skip code.
 //
 // Parameters:
 //   - apiErr is UpdateMaster's answer.
@@ -401,7 +434,8 @@ func classifyUpdateMaster(apiErr *APIError, skipCodes []string) ErrorClass {
 		return ClassCARotationInProgress
 	case apiErr.Code == codeMasterNotDeployed:
 		return ClassMasterNotDeployed
-	case apiErr.StatusCode == http.StatusConflict:
+	case apiErr.Code == codeMasterUpdatePending, apiErr.StatusCode == http.StatusConflict:
+		// E0118 is listed by its code so that the table states what was observed; IBM sent it with 409.
 		return ClassMasterUpdateAlreadyRequested
 	case apiErr.StatusCode == http.StatusForbidden && apiErr.Code != "" && slices.Contains(skipCodes, apiErr.Code):
 		// Only a code tells IBM's skip refusal apart from a missing role. The empty-code guard keeps a 403
@@ -513,6 +547,10 @@ func classifyCreateCluster(apiErr *APIError) ErrorClass {
 
 // classifyCARequest applies the CreateCA and RotateCACertificate rows to apiErr. On the rotate, code Effc1, whatever
 // the status (IBM answered 400), is ClassWorkersNotReplaced, never the terminal ClassBadRequest a 400 would otherwise be.
+// Then, on both, IBM's answers that the rotation is in another step than the request needs (caRotationStepCodes,
+// observed on IBM Cloud 2026-11-29, each a 400 that changed nothing) are ClassCARotationInProgress, whatever the status:
+// a request sent again after a lost answer meets them (createCA after its 201 gets E4474, rotateCACert after its 204
+// gets Ed6a3), and they mean "wait and read caCertRotationStatus again", never a refusal for an hour.
 // Then, on both, the answers that mean the cluster is busy, so that IBM took nothing and the request must wait rather
 // than be reported as refused for an hour: IBM's codes for a master that is not deployed (Ef9cc, a 400) and for a CA
 // rotation step in progress (E27fd, a 409) come first, whatever the status, as on UpdateMaster, where they were
@@ -532,6 +570,8 @@ func classifyCARequest(op Operation, apiErr *APIError) ErrorClass {
 	switch {
 	case op == OpRotateCACertificate && apiErr.Code == codeWorkersNotReplaced:
 		return ClassWorkersNotReplaced
+	case apiErr.Code != "" && slices.Contains(caRotationStepCodes, apiErr.Code):
+		return ClassCARotationInProgress
 	case apiErr.Code == codeMasterNotDeployed:
 		return ClassMasterNotDeployed
 	case apiErr.Code == codeCARotationInProgress:

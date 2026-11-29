@@ -62,7 +62,8 @@ func ibmDate(t time.Time) string {
 }
 
 // caTestCreateStep is how long the test's IBM create step takes (33 minutes, as on IKS on 2026-11-26). The cutoff of
-// the worker replacement is the step's start, IBM's create trigger (Confirmed by the IKS API team, 2026-11-28), not its end.
+// the worker replacement is the step's end, because IBM's Effc1 check counted a worker created during the step
+// (observed on IBM Cloud 2026-11-29; managed.CARotationReplaceWorkersCutoff).
 const caTestCreateStep = 33 * time.Minute
 
 // caReady returns the test's IBM cluster in ready_for_rotation for a create step that began at start.
@@ -165,8 +166,9 @@ func TestControlPlaneCARotation(t *testing.T) {
 		g := NewWithT(t)
 		f := newCARotationFixture(t, nil)
 		start := caTestRotateAfter.Add(time.Minute)
-		// The cutoff is IBM's create trigger (H7); the create step ends caTestCreateStep later.
-		cutoff, createEnd := start, start.Add(caTestCreateStep)
+		// The cutoff is the end of IBM's create step, caTestCreateStep after its trigger (CARotationReplaceWorkersCutoff).
+		createEnd := start.Add(caTestCreateStep)
+		cutoff := createEnd
 		rotate := createEnd.Add(40 * time.Minute)
 
 		// The request: the record is on the API server before createCA goes out.
@@ -272,8 +274,9 @@ func TestControlPlaneCARotation(t *testing.T) {
 	t.Run("Effc1_waits_five_minutes_names_the_unmanaged_pools_and_warns_once", func(t *testing.T) {
 		g := NewWithT(t)
 		start := caTestRotateAfter.Add(time.Minute)
-		// The cutoff is IBM's create trigger (H7); the create step ends caTestCreateStep later.
-		cutoff, createEnd := start, start.Add(caTestCreateStep)
+		// The cutoff is the end of IBM's create step, caTestCreateStep after its trigger (CARotationReplaceWorkersCutoff).
+		createEnd := start.Add(caTestCreateStep)
+		cutoff := createEnd
 		f := newCARotationFixture(t, func(objs *cpObjects) {
 			objs.cp.Status.CertificateAuthority.Rotation = controlplanev1.CertificateAuthorityRotation{
 				RequestedAfter: metav1.NewTime(caTestRotateAfter), StartTime: metav1.NewTime(start), Step: "ready_for_rotation",
@@ -478,8 +481,9 @@ func TestControlPlaneCARotation(t *testing.T) {
 func caReadyFixture(t *testing.T) (*cpFixture, time.Time, time.Time) {
 	t.Helper()
 	start := caTestRotateAfter.Add(time.Minute)
-	// The cutoff is IBM's create trigger (H7); the create step ends caTestCreateStep later.
-	cutoff, createEnd := start, start.Add(caTestCreateStep)
+	// The cutoff is the end of IBM's create step, caTestCreateStep after its trigger (CARotationReplaceWorkersCutoff).
+	createEnd := start.Add(caTestCreateStep)
+	cutoff := createEnd
 	f := newCARotationFixture(t, func(objs *cpObjects) {
 		objs.cp.Status.CertificateAuthority.Rotation = controlplanev1.CertificateAuthorityRotation{
 			RequestedAfter: metav1.NewTime(caTestRotateAfter), StartTime: metav1.NewTime(start), CreateRequestTime: metav1.NewTime(start),
@@ -1019,8 +1023,9 @@ func bindingTimeForTest(t time.Time) string {
 func testCARotationWaitsForAManualPool(t *testing.T) {
 	g := NewWithT(t)
 	start := caTestRotateAfter.Add(time.Minute)
-	// The cutoff is IBM's create trigger (H7); the create step ends caTestCreateStep later.
-	cutoff, createEnd := start, start.Add(caTestCreateStep)
+	// The cutoff is the end of IBM's create step, caTestCreateStep after its trigger (CARotationReplaceWorkersCutoff).
+	createEnd := start.Add(caTestCreateStep)
+	cutoff := createEnd
 	f := newCARotationFixture(t, func(objs *cpObjects) {
 		objs.cp.Status.CertificateAuthority.Rotation = controlplanev1.CertificateAuthorityRotation{
 			RequestedAfter: metav1.NewTime(caTestRotateAfter), StartTime: metav1.NewTime(start), Step: "ready_for_rotation",
@@ -1039,10 +1044,11 @@ func testCARotationWaitsForAManualPool(t *testing.T) {
 	g.Expect(err).NotTo(HaveOccurred())
 	expectRequeueWithin(g, result, 330*time.Second)
 	condition := f.caCondition(g, metav1.ConditionFalse, "WaitingForWorkerRollout")
+	// The listing of the create step lies before the cutoff, the end of the step, so the message names the cutoff alone.
 	g.Expect(condition.Message).To(ContainSubstring("left: " + cpTestName + "-default: 2 workers, waiting for its spec.rollout.after " +
 		"(Manual policy); CAPIBM replaces no worker of a Manual pool on its own: set spec.rollout.after of " + cpTestName +
-		"-default to a time after " + start.Add(time.Second).UTC().Format(time.RFC3339) + " (when CAPIBM listed the cluster's " +
-		"workers for the rotation; the cutoff is " + cutoff.UTC().Format(time.RFC3339) + ")"))
+		"-default to a time after " + cutoff.UTC().Format(time.RFC3339) + ", which replaces the workers"))
+	g.Expect(condition.Message).NotTo(ContainSubstring("when CAPIBM listed the cluster's workers"))
 
 	// The owner sets spec.rollout.after to now, after the cutoff: the pool replaces its workers, the same count is progress.
 	pool := &infrav1.IBMCloudManagedMachinePool{}

@@ -45,10 +45,11 @@ import (
 // This file is the CA rotation step of the control plane flow. The owner asks for a rotation declaratively, with
 // spec.certificateAuthority.rotateAfter, and CAPIBM carries out all of it: it asks IBM for a new CA (createCA), waits
 // through IBM's create step (30 to 50 minutes, masterState "updating"), during which it lists the cluster's workers once
-// (IBM reports no creation date for a worker, and the listing tells the pools which workers IBM had created by the
-// cutoff, the create's trigger), lets every IBMCloudManagedMachinePool of the Cluster replace the workers IBM created
-// before the cutoff, also those that never joined as a Node, through the drained replacement path (the pool rollout's
-// CA cutoff, one disruption per Cluster), asks IBM to rotate to the new CA (rotateCACert) once every pool reports its
+// (IBM reports no creation date for a worker, and the listing tells the pools which workers IBM had created when the
+// rotation began), lets every IBMCloudManagedMachinePool of the Cluster replace the workers IBM created before the
+// cutoff (the end of IBM's create step, CARotationReplaceWorkersCutoff), also those that never joined as a Node,
+// through the drained replacement path (the pool rollout's CA cutoff, one disruption per Cluster), asks IBM to rotate
+// to the new CA (rotateCACert) once every pool reports its
 // workers replaced, and waits for rotation_complete. The kubeconfig step refreshes the kubeconfig at every step on its
 // own (the ca-rotation-marker annotation), and the version step holds control plane minor updates while IBM
 // rotates (DecideMasterAction row 4), because IBM refuses them then; IBM's own patches, which IBM applies during a
@@ -392,11 +393,11 @@ type CARotationAction struct {
 //     worker and remove the old CA whenever someone runs IBM's create step by hand.
 //   - Row 5. create_in_progress: the record's startTime is IBM's trigger date; CreatingCertificateAuthority, polled
 //     every minute (IntervalCARotation). The first time CAPIBM sees the step, it lists the cluster's workers
-//     (NeedsWorkers) and records the listing (CARotationClusterWorkers), after the cutoff (seconds after it when CAPIBM
-//     sent the createCA): IBM reports no creation date for a worker, and the listing tells the pools which workers IBM
-//     had created when the rotation began.
+//     (NeedsWorkers) and records the listing (CARotationClusterWorkers), seconds after IBM's trigger when CAPIBM sent the
+//     createCA, before the cutoff: IBM reports no creation date for a worker, and the listing tells the pools which
+//     workers IBM had created when the rotation began.
 //   - Row 6. ready_for_rotation: the record's startTime is IBM's trigger date and replaceWorkersCreatedBefore the
-//     cutoff (CARotationReplaceWorkersCutoff, the same trigger date), which the pools read together with IBM's listing
+//     cutoff (CARotationReplaceWorkersCutoff, the end of the create step), which the pools read together with IBM's listing
 //     of the cluster's workers. A rotation whose create step CAPIBM did not see is listed now (NeedsWorkers, step
 //     ready_for_rotation), and until that listing is on record the record carries no cutoff, so that no pool counts for
 //     the cutoff without the listing (decideReady). With the pools listed (NeedsPools after that), a managed pool is
@@ -716,10 +717,10 @@ func (in CARotationInput) decideCreating(record controlplanev1.CertificateAuthor
 // (caRotationListingFor; it is taken once per rotation), one without a listing gets this reconcile's (Workers), taken at
 // step. IBM reports no creation date for a worker, and IBM's rotate waits for every worker it lists that it created
 // before the cutoff, also one that never joined the cluster as a Node: the listing is how the pools tell those workers
-// (CARotationCutoff). Taken in create_in_progress it is taken after the cutoff (the trigger date; seconds after it when
-// CAPIBM sent the createCA, later when CAPIBM first saw the step later), so every worker in it counts as created before
-// the cutoff (CARotationListing.DuringCreate says what that costs); taken in ready_for_rotation, because CAPIBM did not see the create step, only
-// a worker in it that never joined does (the others count by their Nodes).
+// (CARotationCutoff). Taken in create_in_progress it is taken before the cutoff, the end of the step (seconds after IBM's
+// trigger when CAPIBM sent the createCA, later when CAPIBM first saw the step later), so every worker in it counts as
+// created before the cutoff (CARotationListing.DuringCreate); taken in ready_for_rotation, because CAPIBM did not see
+// the create step, only a worker in it that never joined does (the others count by their Nodes).
 //
 // Parameters:
 //   - record: the record so far, for the rotation IBM runs.
@@ -1255,8 +1256,10 @@ const caMaxIBMDescription = 400
 //   - 400 Effc1 to the rotate (ClassWorkersNotReplaced): IBM wants more workers replaced. WaitingForUnmanagedWorkers when
 //     the cluster has IBM pools no IBMCloudManagedMachinePool manages, else WaitingForIBM, quoting IBM's description;
 //     the rotate is sent again caRotateRetry after this request. Never terminal.
-//   - IBM's busy answers (ClassMasterNotDeployed: Ef9cc; ClassCARotationInProgress: E27fd; ClassOperationInProgress: any
-//     other 409): IBM took nothing. WaitingForIBM with IBM's answer and what it means, never terminal; the request is
+//   - IBM's busy answers (ClassMasterNotDeployed: Ef9cc; ClassCARotationInProgress: E27fd, and IBM's answers that the
+//     rotation is in another step than the request needs, E4474, E0413, E1955, E0ade and Ed6a3, which a request sent
+//     again after a lost answer meets, observed on IBM Cloud 2026-11-29; ClassOperationInProgress: any other 409): IBM
+//     took nothing. WaitingForIBM with IBM's answer and what it means, never terminal; the request is
 //     sent again when its hold ends, caCreateGrace after a createCA and caRotateRetry after a rotateCACert, for which its
 //     record already holds it. A busy master is no refusal: CAPIBM's other day-2 requests (a master update, an outbound
 //     traffic protection change) and IBM's own master patches refresh the master, and a CA request that meets such a
@@ -1594,7 +1597,11 @@ func (s *ControlPlaneScope) caRotationInput(c *kubernetesservice.Cluster) CARota
 // minor updates (Confirmed by the IKS API team, 2026-11-28), so nothing of the rotation waits for a patch. That holds
 // also while spec.version asks for a newer minor that the version step does not request yet because of that patch: the
 // minor is not in flight, so the rotation starts first and the minor follows once it has completed (a minor CAPIBM has
-// already requested still goes first, as D-dca-9 decided).
+// already requested still goes first, as D-dca-9 decided). Holding the start for a minor in flight is CAPIBM's choice,
+// not IBM's rule: observed on IBM Cloud 2026-11-29 (eu-de, IKS cx2.2x4/1.36.5_1537), IBM took a createCA while a minor
+// update it had accepted was pending and ran both as one control plane operation of 41.5 minutes that ended on the new
+// minor in ready_for_rotation. CAPIBM keeps one operation at a time, each with its own condition, and a minor CAPIBM
+// requested that IBM does not show yet is never met by a rotation that started first, which IBM would refuse it for.
 //
 // Parameters:
 //   - cp is the control plane after this reconcile's master version step.

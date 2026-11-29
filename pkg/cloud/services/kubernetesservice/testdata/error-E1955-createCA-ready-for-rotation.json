@@ -1,0 +1,6 @@
+{
+  "incidentID": "00000000-0000-4000-8000-0000000000a6",
+  "code": "E1955",
+  "description": "You must reload/update/replace all workers and download new certificates locally in order to revoke old CA Cert.",
+  "type": "BadRequest"
+}

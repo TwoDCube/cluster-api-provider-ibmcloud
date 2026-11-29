@@ -758,6 +758,42 @@ func TestCARotationRequests(t *testing.T) {
 		service, _ := newTestService(t, fake)
 		g.Expect(Classify(OpCreateCA, service.CreateCA(context.Background(), testIKSClusterID, testResourceGroupID))).To(Equal(ClassBadRequest))
 	})
+
+	// IBM's answers to a CA request that meets the rotation in another step (observed on IBM Cloud 2026-11-29, eu-de, IKS
+	// cx2.2x4/1.36.5_1537; the scrubbed live bodies): each a 400 after which nothing had changed, so a wait, never a
+	// refusal held for an hour.
+	stepAnswers := []struct {
+		name, fixture, code string
+		op                  Operation
+	}{
+		{name: "CreateCA in create_in_progress (also after a lost 201)", fixture: "error-E4474-createCA-create-in-progress.json",
+			code: "E4474", op: OpCreateCA},
+		{name: "CreateCA in ready_for_rotation", fixture: "error-E1955-createCA-ready-for-rotation.json", code: "E1955", op: OpCreateCA},
+		{name: "CreateCA in rotating", fixture: "error-E0413-createCA-rotating.json", code: "E0413", op: OpCreateCA},
+		{name: "RotateCACertificate in create_in_progress", fixture: "error-E0ade-rotateCACert-create-in-progress.json",
+			code: "E0ade", op: OpRotateCACertificate},
+		{name: "RotateCACertificate in rotating (also after a lost 204)", fixture: "error-Ed6a3-rotateCACert-rotating.json",
+			code: "Ed6a3", op: OpRotateCACertificate},
+	}
+	for _, tc := range stepAnswers {
+		t.Run(tc.name+" is CARotationInProgress (live "+tc.code+")", func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, reply(http.StatusBadRequest, fixture(t, tc.fixture)))
+			service, _ := newTestService(t, fake)
+			var err error
+			if tc.op == OpCreateCA {
+				err = service.CreateCA(context.Background(), testIKSClusterID, testResourceGroupID)
+			} else {
+				err = service.RotateCACertificate(context.Background(), testIKSClusterID, testResourceGroupID)
+			}
+			g.Expect(Classify(tc.op, err)).To(Equal(ClassCARotationInProgress))
+			var apiErr *APIError
+			g.Expect(errors.As(err, &apiErr)).To(BeTrue())
+			g.Expect(apiErr.StatusCode).To(Equal(http.StatusBadRequest))
+			g.Expect(apiErr.Code).To(Equal(tc.code))
+			g.Expect(fake.received()).To(HaveLen(1))
+		})
+	}
 }
 
 // syncBuffer is a bytes.Buffer safe for the logger's writes.

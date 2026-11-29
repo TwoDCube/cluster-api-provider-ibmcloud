@@ -1,0 +1,10 @@
+{
+  "errors": [
+    {
+      "message": "The provided authorization token is not valid.",
+      "extensions": {
+        "code": "E1f3f"
+      }
+    }
+  ]
+}

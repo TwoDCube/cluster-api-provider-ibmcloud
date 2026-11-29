@@ -990,8 +990,8 @@ func TestDecideMasterAction(t *testing.T) {
 				return in
 			}},
 
-		// The path numbering row: which numbers IBM sends for an OpenShift master is not yet verified against IBM Cloud,
-		// so a path numbered for the other product is reported, never read as "nothing listed".
+		// The path numbering row, a guard: IBM sends OpenShift's numbers for an OpenShift control plane (observed on IBM
+		// Cloud 2026-11-29), and a path numbered for the other product would be reported, never read as "nothing listed".
 		{name: "an OpenShift master whose path lists Kubernetes numbers is not decided on",
 			reason: controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateIBMAPIErrorReason,
 			message: []string{"CAPIBM cannot read IBM's upgrade path for IBM cluster roksclusterid0000002: it lists " +
@@ -2027,6 +2027,12 @@ func TestMasterUpgradePathFailure(t *testing.T) {
 		{name: "a 429 is reported and asked again after Retry-After", in: iks, err: apiErr(http.StatusTooManyRequests, ""),
 			wantReason:  controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateIBMAPIErrorReason,
 			wantMessage: prefix + "IBM answered HTTP 429" + waits + "; CAPIBM asks again once IBM's Retry-After has passed" + log},
+		// IBM's GraphQL API answers a token it does not accept with HTTP 200 and E1f3f (observed on IBM Cloud 2026-11-29):
+		// handled as the REST API's 401.
+		{name: "GraphQL E1f3f, IBM's answer to a token it does not accept, renews the credentials", in: iks, err: graphQLErr("E1f3f"),
+			wantReason: controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateIBMAPIErrorReason,
+			wantMessage: prefix + "IBM answered with GraphQL errors (code E1f3f)" + waits + "; CAPIBM renews the credentials and " +
+				"asks again at the next poll of the control plane" + log},
 		{name: "a 401 is reported and asked again with renewed credentials", in: iks, err: apiErr(http.StatusUnauthorized, ""),
 			wantReason: controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateIBMAPIErrorReason,
 			wantMessage: prefix + "IBM answered HTTP 401" + waits + "; CAPIBM renews the credentials and asks again at the next " +
@@ -2048,8 +2054,8 @@ func TestMasterUpgradePathFailure(t *testing.T) {
 		{name: "IBM's answer without the cluster", in: iks,
 			err:        fmt.Errorf("%w iksclusterid00000001", kubernetesservice.ErrUpgradePathClusterNotFound),
 			wantReason: controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateIBMAPIErrorReason,
-			wantMessage: prefix + "IBM returned no cluster for its ID and resource group (spec.resourceGroup.id of the " +
-				"IBMCloudManagedCluster)" + waits + "; CAPIBM asks again at the next poll of the control plane" + log},
+			wantMessage: prefix + "IBM returned no cluster for its ID (IBM's GraphQL API does not read the resource group, " +
+				"so spec.resourceGroup.id is not the cause)" + waits + "; CAPIBM asks again at the next poll of the control plane" + log},
 		{name: "a request CAPIBM refused to send", in: iks,
 			err:         fmt.Errorf("%w: ListMasterUpgrades: the resource group ID is empty", kubernetesservice.ErrInvalidRequest),
 			wantReason:  controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateIBMAPIErrorReason,

@@ -27,8 +27,24 @@ package kubernetesservice
 //     fixtures' placeholder iksclusterid00000001: the body ListMasterUpgrades must send.
 //
 // The same capture read the field types through GraphQL introspection (KubernetesControlPlaneVersion: major, minor,
-// patch and build Int!, flavor String). No non-empty possibleUpgrades was observed, so the answers that list versions
-// below are built from that schema with chosen values; they are marked "synthetic".
+// patch and build Int!, flavor String).
+//
+// Read-only probes on 2026-11-29 (eu-de; IBM's CLI query byte for byte, with the cluster's resource group unless a
+// fixture says otherwise), IBM's answers unchanged (they carry no identifier):
+//
+//   - graphql-possibleUpgrades-iks-next-minor.json: an IKS control plane on 1.36.5_1537, one minor below the newest
+//     (HTTP 200): one entry, 1.37.1_1517, flavor null.
+//   - graphql-possibleUpgrades-roks-next-minor.json: a ROKS control plane on 4.21.35_1537_openshift, one minor below
+//     the newest (HTTP 200): one entry, 4.22.16_1526, flavor "openshift".
+//   - graphql-error-E1f3f-invalid-token.json: a token that is no token (HTTP 200; the same for a tampered and an
+//     expired token).
+//   - graphql-error-E4548-no-authorization.json: no Authorization header (HTTP 200), a null node next to the error.
+//   - graphql-error-400-syntax.json and graphql-error-400-unknown-field.json: the query cut off, and an extra field
+//     (HTTP 400, GRAPHQL_VALIDATION_FAILED).
+//   - graphql-error-missing-variable.json: no $id (HTTP 200, an error whose extensions is null).
+//
+// The answers that list several versions, or versions of minors IBM did not offer then, are built from the schema with
+// chosen values; they are marked "synthetic".
 
 import (
 	"context"
@@ -93,6 +109,16 @@ func TestListMasterUpgradesAnswers(t *testing.T) {
 			want: []MasterUpgradeVersion{},
 		},
 		{
+			name: "live: an IKS control plane one minor below the newest lists the next minor at IBM's newest patch, flavor null",
+			body: fixture(t, "graphql-possibleUpgrades-iks-next-minor.json"),
+			want: []MasterUpgradeVersion{{Major: 1, Minor: 37, Patch: 1, Build: 1517}},
+		},
+		{
+			name: "live: a ROKS control plane lists OpenShift's numbers with flavor openshift, a build lower than its own",
+			body: fixture(t, "graphql-possibleUpgrades-roks-next-minor.json"),
+			want: []MasterUpgradeVersion{{Major: 4, Minor: 22, Patch: 16, Build: 1526, Flavor: "openshift"}},
+		},
+		{
 			name: "synthetic: an IKS master one minor and one patch behind",
 			body: upgradesAnswer(`[{"major": 1, "minor": 36, "patch": 6, "build": 1550, "flavor": null},
 				{"major": 1, "minor": 37, "patch": 1, "build": 1517}]`),
@@ -133,6 +159,9 @@ func TestListMasterUpgradesUnknownCluster(t *testing.T) {
 	g.Expect(err).To(MatchError(ErrUpgradePathClusterNotFound))
 	g.Expect(err.Error()).To(ContainSubstring(testIKSClusterID))
 	g.Expect(err.Error()).To(ContainSubstring("X-Auth-Resource-Group " + testResourceGroupID))
+	// IBM's GraphQL API does not read the header (observed on IBM Cloud 2026-11-29), so the message never blames it.
+	g.Expect(err.Error()).To(ContainSubstring("which IBM's GraphQL API does not read"))
+	g.Expect(err.Error()).NotTo(ContainSubstring("another resource group"))
 	g.Expect(Classify(OpListMasterUpgrades, err)).To(Equal(ClassNotFound), "a null node is IBM's not-found answer")
 }
 
@@ -157,6 +186,41 @@ func TestListMasterUpgradesGraphQLErrors(t *testing.T) {
 			`"KubernetesControlPlane". [incident req-1] (IBM's GraphQL API at ` + fake.server.URL + `/unsafe/graphql)`))
 		g.Expect(Classify(OpListMasterUpgrades, err)).To(Equal(ClassBadRequest))
 	})
+
+	// IBM's live answers of 2026-11-29 in a 200: two of its own codes for a request it does not authenticate, and an
+	// error without extensions for a missing variable.
+	live := []struct {
+		name, fixture string
+		// wantCode and wantMessage are the GraphQLError's.
+		wantCode, wantMessage string
+		want                  ErrorClass
+	}{
+		{name: "a token IBM does not accept (also a tampered or an expired one) is Unauthorized",
+			fixture: "graphql-error-E1f3f-invalid-token.json", wantCode: "E1f3f",
+			wantMessage: "The provided authorization token is not valid.", want: ClassUnauthorized},
+		{name: "no Authorization header is Unauthorized, never a missing cluster, although the node is null",
+			fixture: "graphql-error-E4548-no-authorization.json", wantCode: "E4548",
+			wantMessage: "The authorization header is not specified.", want: ClassUnauthorized},
+		{name: "a missing variable has no code and stays Unknown", fixture: "graphql-error-missing-variable.json",
+			wantMessage: "argument 'id' is required", want: ClassUnknown},
+	}
+	for _, tc := range live {
+		t.Run("live: "+tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, replyWithHeaders(http.StatusOK, map[string]string{"X-Request-Id": "req-live"},
+				fixture(t, tc.fixture)))
+			service, _ := newTestService(t, fake)
+			upgrades, err := service.ListMasterUpgrades(context.Background(), testIKSClusterID, testResourceGroupID)
+			g.Expect(upgrades).To(BeNil())
+			g.Expect(errors.Is(err, ErrUpgradePathClusterNotFound)).To(BeFalse(),
+				"the errors are read before the data, so a credential problem never reads as a missing cluster")
+			var graphQLErr *GraphQLError
+			g.Expect(errors.As(err, &graphQLErr)).To(BeTrue(), "got %v", err)
+			g.Expect(*graphQLErr).To(Equal(GraphQLError{Operation: OpListMasterUpgrades, StatusCode: http.StatusOK,
+				Code: tc.wantCode, Message: tc.wantMessage, Count: 1, IncidentID: "req-live"}))
+			g.Expect(Classify(OpListMasterUpgrades, err)).To(Equal(tc.want))
+		})
+	}
 
 	// The GraphQL specification makes an error an object with a string message; an answer that carries errors of
 	// another shape is still not one CAPIBM may decide on, so the entries count whatever they hold.
@@ -194,6 +258,8 @@ func TestListMasterUpgradesGraphQLErrors(t *testing.T) {
 		code string
 		want ErrorClass
 	}{
+		{code: "E1f3f", want: ClassUnauthorized},
+		{code: "E4548", want: ClassUnauthorized},
 		{code: "UNAUTHENTICATED", want: ClassUnauthorized},
 		{code: "FORBIDDEN", want: ClassPermissionDenied},
 		{code: "NOT_FOUND", want: ClassNotFound},
@@ -231,6 +297,13 @@ func TestListMasterUpgradesHTTPErrors(t *testing.T) {
 		{name: "a 400 with GraphQL errors keeps the first error as code and description", status: http.StatusBadRequest,
 			body: []byte(`{"errors": [{"message": "Syntax Error", "extensions": {"code": "GRAPHQL_PARSE_FAILED"}}]}`),
 			want: ClassBadRequest, wantCode: "GRAPHQL_PARSE_FAILED", wantDescription: "Syntax Error"},
+		{name: "live: a syntax error is IBM's 400 GRAPHQL_VALIDATION_FAILED, a BadRequest", status: http.StatusBadRequest,
+			body: fixture(t, "graphql-error-400-syntax.json"), want: ClassBadRequest, wantCode: "GRAPHQL_VALIDATION_FAILED",
+			wantDescription: "input:7:1: Expected Name, found <EOF>"},
+		{name: "live: an unknown field is IBM's 400 GRAPHQL_VALIDATION_FAILED, a BadRequest", status: http.StatusBadRequest,
+			body: fixture(t, "graphql-error-400-unknown-field.json"), want: ClassBadRequest,
+			wantCode:        "GRAPHQL_VALIDATION_FAILED",
+			wantDescription: `input:11:6: Cannot query field "noSuchField" on type "KubernetesControlPlaneVersion".`},
 		{name: "IBM's own error members win over GraphQL errors", status: http.StatusBadRequest,
 			body: []byte(`{"code": "E0001", "description": "Bad request", "errors": [{"message": "other"}]}`),
 			want: ClassBadRequest, wantCode: "E0001", wantDescription: "Bad request"},
@@ -413,6 +486,10 @@ func TestMasterUpgradeVersionString(t *testing.T) {
 func TestGraphQLErrorClasses(t *testing.T) {
 	g := NewWithT(t)
 	want := map[string]ErrorClass{
+		// IBM's own codes, observed on IBM Cloud 2026-11-29.
+		"E1f3f": ClassUnauthorized,
+		"E4548": ClassUnauthorized,
+		// Apollo Server's codes, which IBM sent in none of the probes.
 		"UNAUTHENTICATED":           ClassUnauthorized,
 		"FORBIDDEN":                 ClassPermissionDenied,
 		"NOT_FOUND":                 ClassNotFound,

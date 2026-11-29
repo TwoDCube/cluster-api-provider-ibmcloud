@@ -1,0 +1,12 @@
+{
+  "data": null,
+  "errors": [
+    {
+      "extensions": null,
+      "message": "argument 'id' is required",
+      "path": [
+        "node"
+      ]
+    }
+  ]
+}

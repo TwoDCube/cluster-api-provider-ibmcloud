@@ -1,0 +1,17 @@
+{
+  "data": {
+    "node": {
+      "controlPlane": {
+        "possibleUpgrades": [
+          {
+            "build": 1517,
+            "flavor": null,
+            "major": 1,
+            "minor": 37,
+            "patch": 1
+          }
+        ]
+      }
+    }
+  }
+}

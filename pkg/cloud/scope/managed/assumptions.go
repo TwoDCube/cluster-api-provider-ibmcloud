@@ -911,25 +911,33 @@ func ParseCARotationDate(field, value string) (time.Time, error) {
 }
 
 // CARotationReplaceWorkersCutoff returns the cutoff of the worker replacement of a CA rotation, from the cluster IBM
-// reports in ready_for_rotation: the start of IBM's create step, actionTriggerDate. Every worker of the cluster that IBM
-// created before it is to be replaced before IBM takes the rotate.
-// Confirmed by the IKS API team (2026-11-28): IBM's Effc1 check compares the workers with the create trigger (this
-// date), and it counts every worker IBM lists, also one that never joined the cluster as a Node. This reverses the
-// earlier default, the end of the create step (actionCompletedDate), which replaced every worker created during the
-// 30 to 50 minutes of the step once more than IBM needs.
+// reports in ready_for_rotation: the end of IBM's create step, actionCompletedDate. Every worker of the cluster that
+// IBM created before it is to be replaced before IBM takes the rotate.
+// Confirmed by the IKS API team (2026-11-28): IBM's Effc1 check compares the workers with "the create trigger", and
+// it counts every worker IBM lists, also one that never joined the cluster as a Node.
+// Observed on IBM Cloud 2026-11-29 (eu-de, IKS cx2.2x4/1.36.5_1537): the moment IBM's check compares with is NOT
+// caCertRotationStatus.actionTriggerDate. A worker IBM created by a resize 3 minutes after actionTriggerDate, during
+// the create step (trigger 12:01:21Z, worker created 12:04:22Z, step completed 12:35:20Z), was counted: with only
+// that worker and one created at ready_for_rotation left, rotateCACert answered 400 Effc1 twice (the second 5 minutes
+// after the last pre-trigger worker was gone), and once that worker was removed it answered 204 at once, nothing else
+// having changed. A cutoff at actionTriggerDate would leave such a worker unreplaced, and the rotation would wait on
+// Effc1 for good; any pool growth during the 30 to 50 minutes of the step makes one (a scale-up, an autoscaler, a
+// replacement for another reason). The answer fits the end of the step and equally the moment IBM published the new
+// CA (about 20 minutes into the step, observed on IBM Cloud 2026-11-26); the probe created no worker between the two,
+// so it cannot tell them apart. CAPIBM therefore uses the end of the step, the later of the two and the date IBM
+// reports: it replaces every worker IBM's check can count, at the cost of replacing a worker created after IBM
+// published the new CA once more than IBM may need.
 // Observed on IBM Cloud 2026-11-26 (IKS 1.36 in eu-de): IBM refused the rotate with 400 Effc1 until every worker that
 // existed when the create step began had been replaced (0 of 2 and 1 of 2 were refused, 2 of 2 accepted). IBM reports
 // no creation date for a worker (CARotationMaxListedWorkers says how CAPIBM tells which workers IBM created before the
-// cutoff). The trigger date can be read again from IBM after clusterctl move, and every replacement CAPIBM makes is
-// requested after it.
-// Not yet verified against IBM Cloud: that a worker IBM creates during the create step, after the trigger, keeps working
-// once the rotate has removed the old CA. IBM showed the new CA, cross-signed by the old one, only about 20 minutes into
-// the step (CARotationStatusCreateInProgress), so such a worker may have joined with the old CA's bundle; the earlier
-// completion-date default replaced it for that reason. Default: IBM's check is IBM's statement of which workers the
-// rotate needs replaced, so a worker it does not count is left as it is (the IKS API team's answer names the date the
-// check compares with, not this). Fallback: a worker that fails after the rotate is replaced by its pool's
-// spec.rollout.after (any policy), and should IBM say that such workers need replacing, the cutoff returns to
-// actionCompletedDate.
+// cutoff). The completed date can be read again from IBM after clusterctl move, and every replacement CAPIBM makes for
+// the rotation is requested after it.
+// Not yet verified against IBM Cloud: which moment "the create trigger" names. Default: actionCompletedDate.
+// Fallback: should IBM name an earlier moment that it reports, the cutoff moves to it here (one line), and the pools
+// replace fewer workers. A worker IBM creates during the step after CAPIBM's listing and whose Node joins only after
+// the step ended, or never, is not counted (neither its Node nor the listing places it before the cutoff); should IBM
+// count it, IBM answers Effc1 and the condition quotes it (the book's CA rotation troubleshooting says how to replace
+// such a worker).
 //
 // Parameters:
 //   - c: the cluster as GetCluster returned it; its status must be ready_for_rotation.
@@ -944,7 +952,7 @@ func CARotationReplaceWorkersCutoff(c *kubernetesservice.Cluster) (time.Time, er
 		return time.Time{}, fmt.Errorf("the worker cutoff of a CA rotation exists only in %s, not in %q",
 			CARotationStatusReadyForRotation, status)
 	}
-	return ParseCARotationDate("actionTriggerDate", c.CARotationTriggerDate)
+	return ParseCARotationDate("actionCompletedDate", c.CARotationCompletedDate)
 }
 
 // CARotationMaxListedWorkers is how many worker IDs status.certificateAuthority.rotation.workers holds (the API's
@@ -985,6 +993,11 @@ const CARotationStartSkew = 2 * time.Minute
 // classified by its answer); default: send it; fallback: IBM's busy answer (409, or 400 Ef9cc while it updates the
 // control plane) is WaitingForIBM and the request is sent again when its hold ends (CARotationCallOutcome), never
 // terminal, and a refusal a retry does not fix is RotationRefused for an hour, so the default fails safe.
+// Observed on IBM Cloud 2026-11-29 (eu-de, IKS cx2.2x4/1.36.5_1537 and 1.37.1_1517): IBM took a rotateCACert while
+// it refreshed the control plane (204, queued behind the refresh: 52.8 minutes from the request to
+// rotation_complete), and a createCA while a minor update it had accepted was pending (201, both run as one
+// operation). CAPIBM still sends a CA request only once the control plane is deployed (or updating for a patch),
+// which costs at most the rest of a refresh and keeps one request per IBM operation.
 //
 // Parameters:
 //   - c: the cluster as GetCluster returned it; nil is not allowed.
@@ -1231,6 +1244,10 @@ func IsCARotationInProgress(status string) bool {
 // Confirmed by the IKS API team (2026-11-28): IBM denies control plane minor updates while a CA rotation is in progress
 // and applies its own patches then. CAPIBM requests only minors, so what this holds is exactly what IBM refuses, and
 // the hold names that refusal (BlockedByCARotation); nothing of CAPIBM's waits for a patch (IsControlPlanePatchUpdate).
+// Observed on IBM Cloud 2026-11-29 (eu-de, IKS cx2.2x4/1.36.5_1537): updateMaster to the next minor, which IBM offered
+// (1.37), answered 409 E27fd in create_in_progress, ready_for_rotation and rotating (400 Ef9cc while the control plane
+// refreshed), and IBM's upgrade path still listed that minor during the rotation; so this hold, not the path, keeps a
+// minor from being requested then.
 //
 // Parameters:
 //   - status: caCertRotationStatus.status of the cluster (kubernetesservice.Cluster.CARotationStatus).
@@ -1830,7 +1847,13 @@ const MasterUpdatePendingGrace = 5 * time.Minute
 // documents the cluster state "Update failed" ("IBM is notified; if it persists beyond one day, open a support case"),
 // and the IKS API team could not say which state a failed update is reported as (answer of 2026-11-23); default
 // "update_failed" in the cluster state or in masterState (IsMasterUpdateFailed); fallback: add the token once one is
-// seen.
+// seen. A failed update cannot be produced on purpose: observed on IBM Cloud 2026-11-29 (eu-de, IKS
+// cx2.2x4/1.36.5_1537), once IBM had accepted an update to the next minor (targetVersion moved to its patch at once),
+// updateMaster to the running minor and to the same minor again were each answered 409 E0118 and changed nothing,
+// refreshMaster was accepted and left the update in place, and a createCA was accepted and run together with the
+// update as one control plane operation of 41.5 minutes, which ended on the new minor; IBM's published API and CLI have
+// no cancel, abort or rollback of a control plane update. targetVersion moved only with the accepted update, and no
+// refusal changed it.
 const masterUpdateFailedState = "update_failed"
 
 // IsMasterUpdateFailed reports whether IBM reports a failed master update, and names the field and value that say so
@@ -1866,7 +1889,9 @@ func IsMasterUpdateFailed(c *kubernetesservice.Cluster) (string, bool) {
 // admission webhooks or, on OpenShift, ClusterOperators with Upgradeable=False; the answer spells it "Update_cancelled".
 // Not yet verified against IBM Cloud: the token itself; IBM's documentation names the state "Update canceled", so both
 // the American and the British spelling are matched, in the cluster state and in masterState (IsMasterUpdateCanceled),
-// without regard to case.
+// without regard to case. A customer cannot cancel an update to produce it: IBM's published API and CLI have no
+// cancel, and IBM answered every further updateMaster with 409 E0118 while one it had accepted was pending (observed
+// on IBM Cloud 2026-11-29, eu-de, IKS cx2.2x4/1.36.5_1537), so only IBM cancels an update.
 var masterUpdateCanceledStates = []string{"update_canceled", "update_cancelled"}
 
 // IsMasterUpdateCanceled reports whether IBM reports a canceled master update (masterUpdateCanceledStates) in the
