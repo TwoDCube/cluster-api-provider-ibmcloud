@@ -91,18 +91,28 @@ const DrainBlockedEventInterval = 30 * time.Minute
 // core/webhooks/admission/cluster.go:173), and an IBMCloudManagedCluster can be re-created with another value where its
 // admission webhook does not stop the deletion.
 //
-// Not yet verified against IBM Cloud: what a lookup by ID answers whose header names another resource group than the
-// cluster's. Default: an answer with the cluster decides row 1b or 2b by the candidate check of its resource group, and
-// a 404 decides row 3 or 4; none of them changes anything in IBM Cloud. In delete mode, though, a 404 that ends at row
-// 4 removes the finalizer without a DELETE, so when no CAPIBM kubeconfig of that ID still authenticates it would leave
-// a live cluster running unmanaged and billed. The delete flow therefore lists the account's clusters first (GET
-// /v2/vpc/getClusters without X-Auth-Resource-Group, a request that names no cluster) and keeps the finalizer while IBM
-// lists the cluster alive in any resource group. Not yet verified against IBM Cloud either: that this listing shows the
-// clusters of every resource group. IBM's API description of the call says "If you don't include this header, all the
-// clusters in the account that you have access to are listed", but every listing observed so far held one resource
-// group. Fallback, if IBM answers a wrong header with 404 and the listing shows one resource group only: record the
-// bound cluster's resource group from IBM's answer in the control plane's status and send that group on the lookup by
-// status.clusterID, so that row 1b decides with the candidate check, as it did while that lookup sent no header.
+// What a lookup by ID answers whose header names another resource group than the cluster's: observed on IBM Cloud
+// 2026-11-29 (eu-de, IKS 1.36.5_1537 cx2.2x4), for a well-formed resource group ID the credentials cannot see,
+// getCluster of a live cluster, by ID and by name, answered 404 G0004 with the same type and description as for an ID
+// IBM does not know (the answer cannot tell "wrong group" from "gone"); getWorkers, getWorkerPools, getKubeconfig and
+// getClusters answered 404 A0022 "The specified resource group cannot be found." (kubernetesservice classifies it
+// PermissionDenied, never NotFound); a value that is no resource group ID answered 400 A0020 on every call; and without
+// the header every read answered exactly as with the cluster's own group, so a wrong header is worse than none for
+// reads. Not yet verified against IBM Cloud: a resource group the credentials CAN see that does not hold the cluster
+// (the credentials of the probe saw one group); default: 404 G0004 as well, the same lookup scoped to a group without
+// the cluster. So an answer with the cluster decides row 1b or 2b by the candidate check of its resource group, and a
+// 404 decides row 3 or 4; none of them changes anything in IBM Cloud. In delete mode, though, a 404 that ends at row 4
+// removes the finalizer without a DELETE, so when no CAPIBM kubeconfig of that ID still authenticates it would leave a
+// live cluster running unmanaged and billed: the observation shows that case is real. The delete flow therefore lists
+// the account's clusters first (GET /v2/vpc/getClusters without X-Auth-Resource-Group, a request that names no cluster)
+// and keeps the finalizer while IBM lists the cluster alive in any resource group. Observed on IBM Cloud 2026-11-29
+// (eu-de, IKS 1.36.5_1537 cx2.2x4): with credentials IAM scopes to one resource group that listing answered HTTP 200
+// with every cluster they see, each with its resourceGroup. Not yet verified against IBM Cloud: that it shows the
+// clusters of every resource group; IBM's API description of the call says "If you don't include this header, all the
+// clusters in the account that you have access to are listed", but no listing could hold two groups yet. Fallback, if
+// the listing shows one resource group only: record the bound cluster's resource group from IBM's answer in the
+// control plane's status and send that group on the lookup by status.clusterID, so that row 1b decides with the
+// candidate check, as it did while that lookup sent no header.
 
 // createdDateLayout is the layout of IBM's createdDate. Observed on IBM Cloud: "2026-11-16T03:05:33+0000", a numeric
 // zone without a colon, which time.RFC3339 does not accept.
