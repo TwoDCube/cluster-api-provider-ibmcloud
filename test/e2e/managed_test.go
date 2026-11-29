@@ -163,9 +163,9 @@ const (
 	// registryBucketGoneTimeout is the part of registryBucketCheckTimeout kept for the wait after the 404: how long the
 	// check lists the COS instance's buckets, registryBucketGonePoll apart, until IBM no longer lists a registry bucket
 	// of the run's clusters, which their DELETE asked IBM to delete (deleteOpenShiftRegistryCOSBucket=true). When IBM
-	// deletes the bucket is not yet verified against IBM Cloud (managed.RegistryBucketOnDelete): two teardowns found
-	// it gone at their first check, 8 and 15 minutes after the cluster's 404. This bound is that window; a bucket still
-	// listed after it fails the lane, naming the bucket.
+	// deletes the bucket is not yet verified against IBM Cloud (managed.RegistryBucketOnDelete): three teardowns found
+	// it gone at their first check, 8 and 15 minutes (2026-11-26) and 12 seconds (2026-11-29) after the cluster's 404.
+	// This bound covers that window; a bucket still listed after it fails the lane, naming the bucket.
 	registryBucketGoneTimeout = 15 * time.Minute
 	// registryBucketGonePoll is the pause between two bucket listings of that wait.
 	registryBucketGonePoll = 30 * time.Second

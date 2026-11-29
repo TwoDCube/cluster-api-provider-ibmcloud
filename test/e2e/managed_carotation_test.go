@@ -106,9 +106,10 @@ var _ = Describe("Managed CA rotation", Label("managed", "ca-rotation"), func() 
 //
 //   - CertificateAuthorityUpToDate reaches True RotationComplete, and IBM reports rotation_complete for a rotation whose
 //     create step began at or after rotateAfter (the record's startTime, within CARotationStartSkew);
-//   - the worker cutoff is IBM's create trigger (the record's startTime), and the record holds the listing of the
-//     cluster's workers CAPIBM took during the create step, with every worker of the rolling pools: IBM reports no
-//     creation date for a worker, and IBM's rotate counts every worker it lists (confirmed by IBM's IKS API team);
+//   - the worker cutoff is the end of IBM's create step (IBM's actionCompletedDate, after the record's startTime), and
+//     the record holds the listing of the cluster's workers CAPIBM took during the create step, with every worker of
+//     the rolling pools: IBM reports no creation date for a worker, and IBM's rotate counts every worker it lists
+//     (confirmed by IBM's IKS API team), also one created during the create step (observed on IBM Cloud 2026-11-29);
 //   - Manual stays manual: the initial pool, set to the Automatic policy just before the request, has its workers
 //     replaced by CAPIBM, while the added pool, which keeps the Manual policy, waits: for manualHold its worker is not
 //     replaced, the pool reports CARotationWaitingForRollout and counts it in status.caRotation, and the control plane
@@ -191,14 +192,24 @@ func (l *managedLane) rotateCA(specCtx SpecContext) {
 		g.Expect(current.Status.CertificateAuthority.Rotation.Step).To(Equal(managed.CARotationStatusReadyForRotation),
 			"CertificateAuthorityUpToDate: %s", caConditionText(current))
 	}, l.intervals("wait-ca-rotation")).Should(Succeed())
-	// The cutoff is IBM's create trigger, and CAPIBM listed the cluster's workers while IBM ran the create step, every
-	// worker of the rolling pools included: IBM reports no creation date for a worker, and its rotate counts every worker
-	// it lists (confirmed by IBM's IKS API team).
+	// The cutoff is the end of IBM's create step (IBM's rotate counted a worker created during the step, observed on IBM
+	// Cloud 2026-11-29), and CAPIBM listed the cluster's workers while IBM ran the create step, every worker of the
+	// rolling pools included: IBM reports no creation date for a worker, and its rotate counts every worker it lists
+	// (confirmed by IBM's IKS API team).
 	ready, err := getControlPlane(ctx, c, l.cluster())
 	Expect(err).NotTo(HaveOccurred())
 	readyRecord := ready.Status.CertificateAuthority.Rotation
-	Expect(readyRecord.ReplaceWorkersCreatedBefore.Time).To(BeTemporally("==", readyRecord.StartTime.Time),
-		"the cutoff is the start of IBM's create step")
+	Expect(readyRecord.ReplaceWorkersCreatedBefore.Time).To(BeTemporally(">", readyRecord.StartTime.Time),
+		"the cutoff is the end of IBM's create step, after its start")
+	ibmReady, err := l.ibm.service.GetCluster(ctx, ready.Status.ClusterID, l.ibm.resourceGroupID)
+	Expect(err).NotTo(HaveOccurred())
+	if ibmReady.CARotationStatus == managed.CARotationStatusReadyForRotation {
+		// IBM still waits for the workers (the Manual pool holds the rotate), so its dates are the ones CAPIBM read.
+		createEnd, err := managed.ParseCARotationDate("actionCompletedDate", ibmReady.CARotationCompletedDate)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(readyRecord.ReplaceWorkersCreatedBefore.Time).To(BeTemporally("==", createEnd),
+			"the cutoff is IBM's actionCompletedDate of the create step")
+	}
 	Expect(readyRecord.Workers.Step).To(Equal(managed.CARotationStatusCreateInProgress), "listed during the create step")
 	Expect(readyRecord.Workers.IDs).To(ContainElements(replaced), "every worker of the rolling pools is in the listing")
 	l.expectMasterUpdateHeld(ctx, c)
