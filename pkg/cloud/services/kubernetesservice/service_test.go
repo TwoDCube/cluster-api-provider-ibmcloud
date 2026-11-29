@@ -1284,6 +1284,37 @@ func TestListWorkerPools(t *testing.T) {
 		g.Expect(Classify(OpListWorkerPools, err)).To(Equal(ClassNotFound))
 	})
 
+	// IBM's answers to a wrong X-Auth-Resource-Group (observed on IBM Cloud 2026-11-29, eu-de, IKS 1.36.5_1537 cx2.2x4;
+	// getWorkers and getKubeconfig answered the same): a well-formed resource group ID the credentials cannot see is a
+	// 404 A0022 that says nothing about the cluster or pool, so it is never NotFound, which the pool and delete paths
+	// read as "gone"; a value that is no resource group ID is a 400 A0020.
+	wrongGroup := []struct {
+		name, fixture string
+		status        int
+		code          string
+		expected      ErrorClass
+	}{
+		{name: "a resource group the credentials cannot see is PermissionDenied (live A0022), never NotFound",
+			fixture: "error-A0022-getWorkerPools-resource-group-not-found.json", status: http.StatusNotFound, code: "A0022",
+			expected: ClassPermissionDenied},
+		{name: "a value that is no resource group ID is BadRequest (live A0020)",
+			fixture: "error-A0020-getWorkerPools-not-a-resource-group.json", status: http.StatusBadRequest, code: "A0020",
+			expected: ClassBadRequest},
+	}
+	for _, tc := range wrongGroup {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			fake := newFakeIKS(t, reply(tc.status, fixture(t, tc.fixture)))
+			service, _ := newTestService(t, fake)
+			_, err := service.ListWorkerPools(context.Background(), testIKSClusterID, testResourceGroupID)
+			g.Expect(Classify(OpListWorkerPools, err)).To(Equal(tc.expected))
+			var apiErr *APIError
+			g.Expect(errors.As(err, &apiErr)).To(BeTrue())
+			g.Expect(apiErr.StatusCode).To(Equal(tc.status))
+			g.Expect(apiErr.Code).To(Equal(tc.code))
+		})
+	}
+
 	t.Run("an empty cluster ID is refused before sending", func(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, reply(http.StatusOK, []byte(`[]`)))
