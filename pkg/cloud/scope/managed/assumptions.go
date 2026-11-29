@@ -495,8 +495,12 @@ func RegistryBucketNamePattern(clusterID string) string {
 //   - Retain sends no parameter, the form observed above and the SDK's own request, rather than the CLI's explicit
 //     false (kubernetesservice.RetainRegistryBucket), which asks for the same default. Sending the CLI's form instead
 //     is one line here, plus the Retain cases of the tests that pin this mapping.
+//   - Observed on IBM Cloud 2026-11-29 (eu-de, ROKS 4.21 bx2.4x16): after DELETE
+//     /v1/clusters/<id>?deleteResources=true&deleteOpenShiftRegistryCOSBucket=true the cluster answered 404 292
+//     seconds later, and its Cloud Object Storage instance listed no bucket 12 seconds after that first 404, at the
+//     first check.
 //   - Not yet verified against IBM Cloud: when IBM deletes the bucket, before it answers 404 for the cluster or after.
-//     Default: by the time IBM answers 404 or shortly after, as both teardowns found it gone at their first check.
+//     Default: by the time IBM answers 404 or shortly after, as the three teardowns found it gone at their first check.
 //     Fallback: the ROKS e2e lane waits for it, bounded, within its existing window after the 404 and fails naming
 //     the bucket if it remains, so a slower IBM shows there; the LeftoverResources event therefore names only what
 //     CAPIBM asked for, never that the bucket is gone.

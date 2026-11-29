@@ -236,10 +236,12 @@ func (s *ControlPlaneScope) deleteUnprovenCluster(ctx context.Context, clients *
 // answered with 404, while IBM's account-wide cluster listing still shows that cluster alive. The lookup sent
 // spec.resourceGroup.id of the IBMCloudManagedCluster as X-Auth-Resource-Group, as every request that names a cluster
 // must, and that group is not the cluster's when Cluster.spec.infrastructureRef was pointed at an IBMCloudManagedCluster
-// of another resource group; IBM may then answer 404 for a live cluster (not yet verified against IBM Cloud, see
-// assumptions.go "Binding:"), and removing the finalizer would leave it running unmanaged and billed. The listing names
-// no cluster, so it carries no resource group and shows the clusters of every resource group the credentials can see
-// (IBM's API description; not yet verified across resource groups). A listed cluster that IBM is not deleting (any
+// of another resource group; IBM then answers 404 G0004 for a live cluster, exactly as for a cluster that is gone
+// (observed on IBM Cloud 2026-11-29 for a group the credentials cannot see, see assumptions.go "Binding:"), and removing
+// the finalizer would leave it running unmanaged and billed. The listing names no cluster, so it carries no resource
+// group and shows the clusters of every resource group the credentials can see (IBM's API description; observed on IBM
+// Cloud 2026-11-29 to answer with every cluster of credentials scoped to one group; not yet verified across resource
+// groups). A listed cluster that IBM is not deleting (any
 // state but deleting, deleted and aborted; delete_failed is a cluster IBM could not delete) keeps the finalizer with
 // OwnershipNotProven, and no DELETE is sent: CAPIBM never deletes a cluster outside the resource group of the
 // IBMCloudManagedCluster it works with. The message names where IBM lists the cluster and the ways out. kept is false
