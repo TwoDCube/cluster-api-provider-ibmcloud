@@ -1974,6 +1974,29 @@ func TestControlPlaneKubeconfigFailures(t *testing.T) {
 		})
 	}
 
+	// IBM's 404 A0022 to the fetch (the resource group of the request, observed on IBM Cloud 2026-11-29 for
+	// getKubeconfig) is a refusal with its own status that names the resource group, never a 403 and never a missing
+	// cluster.
+	t.Run("a_404_A0022_of_the_admin_kubeconfig_fetch_names_its_status_and_the_resource_group", func(t *testing.T) {
+		g := NewWithT(t)
+		f, prober := newKubeconfigFixture(t, nil)
+		gomock.InOrder(f.expectObserve(cpCluster("normal")),
+			f.kube.EXPECT().GetAdminKubeconfig(gomock.Any(), cpIKSClusterID, testResourceGroupID, kubernetesservice.KubeconfigEndpointDefault).
+				Return(nil, ibmError(kubernetesservice.OpGetAdminKubeconfig, http.StatusNotFound, "A0022")))
+
+		result, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		expectRequeue(g, result, 15*time.Minute)
+		condition := expectCondition(g, f.controlPlane(), controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCondition,
+			metav1.ConditionFalse, controlplanev1.IBMCloudManagedControlPlaneKubeconfigReadyCredentialFetchFailedReason)
+		g.Expect(condition.Message).To(HavePrefix("IBM Cloud refused fetching the admin kubeconfig of IBM cluster " +
+			"iksclusterid00000001 with HTTP 404 (IBM code A0022): IBM does not find resource group " + testResourceGroupID +
+			", or the credentials of the CAPIBM controller identity cannot see it; check spec.resourceGroup.id"))
+		g.Expect(f.kubeconfigSecret()).To(BeNil())
+		g.Expect(prober.calls()).To(BeEmpty(), "nothing to verify")
+	})
+
 	t.Run("a failed Secret write is retried with backoff and reported", func(t *testing.T) {
 		g := NewWithT(t)
 		creds := newKubeconfigCredentials(t, time.Hour)

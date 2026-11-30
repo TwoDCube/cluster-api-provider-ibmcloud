@@ -2162,7 +2162,8 @@ func (s *ControlPlaneScope) fetchFailed(ctx context.Context, clients *controlPla
 				credentialsRejection(identity, action, err), identity)}
 	case kubernetesservice.ClassPermissionDenied:
 		return &kubeconfigReport{reason: reason, outcome: NotDone(IntervalTerminalRecheck, reason),
-			message: cpPermissionDeniedMessage(identity, action, cpIBMCode(err), s.InfraCluster.Spec.ResourceGroup.ID)}
+			message: cpPermissionDeniedMessage(identity, action, cpIBMStatus(err), cpIBMCode(err),
+				s.InfraCluster.Spec.ResourceGroup.ID)}
 	case kubernetesservice.ClassBadRequest:
 		return &kubeconfigReport{reason: reason, outcome: NotDone(IntervalTerminalRecheck, reason),
 			message: fmt.Sprintf("IBM Cloud refused %s with HTTP %d%s; the controller log has IBM's description", action,
