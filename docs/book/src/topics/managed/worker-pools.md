@@ -257,8 +257,12 @@ spec:
   in part (a timeout, a 5xx or a 429 to one of its `removeWorker` calls), CAPIBM asks IBM again for a worker IBM did
   not take only while that worker is still due, or the cycle's own, and the bound holds: a due worker that fails either
   rule is left out of the cycle, its Node uncordoned (event `NodeUncordoned`), and replaced in a later cycle, while its
-  zone gives back the cycle's own new worker instead once the bound allows; a new worker of the cycle is kept, its Node
-  cordoned, until the bound holds again. A 1-worker IKS pool goes 1 → 2 → 1, a 2-worker ROKS pool 2 → 3 → 2 per due worker, an HA pool (3 zones × 2)
+  zone gives back the cycle's own new worker instead once the bound allows. A new worker of the cycle that the bound
+  holds back is left out the same way: uncordoned, it serves the workload while the cycle waits with the Cluster's
+  disruption token released, and its zone gives it back by name, drained again, once the bound allows (one that is not
+  available is asked for again at once, since its removal costs the pool nothing). The cycle runs one such removal round
+  above the pool's size; a worker that round itself leaves out keeps its zone above the size, and the cycle then holds
+  for a person (`WaitingForPoolSize`). A 1-worker IKS pool goes 1 → 2 → 1, a 2-worker ROKS pool 2 → 3 → 2 per due worker, an HA pool (3 zones × 2)
   2 → 3 → 2 per zone, replacing three workers per cycle.
 * **In place** (`maxSurge: 0` with `maxUnavailable` at least 1): each due worker is replaced with `replaceWorker`
   (`update=true`): IBM deletes it, then creates its replacement, so the pool runs short meanwhile
@@ -438,11 +442,13 @@ stalled scale-up by scaling back down) skips checks 1 and 2. A surge cycle holds
 removed by it, in these cases:
 
 * while it waits because removing a due worker, or a new worker of its own in a zone it holds above the pool's size
-  once a worker the pool had is gone, would break its availability bound (`WorkersNotReady`);
+  once a worker the pool had is gone, would break its availability bound (`WorkersNotReady`); a new worker it had
+  drained for a removal IBM did not take is uncordoned first, so nothing of the pool stays cordoned while it waits;
 * while IBM's pool asks for more workers than the cycle's grown size, which no record explains (`WaitingForPoolSize`);
 * before its resize back, while it holds for a person: a zone holds more than the pool's size with workers the cycle
-  did not create, or again after the cycle removed its own extra workers there once (`WaitingForPoolSize`), or a failed
-  new worker that `removeWorker` is not known to take keeps a zone above it (`SurgeWorkerFailed`);
+  did not create, or still after the cycle's one removal round of its own extra workers there (IBM added workers
+  again, or the round left out a worker whose removal IBM did not take) (`WaitingForPoolSize`), or a failed new worker
+  that `removeWorker` is not known to take keeps a zone above it (`SurgeWorkerFailed`);
 * once its resize back has been sent 4 times without IBM's pool showing it (`SettlingPoolSize`; the resize removes no
   worker).
 
@@ -462,7 +468,7 @@ every IBM call that removes it:
    not take a Node out of cloud load balancer pools; the label asks the VPC load balancer to stop sending traffic to the
    Node. IBM's VPC load balancers (of `LoadBalancer` Services and of IBM's ingress) honour it: the Node leaves their
    pools within about 1.5 minutes (observed on IKS 1.36), while a cordon alone leaves it there until the Node is
-   deleted.
+   deleted. A Node with no pod to evict is cordoned and labelled all the same.
 2. **Evict** pods through the Eviction API, honouring PodDisruptionBudgets and each pod's grace period, every
    20 seconds until done. DaemonSet pods, mirror pods and pods labelled `cluster.x-k8s.io/drain: skip` are left alone;
    pods labelled `cluster.x-k8s.io/drain: wait-completed` are waited for; `emptyDir` and controller-less pods are evicted
@@ -487,6 +493,10 @@ reconcile, so an edit takes effect during a drain.
 | Skip drain | annotation `machine.cluster.x-k8s.io/exclude-node-draining` | absent | no cordon, no load balancer label, no eviction |
 | Skip volume detach wait | annotation `machine.cluster.x-k8s.io/exclude-wait-for-node-volume-detach` | absent | no wait for volume detach |
 | Per pod | Pod label `cluster.x-k8s.io/drain: skip` or `wait-completed` | absent | never evicted, or waited for until completed |
+
+Both time limits count per removal, as Cluster API counts them per Machine: a later removal of the same rolling update
+cycle (its round for the workers a zone holds above the pool's size) starts them again with its own drain and its own
+volume detach wait.
 
 An exclusion annotation counts when present, whatever its value. Put it on the `MachinePool`'s
 `spec.template.metadata.annotations` as a steady setting, or on the `IBMCloudManagedMachinePool` as an emergency

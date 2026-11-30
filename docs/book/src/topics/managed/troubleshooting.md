@@ -626,10 +626,13 @@ The default `spec.rollout.strategy` grows the pool by one worker per zone before
   IBM's auto-rebalance on (`AutoRebalanceDisabled` otherwise: `ibmcloud ks worker-pool rebalance`); during a cycle IBM's
   pool asks for a size no record explains (someone resized it): CAPIBM makes no IBM call until it does. Before its
   resize back a cycle also holds so, with the disruption token released, when a zone holds more workers than the base
-  after its removal and they are not all the cycle's own, or when IBM added workers there again after the cycle removed
-  the ones it added before (`status.disruption.surge.extraRemovalRounds`): CAPIBM never resizes above the base, which
-  would leave the normal scale-down to remove a worker in its own order. Check the zone's auto-rebalance and remove the
-  workers above the base by name (`ibmcloud ks worker rm`); the cycle then resizes the pool back and ends.
+  after its removal and they are not all the cycle's own, or when a zone still does after the cycle's one removal round
+  of its own extra workers there (`status.disruption.surge.extraRemovalRounds`): IBM added workers there again, or the
+  round left out a worker whose removal IBM did not take (a timeout, a 5xx or a 429) while too few workers were
+  available to ask again. CAPIBM never resizes above the base, which would leave the normal scale-down to remove a
+  worker in its own order, and runs no second round, which could otherwise follow IBM's re-added workers without end.
+  Check the zone's auto-rebalance, drain the Nodes of the workers above the base and remove those workers by name
+  (`ibmcloud ks worker rm`); the cycle then resizes the pool back and ends.
 * **`SettlingPoolSize`** naming requests IBM's pool does not show: the resize back to the base was sent and IBM's pool
   still asks for the grown size; the message carries IBM's answer to the latest request when it did not say whether
   IBM took it (`status.disruption.surge.lastResizeError`). CAPIBM sends it again 3, 6, 12, 24, 48, then every 60
@@ -645,10 +648,11 @@ The default `spec.rollout.strategy` grows the pool by one worker per zone before
   that never joined the cluster as a Node and that the control plane's CA rotation replaces is neither waited for nor
   named: it never held capacity, and the cycle replaces it.
   Once a cycle has removed a worker the pool had, it waits the same way before it removes one of its own new workers
-  that is still available: one IBM did not take the removal of (its Node stays cordoned and the token stays with the
-  removal IBM carries out), one a zone holds above the pool's size after the cycle's removal (for example because the
-  cycle left out a due worker IBM did not take), or, after `clusterctl move`, one the rebuilt cycle gives back; the
-  message names the workers it waits for.
+  that is still available: one a zone holds above the pool's size after the cycle's removal (for example because the
+  cycle left out a due worker IBM did not take, or that new worker itself, whose removal IBM did not take: the cycle
+  uncordons it, so that it serves the workload meanwhile, and drains it again before it gives it back), or, after
+  `clusterctl move`, one the rebuilt cycle gives back; the message names the workers it waits for. Nothing of the pool
+  stays cordoned while it waits, and the disruption token is released.
 * **`SurgeRefillIncomplete`** (Warning event): a cycle removed its workers and resized the pool back, but an hour later
   IBM had still not refilled a zone to the pool's size (`ReplacementNotCreated` reported it after 30 minutes) or a
   worker IBM re-created was not available. The cycle ended so as not to keep the Cluster's disruption token; the next
