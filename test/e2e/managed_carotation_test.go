@@ -369,9 +369,10 @@ func (l *managedLane) expectCASurges(ctx context.Context, c client.Client, reque
 // expectManualPoolWaits checks, for manualHold once the rotation waits for the owner, that CAPIBM replaces no worker of
 // the added pool, whose spec.workerUpdates.policy is Manual: its providerIDList keeps its workers from before the
 // rotation, no worker disruption starts and no WorkerReplaceRequested event names its worker; WorkersUpToDate is False
-// with reason CARotationWaitingForRollout and names the time to set spec.rollout.after after (the cutoff, or the later
-// time at which the control plane listed the cluster's workers for the rotation, H10); status.caRotation counts
-// the worker for that cutoff; and the control plane keeps WaitingForWorkerRollout, names the pool, and sends no rotate.
+// with reason CARotationWaitingForRollout and names the time to set spec.rollout.after after: the cutoff, because the
+// pool's worker joined before the rotation and its Node dates it (status.caRotation.workersByListing 0), even when the
+// control plane listed the cluster's workers for the rotation later; status.caRotation counts the worker for that
+// cutoff; and the control plane keeps WaitingForWorkerRollout, names the pool, and sends no rotate.
 //
 // Parameters:
 //   - ctx bounds the requests.
@@ -409,11 +410,18 @@ func (l *managedLane) expectManualPoolWaits(ctx context.Context, c client.Client
 			infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCondition, pool.Generation)
 		g.Expect(upToDate.Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason),
 			"pool %s: %s", pool.Name, upToDate.Message)
-		// A Manual pool's spec.rollout.after replaces the workers IBM's listing places before the cutoff only at or after the
-		// listing's time, which CAPIBM took after IBM's trigger (H10), so the message names the later of the two.
+		// A Manual pool's spec.rollout.after replaces a worker that only IBM's listing places before the cutoff (it has no
+		// Node older than the cutoff) only at or after the listing's time, which CAPIBM may take after IBM's trigger (when it
+		// first sees the rotation at ready_for_rotation, for example after a manager restart). The message names the later
+		// of the two only for a pool with such a worker; this pool's worker joined before the rotation, so its Node dates it
+		// and the message names the cutoff whenever the listing was taken.
+		g.Expect(pool.Status.CARotation.WorkersByListing).To(Equal(ptr.To[int32](0)),
+			"pool %s status.caRotation.workersByListing: its worker joined before the rotation", pool.Name)
 		from := cutoff
-		if listed := cp.Status.CertificateAuthority.Rotation.Workers.ListTime; listed.After(cutoff.Time) {
-			from = listed
+		if byListing := pool.Status.CARotation.WorkersByListing; byListing == nil || *byListing > 0 {
+			if listed := cp.Status.CertificateAuthority.Rotation.Workers.ListTime; listed.After(cutoff.Time) {
+				from = listed
+			}
 		}
 		g.Expect(upToDate.Message).To(ContainSubstring("set spec.rollout.after to a time after " +
 			from.UTC().Format(time.RFC3339)))

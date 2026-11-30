@@ -271,7 +271,7 @@ var clusterNameCodePattern = regexp.MustCompile(`^[a-z0-9]{1,3}$`)
 // ends the pool changes, as it ends the whole lane, because what it proves needs the pool created after the cluster
 // with its spec.rollout.after fulfilled (laneStepRules); the rolling update strategies get a part of their own, on a
 // cluster of 2 workers per zone whose only pool they recycle three times, because the in-place recycle of 6 workers one
-// at a time is the lane's longest wait after the upgrade (rs-design section 12, D-rs-23). The pools part then takes
+// at a time is the lane's longest wait after the upgrade. The pools part then takes
 // about 102 minutes, the rollout part about 168 and the upgrade part about 93 (since only the Automatic pool follows the
 // upgrade, in one surge cycle), and the move costs no cluster of its own. What the move still does not find in a part
 // is a control plane and workers upgraded by a minor before it, which only the whole lane gives it; and in the pools

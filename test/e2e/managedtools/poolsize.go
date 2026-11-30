@@ -24,12 +24,13 @@ import (
 	"time"
 )
 
-// This file holds the pure part of the e2e check of a rollout's capacity guarantee (R3-SPEC R3-rs: "size N -> N+1 per
-// zone -> N, Ready Nodes never below desired"). The lanes sample a pool every 15 seconds while a rollout runs, from IBM
-// (the pool's size per zone, and the workers IBM lists per zone that it neither lists deleted nor removes) and from the
-// workload cluster (the pool's Nodes that are Ready, and Ready and schedulable), and CheckPoolSizeSamples judges the
-// samples afterwards. The providerIDList the steps checked before shows only what CAPIBM published; a regression that
-// removed a worker before the surge workers were Ready, or that shrank one zone, passed it.
+// This file holds the pure part of the e2e check of a rollout's capacity guarantee: a surge rollout takes a pool from N
+// to N+1 workers per zone and back to N, and the Ready Nodes never fall below the desired workers. The lanes sample a
+// pool every 15 seconds while a rollout runs, from IBM (the pool's size per zone, and the workers IBM lists per zone
+// that it neither lists deleted nor removes) and from the workload cluster (the pool's Nodes that are Ready, and Ready
+// and schedulable), and CheckPoolSizeSamples judges the samples afterwards. The providerIDList the steps checked before
+// shows only what CAPIBM published; a regression that removed a worker before the surge workers were Ready, or that
+// shrank one zone, passed it.
 
 // PoolSizeSample is one observation of a pool during a rollout.
 type PoolSizeSample struct {
