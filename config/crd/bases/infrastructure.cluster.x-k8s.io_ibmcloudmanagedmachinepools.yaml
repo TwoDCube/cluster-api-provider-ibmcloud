@@ -394,6 +394,19 @@ spec:
                   Absent while no rotation waits for the workers.
                 minProperties: 1
                 properties:
+                  workersByListing:
+                    description: |-
+                      workersByListing counts the workers of workersToReplace that only the control plane's listing of the cluster's
+                      workers places before workersCreatedBefore: their Node was not created before it, or they never joined the cluster
+                      as a Node. A spec.rollout.after replaces such a worker only when it lies at or after the listing's time
+                      (status.certificateAuthority.rotation.workers.listTime of the control plane), and every other counted worker when it
+                      lies at or after workersCreatedBefore, so the control plane asks the owner of a Manual pool for a time after the
+                      listing only while this count is above 0: after a clusterctl move the listing is taken late, and asking every pool
+                      for that later time would replace again the workers the pool replaced for this rotation before the move. Absent
+                      when the pool counted without it; the control plane then names the later of the two times.
+                    format: int32
+                    minimum: 0
+                    type: integer
                   workersCreatedBefore:
                     description: |-
                       workersCreatedBefore is the cutoff this count is for: the control plane's
