@@ -1573,9 +1573,10 @@ func TestMachinePoolScopeDeleteListsTheAccountBeforeGone(t *testing.T) {
 			bindingTime(poolTestNow.Add(15*time.Minute))))
 	})
 
-	// The scenario of the review finding: Cluster.spec.infrastructureRef names an IBMCloudManagedCluster of another
-	// resource group, IBM answers every lookup with 404 A0006, and the workload cluster does not answer for 30 minutes
-	// (every try of the ClusterCache fails). Before the listing, the finalizer went at minute 30 without removeWorkerPool.
+	// A live cluster that the request's resource group hides: Cluster.spec.infrastructureRef names an
+	// IBMCloudManagedCluster of another resource group, IBM answers every lookup with 404 A0006, and the workload cluster
+	// does not answer for 30 minutes (every try of the ClusterCache fails). Without the listing, the finalizer would go at
+	// minute 30 without removeWorkerPool.
 	t.Run("a pool of a cluster IBM lists in another resource group keeps its finalizer through the grace period and after", func(t *testing.T) {
 		g := NewWithT(t)
 		at := func(minutes time.Duration) time.Time { return poolTestNow.Add(minutes * time.Minute) }

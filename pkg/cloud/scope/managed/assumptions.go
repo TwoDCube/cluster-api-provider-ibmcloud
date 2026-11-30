@@ -108,7 +108,10 @@ const DrainBlockedEventInterval = 30 * time.Minute
 // and keeps the finalizer while IBM lists the cluster alive in any resource group. A pool deletion whose lookup IBM
 // answers with 404 sends the same listing before it counts the pool as gone with its cluster, once the workload
 // cluster has given no answer for the grace period (machinepool_delete.go keepWhileListedAlive): without it, the IBM
-// pool and its billed workers would keep running unmanaged. Observed on IBM Cloud 2026-11-29
+// pool and its billed workers would keep running unmanaged. A deleting control plane that knows no cluster ID but has
+// spec.controlPlaneEndpoint set (binding row 8, for example after clusterctl move with a user-provided kubeconfig
+// Secret) sends the same listing when IBM answers its lookup by name with 404, and keeps the finalizer while a cluster
+// of that name is listed alive (controlplane_delete.go keepWhileNameListedAlive). Observed on IBM Cloud 2026-11-29
 // (eu-de, IKS 1.36.5_1537 cx2.2x4): with credentials IAM scopes to one resource group that listing answered HTTP 200
 // with every cluster they see, each with its resourceGroup. Not yet verified against IBM Cloud: that it shows the
 // clusters of every resource group; IBM's API description of the call says "If you don't include this header, all the
@@ -116,7 +119,9 @@ const DrainBlockedEventInterval = 30 * time.Minute
 // the listing shows one resource group only: record the bound cluster's resource group from IBM's answer in the
 // control plane's status and send that group on the lookup by status.clusterID, so that row 1b decides with the
 // candidate check, as it did while that lookup sent no header; a pool deletion's lookup of the same ID would send it
-// too.
+// too. Row 8 knows no cluster ID and no status to record the group in, so it would instead keep the finalizer with
+// OwnershipNotProven on its 404 and name the ways out (a person who confirms in IBM Cloud that the cluster is gone
+// removes the finalizer by hand), as it does today while the listing shows the cluster alive.
 
 // createdDateLayout is the layout of IBM's createdDate. Observed on IBM Cloud: "2026-11-16T03:05:33+0000", a numeric
 // zone without a colon, which time.RFC3339 does not accept.
