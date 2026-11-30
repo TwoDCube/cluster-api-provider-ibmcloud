@@ -352,6 +352,15 @@ func TestControlPlaneDeleteKnownCluster(t *testing.T) {
 				"the credentials of the CAPIBM controller identity need the Administrator platform role and the Manager service " +
 				"role of Kubernetes Service on resource group 0123456789abcdef0123456789abcdef; the IAM page of the managed " +
 				"Kubernetes book lists every role"},
+		// IBM's 404 A0022 (the resource group of the request, observed on IBM Cloud 2026-11-29) is a refusal with its own
+		// status that names the resource group; never read as a cluster that is gone.
+		{name: "a 404 A0022 is permission denied naming the resource group", err: ibmError(kubernetesservice.OpDeleteCluster, http.StatusNotFound, "A0022"),
+			wantReason: controlplanev1.IBMCloudManagedControlPlaneDeletingPermissionDeniedReason, wantRequeue: 15 * time.Minute,
+			wantMessage: "IBM Cloud refused deleting IBM cluster dev (ID iksclusterid00000001) with HTTP 404 (IBM code A0022): " +
+				"IBM does not find resource group 0123456789abcdef0123456789abcdef, or the credentials of the CAPIBM controller " +
+				"identity cannot see it; check spec.resourceGroup.id of the IBMCloudManagedCluster and that the credentials have " +
+				"the Administrator platform role and the Manager service role of Kubernetes Service on that resource group; the " +
+				"IAM page of the managed Kubernetes book lists every role"},
 		{name: "a 500 is retried with backoff", err: ibmError(kubernetesservice.OpDeleteCluster, http.StatusInternalServerError, ""),
 			wantReason: controlplanev1.IBMCloudManagedControlPlaneDeletingDeletionRequestedReason, wantErr: true},
 		{name: "a 429 backs off", err: ibmError(kubernetesservice.OpDeleteCluster, http.StatusTooManyRequests, ""),
@@ -974,18 +983,101 @@ func TestControlPlaneDeleteBinding(t *testing.T) {
 		})
 	}
 
-	t.Run("row 8 endpoint set and nothing found removes the finalizer", func(t *testing.T) {
-		g := NewWithT(t)
+	// Row 8 (no cluster ID, spec.controlPlaneEndpoint set, so a cluster existed; the lookup by name answered 404): the
+	// lookup sent the IBMCloudManagedCluster's resource group, which IBM answers with 404 alike for a cluster that is gone
+	// and a live one of another group (observed on IBM Cloud 2026-11-29), so the account-wide listing decides.
+	row8 := func(t *testing.T, group string) *cpFixture {
+		t.Helper()
 		objs := newDeletingCPObjects()
 		objs.cp.Status.ClusterID = ""
 		objs.cp.Spec.ControlPlaneEndpoint = controlplanev1.APIEndpoint{Host: "c999.us-south.containers.cloud.ibm.com", Port: 31000}
-		f := newCPFixture(t, objs)
-		f.expectLookupByName(nil)
+		objs.infra.Spec.ResourceGroup.ID = group
+		return newCPFixture(t, objs)
+	}
+	lookupByNameIn := func(f *cpFixture, group string) *gomock.Call {
+		return f.kube.EXPECT().GetCluster(gomock.Any(), cpTestName, group).
+			Return(nil, ibmError(kubernetesservice.OpGetCluster, http.StatusNotFound, "G0004"))
+	}
+
+	t.Run("row 8 endpoint set and nothing listed removes the finalizer with a warning", func(t *testing.T) {
+		g := NewWithT(t)
+		f := row8(t, testResourceGroupID)
+		gomock.InOrder(lookupByNameIn(f, testResourceGroupID),
+			f.expectListed(kubernetesservice.ListedCluster{ID: "iksclusterid00000009", Name: "someone-else", ResourceGroupID: testResourceGroupID, State: "normal"},
+				kubernetesservice.ListedCluster{ID: "iksclusterid00000008", Name: cpTestName, ResourceGroupID: testResourceGroupID, State: "deleted"}))
 
 		_, err := f.reconcile()
 
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(f.controlPlane()).To(BeNil())
+		g.Expect(f.events()).To(Equal([]string{"Warning IBMClusterNotDeleted spec.controlPlaneEndpoint " +
+			"(c999.us-south.containers.cloud.ibm.com:31000) says an IBM cluster existed for this Cluster, but IBM Cloud lists " +
+			"no cluster named dev alive in any resource group these credentials can see, so CAPIBM deleted none; if the cluster " +
+			"still exists where these credentials cannot see it, delete it in IBM Cloud"}))
+	})
+
+	// Cluster.spec.infrastructureRef points at an IBMCloudManagedCluster of another resource group: the live cluster is
+	// listed in its own group, so the finalizer stays, with no DELETE, until a person acts.
+	t.Run("row 8 for a cluster of that name IBM lists in another resource group keeps the finalizer", func(t *testing.T) {
+		g := NewWithT(t)
+		const otherGroup = "fedcba9876543210fedcba9876543210"
+		f := row8(t, otherGroup)
+		gomock.InOrder(lookupByNameIn(f, otherGroup),
+			f.expectListed(kubernetesservice.ListedCluster{ID: cpIKSClusterID, Name: cpTestName, ResourceGroupID: testResourceGroupID, State: "normal"}))
+
+		result, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		expectRequeue(g, result, 15*time.Minute)
+		reason := controlplanev1.IBMCloudManagedControlPlaneDeletingOwnershipNotProvenReason
+		condition := expectCondition(g, expectDeleting(g, f, reason), controlplanev1.IBMCloudManagedControlPlaneDeletingCondition,
+			metav1.ConditionTrue, reason)
+		g.Expect(condition.Message).To(Equal("spec.controlPlaneEndpoint is set, so an IBM cluster existed for this Cluster, " +
+			"and IBM Cloud reports no cluster named dev in resource group fedcba9876543210fedcba9876543210, spec.resourceGroup.id " +
+			"of IBMCloudManagedCluster/dev, but lists a cluster of that name elsewhere (ID iksclusterid00000001 in resource " +
+			"group \"0123456789abcdef0123456789abcdef\", state normal), so it may not be gone; CAPIBM never deletes a cluster " +
+			"outside the resource group of the IBMCloudManagedCluster that Cluster.spec.infrastructureRef names, and keeps the " +
+			"finalizer ibmcloudmanagedcontrolplane.controlplane.cluster.x-k8s.io. If that reference was pointed at another " +
+			"IBMCloudManagedCluster, point it back at the one of the cluster's resource group, and CAPIBM proves the cluster by " +
+			"its endpoint and deletes it; or delete the cluster in IBM Cloud, and CAPIBM removes the finalizer once IBM no " +
+			"longer lists it alive; or, if that cluster is not this Cluster's, remove the finalizer by hand, which leaves it alone"))
+		g.Expect(f.events()).To(BeEmpty())
+	})
+
+	t.Run("row 8 for a cluster of that name IBM still lists in its resource group keeps the finalizer and checks again", func(t *testing.T) {
+		g := NewWithT(t)
+		f := row8(t, testResourceGroupID)
+		gomock.InOrder(lookupByNameIn(f, testResourceGroupID),
+			f.expectListed(kubernetesservice.ListedCluster{ID: cpIKSClusterID, Name: cpTestName, ResourceGroupID: testResourceGroupID, State: "warning"}))
+
+		result, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		expectRequeue(g, result, time.Minute)
+		reason := controlplanev1.IBMCloudManagedControlPlaneDeletingOwnershipNotProvenReason
+		condition := expectCondition(g, expectDeleting(g, f, reason), controlplanev1.IBMCloudManagedControlPlaneDeletingCondition,
+			metav1.ConditionTrue, reason)
+		g.Expect(condition.Message).To(HavePrefix("IBM Cloud reports no cluster named dev in resource group " +
+			"0123456789abcdef0123456789abcdef, but its listing of the account shows one (ID iksclusterid00000001 in resource " +
+			"group \"0123456789abcdef0123456789abcdef\", state warning)"))
+	})
+
+	t.Run("row 8 with a failed account-wide listing keeps the finalizer", func(t *testing.T) {
+		g := NewWithT(t)
+		f := row8(t, testResourceGroupID)
+		gomock.InOrder(lookupByNameIn(f, testResourceGroupID),
+			f.kube.EXPECT().ListClusters(gomock.Any()).Return(nil, ibmError(kubernetesservice.OpListClusters, http.StatusForbidden, "")))
+
+		result, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		expectRequeue(g, result, 15*time.Minute)
+		reason := controlplanev1.IBMCloudManagedControlPlaneDeletingPermissionDeniedReason
+		condition := expectCondition(g, expectDeleting(g, f, reason), controlplanev1.IBMCloudManagedControlPlaneDeletingCondition,
+			metav1.ConditionTrue, reason)
+		g.Expect(condition.Message).To(HavePrefix("IBM Cloud refused listing the IBM clusters of the account to check whether " +
+			"IBM cluster dev is gone with HTTP 403"))
+		g.Expect(f.events()).To(BeEmpty())
 	})
 
 	t.Run("an unknown attempt keeps the finalizer for the delete lookup grace", func(t *testing.T) {
