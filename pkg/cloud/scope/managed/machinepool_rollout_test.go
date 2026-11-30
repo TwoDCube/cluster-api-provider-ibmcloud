@@ -1970,9 +1970,9 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 				"spec.rollout.after to a time after 2026-11-16T10:00:00Z to replace them, drained, as spec.rollout.strategy says, with IBM's update " +
 				"(onto the control plane's minor and IBM's newest fix pack of it), or set spec.workerUpdates.policy: Automatic"},
 		// H10: a listing the control plane took after the cutoff also holds workers IBM created in between, so a Manual
-		// pool's spec.rollout.after replaces the listed workers only at or after the listing's time, which the message
-		// names (the control plane's message names the same time).
-		{name: "under Manual a CA rotation with a later listing names the listing's time",
+		// pool's spec.rollout.after replaces a worker that only the listing counts (here w3, which never joined) only at or
+		// after the listing's time, which the message names (the control plane's message names the same time).
+		{name: "under Manual a CA rotation with a later listing names the listing's time for a worker only it counts",
 			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason,
 			modify: func(f *rolloutFixture) {
 				withCACutoff(f.cp)
@@ -1981,6 +1981,7 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 					ListTime: metav1.NewTime(rotation.ReplaceWorkersCreatedBefore.Add(10 * time.Minute)),
 					Step:     CARotationStatusCreateInProgress, IDs: []string{"w0", "w1", "w2", "w3"}}
 				f.pool.Spec.Rollout.After = metav1.NewTime(rolloutNodeCreated.Add(-time.Minute))
+				NewWithT(f.t).Expect(f.workload.Delete(context.Background(), &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: sdNodeName("w3")}})).To(Succeed())
 			},
 			wantMessage: "4 of 4 workers of pool workers (workers w0, w1, w2 and 1 more) were created before 2026-11-16T10:00:00Z, the " +
 				"cutoff of the control plane's CA rotation, which IBM finishes only once they are replaced; under the Manual policy " +
@@ -1989,6 +1990,24 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 				"(when CAPIBM listed the cluster's workers for the rotation; the cutoff is 2026-11-16T10:00:00Z) to replace them, " +
 				"drained, as spec.rollout.strategy says, with IBM's update (onto the control plane's minor and IBM's newest fix pack " +
 				"of it), or set spec.workerUpdates.policy: Automatic"},
+		// The same later listing (as after a clusterctl move, which lost the record of the create step) when every worker the
+		// pool counts has a Node older than the cutoff: a spec.rollout.after at or after the cutoff replaces them all, so the
+		// cutoff is named, and the workers the pool replaced since the cutoff are not made due again by a later time.
+		{name: "under Manual a CA rotation with a later listing names the cutoff when the Nodes date every worker",
+			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason,
+			modify: func(f *rolloutFixture) {
+				withCACutoff(f.cp)
+				rotation := &f.cp.Status.CertificateAuthority.Rotation
+				rotation.Workers = controlplanev1.CertificateAuthorityRotationWorkers{
+					ListTime: metav1.NewTime(rotation.ReplaceWorkersCreatedBefore.Add(10 * time.Minute)),
+					Step:     CARotationStatusReadyForRotation, IDs: []string{"w0", "w1", "w2", "w3"}}
+				f.pool.Spec.Rollout.After = metav1.NewTime(rolloutNodeCreated.Add(-time.Minute))
+			},
+			wantMessage: "4 of 4 workers of pool workers (workers w0, w1, w2 and 1 more) were created before 2026-11-16T10:00:00Z, the " +
+				"cutoff of the control plane's CA rotation, which IBM finishes only once they are replaced; under the Manual policy " +
+				"CAPIBM replaces none of them on its own, and spec.rollout.after 2026-11-15T11:59:00Z lies before the cutoff: set " +
+				"spec.rollout.after to a time after 2026-11-16T10:00:00Z to replace them, drained, as spec.rollout.strategy says, with IBM's update " +
+				"(onto the control plane's minor and IBM's newest fix pack of it), or set spec.workerUpdates.policy: Automatic"},
 		{name: "under Manual a CA rotation names the rollout.after ahead that replaces the workers", wantRecheck: future,
 			wantStatus: metav1.ConditionFalse, wantReason: infrav1.IBMCloudManagedMachinePoolWorkersUpToDateCARotationWaitingForRolloutReason,
 			modify: func(f *rolloutFixture) {
@@ -2849,11 +2868,16 @@ func TestRecordCARotation(t *testing.T) {
 		cutoff      time.Time
 		countsKnown bool
 		listed      []string
+		byListing   []string
 		disruption  infrav1.WorkerDisruptionStatus
 		want        *int32
 	}{
 		{name: "the older Nodes are counted", cutoff: cutoff, countsKnown: true, listed: []string{"w1", "w2"}, want: ptr.To[int32](2)},
 		{name: "a pool that is done reports zero", cutoff: cutoff, countsKnown: true, want: ptr.To[int32](0)},
+		// status.caRotation.workersByListing: the counted workers that only the control plane's listing dates, for which
+		// the control plane asks a Manual pool for a spec.rollout.after after the listing's time (caPoolRolloutFrom).
+		{name: "the workers only the listing counts are counted apart", cutoff: cutoff, countsKnown: true, listed: []string{"w1", "w2"},
+			byListing: []string{"w2"}, want: ptr.To[int32](2)},
 		{name: "a replace in flight whose victim IBM removes counts once", cutoff: cutoff, countsKnown: true, listed: []string{"w1"},
 			disruption: replace, want: ptr.To[int32](2)},
 		{name: "a replace in flight whose victim is still listed is not counted twice", cutoff: cutoff, countsKnown: true,
@@ -2873,7 +2897,7 @@ func TestRecordCARotation(t *testing.T) {
 			pool := &infrav1.IBMCloudManagedMachinePool{Status: infrav1.IBMCloudManagedMachinePoolStatus{CARotation: previous,
 				Disruption: tc.disruption}}
 			ro := &workerRollout{s: &MachinePoolScope{Pool: pool}, caCutoff: tc.cutoff, countsKnown: tc.countsKnown,
-				summary: RolloutSummary{CARotationWorkers: tc.listed}}
+				summary: RolloutSummary{CARotationWorkers: tc.listed, CARotationWorkersByListing: tc.byListing}}
 			ro.recordCARotation()
 			if tc.want == nil {
 				g.Expect(pool.Status.CARotation).To(Equal(infrav1.PoolCARotationStatus{}))
@@ -2881,6 +2905,9 @@ func TestRecordCARotation(t *testing.T) {
 			}
 			g.Expect(pool.Status.CARotation.WorkersToReplace).To(Equal(tc.want))
 			g.Expect(pool.Status.CARotation.WorkersCreatedBefore.Time).To(BeTemporally("==", cutoff))
+			if tc.countsKnown {
+				g.Expect(pool.Status.CARotation.WorkersByListing).To(HaveValue(BeEquivalentTo(len(tc.byListing))))
+			}
 		})
 	}
 }
@@ -2990,6 +3017,8 @@ func TestSummarizeRolloutCountsWorkersThatNeverJoined(t *testing.T) {
 	g.Expect(summary.Next.Worker.ID).To(Equal("old-never-joined"), "the worker without a Node goes first")
 	g.Expect(summary.ReplacedWithoutNode).To(Equal([]string{"old-never-joined"}),
 		"the replaces of the pool do not wait for it; the worker IBM is still creating is not among them")
+	g.Expect(summary.CARotationWorkersByListing).To(Equal([]string{"old-never-joined"}),
+		"only the listing counts the worker without a Node; the Node dates the other (status.caRotation.workersByListing)")
 
 	// Under Manual without spec.rollout.after nothing is due, so no replace waits on anything for it either.
 	manual := in
@@ -3021,4 +3050,5 @@ func TestSummarizeRolloutCountsWorkersThatNeverJoined(t *testing.T) {
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(summary.CARotationWorkers).To(Equal([]string{"old-joined"}))
 	g.Expect(summary.ReplacedWithoutNode).To(BeEmpty())
+	g.Expect(summary.CARotationWorkersByListing).To(BeEmpty(), "the Node dates every counted worker")
 }

@@ -159,6 +159,7 @@ func TestMachinePoolScopeRolloutBatch(t *testing.T) {
 	t.Run("a call that IBM took for one victim only sends the other again after the settle delay", testRolloutBatchPartlyTaken)
 	t.Run("a 404 for a victim IBM still lists goes back to the call for it", testRolloutBatchRetakesA404)
 	t.Run("a victim that is no longer due is uncordoned and left out, the other goes on", testRolloutBatchNarrows)
+	t.Run("a victim no longer due holds the call until the workload cluster can uncordon it", testRolloutBatchHoldsNarrowingWithoutWorkload)
 	t.Run("a batch whose victims are no longer due is given up", testRolloutBatchGivenUp)
 	t.Run("a lost status with two marked Nodes resumes as one batch while maxUnavailable allows it", testRolloutBatchResumes)
 	t.Run("the batches of a 3-zone pool take two zones each over the whole rollout", testRolloutBatchesSpreadOverRollout)
@@ -526,6 +527,54 @@ func testRolloutBatchNarrows(t *testing.T) {
 		"no longer due and IBM did not take its replace; the replace goes on with worker w0"))
 	g.Expect(f.lease()).NotTo(BeNil(), "the token stays with the batch")
 
+	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0", true).Return(nil))...)
+	f.clock.Step(20 * time.Second)
+	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonReplacingWorker))))
+	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0"}))
+}
+
+// testRolloutBatchHoldsNarrowingWithoutWorkload (holdForNarrowing): testRolloutBatchNarrows with the workload cluster
+// not connected and both time limits run out, so that the drain and the volume detach count as finished and the batch
+// reaches its IBM call. w1 is no longer due (IBM lists it on the control plane's minor) but its Node cannot be
+// uncordoned, and ReplaceWorker would replace it with w0: a worker that is not due is never replaced, so no call is
+// made, both Nodes stay cordoned and the token stays with the batch. Once the workload cluster is back, narrow
+// uncordons w1 (NodeUncordoned) and the call replaces w0 alone.
+func testRolloutBatchHoldsNarrowingWithoutWorkload(t *testing.T) {
+	g := NewWithT(t)
+	f := newRolloutFixture(t, nil)
+	f.minorBehind("w0", "w1", "w2", "w3")
+	inPlaceBatchOf(f, 2)
+	batchInPhase(f, infrav1.WorkerDisruptionPhaseWaitingForIBM)
+	f.workers[1] = poolWorker("w1", "us-south-2", WorkerStateDeployed, "normal")
+	f.machinePool.Spec.Template.Spec.Deletion.NodeDrainTimeoutSeconds = ptr.To[int32](300)
+	f.machinePool.Spec.Template.Spec.Deletion.NodeVolumeDetachTimeoutSeconds = ptr.To[int32](60)
+	connected := f.clusterCache
+	f.clusterCache = clustercache.NewFakeEmptyClusterCache()
+
+	for range 2 {
+		f.expect() // no ReplaceWorker: gomock fails the test on one
+		g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonWaitingForWorkloadCluster))))
+		g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM))
+		g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0", "w1"}), "nothing is narrowed without the workload cluster")
+		g.Expect(f.pool.Status.Disruption.IBMRequestTime.IsZero()).To(BeTrue(), "no IBM call")
+		g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWaitingForWorkloadCluster)))
+		g.Expect(f.upToDate().Message).To(ContainSubstring("worker w1 is no longer due, and the workload cluster is not " +
+			"connected, so CAPIBM cannot uncordon it yet: no IBM call is made until it is connected, then the other workers " +
+			"of the batch are replaced; the drained Nodes stay cordoned"))
+		g.Expect(f.cordoned()).To(ConsistOf(sdNodeName("w0"), sdNodeName("w1")))
+		g.Expect(f.events()).To(BeEmpty())
+		g.Expect(f.lease()).NotTo(BeNil(), "the token stays with the batch")
+		f.clock.Step(DisruptionSettleDelay)
+	}
+
+	// The workload cluster is back: w1 is uncordoned and left out, then w0 alone is replaced.
+	f.setClusterCache(connected)
+	f.expect()
+	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalDrainRetry, infrav1.IBMCloudManagedMachinePoolWorkersUpToDateRollingOutReason)))
+	g.Expect(f.cordoned()).To(Equal([]string{sdNodeName("w0")}))
+	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0"}))
+	g.Expect(f.events()).To(ConsistOf("Normal NodeUncordoned reverted CAPIBM's cordon of 1 Nodes of pool workers: worker w1 is " +
+		"no longer due and IBM did not take its replace; the replace goes on with worker w0"))
 	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0", true).Return(nil))...)
 	f.clock.Step(20 * time.Second)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonReplacingWorker))))
