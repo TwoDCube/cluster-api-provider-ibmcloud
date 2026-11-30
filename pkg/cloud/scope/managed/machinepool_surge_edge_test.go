@@ -59,11 +59,13 @@ type surgeCall struct {
 	at time.Time
 }
 
-// surgeCalls records the surge path's IBM calls. refuseRemoval, when set, is what RemoveWorker returns.
+// surgeCalls records the surge path's IBM calls. refuseRemoval, when set, is what RemoveWorker returns; refuseOnce
+// answers the first RemoveWorker of a worker with its error (IBM took the removal of the others in the same call).
 type surgeCalls struct {
 	calls         []surgeCall
 	refuseRemoval error
 	refuseResize  error
+	refuseOnce    map[string]error
 }
 
 // resizes returns the sizes of the resizes, in order.
@@ -116,6 +118,10 @@ func (f *rolloutFixture) recordSurgeCalls() *surgeCalls {
 	f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, gomock.Any()).DoAndReturn(
 		func(_ context.Context, _, _, id string) error {
 			record(surgeCall{op: "remove", worker: id})
+			if err, once := calls.refuseOnce[id]; once {
+				delete(calls.refuseOnce, id)
+				return err
+			}
 			return calls.refuseRemoval
 		}).AnyTimes()
 	return calls
@@ -210,6 +216,13 @@ func TestMachinePoolScopeSurgeEdgeCases(t *testing.T) {
 	t.Run("IBM's answer stays on the condition while the hold lasts", testSurgeHoldKeepsIBMAnswer)
 	t.Run("a worker that breaks during the drain sends the cycle back to choose again", testSurgeBackToSurgingOnBound)
 	t.Run("a victim no longer due before the call sends the cycle back, which then gives back", testSurgeBackToSurgingTriggerGone)
+	t.Run("a victim IBM did not take that is no longer due on a Manual pool is left out, never sent again", testSurgePartialRemovalRolloutAfterMoved)
+	t.Run("a victim IBM did not take that the policy set back to Manual no longer asks for is left out", testSurgePartialRemovalPolicyManual)
+	t.Run("a victim IBM did not take that a removed CA rotation request no longer asks for is left out", testSurgePartialRemovalCARotationRemoved)
+	t.Run("a victim IBM did not take is not sent again while a new worker of the cycle is unavailable", testSurgePartialRemovalKeepsTheBound)
+	t.Run("a victim IBM did not take that is still wanted is sent again after the settle delay", testSurgePartialRemovalRetaken)
+	t.Run("a victim IBM did not take is not sent again while the workload cluster is not connected", testSurgePartialRemovalWaitsForWorkload)
+	t.Run("a call IBM took for no victim is given up once the victims are no longer due", testSurgeUntakenCallGivenUp)
 	t.Run("a failing pool guard lets a taken cycle complete at its base", testSurgeGuardBlockedMidCycle)
 	t.Run("a failing pool guard drops a cycle IBM never took", testSurgeGuardBlockedDrops)
 	t.Run("a failing pool guard keeps a percentage maxSurge: the cycle completes at its base", testSurgeGuardBlockedPercentSurge)
@@ -513,6 +526,187 @@ func testSurgeBackToSurgingTriggerGone(t *testing.T) {
 	f.pool.Spec.Rollout.After = metav1.NewTime(poolTestNow.Add(24 * time.Hour))
 	f.stepUntil(20*time.Second, 10, func() bool { return len(calls.removes()) > 0 })
 	g.Expect(calls.removes()).To(Equal([]string{"w4", "w5"}), "the cycle's own workers, never w0 or w1")
+	g.Expect(f.cordoned()).NotTo(ContainElements(sdNodeName("w0"), sdNodeName("w1")))
+}
+
+// partlyTaken runs a default cycle to its removal call of w0 and w1, in which IBM takes the removal of w0 and answers
+// w1's with a 500 (IBM took nothing for w1), and lists w0 as deleting: a removal IBM took only in part, as after a 5xx,
+// a 429 or a timeout on a later call of the send loop.
+func (f *rolloutFixture) partlyTaken(calls *surgeCalls) {
+	f.t.Helper()
+	g := NewWithT(f.t)
+	calls.refuseOnce = map[string]error{"w1": &kubernetesservice.APIError{Operation: kubernetesservice.OpRemoveWorker,
+		StatusCode: http.StatusInternalServerError, Code: "E0004"}}
+	f.grown(calls, poolTestNow)
+	f.step(5 * time.Minute)
+	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0", "w1"}))
+	f.stepUntil(20*time.Second, 6, func() bool { return len(calls.removes()) == 2 })
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1"}))
+	g.Expect(f.pool.Status.Disruption.IBMRequestTime.IsZero()).To(BeFalse())
+	f.workers = withState(f.workers, WorkerStateDeleting, "w0")
+}
+
+// leavesOutW1 checks that, once DisruptionSettleDelay has passed since the call, the cycle left w1 out of its removal
+// (narrowAfterCall): never sent again, its Node uncordoned with a NodeUncordoned event that says why, and the removal
+// going on with w0 alone; then that w1's zone gives the cycle's own new worker w5 back by name once w0 is gone
+// (settleZonesAboveBase), never w1, and that the pool is resized back to its base. It returns after the resize back.
+//
+// Parameters:
+//   - g is the test's Gomega.
+//   - f is the fixture after partlyTaken.
+//   - calls are the cycle's recorded IBM calls.
+//   - why is the event's reason for leaving w1 out, after "IBM did not take the removal of worker w1, and ".
+func leavesOutW1(g Gomega, f *rolloutFixture, calls *surgeCalls, why string) {
+	f.t.Helper()
+	f.stepUntil(time.Minute, 2*int(DisruptionSettleDelay/time.Minute)+4, func() bool {
+		return !slices.Contains(f.pool.Status.Disruption.WorkerIDs, "w1")
+	})
+	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0"}))
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1"}), "w1 is never sent again")
+	g.Expect(f.cordoned()).NotTo(ContainElement(sdNodeName("w1")))
+	g.Expect(f.upToDate().Message).To(ContainSubstring("IBM did not take the removal of worker w1, and " + why))
+	g.Expect(f.events()).To(ContainElement("Normal NodeUncordoned reverted CAPIBM's cordon of 1 Nodes of pool workers: IBM " +
+		"did not take the removal of worker w1, and " + why + "; the rolling update cycle leaves it out and goes on with worker w0"))
+
+	f.workers = withState(f.workers, WorkerStateDeleted, "w0")
+	f.stepUntil(time.Minute, 20, func() bool { return slices.Contains(calls.removes(), "w5") })
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1", "w5"}), "w1's zone gives the cycle's own worker back, never w1")
+	f.workers = withState(f.workers, WorkerStateDeleted, "w5")
+	f.stepUntil(time.Minute, 20, func() bool { return len(calls.resizes()) == 2 })
+	g.Expect(calls.resizes()).To(Equal([]int64{3, 2}))
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1", "w5"}))
+}
+
+// testSurgePartialRemovalRolloutAfterMoved: Manual stays manual after a partly taken removal. IBM took w0's removal
+// but not w1's; the owner then moves spec.rollout.after of the Manual pool ahead, so w1 is no longer due. The removal
+// of w0 runs to its end, but w1, which IBM never took, is left out and kept, never replaced; the cycle ends at the
+// base.
+func testSurgePartialRemovalRolloutAfterMoved(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	calls := f.recordSurgeCalls()
+	f.partlyTaken(calls)
+	f.pool.Spec.Rollout.After = metav1.NewTime(poolTestNow.Add(24 * time.Hour))
+	leavesOutW1(g, f, calls, "worker w1 is no longer due")
+	f.ibmPool = ibmPool("workers", 2, "us-south-1", "us-south-2")
+	f.step(time.Minute)
+	f.ended(g)
+}
+
+// testSurgePartialRemovalPolicyManual: testSurgePartialRemovalRolloutAfterMoved with a pool whose workers are a minor
+// behind under Automatic, set back to Manual after the partly taken call: w1 is not due under Manual and is never
+// replaced.
+func testSurgePartialRemovalPolicyManual(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	f.minorBehind("w0", "w1", "w2", "w3")
+	f.pool.Spec.Rollout.After = metav1.Time{}
+	calls := f.recordSurgeCalls()
+	f.partlyTaken(calls)
+	f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyManual
+	leavesOutW1(g, f, calls, "worker w1 is no longer due")
+	f.ibmPool = ibmPool("workers", 2, "us-south-1", "us-south-2")
+	f.step(time.Minute)
+	f.ended(g)
+}
+
+// testSurgePartialRemovalCARotationRemoved: a cycle that only a CA rotation drives (an Automatic pool whose workers
+// are older than the rotation's cutoff, no spec.rollout.after); after the partly taken call the owner removes
+// spec.certificateAuthority.rotateAfter, so the rotation no longer asks for w1, which is never replaced.
+func testSurgePartialRemovalCARotationRemoved(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
+	f.pool.Spec.Rollout.After = metav1.Time{}
+	withCACutoff(f.cp)
+	calls := f.recordSurgeCalls()
+	f.partlyTaken(calls)
+	f.updateControlPlane(func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+		cp.Spec.CertificateAuthority.RotateAfter = metav1.Time{}
+	})
+	leavesOutW1(g, f, calls, "worker w1 is no longer due")
+	f.ibmPool = ibmPool("workers", 2, "us-south-1", "us-south-2")
+	f.step(time.Minute)
+	f.ended(g)
+}
+
+// testSurgePartialRemovalKeepsTheBound: with the default maxUnavailable 0, IBM took w0's removal but not w1's, and w5,
+// the cycle's new worker in w1's zone, turns critical before the call is repeated. Sending w1 again would leave 3
+// available workers (w2, w3, w4) of the 4 desired: w1 is left out and kept, so the pool never goes below desired, and
+// w1's zone gives the critical w5 back instead. w1 stays due for a later cycle.
+func testSurgePartialRemovalKeepsTheBound(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	calls := f.recordSurgeCalls()
+	f.partlyTaken(calls)
+	f.setWorker("w5", func(w *kubernetesservice.Worker) { w.HealthState = "critical" })
+	leavesOutW1(g, f, calls, "removing it would leave fewer available workers than the 4 desired minus maxUnavailable 0")
+}
+
+// testSurgePartialRemovalRetaken: the control of the four tests above. Nothing changes after the partly taken call: w1
+// is still due and the bound holds, so once DisruptionSettleDelay has passed the call is sent again for w1 alone, and
+// the removal goes on with both victims.
+func testSurgePartialRemovalRetaken(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	calls := f.recordSurgeCalls()
+	f.partlyTaken(calls)
+	// IBM deletes w0: the pre-call gate holds every call while a worker of the cluster changes (CheckDisruption rule 1).
+	f.workers = withState(f.workers, WorkerStateDeleted, "w0")
+	f.stepUntil(time.Minute, 2*int(DisruptionSettleDelay/time.Minute)+4, func() bool { return len(calls.removes()) == 3 })
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1", "w1"}), "the call is repeated for w1 only")
+	g.Expect(calls.last(t).at.Sub(calls.calls[1].at)).To(BeNumerically(">=", DisruptionSettleDelay))
+	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0", "w1"}))
+	g.Expect(f.cordoned()).To(ContainElement(sdNodeName("w1")))
+}
+
+// testSurgePartialRemovalWaitsForWorkload: a repeated call needs the same reading as the first (whether w1 is still due,
+// whether the bound holds), and neither can be read without the workload cluster. With it not connected and the drain
+// time limits run out (so the drain alone would not hold the call), w1 is neither sent again nor left out: the cycle
+// keeps its choice and its cordons and waits. Once the workload cluster is back, w1 is still wanted and sent again.
+func testSurgePartialRemovalWaitsForWorkload(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	f.machinePool.Spec.Template.Spec.Deletion.NodeDrainTimeoutSeconds = ptr.To[int32](60)
+	f.machinePool.Spec.Template.Spec.Deletion.NodeVolumeDetachTimeoutSeconds = ptr.To[int32](60)
+	calls := f.recordSurgeCalls()
+	f.partlyTaken(calls)
+	f.workers = withState(f.workers, WorkerStateDeleted, "w0")
+	connected := f.clusterCache
+	f.setClusterCache(clustercache.NewFakeEmptyClusterCache())
+	for range 2 * int(DisruptionSettleDelay/time.Minute) {
+		f.step(time.Minute)
+	}
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1"}), "no call without the workload cluster")
+	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0", "w1"}), "nothing is left out without it either")
+	g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWaitingForWorkloadCluster)))
+	g.Expect(f.upToDate().Message).To(ContainSubstring("can read neither whether worker w1 is still due nor whether removing " +
+		"it keeps the available workers at or above the 4 desired minus maxUnavailable 0"))
+	g.Expect(f.lease()).NotTo(BeNil(), "the token stays with the cycle")
+
+	f.setClusterCache(connected)
+	f.stepUntil(20*time.Second, 6, func() bool { return len(calls.removes()) == 3 })
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1", "w1"}))
+}
+
+// testSurgeUntakenCallGivenUp: IBM answered the removal of w0 with a 500, which stops the send loop, so IBM took
+// neither victim. The owner then moves spec.rollout.after of the Manual pool ahead. Once IBM's listing shows that it
+// took nothing (DisruptionSettleDelay after the call), the removal is given up as before a call (CallNotTaken): back to
+// Surging, the victims uncordoned, and the cycle gives its own new workers back; w0 and w1 are never sent again.
+func testSurgeUntakenCallGivenUp(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	calls := f.recordSurgeCalls()
+	calls.refuseOnce = map[string]error{"w0": &kubernetesservice.APIError{Operation: kubernetesservice.OpRemoveWorker,
+		StatusCode: http.StatusInternalServerError, Code: "E0004"}}
+	f.grown(calls, poolTestNow)
+	f.step(5 * time.Minute)
+	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0", "w1"}))
+	f.stepUntil(20*time.Second, 6, func() bool { return len(calls.removes()) > 0 })
+	g.Expect(calls.removes()).To(Equal([]string{"w0"}), "the send loop stops at IBM's first error")
+	f.pool.Spec.Rollout.After = metav1.NewTime(poolTestNow.Add(24 * time.Hour))
+	f.stepUntil(time.Minute, 2*int(DisruptionSettleDelay/time.Minute)+10, func() bool { return slices.Contains(calls.removes(), "w4") })
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w4", "w5"}), "the cycle's own workers, never w0 or w1 again")
 	g.Expect(f.cordoned()).NotTo(ContainElements(sdNodeName("w0"), sdNodeName("w1")))
 }
 

@@ -138,6 +138,13 @@ type RolloutSummary struct {
 	// the CA. Empty without a cutoff. Sorted.
 	CARotationWorkers []string
 
+	// CARotationWorkersByListing are the IDs of the CARotationWorkers that only CARotationListing places before
+	// CARotationCutoff: their Node was not created before it, or they have none. A Manual pool's spec.rollout.after
+	// replaces them only when it lies at or after the listing's time (CARotationListing.CreatedBefore), every other one
+	// when it lies at or after the cutoff, so the pool and the control plane name the listing's time only while this is
+	// not empty (status.caRotation.workersByListing, caPoolRolloutFrom). Sorted.
+	CARotationWorkersByListing []string
+
 	// ReplacedWithoutNode are the IDs of the CARotationWorkers that are due and have no Node
 	// (WorkerUpdateDecision.WithoutNode): workers that never joined the cluster, which IBM's rotate counts and this
 	// rollout replaces. They hold no capacity, so the replace of another worker of the pool waits for none of them
@@ -233,6 +240,9 @@ func SummarizeRollout(in RolloutInput) (RolloutSummary, error) {
 		}
 		if CreatedBeforeCARotationCutoff(w, in.CARotationCutoff, in.CARotationListing, in.NodeCreated[w.ID], in.NodesListed) {
 			summary.CARotationWorkers = append(summary.CARotationWorkers, w.ID)
+			if created := in.NodeCreated[w.ID]; created.IsZero() || !created.Before(in.CARotationCutoff) {
+				summary.CARotationWorkersByListing = append(summary.CARotationWorkersByListing, w.ID)
+			}
 			if decision.Due && decision.WithoutNode {
 				summary.ReplacedWithoutNode = append(summary.ReplacedWithoutNode, w.ID)
 			}
@@ -949,7 +959,8 @@ func (ro *workerRollout) recordCARotation() {
 			}
 		}
 		status.CARotation = infrav1.PoolCARotationStatus{WorkersCreatedBefore: metav1.NewTime(ro.caCutoff),
-			WorkersToReplace: ptr.To(clampInt32(int64(left)))}
+			WorkersToReplace: ptr.To(clampInt32(int64(left))),
+			WorkersByListing: ptr.To(clampInt32(int64(len(ro.summary.CARotationWorkersByListing))))}
 	}
 }
 
@@ -2034,10 +2045,12 @@ func (ro *workerRollout) caRotationWaiting() bool {
 	}
 }
 
-// caRolloutFrom is the CA rotation's rollout time (caRotationRolloutFrom): the earliest spec.rollout.after that
-// replaces every worker of the pool the rotation counts, the cutoff or the later time of IBM's listing of the workers.
+// caRolloutFrom is the pool's rollout time for the CA rotation (caPoolRolloutFrom): the earliest spec.rollout.after that
+// replaces every worker of the pool the rotation counts: the cutoff while the pool counts no worker by IBM's listing
+// alone (RolloutSummary.CARotationWorkersByListing), otherwise the later of the cutoff and the listing's time. The
+// control plane reads the same count from status.caRotation and names the same time.
 func (ro *workerRollout) caRolloutFrom() time.Time {
-	return caRotationRolloutFrom(ro.caCutoff, ro.caListing.ListTime)
+	return caPoolRolloutFrom(ro.caCutoff, ro.caListing.ListTime, ptr.To(clampInt32(int64(len(ro.summary.CARotationWorkersByListing)))))
 }
 
 // caRotationWaitingMessage is the CARotationWaitingForRollout message: how many workers of the pool, and which, were

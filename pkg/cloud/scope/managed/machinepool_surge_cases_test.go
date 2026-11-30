@@ -140,6 +140,21 @@ func (f *rolloutFixture) setClusterState(state string) {
 	f.cp.Status.State = state
 }
 
+// updateControlPlane applies change to the control plane in the management cluster, which every later reconcile reads,
+// and to the fixture's copy.
+//
+// Parameters:
+//   - change: the change, applied to both.
+func (f *rolloutFixture) updateControlPlane(change func(cp *controlplanev1.IBMCloudManagedControlPlane)) {
+	f.t.Helper()
+	g := NewWithT(f.t)
+	cp := &controlplanev1.IBMCloudManagedControlPlane{}
+	g.Expect(f.mgmt.Get(context.Background(), client.ObjectKeyFromObject(f.cp), cp)).To(Succeed())
+	change(cp)
+	g.Expect(f.mgmt.Update(context.Background(), cp)).To(Succeed())
+	change(f.cp)
+}
+
 // testSurgeRefillGrowthSentAtOnce (verify finding 1): the MachinePool grows to 3 per zone a minute after IBM's pool
 // showed the resize back. The cycle resizes to 3 once DisruptionSettleDelay has passed since its resize back, not after
 // the refill's deadline; the reconciles that only wait persist the old base, so the next one still sees the growth, and
