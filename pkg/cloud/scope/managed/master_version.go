@@ -1771,9 +1771,9 @@ func masterUpdateOutcome(class kubernetesservice.ErrorClass, err error, request 
 
 // masterUpdateDeniedPrefix returns the start of the PermissionDenied message of IBM's refusal of UpdateMaster for
 // version (masterUpdateOutcome), up to IBM's HTTP status, which follows it: 403, or 404 for IBM's A0022. It is the
-// record of that refusal, which the refusal row reads (MasterVersionInput.refusal), so it does not depend on the status,
-// and a message recorded with "with HTTP 403" by an earlier version still matches it; a refusal of a call for an input
-// of the decision has the same reason but another message (masterInputFailure).
+// record of that refusal, which the refusal row reads (MasterVersionInput.refusal), so it does not depend on the status:
+// the record matches whatever status IBM refused with. A refusal of a call for an input of the decision has the same
+// reason but another message (masterInputFailure).
 //
 // Parameters:
 //   - version: the version UpdateMaster was sent, status.masterUpdate.version.

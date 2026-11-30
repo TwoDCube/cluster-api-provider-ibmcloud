@@ -731,7 +731,7 @@ func TestDecideMasterAction(t *testing.T) {
 			in: func() MasterVersionInput {
 				return withCARotation(fx.roks("4.22"), "rotation_complete", "2026-11-01T10:00:00+0000", "2026-11-01T10:09:00+0000")
 			}},
-		// H9, Confirmed by the IKS API team (2026-11-28): warning and critical do not prohibit state transitions, so neither
+		// Confirmed by the IKS API team (2026-11-28): warning and critical do not prohibit state transitions, so neither
 		// holds a requested control plane update.
 		{name: "a critical cluster gets the update", request: true, rolling: true, attempts: 1,
 			reason: controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradePendingReason,
@@ -2323,13 +2323,13 @@ func TestMasterUpdateCallOutcome(t *testing.T) {
 	})
 }
 
-// TestMasterUpdatePendingAnswerIsNotAcceptance follows IBM's answer that an update is already pending (409 E0118)
-// through the reconciles after it. IBM gives that answer to every updateMaster while any update it accepted is pending,
-// whatever version is asked, and takes nothing new (observed on IBM Cloud 2026-11-29), so the request is not recorded
-// as taken: when the pending update is a patch of the old minor, its end leads to a new request, never to row 11's
-// terminal UpgradeFailed; when it is the request itself (sent again after a lost answer), row 1 records the acceptance
-// once IBM shows the target.
-func TestMasterUpdatePendingAnswerIsNotAcceptance(t *testing.T) {
+// TestControlPlaneUpdatePendingAnswerIsNotAcceptance follows IBM's answer that an update is already pending (409
+// E0118) through the reconciles after it. IBM gives that answer to every updateMaster while any update it accepted is
+// pending, whatever version is asked, and takes nothing new (observed on IBM Cloud 2026-11-29), so the request is not
+// recorded as taken: when the pending update is a patch of the old minor, its end leads to a new request, never to row
+// 11's terminal UpgradeFailed; when it is the request itself (sent again after a lost answer), row 1 records the
+// acceptance once IBM shows the target.
+func TestControlPlaneUpdatePendingAnswerIsNotAcceptance(t *testing.T) {
 	fx := loadMasterFixtures(t)
 	g := NewWithT(t)
 	e0118 := liveAPIError(t, "error-E0118-updateMaster-update-pending.json", kubernetesservice.OpUpdateMaster, http.StatusConflict)

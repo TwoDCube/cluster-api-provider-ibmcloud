@@ -757,10 +757,10 @@ func TestControlPlaneCARotationCallFailures(t *testing.T) {
 	})
 }
 
-// TestControlPlaneCARotationWaitsForTheMasterStep checks D-dca-9 when the master version step cannot finish: a
-// spec.version raise and a rotateAfter in the same reconcile, with ListWorkers (the input of the master update request)
-// answering 429 or 500, send no createCA; once the master step can request the update, it goes first and the CA step
-// waits for it (WaitingForMasterUpdate).
+// TestControlPlaneCARotationWaitsForTheMasterStep checks that a requested control plane update goes first when the
+// version step cannot finish: a spec.version raise and a rotateAfter in the same reconcile, with ListWorkers (the input
+// of the update request) answering 429 or 500, send no createCA; once the version step can request the update, it goes
+// first and the CA step waits for it (WaitingForMasterUpdate).
 func TestControlPlaneCARotationWaitsForTheMasterStep(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -798,11 +798,10 @@ func TestControlPlaneCARotationWaitsForTheMasterStep(t *testing.T) {
 	}
 }
 
-// TestControlPlaneCARotationSecondRotation drives the case of the first review finding through the controller: the
-// last rotation began before rotateAfter and was rotated after it (rotateAfter lies between its create and its rotate),
-// so CAPIBM asks for a second one. IBM refuses the createCA with 403 and keeps reporting rotation_complete of the first
-// rotation: the refusal stays visible for an hour, nothing reports RotationComplete, and the request goes out again an
-// hour later.
+// TestControlPlaneCARotationSecondRotation drives a second rotation through the controller: the last rotation began
+// before rotateAfter and was rotated after it (rotateAfter lies between its create and its rotate), so CAPIBM asks for
+// a second one. IBM refuses the createCA with 403 and keeps reporting rotation_complete of the first rotation: the
+// refusal stays visible for an hour, nothing reports RotationComplete, and the request goes out again an hour later.
 func TestControlPlaneCARotationSecondRotation(t *testing.T) {
 	g := NewWithT(t)
 	firstStart := caTestRotateAfter.Add(-10 * time.Minute)
