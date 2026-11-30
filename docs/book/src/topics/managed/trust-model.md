@@ -45,18 +45,24 @@ acts on an existing IBM cluster because of something a namespace user can write:
   does not tell a cluster that is gone from one IBM does not find in that resource group, so a 404 alone never makes
   CAPIBM recreate or change anything: the control plane keeps its binding and recreates nothing (`IBMClusterNotFound`).
   A deletion that gets a 404 for a known cluster keeps its finalizer while IBM's account-wide cluster listing, which
-  carries no resource group, still shows the cluster alive (control plane, `OwnershipNotProven`), while a CAPIBM
-  kubeconfig of the cluster still authenticates (control plane, `IBMClusterNotVisible`), and while the workload cluster
-  is connected (pool, `IBMClusterNotVisible`). It also keeps it, while that check cannot be made, once the kubeconfig
+  carries no resource group, still shows the cluster alive (control plane, `OwnershipNotProven`; pool,
+  `IBMClusterNotVisible`), while a CAPIBM kubeconfig of the cluster still authenticates (control plane,
+  `IBMClusterNotVisible`), and while the workload cluster is connected (pool, `IBMClusterNotVisible`). It also keeps
+  it, while the API server does not answer the kubeconfig or the workload cluster is not connected, once the kubeconfig
   authenticated or the workload cluster answered after the 404 (for a pool, also at a reconcile that reported something
   else): CAPIBM records that, and the start of its checks, on the object (the `ibm-cluster-not-found-*` annotations), so
-  neither a controller restart nor a later report of the deletion (for example a 403) erases it. Without such evidence
-  the deletion ends: at once for a control plane without a CAPIBM kubeconfig of the cluster, and otherwise once 30
-  minutes have passed since the first check of the current series of checks of the 404 and the kubeconfig (control
-  plane) or the controller's own connection attempt to the workload cluster (pool) has failed after that. A reconcile
-  in between that reports something else (control plane: also one whose IBM call failed and is retried) ends the
-  series, and so does a pause of the Cluster or of the object; the next check starts the 30 minutes again. Time in
-  which CAPIBM does not reconcile the object at all ends nothing and counts (see the residual risk below).
+  neither a controller restart nor a later report of the deletion (for example a 403) erases it. A stored kubeconfig
+  that no longer works ends the control plane's deletion at once, though, also after it authenticated earlier in the
+  deletion: when the API server answers it with 401, when its server certificate no longer verifies, or when the
+  kubeconfig Secret is gone or no longer holds a CAPIBM kubeconfig of that cluster. The finalizer then goes without a
+  `DELETE`, and for the cluster that `status.clusterID` names the `LeftoverResources` event says that the IBM cluster
+  is deleted (see the residual risk below). Without such evidence the deletion ends: at once for a control plane
+  without a CAPIBM kubeconfig of the cluster, and otherwise once 30 minutes have passed since the first check of the
+  current series of checks of the 404 and the kubeconfig (control plane) or the controller's own connection attempt to
+  the workload cluster (pool) has failed after that (a pool sends the account-wide listing only then). A reconcile in
+  between that reports something else (control plane: also one whose IBM call failed and is retried) ends the series,
+  and so does a pause of the Cluster or of the object; the next check starts the 30 minutes again. Time in which
+  CAPIBM does not reconcile the object at all ends nothing and counts (see the residual risk below).
 * A same-named IBM cluster that CAPIBM cannot prove it created ends in `ClusterNameConflict`; it is never adopted,
   changed or deleted.
 * Residual risk: someone who already holds cluster-admin on a workload cluster, without IBM rights, could make CAPIBM
@@ -66,19 +72,32 @@ acts on an existing IBM cluster because of something a namespace user can write:
   that one names another resource group than the IBM cluster's, IBM answers CAPIBM's lookups with 404, as for a cluster
   that is gone (observed on IBM Cloud for a group the credentials cannot see). A deletion then relies on IBM's
   account-wide cluster listing, which IBM's API description says covers every resource group the credentials can see
-  (observed to work with credentials scoped to one resource group; not yet verified across resource groups), and on a CAPIBM kubeconfig
-  of the cluster: when the listing does not show the cluster and no such kubeconfig authenticates, the control plane's
-  finalizer goes without a DELETE, and the IBM cluster keeps running. Keep `infrastructureRef` on the
-  `IBMCloudManagedCluster` of the cluster's resource group.
+  (observed to work with credentials scoped to one resource group; not yet verified across resource groups), and on the
+  cluster itself: a CAPIBM kubeconfig of the cluster (control plane) or the workload cluster's answers (pool). When the
+  listing does not show the cluster and no such kubeconfig authenticates, the control plane's finalizer goes without a
+  `DELETE`, and the IBM cluster keeps running; when the listing does not show the cluster and the workload cluster has
+  not answered for 30 minutes of checks (for example because the management cluster cannot reach its API server), a
+  pool's finalizer goes without removing the IBM pool, whose workers keep running and billing. The listing shows only
+  the clusters the credentials can see, so credentials that IAM limits to the `IBMCloudManagedCluster`'s resource
+  group never see a cluster in another one. Keep `infrastructureRef` on the `IBMCloudManagedCluster` of the cluster's
+  resource group.
+* Residual risk: the control plane counts a cluster that IBM answers with 404 as gone as soon as its stored
+  kubeconfig no longer works. A credential that expired or was revoked, or a cluster CA that was rotated outside
+  CAPIBM, stops the kubeconfig from working while the cluster lives, so if IBM answers 404 only because CAPIBM cannot
+  see the cluster (another resource group, as above, or credentials of another account or IAM scope, for example after
+  a move to a management cluster with other credentials) and the listing does not show it either, the finalizer goes
+  without a `DELETE`, and the IBM cluster keeps running. After such a deletion, look for the cluster that the
+  `LeftoverResources` event names in IBM Cloud.
 * Residual risk: time in which the CAPIBM controller does not run (stopped, crash-looping, or without the leader
   lease) counts towards those 30 minutes, because nothing runs then that could end the series. After such a stop of 30
   minutes or more, the first check that cannot reach the cluster (control plane: an API server that does not answer;
-  pool: the restarted controller's first failed connection attempt) ends a deletion that saw no other evidence: the
-  control plane's finalizer goes without a `DELETE` (its `LeftoverResources` event then says the cluster is deleted), a
-  pool's finalizer goes without removing the IBM pool, and an IBM cluster that CAPIBM only could not see keeps
-  running. Before you stop the controller for longer than a few minutes, look for control planes and pools that carry
-  the `ibm-cluster-not-found-since` annotation and pause their Clusters (`spec.paused: true`); unpause them once the
-  controller runs again and the objects' `Paused` condition is `True`, and the 30 minutes start again.
+  pool: the restarted controller's first failed connection attempt) ends a deletion that saw no other evidence and
+  whose cluster IBM's account-wide listing does not show alive: the control plane's finalizer goes without a `DELETE`
+  (its `LeftoverResources` event then says the cluster is deleted), a pool's finalizer goes without removing the IBM
+  pool, and an IBM cluster that CAPIBM only could not see keeps running. Before you stop the controller for longer than
+  a few minutes, look for control planes and pools that carry the `ibm-cluster-not-found-since` annotation and pause
+  their Clusters (`spec.paused: true`); unpause them once the controller runs again and the objects' `Paused`
+  condition is `True`, and the 30 minutes start again.
 
 ## No multi-tenancy in this release
 

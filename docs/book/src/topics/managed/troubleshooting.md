@@ -720,10 +720,18 @@ the annotations above.
   `spec.resourceGroup.id` of the `IBMCloudManagedCluster` that `Cluster.spec.infrastructureRef` names, and the account
   and IAM scope of the credentials; if the IBM cluster is gone, or to leave the IBM pool alone, remove the finalizer by
   hand.
+* `IBMClusterNotVisible` with "... but lists the cluster in resource group \<other\> ...": the workload cluster has not
+  answered for the whole grace period, but IBM's account-wide cluster listing shows the cluster alive in another
+  resource group, so `Cluster.spec.infrastructureRef` most likely names an `IBMCloudManagedCluster` of another resource
+  group than the cluster's. Point it back at the `IBMCloudManagedCluster` whose `spec.resourceGroup.id` is \<other\>,
+  and CAPIBM removes the IBM pool; delete the cluster in IBM Cloud, and the finalizer goes once IBM no longer lists it
+  alive; or remove the finalizer by hand to leave the IBM pool and its workers running. With "... but its listing of
+  the account still shows the cluster ...", IBM's two answers disagree; CAPIBM checks again every minute.
 * `WaitingForWorkloadCluster` with "IBM Cloud answered HTTP 404 ... since \<time\>": IBM does not find the IBM cluster,
   and the workload cluster is not connected yet; CAPIBM waits for the connection until 30 minutes after \<time\>, the
   first 404 since the deletion last reported another reason (the pool's `ibm-cluster-not-found-since` annotation; an
   `IBMAPIError` or `WaitingForInfrastructure` in between, and a pause of the Cluster or the pool, start the 30 minutes
   again, while time in which the controller was stopped counts), and then until the controller's
   own connection attempt has failed ("... this controller has not tried to connect to it since then ..." right after a
-  restart), then counts the pool as gone with its cluster.
+  restart), then counts the pool as gone with its cluster unless IBM's account-wide cluster listing shows the cluster
+  alive (the item above).
