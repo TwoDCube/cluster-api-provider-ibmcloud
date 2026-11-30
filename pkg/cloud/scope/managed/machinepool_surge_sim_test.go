@@ -36,23 +36,23 @@ import (
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
 )
 
-// The surge path's flow-level property tests P4 and P5 (rs-design section 11), which a planner table cannot state: they
-// need IBM's pool to change in answer to CAPIBM's calls. ibmSimulation stands in for IBM behind the rollout fixture: a
-// resize changes the pool's size and adds the missing workers of every zone after a random lag (listed later, deployed
-// later still, their Nodes Ready once deployed), a removal by name turns the zone's auto-rebalance off and deletes the
-// worker after a lag, and each call may fail in the ways the surge path must survive (a 500 or a timeout IBM applied
-// anyway or not, a 409, a 400 to a resize, a 500 to a removal). The default fixture rolls out its four due workers
-// (spec.rollout.after) with maxSurge 1 and maxUnavailable 0, two workers per zone in two zones, reconciled once a
-// minute for at most a day.
+// The surge path's flow-level property tests of the size bound and the end state, which a planner table cannot state:
+// they need IBM's pool to change in answer to CAPIBM's calls. ibmSimulation stands in for IBM behind the rollout
+// fixture: a resize changes the pool's size and adds the missing workers of every zone after a random lag (listed
+// later, deployed later still, their Nodes Ready once deployed), a removal by name turns the zone's auto-rebalance off
+// and deletes the worker after a lag, and each call may fail in the ways the surge path must survive (a 500 or a
+// timeout IBM applied anyway or not, a 409, a 400 to a resize, a 500 to a removal). The default fixture rolls out its
+// four due workers (spec.rollout.after) with maxSurge 1 and maxUnavailable 0, two workers per zone in two zones,
+// reconciled once a minute for at most a day.
 //
-//   - P4: no zone ever holds more than base + surge workers, counting those IBM created and does not list yet, and IBM's
-//     pool never asks for more than base + surge per zone (so the pool stays far within MaxPoolWorkers).
-//   - P5: without changes out of band, the rollout ends with every old worker removed, no cycle in flight, no annotation,
-//     the token released, IBM's pool at the base and every zone holding exactly the base.
+//   - The size bound: no zone ever holds more than base + surge workers, counting those IBM created and does not list
+//     yet, and IBM's pool never asks for more than base + surge per zone (so the pool stays far within MaxPoolWorkers).
+//   - The end state: without changes out of band, the rollout ends with every old worker removed, no cycle in flight,
+//     no annotation, the token released, IBM's pool at the base and every zone holding exactly the base.
 //
 // Along the way the simulation also checks the safety rules every step relies on: no resize below the workers a zone
-// holds (IBM would choose which worker goes, F1 and F3), no removal of a worker that is neither due nor the cycle's own
-// (P2), and never fewer than the desired workers available (maxUnavailable 0).
+// holds (IBM would choose which worker goes), no removal of a worker that is neither due nor the cycle's own (the
+// due-only rule), and never fewer than the desired workers available (maxUnavailable 0).
 
 // simChange is a change IBM makes at a later step of the simulation.
 type simChange struct {
@@ -75,7 +75,7 @@ type ibmSimulation struct {
 	// calls records every resize and removal with its step, for a failure message.
 	calls []string
 	// due are the workers the rollout replaces (w0 to w3 unless a test makes fewer due); a removal of any other worker
-	// that is not the cycle's own breaks P2, and the rollout is over once each of them is deleted.
+	// that is not the cycle's own breaks the due-only rule, and the rollout is over once each of them is deleted.
 	due []string
 
 	resize500, resize409, resizeTimeout, resize400, appliedAnyway, remove500 float64
@@ -205,8 +205,8 @@ func (sim *ibmSimulation) create(zone string) {
 }
 
 // remove answers RemoveWorker: a removal of a worker that is neither due (sim.due) nor the cycle's own is a violation
-// (P2); a 500 at random; otherwise the zone's auto-rebalance goes off (observed on IBM Cloud) and IBM deletes the worker
-// after a lag.
+// (the due-only rule); a 500 at random; otherwise the zone's auto-rebalance goes off (observed on IBM Cloud) and IBM
+// deletes the worker after a lag.
 func (sim *ibmSimulation) remove(id string) error {
 	f := sim.f
 	sim.calls = append(sim.calls, fmt.Sprintf("remove %s @%d", id, sim.step))
@@ -288,17 +288,17 @@ func (sim *ibmSimulation) tick() {
 	}
 }
 
-// checkP4 records a violation of P4: a zone holding more than base + surge workers (listed live or pending), or IBM's
-// pool asking for more than base + surge per zone.
-func (sim *ibmSimulation) checkP4(grown int64) {
+// checkSizeBound records a violation of the size bound: a zone holding more than base + surge workers (listed live or
+// pending), or IBM's pool asking for more than base + surge per zone.
+func (sim *ibmSimulation) checkSizeBound(grown int64) {
 	for _, z := range sim.zones() {
 		if held := int64(len(sim.live(z)) + sim.pending[z]); held > grown {
-			sim.violations = append(sim.violations, fmt.Sprintf("step %d: P4: zone %s holds %d workers, more than %d", sim.step, z,
+			sim.violations = append(sim.violations, fmt.Sprintf("step %d: size bound: zone %s holds %d workers, more than %d", sim.step, z,
 				held, grown))
 		}
 	}
 	if sim.f.ibmPool.SizePerZone > grown {
-		sim.violations = append(sim.violations, fmt.Sprintf("step %d: P4: IBM's pool asks for %d per zone", sim.step,
+		sim.violations = append(sim.violations, fmt.Sprintf("step %d: size bound: IBM's pool asks for %d per zone", sim.step,
 			sim.f.ibmPool.SizePerZone))
 	}
 }
@@ -314,7 +314,7 @@ func (sim *ibmSimulation) rolledOut() bool {
 }
 
 // TestSurgeCycleSimulation runs the default rollout against the simulated IBM pool, healthy and failing in several
-// ways, and checks P4 and the safety rules at every step and P5 at the end.
+// ways, and checks the size bound and the safety rules at every step and the end state at the end.
 func TestSurgeCycleSimulation(t *testing.T) {
 	configs := map[string]func(*ibmSimulation){
 		"healthy": func(*ibmSimulation) {},
@@ -337,20 +337,20 @@ func TestSurgeCycleSimulation(t *testing.T) {
 					sim.tick()
 					f.step(time.Minute)
 					f.events()
-					sim.checkP4(3)
+					sim.checkSizeBound(3)
 					if available := sim.available(); available < 4 {
 						sim.violations = append(sim.violations, fmt.Sprintf("step %d: %d workers available, fewer than the "+
 							"4 desired with maxUnavailable 0", sim.step, available))
 					}
 				}
 				g.Expect(sim.violations).To(BeEmpty(), "IBM calls: %v", sim.calls)
-				// P5: the rollout ended, at the base in every zone, with nothing of the cycle left.
+				// The end state: the rollout ended, at the base in every zone, with nothing of the cycle left.
 				g.Expect(sim.rolledOut()).To(BeTrue(), "not rolled out after a day: %+v; %s", f.pool.Status.Disruption,
 					f.upToDate().Message)
 				f.step(time.Minute)
 				g.Expect(f.ibmPool.SizePerZone).To(Equal(int64(2)))
 				for _, z := range sim.zones() {
-					g.Expect(sim.live(z)).To(HaveLen(2), "P5: zone %s ends at the base; IBM calls: %v", z, sim.calls)
+					g.Expect(sim.live(z)).To(HaveLen(2), "end state: zone %s ends at the base; IBM calls: %v", z, sim.calls)
 					g.Expect(sim.pending[z]).To(BeZero())
 				}
 				f.ended(g)
@@ -359,14 +359,15 @@ func TestSurgeCycleSimulation(t *testing.T) {
 	}
 }
 
-// TestSurgeRolloutEndsAtTheBase is P5 (and P4's flow half) over generated rollouts: each draws a strategy (maxSurge 1,
-// 2, 50% or 100% per zone; maxUnavailable 0, 1, 2, 25% or 50% of the pool) and a non-empty set of due workers (the
-// Automatic policy with those workers a minor behind the control plane), and IBM healthy or with failing resizes, and
-// runs the rollout against the simulated IBM pool for at most a day. At every step no zone holds more than base + s'
-// workers (s', the resolved maxSurge, at most the most due workers of a zone), IBM is never asked for more, no resize
-// goes below a zone's workers, no worker is removed that is neither due nor the cycle's own, and the available workers
-// never drop below the desired 4 minus maxUnavailable. At the end (P5) every due worker is deleted, every worker that
-// was not due is still there, no cycle, annotation or token is left, and IBM's pool and every zone hold the base.
+// TestSurgeRolloutEndsAtTheBase is the end state (and the size bound's flow half) over generated rollouts: each draws a
+// strategy (maxSurge 1, 2, 50% or 100% per zone; maxUnavailable 0, 1, 2, 25% or 50% of the pool) and a non-empty set of
+// due workers (the Automatic policy with those workers a minor behind the control plane), and IBM healthy or with
+// failing resizes, and runs the rollout against the simulated IBM pool for at most a day. At every step no zone holds
+// more than base + s' workers (s', the resolved maxSurge, at most the most due workers of a zone), IBM is never asked
+// for more, no resize goes below a zone's workers, no worker is removed that is neither due nor the cycle's own, and
+// the available workers never drop below the desired 4 minus maxUnavailable. At the end (the end state) every due
+// worker is deleted, every worker that was not due is still there, no cycle, annotation or token is left, and IBM's
+// pool and every zone hold the base.
 func TestSurgeRolloutEndsAtTheBase(t *testing.T) {
 	surges := []string{"1", "2", "50%", "100%"}
 	unavailables := []string{"0", "1", "2", "25%", "50%"}
@@ -413,26 +414,26 @@ func TestSurgeRolloutEndsAtTheBase(t *testing.T) {
 					sim.tick()
 					f.step(time.Minute)
 					f.events()
-					sim.checkP4(grown)
+					sim.checkSizeBound(grown)
 					if available := sim.available(); available < floor {
 						sim.violations = append(sim.violations, fmt.Sprintf("step %d: %d workers available, fewer than the "+
 							"4 desired minus maxUnavailable %d", sim.step, available, resolved.MaxUnavailable))
 					}
 				}
 				g.Expect(sim.violations).To(BeEmpty(), "IBM calls: %v", sim.calls)
-				g.Expect(sim.rolledOut()).To(BeTrue(), "P5: not rolled out after a day: %+v; %s", f.pool.Status.Disruption,
+				g.Expect(sim.rolledOut()).To(BeTrue(), "end state: not rolled out after a day: %+v; %s", f.pool.Status.Disruption,
 					f.upToDate().Message)
 				f.step(time.Minute)
-				g.Expect(f.ibmPool.SizePerZone).To(Equal(int64(2)), "P5: IBM's pool ends at the base")
+				g.Expect(f.ibmPool.SizePerZone).To(Equal(int64(2)), "end state: IBM's pool ends at the base")
 				for _, z := range sim.zones() {
-					g.Expect(sim.live(z)).To(HaveLen(2), "P5: zone %s ends at the base; IBM calls: %v", z, sim.calls)
+					g.Expect(sim.live(z)).To(HaveLen(2), "end state: zone %s ends at the base; IBM calls: %v", z, sim.calls)
 					g.Expect(sim.pending[z]).To(BeZero())
 				}
 				for _, id := range old {
 					if !slices.Contains(due, id) {
 						w := sim.worker(id)
 						g.Expect(w).NotTo(BeNil())
-						g.Expect(liveWorker(*w)).To(BeTrue(), "P5: %s was not due and stays", id)
+						g.Expect(liveWorker(*w)).To(BeTrue(), "end state: %s was not due and stays", id)
 					}
 				}
 				f.ended(g)
@@ -489,7 +490,7 @@ func testSurgeCARotationWithWorkersThatNeverJoined(t *testing.T, policy infrav1.
 		sim.tick()
 		f.step(time.Minute)
 		f.events()
-		sim.checkP4(3)
+		sim.checkSizeBound(3)
 		if available := sim.available(); available < 2 {
 			sim.violations = append(sim.violations, fmt.Sprintf("step %d: %d workers available, fewer than the 2 the pool "+
 				"had (4 desired, 2 never joined, maxUnavailable 0)", sim.step, available))

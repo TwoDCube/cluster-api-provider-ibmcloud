@@ -32,20 +32,22 @@ import (
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/util/ibmversion"
 )
 
-// The property tests P4 and P6 of the rolling update strategy (rs-design section 11), each over generated inputs like
+// The property tests of the rolling update strategy's size bound and batch rule, each over generated inputs like
 // TestPlanChosenRemovalNeverRemovesByResize, so that they state the rule for every input instead of for the rows of a
-// decision table. P1, P2, P3, P7, P8 and P9 are in rollout_strategy_test.go; P4's flow half and P5 run the surge flow
-// against a simulated IBM pool (machinepool_surge_sim_test.go).
+// decision table. The properties of the planner's single steps (the growth bound, the due-only rule, the availability
+// bound, no early settle, no blind give-back, the resend bound) are in rollout_strategy_test.go; the size bound's flow
+// half and the end state run the surge flow against a simulated IBM pool (machinepool_surge_sim_test.go).
 //
-//   - P4: a cycle never makes the pool hold more than desired + s' x zones workers, and desired + s' x zones never
-//     exceeds MaxPoolWorkers, the 500 workers spec.providerIDList can list: PlanSurgeCycle's surge and the growth of a
-//     MachinePool folded into a cycle in flight (FollowSurgeCycle's NewBase and NewSurge) both stay within it.
-//   - P6: an in-place batch (maxSurge 0, PickReplacementBatch) holds at most maxUnavailable workers and at most the due
-//     ones, every one of them due and none that IBM is removing, it takes a second worker of a zone only once every zone
-//     with a due worker gave one, and its first worker is the first due one (RolloutSummary.Next), so that a batch of
-//     one is exactly the replace of one worker at a time (D-r3rs-46). Over a whole in-place rollout, batch after batch,
-//     the batches take two workers of one zone no more often than the fewest any schedule of batches of
-//     min(maxUnavailable, due) workers can (TestInPlaceRolloutBalancesZones, D-r3rs-53).
+//   - The size bound: a cycle never makes the pool hold more than desired + s' x zones workers, and desired + s' x
+//     zones never exceeds MaxPoolWorkers, the 500 workers spec.providerIDList can list: PlanSurgeCycle's surge and the
+//     growth of a MachinePool folded into a cycle in flight (FollowSurgeCycle's NewBase and NewSurge) both stay within
+//     it.
+//   - The batch rule: an in-place batch (maxSurge 0, PickReplacementBatch) holds at most maxUnavailable workers and at
+//     most the due ones, every one of them due and none that IBM is removing, it takes a second worker of a zone only
+//     once every zone with a due worker gave one, and its first worker is the first due one (RolloutSummary.Next), so
+//     that a batch of one is exactly the replace of one worker at a time. Over a whole in-place rollout, batch after
+//     batch, the batches take two workers of one zone no more often than the fewest any schedule of batches of
+//     min(maxUnavailable, due) workers can (TestInPlaceRolloutBalancesZones).
 
 // propertyZones names n zones for the generated pools.
 func propertyZones(n int) []string {
@@ -76,11 +78,11 @@ func generatedDesired(rng *rand.Rand, zones int) int64 {
 	return max(1, edge-3+rng.Int64N(5))
 }
 
-// TestPlanSurgeCycleBoundsThePool is P4 for a new cycle over generated pools of 1 to 3 zones, from 1 worker per zone to
-// beyond the 500-worker bound, with random due workers and a random resolved maxSurge: a cycle that starts adds at least
-// one worker per zone, never more than maxSurge or the most due workers of a zone, and grows the pool to at most
-// MaxPoolWorkers; its planned victims are due workers, at most s' of a zone; a cycle that cannot add one worker per
-// zone within the bound does not start and says SurgeExceedsPoolLimit; and nothing due starts nothing.
+// TestPlanSurgeCycleBoundsThePool is the size bound for a new cycle over generated pools of 1 to 3 zones, from 1 worker
+// per zone to beyond the 500-worker bound, with random due workers and a random resolved maxSurge: a cycle that starts
+// adds at least one worker per zone, never more than maxSurge or the most due workers of a zone, and grows the pool to
+// at most MaxPoolWorkers; its planned victims are due workers, at most s' of a zone; a cycle that cannot add one worker
+// per zone within the bound does not start and says SurgeExceedsPoolLimit; and nothing due starts nothing.
 func TestPlanSurgeCycleBoundsThePool(t *testing.T) {
 	rng := rand.New(rand.NewPCG(28, 41)) //nolint:gosec // G404: reproducible test inputs, not security relevant
 	for range 2000 {
@@ -114,7 +116,7 @@ func TestPlanSurgeCycleBoundsThePool(t *testing.T) {
 		}
 		if !plan.Start {
 			g.Expect(plan.Reason).To(Equal(ReasonSurgeExceedsPoolLimit), label)
-			g.Expect((desired+1)*int64(len(zones))).To(BeNumerically(">", MaxPoolWorkers), "P4: held only when not even "+
+			g.Expect((desired+1)*int64(len(zones))).To(BeNumerically(">", MaxPoolWorkers), "size bound: held only when not even "+
 				"one surge worker per zone fits: %s", label)
 			continue
 		}
@@ -122,7 +124,7 @@ func TestPlanSurgeCycleBoundsThePool(t *testing.T) {
 		g.Expect(plan.SurgePerZone).To(BeNumerically("<=", maxSurge), label)
 		g.Expect(plan.SurgePerZone).To(BeNumerically("<=", mostDue), "no zone gets more new workers than due ones: %s", label)
 		g.Expect(plan.GrownSizePerZone).To(Equal(desired+plan.SurgePerZone), label)
-		g.Expect(plan.GrownSizePerZone*int64(len(zones))).To(BeNumerically("<=", MaxPoolWorkers), "P4: %s", label)
+		g.Expect(plan.GrownSizePerZone*int64(len(zones))).To(BeNumerically("<=", MaxPoolWorkers), "size bound: %s", label)
 		victimsPerZone := map[string]int64{}
 		for _, id := range plan.PlannedVictims {
 			g.Expect(dueIDs).To(ContainElement(id), "a planned victim is due: %s", label)
@@ -133,10 +135,10 @@ func TestPlanSurgeCycleBoundsThePool(t *testing.T) {
 	}
 }
 
-// TestFollowSurgeCycleFoldBoundsThePool is P4 for a cycle in flight: whatever the MachinePool asks for meanwhile, a
-// growth folded into the cycle (NewBase) keeps at least one surge worker per zone, never more than the cycle's recorded
-// surge, and asks IBM for exactly the new base plus that surge, within MaxPoolWorkers; no other step asks IBM for more
-// than the recorded base plus surge.
+// TestFollowSurgeCycleFoldBoundsThePool is the size bound for a cycle in flight: whatever the MachinePool asks for
+// meanwhile, a growth folded into the cycle (NewBase) keeps at least one surge worker per zone, never more than the
+// cycle's recorded surge, and asks IBM for exactly the new base plus that surge, within MaxPoolWorkers; no other step
+// asks IBM for more than the recorded base plus surge.
 func TestFollowSurgeCycleFoldBoundsThePool(t *testing.T) {
 	rng := rand.New(rand.NewPCG(28, 42)) //nolint:gosec // G404: reproducible test inputs, not security relevant
 	folds := 0
@@ -181,14 +183,14 @@ func TestFollowSurgeCycleFoldBoundsThePool(t *testing.T) {
 		g.Expect(step.NewSurge).To(BeNumerically(">=", 1), label)
 		g.Expect(step.NewSurge).To(BeNumerically("<=", surge), "a fold never raises the surge: %s", label)
 		g.Expect(step.SendResize).To(Equal(step.NewBase+step.NewSurge), label)
-		g.Expect(step.SendResize*int64(len(zones))).To(BeNumerically("<=", MaxPoolWorkers), "P4: %s", label)
+		g.Expect(step.SendResize*int64(len(zones))).To(BeNumerically("<=", MaxPoolWorkers), "size bound: %s", label)
 	}
 	NewWithT(t).Expect(folds).To(BeNumerically(">", 0), "the generated observations exercise the fold")
 }
 
-// checkInPlaceBatch is P6 for one batch: at most maxUnavailable workers and at most the due ones, every one due, none
-// that IBM is removing, no worker twice, and a zone's second worker only once every zone with a due worker gave one. It
-// returns the broken rules; none for a valid batch.
+// checkInPlaceBatch is the batch rule for one batch: at most maxUnavailable workers and at most the due ones, every one
+// due, none that IBM is removing, no worker twice, and a zone's second worker only once every zone with a due worker
+// gave one. It returns the broken rules; none for a valid batch.
 //
 // Parameters:
 //   - batch: the in-place batch, in the order the flow would replace it.
@@ -232,10 +234,10 @@ func checkInPlaceBatch(batch, due []ReplacementPick, maxUnavailable int64) []str
 	return broken
 }
 
-// TestInPlaceBatchProperties is P6 over generated pools of 1 to 3 zones and 1 to 3 workers per zone, each worker on the
-// control plane's minor or a minor behind, healthy or not, some being removed by IBM, under either policy with or
-// without a passed spec.rollout.after, and maxUnavailable 1 to 4: the batch the in-place path starts
-// (PickReplacementBatch over the summary's due list, D-r3rs-46) keeps P6, holds min(maxUnavailable, due) workers,
+// TestInPlaceBatchProperties is the batch rule over generated pools of 1 to 3 zones and 1 to 3 workers per zone, each
+// worker on the control plane's minor or a minor behind, healthy or not, some being removed by IBM, under either policy
+// with or without a passed spec.rollout.after, and maxUnavailable 1 to 4: the batch the in-place path starts
+// (PickReplacementBatch over the summary's due list) keeps the batch rule, holds min(maxUnavailable, due) workers,
 // starts with RolloutSummary.Next, and is empty exactly when nothing is due.
 func TestInPlaceBatchProperties(t *testing.T) {
 	controlPlane := ibmversion.Minor{Major: 1, Minor: 36}
@@ -271,7 +273,7 @@ func TestInPlaceBatchProperties(t *testing.T) {
 		maxUnavailable := 1 + rng.Int64N(4)
 		batch, err := PickReplacementBatch(summary.DueWorkers, maxUnavailable)
 		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(checkInPlaceBatch(batch, summary.DueWorkers, maxUnavailable)).To(BeEmpty(), "P6: workers %+v", workers)
+		g.Expect(checkInPlaceBatch(batch, summary.DueWorkers, maxUnavailable)).To(BeEmpty(), "batch rule: workers %+v", workers)
 		g.Expect(batch).To(HaveLen(int(min(maxUnavailable, int64(summary.Due)))), "as many as maxUnavailable allows and are due")
 		g.Expect(summary.DueWorkers).To(HaveLen(summary.Due))
 		if len(batch) > 0 {
@@ -303,9 +305,9 @@ func withHealth(workers []kubernetesservice.Worker, health string, ids ...string
 // replayInPlaceRollout runs a whole in-place rollout of workers (all of the test pool, sizePerZone in each of zones
 // zones) as the in-place path does, without IBM: SummarizeRollout under the Automatic policy picks the due workers,
 // PickReplacementBatch takes the next batch of up to limit, and every worker of the batch is replaced in its zone (IBM
-// lists it deleted and a new worker on the control plane's minor, Ready at once). It checks every batch with P6
-// (checkInPlaceBatch, the first worker RolloutSummary.Next) and returns the zones of every batch in the order the batch
-// took its workers. It fails t when the rollout does not end within as many batches as there are workers.
+// lists it deleted and a new worker on the control plane's minor, Ready at once). It checks every batch with the batch
+// rule (checkInPlaceBatch, the first worker RolloutSummary.Next) and returns the zones of every batch in the order the
+// batch took its workers. It fails t when the rollout does not end within as many batches as there are workers.
 //
 // Parameters:
 //   - t: the test.
@@ -331,7 +333,7 @@ func replayInPlaceRollout(t *testing.T, workers []kubernetesservice.Worker, size
 		}
 		batch, err := PickReplacementBatch(summary.DueWorkers, limit)
 		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(checkInPlaceBatch(batch, summary.DueWorkers, limit)).To(BeEmpty(), "P6 for the batch after %v", batches)
+		g.Expect(checkInPlaceBatch(batch, summary.DueWorkers, limit)).To(BeEmpty(), "batch rule for the batch after %v", batches)
 		g.Expect(batch[0]).To(Equal(summary.Next), "the first worker of every batch is RolloutSummary.Next")
 		batchZones := make([]string, 0, len(batch))
 		for _, pick := range batch {
@@ -366,9 +368,9 @@ func batchPeak(batches [][]string) int {
 }
 
 // lowestSpreadPeak returns the lowest batchPeak that any in-place rollout of due workers counts per zone can reach when
-// every batch takes min(limit, due workers left) of them and keeps P6's spread (a second worker of a zone only once
-// every zone with due workers left gave one), by an exhaustive search over every split of every batch over the zones,
-// also the splits PickReplacementBatch never makes (the pools of the property test are small enough for it).
+// every batch takes min(limit, due workers left) of them and keeps the batch rule's spread (a second worker of a zone
+// only once every zone with due workers left gave one), by an exhaustive search over every split of every batch over
+// the zones, also the splits PickReplacementBatch never makes (the pools of the property test are small enough for it).
 //
 // Parameters:
 //   - counts: the due workers of each zone.
@@ -421,13 +423,13 @@ func lowestSpreadPeak(counts []int, limit int, memo map[string]int) int {
 	return best
 }
 
-// TestInPlaceRolloutBalancesZones is P6 over whole in-place rollouts (D-r3rs-53): over generated pools of 1 to 3 zones
+// TestInPlaceRolloutBalancesZones is the batch rule over whole in-place rollouts: over generated pools of 1 to 3 zones
 // and 1 to 4 workers per zone, a random subset of them due (a minor behind under Automatic, all ready), and
-// maxUnavailable 1 to 5, the rollout replays batch after batch (replayInPlaceRollout); every batch keeps P6, every due
-// worker is replaced once, and no batch takes more workers of one zone than the lowest such peak any rollout whose
-// batches keep P6's spread can reach (batchPeak, lowestSpreadPeak). Taking the zones only in the order of their first
-// due worker failed it: a pool of 3 zones x 2 with maxUnavailable 2 got a batch of two workers of one zone, where batches
-// of two workers of two zones each replace the whole pool.
+// maxUnavailable 1 to 5, the rollout replays batch after batch (replayInPlaceRollout); every batch keeps the batch
+// rule, every due worker is replaced once, and no batch takes more workers of one zone than the lowest such peak any
+// rollout whose batches keep the batch rule's spread can reach (batchPeak, lowestSpreadPeak). Taking the zones only in
+// the order of their first due worker failed it: a pool of 3 zones x 2 with maxUnavailable 2 got a batch of two workers
+// of one zone, where batches of two workers of two zones each replace the whole pool.
 func TestInPlaceRolloutBalancesZones(t *testing.T) {
 	rng := rand.New(rand.NewPCG(28, 53)) //nolint:gosec // G404: reproducible test inputs, not security relevant
 	memos := map[int64]map[string]int{}
@@ -496,8 +498,8 @@ func TestLowestSpreadPeak(t *testing.T) {
 	}
 }
 
-// TestCheckInPlaceBatch checks P6's checker on batches that break each rule, so that TestInPlaceBatchProperties cannot
-// pass because the checker accepts everything.
+// TestCheckInPlaceBatch checks the batch rule's checker on batches that break each rule, so that
+// TestInPlaceBatchProperties cannot pass because the checker accepts everything.
 func TestCheckInPlaceBatch(t *testing.T) {
 	zones := []string{"z1", "z2"}
 	workers := generatedPool(2, zones) // aa ac in z1, ab ad in z2

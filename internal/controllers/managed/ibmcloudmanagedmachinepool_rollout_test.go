@@ -1184,7 +1184,7 @@ func testRolloutSurgeCycle(t *testing.T) {
 	g.Expect(workload.cordoned(t)).To(Equal([]string{roNodeName("w0"), roNodeName("w1")}))
 }
 
-// testRolloutInPlaceBatch follows an in-place batch through Reconcile (completion part B, D-r3rs-46): with maxSurge 0
+// testRolloutInPlaceBatch follows an in-place batch through Reconcile: with maxSurge 0
 // and maxUnavailable 2 the pool's due workers w0 (us-south-1) and w1 (us-south-2) are drained together, and one
 // reconcile sends ReplaceWorker with update=true for both after the persisted WaitingForIBM, as IBM took two
 // concurrent replaceWorker calls on one pool (observed on IBM Cloud 2026-11-29, ConcurrentReplacesAllowed); the spare

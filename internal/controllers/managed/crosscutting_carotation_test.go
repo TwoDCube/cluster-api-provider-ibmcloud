@@ -403,7 +403,7 @@ func TestCARotationFlowAfterRefusedRequests(t *testing.T) {
 }
 
 // TestCARotationFlowWithWorkersThatNeverJoined drives a CA rotation on a Cluster whose two pools each have a worker
-// that IBM lists deployed but that never joined the workload cluster as a Node (H10, Confirmed by the IKS API team,
+// that IBM lists deployed but that never joined the workload cluster as a Node (Confirmed by the IKS API team,
 // 2026-11-28: IBM's Effc1 check counts every worker IBM lists, also one without a Node, and compares it with the
 // create's trigger). IBM reports no creation date for a worker, so the control plane lists the cluster's workers at
 // its first look at the create step, and the pools count the workers in that listing as created before the cutoff:
@@ -481,7 +481,7 @@ func TestCARotationFlowWithWorkersThatNeverJoined(t *testing.T) {
 }
 
 // TestCARotationFlowWithTwoWorkersThatNeverJoinedInOnePool drives a CA rotation on a pool of three workers two of which
-// IBM lists deployed but never joined the workload cluster as a Node (H10), under both policies. IBM's rotate counts both,
+// IBM lists deployed but never joined the workload cluster as a Node, under both policies. IBM's rotate counts both,
 // so both are replaced; their replaces wait for no worker the rotation replaces anyway (ReplaceProgressInput's
 // ReplacedWithoutNode), so they do not hold each other for good, while the replacement of each is waited for as for
 // every replace. Under Automatic CAPIBM replaces the three workers, the two without a Node first; under Manual the
@@ -547,7 +547,7 @@ func TestCARotationFlowWithTwoWorkersThatNeverJoinedInOnePool(t *testing.T) {
 // not replace that replacement on its own: IBM created it after the cutoff, so IBM's rotate does not count it, and a
 // zone that keeps failing would loop. As a MachineDeployment rollout waits for a new Machine that never gets a Node,
 // the replace waits in WaitingForReplacement naming the worker, holds the pool's other replaces and with them the rotate,
-// and the control plane names the workers left (D-r3ca-3). Once the owner has repaired the worker and its Node joins,
+// and the control plane names the workers left. Once the owner has repaired the worker and its Node joins,
 // the replace completes and the rotation goes on to its end.
 func TestCARotationFlowWithAReplacementThatNeverJoins(t *testing.T) {
 	g := NewWithT(t)
@@ -612,7 +612,7 @@ func TestCARotationFlowWithAReplacementThatNeverJoins(t *testing.T) {
 // controllers were down, and they come back after the create step has ended (the same holds after a clusterctl move
 // that lost the record). The control plane drives the rotation, because it began while rotateAfter was not satisfied;
 // it lists the cluster's workers first (workers.step ready_for_rotation) and records the cutoff with that listing, so
-// that the pools count the worker that never joined, which IBM's rotate counts (D-r3ca-2 row 6). Every worker of the
+// that the pools count the worker that never joined, which IBM's rotate counts. Every worker of the
 // Automatic pool is replaced once, the one without a Node first, and the rotate goes out once.
 func TestCARotationFlowWhoseCreateStepCAPIBMDidNotSee(t *testing.T) {
 	g := NewWithT(t)
@@ -728,7 +728,7 @@ func TestCARotationFlowWithAWorkerCreatedDuringTheCreateStep(t *testing.T) {
 }
 
 // TestCARotationFlowStartsBeforeAMinorThatWaitsForAPatch pins the order of two requests the owner makes together while
-// IBM shows a control plane patch of its own (D-r3ca-6): spec.version raised to the next minor and
+// IBM shows a control plane patch of its own: spec.version raised to the next minor and
 // spec.certificateAuthority.rotateAfter set. The version step does not request the minor while IBM shows the patch
 // (UpgradePending), and IBM applies patches during a CA rotation (Confirmed by the IKS API team, 2026-11-28), so no
 // minor is in flight and the rotation starts; IBM refuses minor updates during the rotation, so CAPIBM requests the

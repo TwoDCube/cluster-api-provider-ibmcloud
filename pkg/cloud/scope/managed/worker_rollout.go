@@ -362,7 +362,7 @@ func (l CARotationListing) CreatedBefore(id string, t time.Time) bool {
 //     for a worker that never joined, that is one without a Node (nodesListed) that IBM is no longer creating
 //     (IsWorkerTransitional false: deployed without ever joining, or failed for good). Such a worker may also have been
 //     created after the cutoff; it is broken either way, and replacing it once costs less than a rotation that waits on
-//     it for good. A worker with a Node is judged by the Node alone (rule 2), so that the workers another management
+//     it for good. A worker with a Node is judged by the Node alone (as in 2), so that the workers another management
 //     cluster replaced before a clusterctl move are not replaced again; one that IBM was creating when the rotation
 //     began and whose Node joined after the cutoff is then missed, IBM refuses the rotate (400 Effc1), and the control
 //     plane's condition quotes IBM's answer.

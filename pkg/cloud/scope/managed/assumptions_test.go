@@ -1587,9 +1587,9 @@ func TestRolloutDecisionPoints(t *testing.T) {
 	g.Expect(ResizeAddsWorkersOnMasterMinor).To(BeTrue(), "observed on IBM Cloud, 2026-11-27")
 	g.Expect(SurgeSupported).To(BeTrue(), "the surge path of spec.rollout.strategy; observed on IBM Cloud, 2026-11-29")
 	g.Expect(WorkerIDOrderIsAge).To(BeTrue(), "IBM documents it; observed on IBM Cloud, 2026-11-26 and 2026-11-29")
-	g.Expect(SurgeDuringCARotation).To(BeTrue(), "observed on IBM Cloud, 2026-11-29 (R3-probe CEU-3)")
+	g.Expect(SurgeDuringCARotation).To(BeTrue(), "observed on IBM Cloud, 2026-11-29: resizes and removals by name during every step of a CA rotation")
 	g.Expect(RemoveWorkerTakesFailedWorkers).To(BeTrue(), "not yet verified against IBM Cloud for a failed worker")
-	g.Expect(ConcurrentReplacesAllowed).To(BeTrue(), "observed on IBM Cloud, 2026-11-29 (R3-probe SV-4)")
+	g.Expect(ConcurrentReplacesAllowed).To(BeTrue(), "observed on IBM Cloud, 2026-11-29: two concurrent replaceWorker calls on one pool")
 }
 
 // TestOperatingSystemDecisionPoints pins the decision points of a change of a pool's operating system.

@@ -176,7 +176,7 @@ func TestPublishRollout(t *testing.T) {
 			known: true, inFlight: infrav1.WorkerDisruptionOperationSurge, want: counts(n(3), n(2), n(2), n(1))},
 		{name: "an in-place replacement has no surge workers", stored: counts(n(3), n(2), n(2), n(1)), due: 2, known: true,
 			inFlight: infrav1.WorkerDisruptionOperationReplace, want: counts(n(2), n(0), n(2), n(1))},
-		// completeA review round 2: the due count published during the scale-down would otherwise hide the start of the
+		// The due count published during the scale-down would otherwise hide the start of the
 		// rollout from every later reconcile, which then inherits the last rollout's counts and cycle numbers.
 		{name: "a rollout that begins during a scale-down restarts the counts", stored: counts(n(0), n(0), n(2), n(1)),
 			due: 4, known: true, inFlight: infrav1.WorkerDisruptionOperationScaleDown, want: counts(n(4), n(0), n(0), n(0))},
@@ -510,9 +510,9 @@ func (f *rolloutFixture) refillCycle(resizedBack time.Duration, extras ...string
 			ResizeRequestTime: metav1.NewTime(poolTestNow.Add(-30 * time.Minute))}}
 }
 
-// testSurgeRefillIgnoresUnrelatedWorker (review round 2, finding 1): a cycle past its resize back ends although w3, a
-// worker it never touched, is critical: it waits only for the zones and for its own workers. The token is released, and
-// w3, which is due, is replaced by the next cycle, which waiting for it would have kept from ever starting.
+// testSurgeRefillIgnoresUnrelatedWorker: a cycle past its resize back ends although w3, a worker it never touched, is
+// critical: it waits only for the zones and for its own workers. The token is released, and w3, which is due, is
+// replaced by the next cycle, which waiting for it would have kept from ever starting.
 func testSurgeRefillIgnoresUnrelatedWorker(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -564,9 +564,9 @@ func testSurgeRefillWaitsForOwnWorkers(t *testing.T) {
 	g.Expect(f.events()).To(ContainElement(HavePrefix("Normal SurgeCompleted")))
 }
 
-// testSurgeRefillDeadline (review round 2, finding 1): a zone IBM does not refill is reported ReplacementNotCreated
-// ReplacementNotCreatedAfter after the resize back, and SurgeReadyDeadline after it the cycle ends with the Warning
-// event SurgeRefillIncomplete naming the zone, so it does not keep the Cluster's disruption token without end.
+// testSurgeRefillDeadline: a zone IBM does not refill is reported ReplacementNotCreated ReplacementNotCreatedAfter
+// after the resize back, and SurgeReadyDeadline after it the cycle ends with the Warning event SurgeRefillIncomplete
+// naming the zone, so it does not keep the Cluster's disruption token without end.
 func testSurgeRefillDeadline(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -598,10 +598,10 @@ func testSurgeRefillDeadline(t *testing.T) {
 	g.Expect(events).NotTo(ContainElement(HavePrefix("Normal SurgeCompleted")))
 }
 
-// testSurgeShortZoneGivesBack (review round 2, finding 2): IBM shows the grown pool, but zone us-south-2 never gets its
-// new worker. The cycle waits naming the zone (AutoRebalanceDisabled once IBM's auto-rebalance is off there), and
-// SurgeReadyDeadline after the resize it gives its new worker w4 back by name, holds the surge with SurgeWorkerStuck,
-// resizes the pool back and releases the token: it never waits without end, and no due worker is touched.
+// testSurgeShortZoneGivesBack: IBM shows the grown pool, but zone us-south-2 never gets its new worker. The cycle waits
+// naming the zone (AutoRebalanceDisabled once IBM's auto-rebalance is off there), and SurgeReadyDeadline after the
+// resize it gives its new worker w4 back by name, holds the surge with SurgeWorkerStuck, resizes the pool back and
+// releases the token: it never waits without end, and no due worker is touched.
 func testSurgeShortZoneGivesBack(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -656,10 +656,10 @@ func testSurgeShortZoneGivesBack(t *testing.T) {
 	g.Expect(f.pool.Status.Rollout.SurgeHold.Reason).To(Equal(infrav1.PoolSurgeHoldSurgeWorkerStuck), "the hold stays")
 }
 
-// testSurgeGiveBackWaitsForListing (review round 2, reproducer 4): IBM shows the grown pool but lists none of its new
-// workers yet when the owner moves spec.rollout.after ahead: no give-back and no resize back starts (gomock fails on
-// any IBM call) while a zone is short before SurgeReadyDeadline, because a resize below IBM's size would leave IBM to
-// choose which worker goes. Once IBM lists them, they are given back by name.
+// testSurgeGiveBackWaitsForListing: IBM shows the grown pool but lists none of its new workers yet when the owner moves
+// spec.rollout.after ahead: no give-back and no resize back starts (gomock fails on any IBM call) while a zone is short
+// before SurgeReadyDeadline, because a resize below IBM's size would leave IBM to choose which worker goes. Once IBM
+// lists them, they are given back by name.
 func testSurgeGiveBackWaitsForListing(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -681,9 +681,9 @@ func testSurgeGiveBackWaitsForListing(t *testing.T) {
 	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w4", "w5"}), "the listed new workers are given back by name")
 }
 
-// testSurgeSettleCountsNothing (review round 2, reproducer 1): the cycle's new workers vanish (removed out of band)
-// before it removed anything; it settles and resizes back, but its planned victims w0 and w1, which IBM was never asked
-// to remove, are not counted as removed, and the hold of an earlier refused growth stays.
+// testSurgeSettleCountsNothing: the cycle's new workers vanish (removed out of band) before it removed anything; it
+// settles and resizes back, but its planned victims w0 and w1, which IBM was never asked to remove, are not counted as
+// removed, and the hold of an earlier refused growth stays.
 func testSurgeSettleCountsNothing(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -704,9 +704,9 @@ func testSurgeSettleCountsNothing(t *testing.T) {
 	g.Expect(f.pool.Status.Rollout.SurgeHold).To(Equal(hold), "nothing completed")
 }
 
-// testSurgeRefusedNewBaseKeepsHold (review round 2, reproducer 2): the MachinePool grows during a cycle and IBM refuses
-// the resize to the new base plus the surge; the cycle then settles with the surge workers as part of the new base, but
-// its planned victims are not counted as removed and the refusal's hold stays.
+// testSurgeRefusedNewBaseKeepsHold: the MachinePool grows during a cycle and IBM refuses the resize to the new base
+// plus the surge; the cycle then settles with the surge workers as part of the new base, but its planned victims are
+// not counted as removed and the refusal's hold stays.
 func testSurgeRefusedNewBaseKeepsHold(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -731,10 +731,10 @@ func testSurgeRefusedNewBaseKeepsHold(t *testing.T) {
 	g.Expect(f.pool.Status.Rollout.SurgeHold).To(Equal(hold), "the refusal's hold stays")
 }
 
-// testSurgeFixPackPublishedDuringCycle (review round 2, reproducer 6): IBM publishes fix pack _1541 while the cycle
-// waits for its new workers, which IBM created on _1540, the newest when the cycle began (recorded in
-// status.disruption.surge.targetWorkerVersion). They are judged against the cycle's version, so the cycle goes on to
-// remove the due workers instead of giving its workers back and holding the surge until IBM lists yet another version.
+// testSurgeFixPackPublishedDuringCycle: IBM publishes fix pack _1541 while the cycle waits for its new workers, which
+// IBM created on _1540, the newest when the cycle began (recorded in status.disruption.surge.targetWorkerVersion). They
+// are judged against the cycle's version, so the cycle goes on to remove the due workers instead of giving its workers
+// back and holding the surge until IBM lists yet another version.
 func testSurgeFixPackPublishedDuringCycle(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -755,12 +755,12 @@ func testSurgeFixPackPublishedDuringCycle(t *testing.T) {
 	g.Expect(f.pool.Status.Rollout.SurgeHold).To(Equal(infrav1.PoolSurgeHold{}))
 }
 
-// testSurgeAddressStarvedWorker (completion part B, D-r3rs-47): the growth's worker w5 in us-south-2 stays
-// provision_pending because its subnet has no free address, which IBM accepts (202) and retries without end, naming the
-// subnet only in lifecycle.messageDetails (observed on IBM Cloud 2026-11-29, eu-de, IKS 1.36.5_1540). Before
-// DisruptionSettleDelay the Surging message only waits for it; from then on it names w5 as provision_pending and where
-// IBM's reason is, without IBM's text; at SurgeReadyDeadline the cycle gives its new workers back with SurgeWorkerStuck,
-// never SurgeRefused or SurgeWorkerFailed, and the hold carries IBM's message and its details.
+// testSurgeAddressStarvedWorker: the growth's worker w5 in us-south-2 stays provision_pending because its subnet has no
+// free address, which IBM accepts (202) and retries without end, naming the subnet only in lifecycle.messageDetails
+// (observed on IBM Cloud 2026-11-29, eu-de, IKS 1.36.5_1540). Before DisruptionSettleDelay the Surging message only
+// waits for it; from then on it names w5 as provision_pending and where IBM's reason is, without IBM's text; at
+// SurgeReadyDeadline the cycle gives its new workers back with SurgeWorkerStuck, never SurgeRefused or
+// SurgeWorkerFailed, and the hold carries IBM's message and its details.
 func testSurgeAddressStarvedWorker(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
