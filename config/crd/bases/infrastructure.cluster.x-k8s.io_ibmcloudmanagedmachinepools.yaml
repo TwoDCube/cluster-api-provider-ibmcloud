@@ -541,7 +541,8 @@ spec:
                           baseSizePerZone is the size per zone the pool returns to at the end of the cycle: the MachinePool's when the
                           cycle began, raised when the MachinePool asks for more workers during the cycle, in the write that precedes the
                           resize to the larger size (or once IBM's pool shows it), so that the record and the surge-cycle annotation never
-                          name a base below the size IBM was last asked for, nor one IBM was never asked for.
+                          name a base below the size IBM was last asked for, nor one IBM was never asked for. sizePerZoneBefore keeps the
+                          size the cycle began with.
                         format: int32
                         minimum: 1
                         type: integer
@@ -616,6 +617,17 @@ spec:
                           starts the count again. Once it reaches 3 the cycle sends that size no more: when IBM's pool still shows no sign
                           of the growth 3 minutes after the last request, the cycle ends, releasing the Cluster's disruption token, and
                           status.rollout.surgeHold holds the surge path as SurgeRefused with IBM's latest answer, retried with its backoff.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      sizePerZoneBefore:
+                        description: |-
+                          sizePerZoneBefore is the pool's size per zone when the cycle began, which every zone of the pool then held:
+                          baseSizePerZone before a growth of the MachinePool raised it, never changed during the cycle. While every zone
+                          still holds that many live workers that are not the cycle's own, the pool has lost no worker it had before the
+                          cycle, and a removal that only gives back the cycle's new workers goes even while another worker of the pool is
+                          not available; once a zone holds fewer, every removal of the cycle keeps at least the desired workers minus
+                          maxUnavailable available. Absent in a cycle recorded without it, which reads baseSizePerZone in its place.
                         format: int32
                         minimum: 1
                         type: integer
