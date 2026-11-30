@@ -1537,9 +1537,10 @@ func (s *ControlPlaneScope) CARotationRequeueAfter() time.Duration {
 // reconcile, whose Retry-After holds every call of the identity. It also does nothing after a control plane version
 // step of this reconcile that ended in a 429 (the same Retry-After) or in an error: that step ends so only while it
 // fetches what it needs to request a control plane update for spec.version (during a CA rotation it holds every control
-// plane update without a call, DecideControlPlaneAction row 4), and a requested control plane update goes first
-// (D-dca-9), so the CA step waits for the next reconcile, which controller-runtime's backoff or Retry-After brings,
-// instead of starting a rotation that would hold that update for two to three hours. Status is not touched then.
+// plane update without a call, DecideControlPlaneAction row 4), and a requested control plane update goes first (a
+// request IBM took is followed to its end), so the CA step waits for the next reconcile, which controller-runtime's
+// backoff or Retry-After brings, instead of starting a rotation that would hold that update for two to three hours.
+// Status is not touched then.
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -1643,12 +1644,12 @@ func (s *ControlPlaneScope) caRotationInput(c *kubernetesservice.Cluster) CARota
 // refuses only minor updates (Confirmed by the IKS API team, 2026-11-28), so nothing of the rotation waits for a patch.
 // That holds also while spec.version asks for a newer minor that the version step does not request yet because of that
 // patch: the minor is not in flight, so the rotation starts first and the minor follows once it has completed (a minor
-// CAPIBM has already requested still goes first, as D-dca-9 decided). Holding the start for a minor in flight is
-// CAPIBM's choice, not IBM's rule: observed on IBM Cloud 2026-11-29 (eu-de, IKS cx2.2x4/1.36.5_1537), IBM took a
-// createCA while a minor update it had accepted was pending and ran both as one control plane operation of 41.5 minutes
-// that ended on the new minor in ready_for_rotation. CAPIBM keeps one operation at a time, each with its own condition,
-// and a minor CAPIBM requested that IBM does not show yet is never met by a rotation that started first, which IBM
-// would refuse it for.
+// CAPIBM has already requested still goes first, so that a request IBM took is followed to its end). Holding the start
+// for a minor in flight is CAPIBM's choice, not IBM's rule: observed on IBM Cloud 2026-11-29 (eu-de, IKS
+// cx2.2x4/1.36.5_1537), IBM took a createCA while a minor update it had accepted was pending and ran both as one
+// control plane operation of 41.5 minutes that ended on the new minor in ready_for_rotation. CAPIBM keeps one operation
+// at a time, each with its own condition, and a minor CAPIBM requested that IBM does not show yet is never met by a
+// rotation that started first, which IBM would refuse it for.
 //
 // Parameters:
 //   - cp is the control plane after this reconcile's control plane version step.

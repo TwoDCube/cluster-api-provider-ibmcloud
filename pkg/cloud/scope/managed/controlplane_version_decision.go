@@ -1798,8 +1798,9 @@ func versionUpdateOutcome(class kubernetesservice.ErrorClass, err error, request
 // versionUpdateDeniedPrefix returns the start of the PermissionDenied message of IBM's refusal of
 // UpdateControlPlaneVersion for version (versionUpdateOutcome), up to IBM's HTTP status, which follows it: 403, or 404
 // for IBM's A0022. It is the record of that refusal, which the refusal row reads (ControlPlaneVersionInput.refusal), so
-// it does not depend on the status, and a message recorded with "with HTTP 403" by an earlier version still matches it;
-// a refusal of a call for an input of the decision has the same reason but another message (controlPlaneInputFailure).
+// it does not depend on the status:
+// the record matches whatever status IBM refused with. A refusal of a call for an input of the decision has the same
+// reason but another message (controlPlaneInputFailure).
 //
 // Parameters:
 //   - version: the version UpdateControlPlaneVersion was sent, status.versionUpdateRequest.version.

@@ -94,8 +94,8 @@ func TestCARotationReplaceWorkersCutoff(t *testing.T) {
 }
 
 // TestCARotationRequestAllowed pins when CAPIBM sends a CA request: the control plane deployed, or updating for a patch
-// IBM applies on its own (H8), and a cluster state in which a control plane update would be sent, warning and critical
-// included (H9). The live captures at the two moments CAPIBM sends one (before the create, and at ready_for_rotation)
+// IBM applies on its own, and a cluster state in which a control plane update would be sent, warning and critical
+// included. The live captures at the two moments CAPIBM sends one (before the create, and at ready_for_rotation)
 // are allowed; IBM's refresh of the control plane during a step, an update that is not a patch, and the states that
 // hold control plane updates are not.
 func TestCARotationRequestAllowed(t *testing.T) {
@@ -107,10 +107,10 @@ func TestCARotationRequestAllowed(t *testing.T) {
 			NewWithT(t).Expect(allowed).To(BeTrue(), why)
 		})
 	}
-	// D-dca-11: the control plane update's state rule, not "normal" alone. IBM reports warning for clusters with few
-	// workers per zone or without a public gateway, and an ingress warning must never block a CA rotation.
-	// H9, Confirmed by the IKS API team (2026-11-28): warning and critical do not prohibit state transitions. scaled_down
-	// is still unknown and keeps the behaviour it had (allowed, as for a control plane update).
+	// The state rule of a control plane update, not "normal" alone. IBM reports warning for clusters with few workers
+	// per zone or without a public gateway, and an ingress warning must never block a CA rotation. Confirmed by the IKS
+	// API team (2026-11-28): warning and critical do not prohibit state transitions. scaled_down is still unknown and
+	// keeps the behaviour it had (allowed, as for a control plane update).
 	for _, state := range []string{"warning", "critical", "pending", "unsupported", "normal", "scaled_down"} {
 		t.Run("state "+state+" with the control plane deployed", func(t *testing.T) {
 			c := kubernetesservice.Cluster{State: state, ControlPlaneState: "deployed"}
@@ -143,7 +143,7 @@ func TestCARotationRequestAllowed(t *testing.T) {
 			g.Expect(why).To(Equal(tc.want))
 		})
 	}
-	// H8, Confirmed by the IKS API team (2026-11-28): IBM applies control plane patches during a CA rotation, so a patch
+	// Confirmed by the IKS API team (2026-11-28): IBM applies control plane patches during a CA rotation, so a patch
 	// IBM applies on its own holds no CA request, whether IBM reports it in masterState or in the cluster state.
 	for name, c := range map[string]kubernetesservice.Cluster{
 		"a patch in masterState": {State: "normal", ControlPlaneState: "updating", ControlPlaneKubeVersion: "1.36.5_1537",
@@ -161,7 +161,7 @@ func TestCARotationRequestAllowed(t *testing.T) {
 	NewWithT(t).Expect(allowed).To(BeFalse())
 }
 
-// TestIsControlPlanePatchUpdate pins what counts as a patch IBM applies on its own (H8): a target IBM names, newer than
+// TestIsControlPlanePatchUpdate pins what counts as a patch IBM applies on its own: a target IBM names, newer than
 // the version the control plane runs and on its minor, in targetVersion or in the arrow form of masterKubeVersion. Any
 // other update, and anything CAPIBM cannot read, is no patch (fail safe: it holds as a minor update would).
 func TestIsControlPlanePatchUpdate(t *testing.T) {
@@ -197,7 +197,7 @@ func TestIsControlPlanePatchUpdate(t *testing.T) {
 	}
 }
 
-// TestIsControlPlaneMinorUpdate pins which control plane update CAPIBM knows to be a minor update (H8: IBM denies them
+// TestIsControlPlaneMinorUpdate pins which control plane update CAPIBM knows to be a minor update (IBM denies them
 // during a CA rotation, so the start of a rotation names that refusal): a target on another minor, in the arrow form or
 // in targetVersion. A patch, a refresh without a newer target, an update without a target and a target CAPIBM cannot
 // read are not known to be one; the last two hold the rotation all the same (fail safe).

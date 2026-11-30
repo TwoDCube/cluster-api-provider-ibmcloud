@@ -1215,7 +1215,7 @@ func TestControlPlaneVersionGuards(t *testing.T) {
 			cluster:    func(c *kubernetesservice.Cluster) { c.State = "unavailable" },
 			wantStatus: metav1.ConditionFalse, wantReason: "BlockedByClusterState", wantRequeue: 5 * time.Minute,
 			wantMessage: "IBM cluster state unavailable does not allow a control plane update; the update to 1.37 waits", wantAvailable: []string{"1.37"}},
-		// H9, Confirmed by the IKS API team (2026-11-28): warning and critical do not prohibit state transitions.
+		// Confirmed by the IKS API team (2026-11-28): warning and critical do not prohibit state transitions.
 		{name: "critical is not blocked", desired: "1.37",
 			cluster: func(c *kubernetesservice.Cluster) { c.State = "critical" },
 			expect: func(f *cpFixture) {
