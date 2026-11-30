@@ -222,6 +222,15 @@ func (s *ControlPlaneScope) deleteUnprovenCluster(ctx context.Context, clients *
 			}
 			s.reportGoneCluster(ctx, clients, name)
 		}
+		if decision.Row == "8" {
+			// The endpoint says a cluster existed, and the lookup by name sent the IBMCloudManagedCluster's resource group,
+			// which IBM answers with 404 alike for a cluster that is gone and a live one of another group (observed on IBM
+			// Cloud 2026-11-29): the account-wide listing must not show a cluster of that name alive.
+			if outcome, kept := s.keepWhileNameListedAlive(ctx, clients, name); kept {
+				return outcome, false
+			}
+			s.recordEndpointClusterNotListed(name)
+		}
 		return Done(), true
 	default:
 		// Row 7 without an attempt of unknown outcome: a same-named cluster CAPIBM cannot prove it created.
@@ -287,6 +296,89 @@ func (s *ControlPlaneScope) keepWhileListedAlive(ctx context.Context, clients *c
 		"the finalizer once IBM no longer lists it alive; or remove the finalizer by hand, which leaves the IBM cluster alone",
 		clusterID, group, s.infraRefName(), c.ResourceGroupID, c.State, finalizer, c.ResourceGroupID))
 	return NotDone(IntervalTerminalRecheck, reason), true
+}
+
+// keepWhileNameListedAlive keeps the finalizer of a deleting control plane after binding row 8 (no cluster ID known,
+// spec.controlPlaneEndpoint set, so an IBM cluster existed, and a lookup by name that IBM answered with 404) while IBM's
+// account-wide cluster listing shows a cluster of that name alive. It is keepWhileListedAlive for a lookup by name: the
+// lookup sent spec.resourceGroup.id of the IBMCloudManagedCluster, which is not the cluster's group after
+// Cluster.spec.infrastructureRef was pointed at an IBMCloudManagedCluster of another group, and IBM answers such a
+// lookup with 404 G0004 as for a cluster that is gone (observed on IBM Cloud 2026-11-29, by ID and by name, for a group
+// the credentials cannot see). Without this check the finalizer went and left the live cluster, which binding row 5
+// could have proven by its endpoint and deleted, running unmanaged and billed. The listing carries no resource group
+// and shows the clusters of every group the credentials can see (observed on IBM Cloud 2026-11-29 with credentials
+// scoped to one group). A listed cluster of that name in any state but deleting, deleted and aborted keeps the
+// finalizer with OwnershipNotProven and no DELETE is sent: CAPIBM never deletes a cluster outside the resource group
+// of the IBMCloudManagedCluster it works with, and a name alone does not prove the cluster is this Cluster's, so the
+// message names where IBM lists it and the ways out. kept is false when IBM lists no such cluster alive; the deletion
+// then ends. A failed listing keeps the finalizer and is reported like every other IBM call of the delete flow
+// (deleteCallProblem).
+//
+// Parameters:
+//   - ctx is the reconcile context.
+//   - clients are this reconcile's IBM clients.
+//   - name is the effective IBM cluster name the lookup used.
+func (s *ControlPlaneScope) keepWhileNameListedAlive(ctx context.Context, clients *controlPlaneClients, name string) (Outcome, bool) {
+	listed, err := clients.kubernetes.ListClusters(ctx)
+	if err != nil {
+		return s.deleteCallProblem(ctx, &controlPlaneCallError{identity: clients.identity, op: kubernetesservice.OpListClusters,
+			action: "listing the IBM clusters of the account to check whether IBM cluster " + name + " is gone", err: err}), true
+	}
+	var alive []kubernetesservice.ListedCluster
+	for _, c := range listed {
+		switch {
+		case c.Name != name:
+		case c.State == ibmStateDeleting, c.State == ibmStateDeleted, c.State == ibmStateAborted:
+		default:
+			alive = append(alive, c)
+		}
+	}
+	if len(alive) == 0 {
+		return Outcome{}, false
+	}
+	slices.SortFunc(alive, func(a, b kubernetesservice.ListedCluster) int { return strings.Compare(a.ID, b.ID) })
+	reason := controlplanev1.IBMCloudManagedControlPlaneDeletingOwnershipNotProvenReason
+	finalizer := controlplanev1.IBMCloudManagedControlPlaneFinalizer
+	group := s.InfraCluster.Spec.ResourceGroup.ID
+	described := make([]string, 0, len(alive))
+	for _, c := range alive {
+		described = append(described, fmt.Sprintf("ID %s in resource group %q, state %s", c.ID, c.ResourceGroupID, c.State))
+	}
+	if slices.ContainsFunc(alive, func(c kubernetesservice.ListedCluster) bool {
+		return c.ResourceGroupID == "" || c.ResourceGroupID == group
+	}) {
+		// IBM's two answers disagree (the lookup by name 404, the listing alive in the same group): most likely a read lag
+		// between them, so the check is repeated at the delete cadence.
+		s.setDeleting(reason, fmt.Sprintf("IBM Cloud reports no cluster named %s in resource group %s, but its listing of "+
+			"the account shows one (%s); CAPIBM counts the cluster as gone only once IBM no longer lists it alive, so it keeps "+
+			"the finalizer %s, sends no DELETE and checks again", name, group, strings.Join(described, "; "), finalizer))
+		return NotDone(IntervalDelete, reason), true
+	}
+	s.setDeleting(reason, fmt.Sprintf("spec.controlPlaneEndpoint is set, so an IBM cluster existed for this Cluster, and IBM "+
+		"Cloud reports no cluster named %s in resource group %s, spec.resourceGroup.id of %s, but lists a cluster of that "+
+		"name elsewhere (%s), so it may not be gone; CAPIBM never deletes a cluster outside the resource group of the "+
+		"IBMCloudManagedCluster that Cluster.spec.infrastructureRef names, and keeps the finalizer %s. If that reference was "+
+		"pointed at another IBMCloudManagedCluster, point it back at the one of the cluster's resource group, and CAPIBM "+
+		"proves the cluster by its endpoint and deletes it; or delete the cluster in IBM Cloud, and CAPIBM removes the "+
+		"finalizer once IBM no longer lists it alive; or, if that cluster is not this Cluster's, remove the finalizer by "+
+		"hand, which leaves it alone", name, group, s.infraRefName(), strings.Join(described, "; "), finalizer))
+	return NotDone(IntervalTerminalRecheck, reason), true
+}
+
+// recordEndpointClusterNotListed emits the IBMClusterNotDeleted Warning when a deletion ends at binding row 8 (no
+// cluster ID known, spec.controlPlaneEndpoint set) because IBM lists no cluster of the effective name alive in any
+// resource group the credentials can see (keepWhileNameListedAlive): the endpoint says that an IBM cluster existed for
+// this Cluster, and CAPIBM deleted none, so the event names what to look for should the cluster still exist where these
+// credentials cannot see it (another account, or a resource group they have no access to).
+//
+// Parameters:
+//   - name is the effective IBM cluster name.
+func (s *ControlPlaneScope) recordEndpointClusterNotListed(name string) {
+	s.params.Recorder.Eventf(s.ControlPlane, corev1.EventTypeWarning, EventReasonIBMClusterNotDeleted,
+		"spec.controlPlaneEndpoint (%s) says an IBM cluster existed for this Cluster, but IBM Cloud lists no cluster named "+
+			"%s alive in any resource group these credentials can see, so CAPIBM deleted none; if the cluster still exists "+
+			"where these credentials cannot see it, delete it in IBM Cloud", bindingEndpoint(s.ControlPlane.Spec.ControlPlaneEndpoint),
+		name)
 }
 
 // deleteKnownCluster deletes the bound IBM cluster: it waits while IBM deletes it, never sends DELETE again for
@@ -356,6 +448,9 @@ func (s *ControlPlaneScope) deleteKnownCluster(ctx context.Context, clients *con
 // deleteCallFailed handles an error of DeleteCluster, which is never Terminal in the delete flow: 404 lets the next
 // GetCluster decide; 400 or 409 most likely means IBM is already deleting the cluster or runs another operation on it
 // (not yet verified against IBM Cloud), so CAPIBM waits; the other classes follow the delete flow's call handling.
+// IBM's 404 A0022 says nothing about the cluster: IBM does not find the resource group of the request, or the
+// credentials cannot see it (observed on IBM Cloud 2026-11-29), which kubernetesservice classifies as
+// ClassPermissionDenied, so it is reported as such (deleteCallProblem) instead of as a 404 of the cluster.
 // Messages carry IBM's code only (cpIBMCode): a message that changed with IBM's incident ID would rewrite status on
 // every reconcile; the controller log has IBM's whole answer.
 //
@@ -366,7 +461,11 @@ func (s *ControlPlaneScope) deleteKnownCluster(ctx context.Context, clients *con
 //   - err is DeleteCluster's error.
 func (s *ControlPlaneScope) deleteCallFailed(ctx context.Context, clients *controlPlaneClients, label string, err error) Outcome {
 	callErr := &controlPlaneCallError{identity: clients.identity, op: kubernetesservice.OpDeleteCluster, action: "deleting " + label, err: err}
-	switch status := cpIBMStatus(err); status {
+	status := cpIBMStatus(err)
+	if kubernetesservice.Classify(kubernetesservice.OpDeleteCluster, err) == kubernetesservice.ClassPermissionDenied {
+		return s.deleteCallProblem(ctx, callErr)
+	}
+	switch status {
 	case http.StatusNotFound:
 		reason := controlplanev1.IBMCloudManagedControlPlaneDeletingDeletionRequestedReason
 		s.setDeleting(reason, fmt.Sprintf("IBM answered the deletion of %s with HTTP 404; the next check decides whether it is gone", label))
@@ -383,10 +482,10 @@ func (s *ControlPlaneScope) deleteCallFailed(ctx context.Context, clients *contr
 }
 
 // deleteCallProblem reports a failed IBM call of the delete flow. Unlike the normal flow nothing is Terminal: a 401
-// rebuilds the identity's authenticator and retries at the steady interval, a 403 is PermissionDenied and is checked
-// again at terminalRecheck, a 429 backs off, and anything else is retried. Messages carry IBM's code only: a message
-// that changed with IBM's incident ID would rewrite status on every reconcile and re-trigger it; the controller log
-// has IBM's whole answer.
+// rebuilds the identity's authenticator and retries at the steady interval, a 403 (or IBM's 404 A0022, whose message
+// names the resource group, cpPermissionDeniedMessage) is PermissionDenied and is checked again at terminalRecheck, a
+// 429 backs off, and anything else is retried. Messages carry IBM's code only: a message that changed with IBM's
+// incident ID would rewrite status on every reconcile and re-trigger it; the controller log has IBM's whole answer.
 //
 // Parameters:
 //   - ctx carries the reconcile's logger.
@@ -407,8 +506,8 @@ func (s *ControlPlaneScope) deleteCallProblem(ctx context.Context, err error) Ou
 		return NotDone(IntervalSteadyState, permissionDenied)
 	case kubernetesservice.ClassPermissionDenied:
 		logIBMRefusal(ctx, callErr)
-		s.setDeleting(permissionDenied, cpPermissionDeniedMessage(identity, callErr.action, cpIBMCode(callErr.err),
-			s.InfraCluster.Spec.ResourceGroup.ID))
+		s.setDeleting(permissionDenied, cpPermissionDeniedMessage(identity, callErr.action, cpIBMStatus(callErr.err),
+			cpIBMCode(callErr.err), s.InfraCluster.Spec.ResourceGroup.ID))
 		return NotDone(IntervalTerminalRecheck, permissionDenied)
 	case kubernetesservice.ClassRateLimited:
 		return s.deleteTransient(RateLimited(kubernetesservice.RateLimitBackoff(callErr.err)),
