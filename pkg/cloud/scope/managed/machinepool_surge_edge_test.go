@@ -40,8 +40,7 @@ import (
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/util/drain"
 )
 
-// The edge-case flow tests of the surge path: the cases of the design's section 7 and the failures review round 3
-// found, each driven reconcile by reconcile through ReconcileNormal (or ReconcileDelete) with the gomock IBM service and
+// The edge-case flow tests of the surge path, each driven reconcile by reconcile through ReconcileNormal (or ReconcileDelete) with the gomock IBM service and
 // the fake workload cluster. surgeCalls records every resize and removal, so a test asserts which IBM calls a cycle
 // sent and what the latest Persist had written when each was sent (crash safety); gomock fails a test on any other IBM
 // call, ReplaceWorker included, which is how "never in place on its own" is proven.
@@ -223,6 +222,14 @@ func TestMachinePoolScopeSurgeEdgeCases(t *testing.T) {
 	t.Run("a victim IBM did not take that is still wanted is sent again after the settle delay", testSurgePartialRemovalRetaken)
 	t.Run("a victim IBM did not take is not sent again while the workload cluster is not connected", testSurgePartialRemovalWaitsForWorkload)
 	t.Run("a call IBM took for no victim is given up once the victims are no longer due", testSurgeUntakenCallGivenUp)
+	t.Run("a call IBM took for no victim is given up as a whole when only some victims stop being due", testSurgeUntakenCallMixedGivenUp)
+	t.Run("a victim IBM did not take is left out while a new worker in another zone is unavailable, and its zone gives the cycle's worker back only within the bound", testSurgePartialRemovalBoundAcrossZones)
+	t.Run("a removal of the cycle's own worker that is not available goes although the bound fails", testSurgePartialRemovalUnavailableOwnGoes)
+	t.Run("a victim of the cycle's own that IBM did not take is held, never sent again, while the bound fails", testSurgePartialRemovalOwnVictimHeld)
+	t.Run("a victim of the cycle's own that IBM did not take is not sent again while the workload cluster is not connected", testSurgePartialRemovalOwnVictimWaitsForWorkload)
+	t.Run("a cycle rebuilt after a move whose removal IBM took in part gives back only within the bound", testSurgeMovedAfterPartialRemoval)
+	t.Run("an extra round the bound stops before its call goes back to the resize back, not to Surging", testSurgeExtraRoundBackToResizeBack)
+	t.Run("a victim left out that never joined emits no NodeUncordoned", testSurgePartialRemovalWithoutNode)
 	t.Run("a failing pool guard lets a taken cycle complete at its base", testSurgeGuardBlockedMidCycle)
 	t.Run("a failing pool guard drops a cycle IBM never took", testSurgeGuardBlockedDrops)
 	t.Run("a failing pool guard keeps a percentage maxSurge: the cycle completes at its base", testSurgeGuardBlockedPercentSurge)
@@ -253,11 +260,11 @@ func TestMachinePoolScopeSurgeEdgeCases(t *testing.T) {
 	t.Run("a persist whose metadata half fails sends nothing and the cycle resends later", testSurgeMetadataHalfFails)
 }
 
-// testSurgeGiveBackWithBrokenWorker (review round 3, finding 1): with the default maxUnavailable 0, a failed surge
-// worker gives the cycle back while w2, a worker the give-back keeps, is critical. The give-back was chosen without the
-// availability bound (its workers took no capacity the pool had before the cycle), and the pre-call check applies the
-// same rule, so it removes w4 and w5 by name, records the hold once (one attempt, one Warning event), resizes back and
-// releases the token. IBM's message stays on WorkersUpToDate during the give-back and for as long as the hold lasts.
+// testSurgeGiveBackWithBrokenWorker: with the default maxUnavailable 0, a failed surge worker gives the cycle back
+// while w2, a worker the give-back keeps, is critical. The give-back was chosen without the availability bound (its
+// workers took no capacity the pool had before the cycle), and the pre-call check applies the same rule, so it removes
+// w4 and w5 by name, records the hold once (one attempt, one Warning event), resizes back and releases the token. IBM's
+// message stays on WorkersUpToDate during the give-back and for as long as the hold lasts.
 func testSurgeGiveBackWithBrokenWorker(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -298,9 +305,9 @@ func testSurgeGiveBackWithBrokenWorker(t *testing.T) {
 	g.Expect(f.warnings(string(ReasonSurgeWorkerFailed))).To(BeZero(), "no further Warning event while the hold lasts")
 }
 
-// testSurgeTriggerGoneWithBrokenWorker (review round 3, finding 1): the owner moves spec.rollout.after ahead after IBM
-// grew the pool, while w2 is critical: the give-back removes the cycle's workers, resizes back and releases the token
-// instead of going back to Surging for good.
+// testSurgeTriggerGoneWithBrokenWorker: the owner moves spec.rollout.after ahead after IBM grew the pool, while w2 is
+// critical: the give-back removes the cycle's workers, resizes back and releases the token instead of going back to
+// Surging for good.
 func testSurgeTriggerGoneWithBrokenWorker(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -318,10 +325,10 @@ func testSurgeTriggerGoneWithBrokenWorker(t *testing.T) {
 	f.ended(g)
 }
 
-// testSurgeMovedDuringRemoval (review round 3, finding 2): a cycle moved by clusterctl after its removeWorker calls
-// comes back from its annotation, which knows neither its victims nor when it removed them. While IBM still lists w0 as
-// pending delete and w1 as deleting, no resize back is sent, also once the empty-status settle delay has passed; it
-// follows DisruptionSettleDelay after IBM lists both deleted.
+// testSurgeMovedDuringRemoval: a cycle moved by clusterctl after its removeWorker calls comes back from its annotation,
+// which knows neither its victims nor when it removed them. While IBM still lists w0 as pending delete and w1 as
+// deleting, no resize back is sent, also once the empty-status settle delay has passed; it follows
+// DisruptionSettleDelay after IBM lists both deleted.
 func testSurgeMovedDuringRemoval(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -351,9 +358,9 @@ func testSurgeMovedDuringRemoval(t *testing.T) {
 	g.Expect(calls.last(t).persisted.annotations).To(HaveKey(infrav1.SurgeCycleAnnotation), "the record goes with the call")
 }
 
-// testSurgeSettleWaitsForEveryZone (review round 3, finding 3): after the growth IBM lists w4 in us-south-1 only, and w0
-// of that zone is deleted out of band, so no zone holds more than the base: the cycle does not settle while us-south-2
-// shows no new worker of the cycle, and names the zone; at SurgeReadyDeadline it settles.
+// testSurgeSettleWaitsForEveryZone: after the growth IBM lists w4 in us-south-1 only, and w0 of that zone is deleted
+// out of band, so no zone holds more than the base: the cycle does not settle while us-south-2 shows no new worker of
+// the cycle, and names the zone; at SurgeReadyDeadline it settles.
 func testSurgeSettleWaitsForEveryZone(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -380,10 +387,10 @@ func (f *rolloutFixture) toRemoval(calls *surgeCalls) {
 	NewWithT(f.t).Expect(calls.removes()).To(Equal([]string{"w0", "w1"}))
 }
 
-// testSurgeZoneAboveBase (review round 3, finding 5): only w0 and w1 are due (w2 and w3 joined after spec.rollout.after).
-// After their removal IBM adds w6 to us-south-1, which then holds 3 workers. The cycle never resizes above its base,
-// which would end the cycle with the pool above the MachinePool's size and let the scale-down remove w2 (not due): it
-// removes w6, its own, by name in one more round, then resizes back, and SurgeCompleted names the base IBM's pool is at.
+// testSurgeZoneAboveBase: only w0 and w1 are due (w2 and w3 joined after spec.rollout.after). After their removal IBM
+// adds w6 to us-south-1, which then holds 3 workers. The cycle never resizes above its base, which would end the cycle
+// with the pool above the MachinePool's size and let the scale-down remove w2 (not due): it removes w6, its own, by
+// name in one more round, then resizes back, and SurgeCompleted names the base IBM's pool is at.
 func testSurgeZoneAboveBase(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -407,9 +414,9 @@ func testSurgeZoneAboveBase(t *testing.T) {
 	g.Expect(calls.removes()).NotTo(ContainElement("w2"))
 }
 
-// testSurgeZoneRefilledAgain (review round 3, finding 5): IBM adds a worker to us-south-1 again after the cycle removed
-// the one it added before: the cycle holds with WaitingForPoolSize, the token released, its record and annotation kept,
-// and neither resizes nor removes; once a person removed the worker, it resizes back and ends.
+// testSurgeZoneRefilledAgain: IBM adds a worker to us-south-1 again after the cycle removed the one it added before:
+// the cycle holds with WaitingForPoolSize, the token released, its record and annotation kept, and neither resizes nor
+// removes; once a person removed the worker, it resizes back and ends.
 func testSurgeZoneRefilledAgain(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -439,10 +446,9 @@ func testSurgeZoneRefilledAgain(t *testing.T) {
 	f.ended(g)
 }
 
-// testSurgeFailedWorkerLeftToAPerson (review round 3, finding 12): with RemoveWorkerTakesFailedWorkers' fallback (false),
-// the give-back removes w4 only and leaves the failed w5 to a person: the cycle holds with SurgeWorkerFailed naming w5
-// and the command, the token released and the record and annotation kept; once IBM lists w5 deleted it resizes back and
-// ends.
+// testSurgeFailedWorkerLeftToAPerson: with RemoveWorkerTakesFailedWorkers' fallback (false), the give-back removes w4
+// only and leaves the failed w5 to a person: the cycle holds with SurgeWorkerFailed naming w5 and the command, the
+// token released and the record and annotation kept; once IBM lists w5 deleted it resizes back and ends.
 func testSurgeFailedWorkerLeftToAPerson(t *testing.T) {
 	g := NewWithT(t)
 	removeWorkerTakesFailedWorkers = false
@@ -471,9 +477,8 @@ func testSurgeFailedWorkerLeftToAPerson(t *testing.T) {
 	f.ended(g)
 }
 
-// testSurgeHoldKeepsIBMAnswer (review round 3, finding 15): IBM's refusal of the growth stays on WorkersUpToDate on
-// every reconcile of the hold, not only on the refusing one (status.rollout.surgeHold.message), and the message does
-// not change between them.
+// testSurgeHoldKeepsIBMAnswer: IBM's refusal of the growth stays on WorkersUpToDate on every reconcile of the hold, not
+// only on the refusing one (status.rollout.surgeHold.message), and the message does not change between them.
 func testSurgeHoldKeepsIBMAnswer(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -490,9 +495,9 @@ func testSurgeHoldKeepsIBMAnswer(t *testing.T) {
 	g.Expect(first).NotTo(ContainSubstring("abc"))
 }
 
-// testSurgeBackToSurgingOnBound (design 7.8): w3, which is not due, breaks while the victims w0 and w1 drain. Before
-// the IBM call the availability bound no longer holds, so the cycle goes back to Surging: the victims are uncordoned,
-// no removal is sent, and the cycle waits with WorkersNotReady, its new workers up and the token released.
+// testSurgeBackToSurgingOnBound: w3, which is not due, breaks while the victims w0 and w1 drain. Before the IBM call
+// the availability bound no longer holds, so the cycle goes back to Surging: the victims are uncordoned, no removal is
+// sent, and the cycle waits with WorkersNotReady, its new workers up and the token released.
 func testSurgeBackToSurgingOnBound(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -514,8 +519,8 @@ func testSurgeBackToSurgingOnBound(t *testing.T) {
 	g.Expect(calls.removes()).To(BeEmpty())
 }
 
-// testSurgeBackToSurgingTriggerGone (design 7.8): the owner moves spec.rollout.after ahead while w0 and w1 drain: before
-// the IBM call no victim is due any more, so the cycle goes back to Surging, and there gives its own workers back.
+// testSurgeBackToSurgingTriggerGone: the owner moves spec.rollout.after ahead while w0 and w1 drain: before the IBM
+// call no victim is due any more, so the cycle goes back to Surging, and there gives its own workers back.
 func testSurgeBackToSurgingTriggerGone(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -710,8 +715,293 @@ func testSurgeUntakenCallGivenUp(t *testing.T) {
 	g.Expect(f.cordoned()).NotTo(ContainElements(sdNodeName("w0"), sdNodeName("w1")))
 }
 
-// testSurgeGuardBlockedMidCycle (design 7.10): MachinePool spec.replicas becomes 5, which two zones cannot divide, after
-// IBM took the growth: the cycle completes at its recorded base (settleSurge), and WorkerPoolReady reports the guard.
+// testSurgeUntakenCallMixedGivenUp: IBM took neither victim (a 500 for w0 stops the send loop), and then only w1 stops
+// being due (its Node is renewed after spec.rollout.after) while w0 stays due. A call IBM took for no victim is decided
+// as a whole, as before the call: the removal is given up (both Nodes uncordoned, back to Surging) and the cycle
+// chooses again, never narrowed to w0 alone.
+func testSurgeUntakenCallMixedGivenUp(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	calls := f.recordSurgeCalls()
+	calls.refuseOnce = map[string]error{"w0": &kubernetesservice.APIError{Operation: kubernetesservice.OpRemoveWorker,
+		StatusCode: http.StatusInternalServerError, Code: "E0004"}}
+	f.grown(calls, poolTestNow)
+	f.step(5 * time.Minute)
+	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0", "w1"}))
+	f.stepUntil(20*time.Second, 6, func() bool { return len(calls.removes()) > 0 })
+	g.Expect(calls.removes()).To(Equal([]string{"w0"}), "the send loop stops at IBM's first error")
+	g.Expect(f.cordoned()).To(ContainElements(sdNodeName("w0"), sdNodeName("w1")))
+	f.renewNode("w1", f.clock.Now())
+	f.stepUntil(time.Minute, 2*int(DisruptionSettleDelay/time.Minute)+10, func() bool {
+		return !slices.Equal(f.pool.Status.Disruption.WorkerIDs, []string{"w0", "w1"})
+	})
+	g.Expect(f.pool.Status.Disruption.WorkerIDs).NotTo(Equal([]string{"w0"}), "never narrowed to the victim still due")
+	g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseSurging), "the removal is given up")
+	g.Expect(f.cordoned()).NotTo(ContainElements(sdNodeName("w0"), sdNodeName("w1")), "both Nodes are uncordoned")
+	g.Expect(f.events()).To(ContainElement(And(HavePrefix("Normal NodeUncordoned reverted CAPIBM's cordon of 2 Nodes"),
+		HaveSuffix("the rolling update cycle chooses its workers again"))))
+	g.Expect(calls.removes()).To(Equal([]string{"w0"}), "w0 is not sent again on its own")
+}
+
+// availableBesides counts the pool's workers that IBM lists deployed and normal, except skip: the available workers a
+// removal of skip leaves (the fixture's Nodes are Ready and soaked, so IBM's state decides).
+func availableBesides(f *rolloutFixture, skip ...string) int {
+	n := 0
+	for _, w := range f.workers {
+		if w.PoolID == poolTestPoolID && w.ActualState == WorkerStateDeployed && w.HealthState == "normal" &&
+			w.PendingOperation == "" && !slices.Contains(skip, w.ID) {
+			n++
+		}
+	}
+	return n
+}
+
+// testSurgePartialRemovalBoundAcrossZones: with the default maxUnavailable 0, IBM took w0's removal (us-south-1) but not
+// w1's (us-south-2), and then w4, the cycle's new worker in w0's zone, turns critical. Sending w1 again would leave 3
+// available workers of the 4 desired, so w1 is left out. Its zone then holds three workers, and the cycle's own w5 there
+// is given back only within the bound: removing it while w4 is critical would leave 3 as well. The extra round waits
+// with WorkersNotReady, the token released, and gives w5 back once w4 is healthy again; the pool never has fewer than 4
+// available workers when a removal is sent.
+func testSurgePartialRemovalBoundAcrossZones(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	calls := f.recordSurgeCalls()
+	f.partlyTaken(calls)
+	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "critical" })
+	f.stepUntil(time.Minute, 2*int(DisruptionSettleDelay/time.Minute)+4, func() bool {
+		return !slices.Contains(f.pool.Status.Disruption.WorkerIDs, "w1")
+	})
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1"}), "w1 is never sent again")
+	g.Expect(f.upToDate().Message).To(ContainSubstring("IBM did not take the removal of worker w1, and removing it would " +
+		"leave fewer available workers than the 4 desired minus maxUnavailable 0: the rolling update cycle leaves it out"))
+
+	f.workers = withState(f.workers, WorkerStateDeleted, "w0")
+	for range 30 {
+		f.step(time.Minute)
+	}
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1"}), "w5 stays while w4 is critical")
+	g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWorkersNotReady)))
+	g.Expect(f.upToDate().Message).To(ContainSubstring("zone us-south-2 (3 workers) holds more than the base of 2 workers " +
+		"after the cycle's removal, and a worker the pool had before the cycle is gone, and removing worker w5 now would " +
+		"leave fewer available workers than the 4 desired minus maxUnavailable 0 while worker w4 is not available"))
+	g.Expect(f.pool.Status.Disruption.Surge.ExtraRemovalRounds).To(BeZero(), "the round has not run")
+	g.Expect(f.lease()).To(BeNil(), "the waiting round releases the Cluster's disruption token")
+
+	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "normal" })
+	f.stepUntil(time.Minute, 20, func() bool { return slices.Contains(calls.removes(), "w5") })
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1", "w5"}), "w1's zone gives the cycle's own worker back, never w1")
+	g.Expect(availableBesides(f, "w5")).To(BeNumerically(">=", 4), "w5 goes only while 4 workers stay available")
+	f.workers = withState(f.workers, WorkerStateDeleted, "w5")
+	f.stepUntil(time.Minute, 20, func() bool { return len(calls.resizes()) == 2 })
+	g.Expect(calls.resizes()).To(Equal([]int64{3, 2}))
+	f.ibmPool = ibmPool("workers", 2, "us-south-1", "us-south-2")
+	f.step(time.Minute)
+	f.ended(g)
+}
+
+// testSurgePartialRemovalUnavailableOwnGoes: testSurgePartialRemovalBoundAcrossZones with both new workers critical,
+// w4 and w5. The bound fails for the extra round as well, but the round would remove only w5, which is not available:
+// its removal costs the pool nothing, so it goes at once, and the cycle resizes back; the critical w4 is the next
+// cycle's to wait for.
+func testSurgePartialRemovalUnavailableOwnGoes(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	calls := f.recordSurgeCalls()
+	f.partlyTaken(calls)
+	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "critical" })
+	f.setWorker("w5", func(w *kubernetesservice.Worker) { w.HealthState = "critical" })
+	f.stepUntil(time.Minute, 2*int(DisruptionSettleDelay/time.Minute)+4, func() bool {
+		return !slices.Contains(f.pool.Status.Disruption.WorkerIDs, "w1")
+	})
+	f.workers = withState(f.workers, WorkerStateDeleted, "w0")
+	f.stepUntil(time.Minute, 20, func() bool { return slices.Contains(calls.removes(), "w5") })
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1", "w5"}))
+	g.Expect(f.upToDate().Reason).NotTo(Equal(string(ReasonWorkersNotReady)), "an unavailable worker's removal does not wait")
+	f.workers = withState(f.workers, WorkerStateDeleted, "w5")
+	f.stepUntil(time.Minute, 20, func() bool { return len(calls.resizes()) == 2 })
+	g.Expect(calls.resizes()).To(Equal([]int64{3, 2}))
+}
+
+// testSurgePartialRemovalOwnVictimWaitsForWorkload: the victims of testSurgePartialRemovalOwnVictimHeld (the due w0 and
+// the cycle's own w5; IBM took w0's removal only) with the workload cluster not connected. Whether the repeated call
+// for w5 keeps the bound needs the Nodes' Ready conditions, and without them every worker reads as unavailable, so w5's
+// removal would read as one that costs nothing: the cycle sends nothing and waits for the workload cluster, and sends
+// w5 again once it is back.
+func testSurgePartialRemovalOwnVictimWaitsForWorkload(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	f.machinePool.Spec.Template.Spec.Deletion.NodeDrainTimeoutSeconds = ptr.To[int32](60)
+	f.machinePool.Spec.Template.Spec.Deletion.NodeVolumeDetachTimeoutSeconds = ptr.To[int32](60)
+	f.renewNode("w1", poolTestNow.Add(-30*time.Second))
+	f.renewNode("w3", poolTestNow.Add(-30*time.Second))
+	calls := f.recordSurgeCalls()
+	calls.refuseOnce = map[string]error{"w5": &kubernetesservice.APIError{Operation: kubernetesservice.OpRemoveWorker,
+		StatusCode: http.StatusInternalServerError, Code: "E0004"}}
+	f.grown(calls, poolTestNow)
+	f.step(5 * time.Minute)
+	f.stepUntil(20*time.Second, 6, func() bool { return len(calls.removes()) == 2 })
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w5"}))
+	f.workers = withState(f.workers, WorkerStateDeleted, "w0")
+	connected := f.clusterCache
+	f.setClusterCache(clustercache.NewFakeEmptyClusterCache())
+	for range 2 * int(DisruptionSettleDelay/time.Minute) {
+		f.step(time.Minute)
+	}
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w5"}), "no call without the workload cluster")
+	g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWaitingForWorkloadCluster)))
+	g.Expect(f.upToDate().Message).To(ContainSubstring("CAPIBM cannot read whether removing worker w5, the cycle's own, " +
+		"keeps the available workers at or above the 4 desired minus maxUnavailable 0"))
+
+	f.setClusterCache(connected)
+	f.stepUntil(20*time.Second, 6, func() bool { return len(calls.removes()) == 3 })
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w5", "w5"}))
+}
+
+// testSurgePartialRemovalOwnVictimHeld: us-south-2 has no due worker (w1 and w3 joined after spec.rollout.after), so
+// the cycle's victims are the due w0 and its own w5. IBM takes w0's removal and answers w5's with a 500; then w4, the
+// cycle's new worker in w0's zone, turns critical. Sending w5 again would leave 3 available workers of the 4 desired:
+// the cycle's own victim is neither left out nor sent again, but held, its Node cordoned and the token kept for the
+// removal IBM carries out, until w4 is healthy again.
+func testSurgePartialRemovalOwnVictimHeld(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	f.renewNode("w1", poolTestNow.Add(-30*time.Second))
+	f.renewNode("w3", poolTestNow.Add(-30*time.Second))
+	calls := f.recordSurgeCalls()
+	calls.refuseOnce = map[string]error{"w5": &kubernetesservice.APIError{Operation: kubernetesservice.OpRemoveWorker,
+		StatusCode: http.StatusInternalServerError, Code: "E0004"}}
+	f.grown(calls, poolTestNow)
+	f.step(5 * time.Minute)
+	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0", "w5"}))
+	f.stepUntil(20*time.Second, 6, func() bool { return len(calls.removes()) == 2 })
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w5"}))
+	f.workers = withState(f.workers, WorkerStateDeleting, "w0")
+	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "critical" })
+	f.workers = withState(f.workers, WorkerStateDeleted, "w0")
+	for range 2*int(DisruptionSettleDelay/time.Minute) + 10 {
+		f.step(time.Minute)
+	}
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w5"}), "w5 is not sent again while w4 is critical")
+	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0", "w5"}), "the cycle's own victim is never left out")
+	g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWorkersNotReady)))
+	g.Expect(f.upToDate().Message).To(ContainSubstring("IBM did not take the removal of worker w5 of the cycle's own new " +
+		"workers, and removing worker w5 now would leave fewer available workers than the 4 desired minus maxUnavailable 0 " +
+		"while worker w4 is not available; the cycle keeps its Node cordoned and sends the removal again once enough " +
+		"workers are available"))
+	g.Expect(f.cordoned()).To(ContainElement("10.0.9.2"), "w5's Node (addSurgeWorkers) stays cordoned")
+	g.Expect(f.lease()).NotTo(BeNil(), "the token stays with the removal IBM carries out")
+
+	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "normal" })
+	f.stepUntil(time.Minute, 6, func() bool { return len(calls.removes()) == 3 })
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w5", "w5"}))
+	g.Expect(availableBesides(f, "w5")).To(BeNumerically(">=", 4))
+}
+
+// testSurgeMovedAfterPartialRemoval: the state of testSurgePartialRemovalBoundAcrossZones (IBM removed w0 but never took
+// w1's removal, w4 critical) moved by clusterctl, which drops status.disruption: the cycle is rebuilt from its
+// annotation, knows neither its victims nor what IBM took, and in time gives its new workers back (us-south-1 never
+// reaches the grown size again). IBM's listing shows that a worker the pool had is gone, so the give-back keeps the
+// bound too: w5 stays while w4 is critical (WorkersNotReady, the token released), and goes once w4 is healthy again.
+func testSurgeMovedAfterPartialRemoval(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	calls := f.recordSurgeCalls()
+	f.partlyTaken(calls)
+	f.workers = withState(f.workers, WorkerStateDeleted, "w0")
+	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "critical" })
+	g.Expect(f.pool.Annotations).To(HaveKey(infrav1.SurgeCycleAnnotation))
+	f.pool.Status.Disruption, f.pool.Status.Rollout = infrav1.WorkerDisruptionStatus{}, infrav1.PoolRolloutStatus{}
+
+	for range 120 {
+		f.step(time.Minute)
+	}
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1"}), "w5 stays while w4 is critical")
+	g.Expect(f.pool.Status.Disruption.Operation).To(Equal(infrav1.WorkerDisruptionOperationSurge), "rebuilt from the annotation")
+	g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWorkersNotReady)))
+	g.Expect(f.upToDate().Message).To(ContainSubstring("the rolling update cycle gives its new workers back, but a worker " +
+		"the pool had before the cycle is gone, and removing worker w5 now would leave fewer available workers than the 4 " +
+		"desired minus maxUnavailable 0 while worker w4 is not available"))
+	g.Expect(f.lease()).To(BeNil(), "the waiting give-back releases the Cluster's disruption token")
+
+	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "normal" })
+	f.stepUntil(time.Minute, 20, func() bool { return slices.Contains(calls.removes(), "w5") })
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1", "w5"}), "only the cycle's own surplus, never w1")
+	g.Expect(availableBesides(f, "w5")).To(BeNumerically(">=", 4))
+}
+
+// testSurgeExtraRoundBackToResizeBack: the extra round of testSurgePartialRemovalBoundAcrossZones starts once w4 is
+// healthy, and w4 turns critical again before the round's removeWorker. The pre-call check applies the bound to the
+// round as the choice did, and the round goes back to the resize back (never to Surging, whose growth rules would take
+// us-south-1, left short by the cycle's removal, for a growth IBM has not finished): w5 is uncordoned, the round is not
+// counted, and it starts again once w4 is healthy.
+func testSurgeExtraRoundBackToResizeBack(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	calls := f.recordSurgeCalls()
+	f.partlyTaken(calls)
+	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "critical" })
+	f.stepUntil(time.Minute, 2*int(DisruptionSettleDelay/time.Minute)+4, func() bool {
+		return !slices.Contains(f.pool.Status.Disruption.WorkerIDs, "w1")
+	})
+	f.workers = withState(f.workers, WorkerStateDeleted, "w0")
+	f.stepUntil(time.Minute, 20, func() bool { return f.upToDate().Reason == string(ReasonWorkersNotReady) })
+	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "normal" })
+	f.stepUntil(20*time.Second, 20, func() bool { return slices.Equal(f.pool.Status.Disruption.WorkerIDs, []string{"w5"}) })
+	g.Expect(f.pool.Status.Disruption.Surge.ExtraRemovalRounds).To(Equal(int32(1)))
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1"}), "the round has not called IBM yet")
+
+	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "critical" })
+	f.stepUntil(20*time.Second, 20, func() bool { return len(f.pool.Status.Disruption.WorkerIDs) == 0 })
+	g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForRemoval), "back to the resize back")
+	g.Expect(f.pool.Status.Disruption.Surge.ExtraRemovalRounds).To(BeZero(), "a round that made no call is not counted")
+	g.Expect(f.cordoned()).NotTo(ContainElement("10.0.9.2"), "w5's Node (addSurgeWorkers) is uncordoned")
+	f.step(time.Minute)
+	g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWorkersNotReady)))
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1"}))
+
+	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "normal" })
+	f.stepUntil(time.Minute, 20, func() bool { return slices.Contains(calls.removes(), "w5") })
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1", "w5"}))
+	g.Expect(f.pool.Status.Disruption.Surge.ExtraRemovalRounds).To(Equal(int32(1)))
+}
+
+// testSurgePartialRemovalWithoutNode: an Automatic pool whose CA rotation counts w1 by the control plane's listing only
+// (w1 never joined: it has no Node). IBM takes w0's removal but not w1's; the owner then removes rotateAfter, so w1 is
+// no longer due and is left out. No Node was uncordoned, so no NodeUncordoned event is emitted, and the condition says
+// that the cycle leaves w1 out without claiming an uncordon.
+func testSurgePartialRemovalWithoutNode(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
+	f.pool.Spec.Rollout.After = metav1.Time{}
+	withCACutoff(f.cp)
+	f.cp.Status.CertificateAuthority.Rotation.Workers = controlplanev1.CertificateAuthorityRotationWorkers{
+		ListTime: metav1.NewTime(poolTestNow.Add(-time.Hour)), Step: CARotationStatusReadyForRotation,
+		IDs: []string{"w0", "w1", "w2", "w3"}}
+	g.Expect(f.workload.Delete(context.Background(), &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: sdNodeName("w1")}})).To(Succeed())
+	calls := f.recordSurgeCalls()
+	calls.refuseOnce = map[string]error{"w1": &kubernetesservice.APIError{Operation: kubernetesservice.OpRemoveWorker,
+		StatusCode: http.StatusInternalServerError, Code: "E0004"}}
+	f.grown(calls, poolTestNow)
+	f.step(5 * time.Minute)
+	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0", "w1"}))
+	f.stepUntil(20*time.Second, 6, func() bool { return len(calls.removes()) == 2 })
+	f.workers = withState(f.workers, WorkerStateDeleting, "w0")
+	f.updateControlPlane(func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+		cp.Spec.CertificateAuthority.RotateAfter = metav1.Time{}
+	})
+	f.stepUntil(time.Minute, 2*int(DisruptionSettleDelay/time.Minute)+4, func() bool {
+		return !slices.Contains(f.pool.Status.Disruption.WorkerIDs, "w1")
+	})
+	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0"}))
+	g.Expect(f.events()).NotTo(ContainElement(HavePrefix("Normal NodeUncordoned")), "no Node was uncordoned")
+	g.Expect(f.upToDate().Message).To(ContainSubstring("IBM did not take the removal of worker w1, and worker w1 is no " +
+		"longer due: the rolling update cycle leaves it out and goes on with worker w0"))
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1"}))
+}
+
+// testSurgeGuardBlockedMidCycle: MachinePool spec.replicas becomes 5, which two zones cannot divide, after IBM took the
+// growth: the cycle completes at its recorded base (settleSurge), and WorkerPoolReady reports the guard.
 func testSurgeGuardBlockedMidCycle(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -733,10 +1023,10 @@ func (f *rolloutFixture) withStrategy(maxSurge, maxUnavailable string) {
 	f.pool.Spec.Rollout.Strategy = strategyOf(maxSurge, maxUnavailable)
 }
 
-// testSurgeGuardBlockedPercentSurge (third review round 2, finding 1, Surging): testSurgeGuardBlockedMidCycle with
-// maxSurge 50%, 1 of the 2 workers per zone. The guard leaves no valid size; the cycle resolves the percentage against
-// its recorded base (ResolveCycleStrategy), not against 0, so it still surges: it removes the due w0 and w1, never its
-// own w4 and w5, and resizes back to the base.
+// testSurgeGuardBlockedPercentSurge (Surging): testSurgeGuardBlockedMidCycle with maxSurge 50%, 1 of the 2 workers per
+// zone. The guard leaves no valid size; the cycle resolves the percentage against its recorded base
+// (ResolveCycleStrategy), not against 0, so it still surges: it removes the due w0 and w1, never its own w4 and w5, and
+// resizes back to the base.
 func testSurgeGuardBlockedPercentSurge(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -755,11 +1045,11 @@ func testSurgeGuardBlockedPercentSurge(t *testing.T) {
 	g.Expect(calls.resizes()).To(Equal([]int64{3, 2}), "back to the recorded base")
 }
 
-// testSurgeGuardBlockedKeepsMaxUnavailable (third review round 2, finding 1, Draining): testSurgeBackToSurgingOnBound
-// with maxSurge 50% and a guard that fails while w0 and w1 drain. Resolved against 0, maxSurge and maxUnavailable would
-// both be 0 and Deployment's rule would raise maxUnavailable to 1, which let the removal take the pool to 3 available
-// workers of the 4 desired. Resolved against the base, maxUnavailable stays 0: the cycle goes back to Surging, sends no
-// removal and waits with WorkersNotReady, the token released.
+// testSurgeGuardBlockedKeepsMaxUnavailable (Draining): testSurgeBackToSurgingOnBound with maxSurge 50% and a guard that
+// fails while w0 and w1 drain. Resolved against 0, maxSurge and maxUnavailable would both be 0 and Deployment's rule
+// would raise maxUnavailable to 1, which let the removal take the pool to 3 available workers of the 4 desired.
+// Resolved against the base, maxUnavailable stays 0: the cycle goes back to Surging, sends no removal and waits with
+// WorkersNotReady, the token released.
 func testSurgeGuardBlockedKeepsMaxUnavailable(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -782,10 +1072,10 @@ func testSurgeGuardBlockedKeepsMaxUnavailable(t *testing.T) {
 	g.Expect(f.lease()).To(BeNil(), "the blocked choice releases the token")
 }
 
-// testSurgeGuardBlockedPercentUnavailable (third review round 2, finding 1): maxUnavailable 25%, 1 of the 4 desired
-// workers. A guard that fails after the growth keeps it 1 (resolved against 0 it was 0, one victim fewer than the owner
-// allows): the cycle chooses the same victims as the same cycle without the guard, the per-zone excess w0 and w1 and
-// one extra due worker, and removes them.
+// testSurgeGuardBlockedPercentUnavailable: maxUnavailable 25%, 1 of the 4 desired workers. A guard that fails after the
+// growth keeps it 1 (resolved against 0 it was 0, one victim fewer than the owner allows): the cycle chooses the same
+// victims as the same cycle without the guard, the per-zone excess w0 and w1 and one extra due worker, and removes
+// them.
 func testSurgeGuardBlockedPercentUnavailable(t *testing.T) {
 	g := NewWithT(t)
 	victims := func(guard bool) ([]string, []string) {
@@ -809,12 +1099,11 @@ func testSurgeGuardBlockedPercentUnavailable(t *testing.T) {
 	g.Expect(removed).To(Equal(referenceRemoved))
 }
 
-// testSurgeGrowthDuringRemovalKeepsBound (third review round 2, finding 1, the same rule while the guards pass):
-// maxUnavailable 25% lets the cycle remove w0, w1 and w2 (1 of the base's 4 desired workers more than it added). The
-// MachinePool grows to 8 workers per zone while they drain, and w3, which is not due, breaks. The bound before the IBM
-// call is the base's 4 desired minus 25% of them: resolved against the MachinePool's 16, maxUnavailable 4 let the
-// removal leave 2 available workers. The cycle goes back to Surging without a removal and then folds the growth into
-// its base (design 7.9).
+// testSurgeGrowthDuringRemovalKeepsBound (the same rule while the guards pass): maxUnavailable 25% lets the cycle
+// remove w0, w1 and w2 (1 of the base's 4 desired workers more than it added). The MachinePool grows to 8 workers per
+// zone while they drain, and w3, which is not due, breaks. The bound before the IBM call is the base's 4 desired minus
+// 25% of them: resolved against the MachinePool's 16, maxUnavailable 4 let the removal leave 2 available workers. The
+// cycle goes back to Surging without a removal and then folds the growth into its base.
 func testSurgeGrowthDuringRemovalKeepsBound(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -856,8 +1145,8 @@ func testSurgeRecordWithoutBase(t *testing.T) {
 	}
 }
 
-// testSurgeGuardBlockedDrops (design 7.10): a failing guard while IBM never showed the growth drops the cycle after the
-// settle delay, without an IBM call.
+// testSurgeGuardBlockedDrops: a failing guard while IBM never showed the growth drops the cycle after the settle delay,
+// without an IBM call.
 func testSurgeGuardBlockedDrops(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -871,8 +1160,8 @@ func testSurgeGuardBlockedDrops(t *testing.T) {
 	g.Expect(calls.resizes()).To(Equal([]int64{3}))
 }
 
-// testSurgeCARotationCount (design section 9): while a CA rotation waits for the workers, the pool counts the cycle's
-// victims IBM is removing until IBM lists them deleted, so the control plane does not ask IBM to rotate in between.
+// testSurgeCARotationCount: while a CA rotation waits for the workers, the pool counts the cycle's victims IBM is
+// removing until IBM lists them deleted, so the control plane does not ask IBM to rotate in between.
 func testSurgeCARotationCount(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -890,8 +1179,8 @@ func testSurgeCARotationCount(t *testing.T) {
 	g.Expect(f.pool.Status.CARotation.WorkersToReplace).To(HaveValue(Equal(int32(2))))
 }
 
-// testSurgeResizeBackRaisesBase (design 7.9, D-rs-28): the MachinePool asks for 4 workers per zone while the victims are
-// removed: the resize back raises the base first (record and annotation) and asks IBM for 4, never for 2.
+// testSurgeResizeBackRaisesBase: the MachinePool asks for 4 workers per zone while the victims are removed: the resize
+// back raises the base first (record and annotation) and asks IBM for 4, never for 2.
 func testSurgeResizeBackRaisesBase(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -906,8 +1195,8 @@ func testSurgeResizeBackRaisesBase(t *testing.T) {
 	g.Expect(persisted.annotations[infrav1.SurgeCycleAnnotation]).To(ContainSubstring(`"baseSizePerZone":4`))
 }
 
-// testSurgeRefillRaisesBase (design 7.9): the MachinePool grows while the cycle waits for its refill: it resizes to the
-// new base at once.
+// testSurgeRefillRaisesBase: the MachinePool grows while the cycle waits for its refill: it resizes to the new base at
+// once.
 func testSurgeRefillRaisesBase(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -919,8 +1208,8 @@ func testSurgeRefillRaisesBase(t *testing.T) {
 	g.Expect(f.pool.Status.Disruption.Surge.BaseSizePerZone).To(Equal(int32(3)))
 }
 
-// testSurgeFoldPersisted (design step 4a): the MachinePool grows to 3 per zone while the cycle waits for its new
-// workers: the new base and the request time are persisted, the annotation with them, before IBM is asked for 4.
+// testSurgeFoldPersisted: the MachinePool grows to 3 per zone while the cycle waits for its new workers: the new base
+// and the request time are persisted, the annotation with them, before IBM is asked for 4.
 func testSurgeFoldPersisted(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -937,10 +1226,10 @@ func testSurgeFoldPersisted(t *testing.T) {
 	g.Expect(fold.persisted.annotations[infrav1.SurgeCycleAnnotation]).To(ContainSubstring(`"baseSizePerZone":3`))
 }
 
-// testSurgeResendThenRefused (design step 3): IBM's answer to the growth is lost (a 500): the cycle stays; IBM's pool
-// still shows the base DisruptionSettleDelay later, so the same size is sent again, its count and time persisted first.
-// IBM refuses the resend: the cycle is kept until IBM's pool shows the earlier request was not applied either, then
-// dropped with SurgeRefused.
+// testSurgeResendThenRefused: IBM's answer to the growth is lost (a 500): the cycle stays; IBM's pool still shows the
+// base DisruptionSettleDelay later, so the same size is sent again, its count and time persisted first. IBM refuses the
+// resend: the cycle is kept until IBM's pool shows the earlier request was not applied either, then dropped with
+// SurgeRefused.
 func testSurgeResendThenRefused(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -990,13 +1279,13 @@ func resizeTimes(calls *surgeCalls) []time.Time {
 	return at
 }
 
-// testSurgeServerErrorBounded (third review of round 3, round 3 finding 1): IBM answers every growth with a 500. The
-// cycle sends the same size 1 + SurgeResizeResends times, DisruptionSettleDelay apart, each resend's count and time
-// persisted before it, with IBM's answer on WorkersUpToDate on every reconcile between the requests, not only on the
-// one that got it. DisruptionSettleDelay after the last, with IBM's pool still at the base, the cycle ends: the
-// Cluster's disruption token released, the SurgeRefused hold recorded once with IBM's answer and the refusal's backoff,
-// one Warning event, nothing sent until the retry time, and never a replacement in place (gomock fails on
-// ReplaceWorker). At the retry time the next cycle asks again.
+// testSurgeServerErrorBounded: IBM answers every growth with a 500. The cycle sends the same size 1 +
+// SurgeResizeResends times, DisruptionSettleDelay apart, each resend's count and time persisted before it, with IBM's
+// answer on WorkersUpToDate on every reconcile between the requests, not only on the one that got it.
+// DisruptionSettleDelay after the last, with IBM's pool still at the base, the cycle ends: the Cluster's disruption
+// token released, the SurgeRefused hold recorded once with IBM's answer and the refusal's backoff, one Warning event,
+// nothing sent until the retry time, and never a replacement in place (gomock fails on ReplaceWorker). At the retry
+// time the next cycle asks again.
 func testSurgeServerErrorBounded(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -1053,9 +1342,9 @@ func testSurgeServerErrorBounded(t *testing.T) {
 	g.Expect(f.lease()).NotTo(BeNil())
 }
 
-// testSurgeLostAnswersBounded (third review of round 3, round 3 finding 1): every answer that does not say whether IBM
-// took the growth, a 409 no classifier row names, a 429 and a timeout, is sent again at most SurgeResizeResends times
-// and then ends the cycle with SurgeRefused, IBM's answer in the hold and on the condition, the token released.
+// testSurgeLostAnswersBounded: every answer that does not say whether IBM took the growth, a 409 no classifier row
+// names, a 429 and a timeout, is sent again at most SurgeResizeResends times and then ends the cycle with SurgeRefused,
+// IBM's answer in the hold and on the condition, the token released.
 func testSurgeLostAnswersBounded(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -1167,12 +1456,11 @@ func testSurgeUnauthorizedGrowth(t *testing.T) {
 		"(HTTP 401: Token is expired)"))
 }
 
-// testSurgeResizeBackServerError (variant of round 3 finding 1, found while verifying): IBM answers every resize back
-// with a 500. The cycle sends it again 3, 6 and 12 minutes after the one before, each request counted
-// (resizeBackRequests) and persisted before it, with IBM's answer on WorkersUpToDate between the requests; after the
-// fourth it releases the Cluster's disruption token (the resize removes no worker) and keeps its record and annotation,
-// so it goes on: the fifth request 24 minutes after the fourth, which IBM answers, ends the cycle once IBM's pool shows
-// the base.
+// testSurgeResizeBackServerError: IBM answers every resize back with a 500. The cycle sends it again 3, 6 and 12
+// minutes after the one before, each request counted (resizeBackRequests) and persisted before it, with IBM's answer on
+// WorkersUpToDate between the requests; after the fourth it releases the Cluster's disruption token (the resize removes
+// no worker) and keeps its record and annotation, so it goes on: the fifth request 24 minutes after the fourth, which
+// IBM answers, ends the cycle once IBM's pool shows the base.
 func testSurgeResizeBackServerError(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -1192,7 +1480,7 @@ func testSurgeResizeBackServerError(t *testing.T) {
 		"1 request, and IBM did not say whether it took the latest (HTTP 500, code E0000: Internal error)"))
 	g.Expect(f.lease()).NotTo(BeNil(), "the first requests keep the token")
 	for _, requests := range []int{2, 3} {
-		// Only the fourth request releases the token: the second and the third keep it (verify finding 6, M4).
+		// Only the fourth request releases the token: the second and the third keep it.
 		f.stepUntil(time.Minute, 20, func() bool { return len(calls.resizes()) == 1+requests })
 		f.step(time.Minute)
 		g.Expect(f.lease()).NotTo(BeNil(), "the token is kept after resize back request %d", requests)
@@ -1220,9 +1508,9 @@ func testSurgeResizeBackServerError(t *testing.T) {
 	g.Expect(f.events()).To(ContainElement(HavePrefix("Normal SurgeCompleted")))
 }
 
-// testSurgeMovedAtBase (design 5.3): status lost, the annotation present and IBM's pool at the base: within
-// DisruptionSettleDelay of the annotation's resize CAPIBM waits (WaitingForPoolSize, no IBM call, no new cycle); after
-// it the annotation is dropped and a new cycle starts through its gates.
+// testSurgeMovedAtBase: status lost, the annotation present and IBM's pool at the base: within DisruptionSettleDelay of
+// the annotation's resize CAPIBM waits (WaitingForPoolSize, no IBM call, no new cycle); after it the annotation is
+// dropped and a new cycle starts through its gates.
 func testSurgeMovedAtBase(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -1239,7 +1527,7 @@ func testSurgeMovedAtBase(t *testing.T) {
 	g.Expect(f.pool.Status.Disruption.Surge.ResizeRequestTime.Time).To(Equal(poolTestNow.Add(2 * time.Minute)))
 }
 
-// testSurgeMovedAboveGrownSize (design 5.3): IBM's pool asks for more workers than the annotation's cycle can explain:
+// testSurgeMovedAboveGrownSize: IBM's pool asks for more workers than the annotation's cycle can explain:
 // InvalidConfiguration names the annotation, and nothing is sent.
 func testSurgeMovedAboveGrownSize(t *testing.T) {
 	g := NewWithT(t)
@@ -1274,9 +1562,9 @@ func testSurgeRemovalRefused(t *testing.T) {
 	g.Expect(calls.removes()).To(Equal([]string{"w0", "w0", "w1"}))
 }
 
-// testSurgeMarkersAfterMove (design 5.3): a cycle moved while it drained: the annotation names it, w0 carries this
-// pool's drain-owner marker, and so does w3, which is not due (its Node joined after spec.rollout.after). The rebuilt
-// cycle chooses w0 (already drained) and w1, and uncordons w3, which it never removes.
+// testSurgeMarkersAfterMove: a cycle moved while it drained: the annotation names it, w0 carries this pool's
+// drain-owner marker, and so does w3, which is not due (its Node joined after spec.rollout.after). The rebuilt cycle
+// chooses w0 (already drained) and w1, and uncordons w3, which it never removes.
 func testSurgeMarkersAfterMove(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -1300,8 +1588,8 @@ func testSurgeMarkersAfterMove(t *testing.T) {
 	g.Expect(f.cordoned()).NotTo(ContainElement(sdNodeName("w3")), "the marked worker that is not due is uncordoned")
 }
 
-// testSurgeReplaceInFlightKeepsInPlace (D-rs-34): the owner switches from the in-place path to the default strategy
-// while a replace of w0 is in flight (IBM took the call): the replace finishes in place, and no resize is sent.
+// testSurgeReplaceInFlightKeepsInPlace: the owner switches from the in-place path to the default strategy while a
+// replace of w0 is in flight (IBM took the call): the replace finishes in place, and no resize is sent.
 func testSurgeReplaceInFlightKeepsInPlace(t *testing.T) {
 	g := NewWithT(t)
 	f := newRolloutFixture(t, nil)
@@ -1392,9 +1680,9 @@ func testSurgeCrashAfterEachCall(t *testing.T) {
 	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1"}))
 }
 
-// testSurgeStatusHalfFails (crash safety, design 2.4): the persist before the growth writes the annotation but not the
-// status: no IBM call; the restarted controller sees only the annotation with IBM's pool at the base, waits one settle
-// delay (the resize might show), then drops the annotation and starts the cycle afresh.
+// testSurgeStatusHalfFails (crash safety): the persist before the growth writes the annotation but not the status: no
+// IBM call; the restarted controller sees only the annotation with IBM's pool at the base, waits one settle delay (the
+// resize might show), then drops the annotation and starts the cycle afresh.
 func testSurgeStatusHalfFails(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -1412,9 +1700,9 @@ func testSurgeStatusHalfFails(t *testing.T) {
 	g.Expect(calls.resizes()).To(Equal([]int64{3}), "the stale annotation dropped, a new cycle grows the pool once")
 }
 
-// testSurgeMetadataHalfFails (crash safety, design 2.4): the persist before the growth writes the status but not the
-// annotation: no IBM call; the restarted controller follows the recorded cycle, sends the growth once
-// DisruptionSettleDelay has passed (IBM's pool still at the base), and that persist writes the annotation.
+// testSurgeMetadataHalfFails (crash safety): the persist before the growth writes the status but not the annotation: no
+// IBM call; the restarted controller follows the recorded cycle, sends the growth once DisruptionSettleDelay has passed
+// (IBM's pool still at the base), and that persist writes the annotation.
 func testSurgeMetadataHalfFails(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -1433,7 +1721,7 @@ func testSurgeMetadataHalfFails(t *testing.T) {
 	g.Expect(calls.last(t).persisted.annotations).To(HaveKey(infrav1.SurgeCycleAnnotation))
 }
 
-// TestMachinePoolScopeDeleteTakesOverSurge (D-r3rs-4): a pool deleted while a surge cycle runs hands the cycle over to
+// TestMachinePoolScopeDeleteTakesOverSurge: a pool deleted while a surge cycle runs hands the cycle over to
 // the deletion, which drains and removes every worker anyway: before the cycle cordoned anything the deletion starts
 // at its own Gated step, from Draining on it keeps the cycle's cordons; either way the cycle's record and the
 // surge-cycle annotation go.

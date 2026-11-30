@@ -2123,7 +2123,7 @@ const ResizeAddsWorkersOnControlPlaneMinor = true
 // available, drains and removes the due workers by name (removeWorker), never by IBM's resize order, and resizes the
 // pool back to the size its zones hold, which removes no worker and turns IBM's auto-rebalance back on
 // (ScaleDownSettleResize). Confirmed by the IKS API team (2026-11-23) for the direction: "We should not rely on
-// magic, target removing an individual worker" (F1, F3), so every removal names its worker. Observed on IBM Cloud
+// magic, target removing an individual worker", so every removal names its worker. Observed on IBM Cloud
 // 2026-11-26 (eu-de, IKS 1.36, cx2.2x4): the sequence run by hand (grow by one per zone, about 4.3 minutes until the new
 // workers were deployed, normal and their Nodes Ready; drain and remove the two old workers by name, 42 to 51 seconds
 // each; resize back) left exactly the two new workers and changed nothing afterwards; 3 of 3 resizes to the size the
@@ -2131,12 +2131,12 @@ const ResizeAddsWorkersOnControlPlaneMinor = true
 // autobalanceEnabled off in an empty zone turned it on and IBM added a worker to that zone at once (the refill a cycle
 // with maxUnavailable extras relies on). Observed on IBM Cloud 2026-11-27 (eu-de, IKS 1.36 workers under a 1.37 control
 // plane): a growth creates its workers on the control plane's minor (ResizeAddsWorkersOnControlPlaneMinor), as a
-// replacement with update=true does. Confirmed by the IKS API team (2026-11-28) for G5: a replacement may take the
-// cluster below its minimum, which only the in-place path does; a surge never takes the pool's available workers below
-// the desired workers minus maxUnavailable, less the workers that never joined the cluster as a Node and that a CA
-// rotation replaces (surgeAvailabilityFloor: they never held capacity).
+// replacement with update=true does. Confirmed by the IKS API team (2026-11-28): a replacement may take the cluster
+// below its minimum, which only the in-place path does; a surge never takes the pool's available workers below the
+// desired workers minus maxUnavailable, less the workers that never joined the cluster as a Node and that a CA rotation
+// replaces (surgeAvailabilityFloor: they never held capacity).
 //
-// The live probes of round 3 settled the rest. Observed on IBM Cloud 2026-11-29 (eu-de, cx2.2x4/IKS 1.36.5_1540, a
+// Live probes settled the rest. Observed on IBM Cloud 2026-11-29 (eu-de, cx2.2x4/IKS 1.36.5_1540, a
 // pool of 1 worker per zone in three zones):
 //   - a resize from 1 to 2 per zone answered 202 and IBM listed one new worker in every zone within 1.1 seconds; the
 //     three were deployed after 3 min 39 s to 3 min 56 s and their Nodes Ready after at most 4 min 12 s;

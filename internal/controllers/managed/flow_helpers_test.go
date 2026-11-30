@@ -1276,7 +1276,7 @@ type flowIBM struct {
 	// (refuseNextCA); nil until a flow queues one.
 	caRefusals map[kubernetesservice.Operation][]error
 	// withheldNodes counts the next workers IBM deploys whose Node never joins the workload cluster (withholdNodes): IBM
-	// lists them deployed and healthy, as it did for the workers that never joined (H10).
+	// lists them deployed and healthy, as it did for the workers that never joined.
 	withheldNodes int
 }
 

@@ -234,9 +234,9 @@ func TestSurgeCycleNumber(t *testing.T) {
 // TestRolloutBegins is the decision table of the start of a rollout, which restarts status.rollout.removedWorkers and
 // completedCycles: due workers after the last published count was none (0 or absent) with no surge cycle or in-place
 // replacement in flight. A due count that stays above 0 or rises during a cycle or a replacement is the same rollout,
-// due workers that first appear during a scale-down or a pool deletion begin one (completeA review round 2: the count
-// published then would otherwise hide the start from every later reconcile), and an empty due list (nothing due, or a
-// reconcile that cannot date the Nodes) never begins one.
+// due workers that first appear during a scale-down or a pool deletion begin one (the count published then would
+// otherwise hide the start from every later reconcile), and an empty due list (nothing due, or a reconcile that cannot
+// date the Nodes) never begins one.
 func TestRolloutBegins(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -573,9 +573,9 @@ func TestSelectSurgeVictims(t *testing.T) {
 }
 
 // TestSelectSurgeVictimsProperties checks the safety properties over generated listings: a victim is always due or the
-// cycle's own (P2); the available workers that stay are at least the desired workers minus maxUnavailable, or nothing
-// is chosen (P3); no zone loses more than its excess plus the extras; and with every worker available and
-// maxUnavailable 0 a cycle is never blocked.
+// cycle's own (the due-only rule); the available workers that stay are at least the desired workers minus
+// maxUnavailable, or nothing is chosen (the availability bound); no zone loses more than its excess plus the extras;
+// and with every worker available and maxUnavailable 0 a cycle is never blocked.
 func TestSelectSurgeVictimsProperties(t *testing.T) {
 	zones := []string{"z1", "z2", "z3"}
 	rng := rand.New(rand.NewPCG(28, 11)) //nolint:gosec // G404: reproducible test inputs, not security relevant
@@ -633,13 +633,13 @@ func TestSelectSurgeVictimsProperties(t *testing.T) {
 				stay++
 			}
 		}
-		g.Expect(int64(stay)).To(BeNumerically(">=", int64(base*len(zones))-u), "P3")
+		g.Expect(int64(stay)).To(BeNumerically(">=", int64(base*len(zones))-u), "availability bound")
 		for _, id := range got.Victims {
-			g.Expect(slices.Contains(due, id) || surgeWorkerOfCycle(id, watermark)).To(BeTrue(), "P2: %s", id)
+			g.Expect(slices.Contains(due, id) || surgeWorkerOfCycle(id, watermark)).To(BeTrue(), "due-only rule: %s", id)
 		}
 		for _, id := range marked {
-			// P2 with markers: a marked worker is either a victim (due or the cycle's own) or uncordoned, never both.
-			g.Expect(slices.Contains(got.Victims, id) != slices.Contains(got.Unchosen, id)).To(BeTrue(), "P2 marked: %s", id)
+			// The due-only rule with markers: a marked worker is either a victim (due or the cycle's own) or uncordoned, never both.
+			g.Expect(slices.Contains(got.Victims, id) != slices.Contains(got.Unchosen, id)).To(BeTrue(), "due-only rule, marked: %s", id)
 		}
 		for _, id := range got.Unchosen {
 			g.Expect(slices.Contains(marked, id)).To(BeTrue(), "only marked workers are uncordoned: %s", id)
@@ -987,8 +987,9 @@ func TestFollowSurgeCycle(t *testing.T) {
 	})
 }
 
-// TestFollowSurgeCycleNeverSettlesEarly is P7 over generated listings: never Settle while a zone holds more than the base,
-// nor before DisruptionSettleDelay after the latest resize; and never a resize request for more than the grown size.
+// TestFollowSurgeCycleNeverSettlesEarly is the no-early-settle property over generated listings: never Settle while a
+// zone holds more than the base, nor before DisruptionSettleDelay after the latest resize; and never a resize request
+// for more than the grown size.
 func TestFollowSurgeCycleNeverSettlesEarly(t *testing.T) {
 	zones := []string{"z1", "z2"}
 	states := []string{WorkerStateDeployed, WorkerStateDeleting, WorkerStateDeleted, "provisioning", "provision_failed"}
@@ -1008,7 +1009,7 @@ func TestFollowSurgeCycleNeverSettlesEarly(t *testing.T) {
 			TriggerActive: rng.IntN(2) == 0, Surges: true, ReadySince: readyAll(workers), Now: poolTestNow})
 		g := NewWithT(t)
 		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(step.SendResize).To(BeNumerically("<=", 2), "P1: never more than base + surge")
+		g.Expect(step.SendResize).To(BeNumerically("<=", 2), "never more than base + surge")
 		if step.Settle {
 			g.Expect(poolTestNow.Sub(sent)).To(BeNumerically(">=", DisruptionSettleDelay))
 			for z, n := range poolLiveByZone(workers, poolTestPoolID, zones) {
@@ -1018,10 +1019,10 @@ func TestFollowSurgeCycleNeverSettlesEarly(t *testing.T) {
 	}
 }
 
-// TestFollowSurgeCycleNeverGivesBackBlind is P8 over generated listings: a give-back (and the resize back that ends it)
-// never starts while a zone holds fewer than base + surge live workers before SurgeReadyDeadline, because IBM may still
-// create a worker there that it does not list yet; and a cycle that waits past the deadline for a short zone always
-// gives back, so it never waits without end.
+// TestFollowSurgeCycleNeverGivesBackBlind is the no-blind-give-back property over generated listings: a give-back (and
+// the resize back that ends it) never starts while a zone holds fewer than base + surge live workers before
+// SurgeReadyDeadline, because IBM may still create a worker there that it does not list yet; and a cycle that waits
+// past the deadline for a short zone always gives back, so it never waits without end.
 func TestFollowSurgeCycleNeverGivesBackBlind(t *testing.T) {
 	zones := []string{"z1", "z2"}
 	states := []string{WorkerStateDeployed, WorkerStateDeleting, WorkerStateDeleted, "provisioning", "provision_failed"}
@@ -1045,10 +1046,10 @@ func TestFollowSurgeCycleNeverGivesBackBlind(t *testing.T) {
 		short := live["z1"] < 3 || live["z2"] < 3
 		expired := poolTestNow.Sub(sent) >= SurgeReadyDeadline
 		if step.GiveBack && short {
-			g.Expect(expired).To(BeTrue(), "P8: a give-back with a short zone before the deadline: %+v", live)
+			g.Expect(expired).To(BeTrue(), "a give-back with a short zone before the deadline: %+v", live)
 		}
 		if expired && short && !step.Settle {
-			g.Expect(step.GiveBack).To(BeTrue(), "P8: a short zone past the deadline gives back: %+v", live)
+			g.Expect(step.GiveBack).To(BeTrue(), "a short zone past the deadline gives back: %+v", live)
 		}
 		ownIn := map[string]bool{}
 		for _, w := range workers {
@@ -1058,15 +1059,15 @@ func TestFollowSurgeCycleNeverGivesBackBlind(t *testing.T) {
 		}
 		if step.Settle && !expired {
 			g.Expect(ownIn["z1"] && ownIn["z2"]).To(BeTrue(),
-				"P8: a settle (the resize back) before the deadline needs a worker of the cycle listed in every zone: %+v", workers)
+				"a settle (the resize back) before the deadline needs a worker of the cycle listed in every zone: %+v", workers)
 		}
 	}
 }
 
-// TestFollowSurgeCycleBoundsResends is P9 over generated listings and records: a cycle never sends its growth size
-// again once it has done so SurgeResizeResends times (only a folded growth of the MachinePool asks for a new size), and
-// it ends as Unanswered only while it is still wanted, no refusal is recorded, DisruptionSettleDelay has passed since
-// the last request, and IBM shows no sign of the growth; so a growth IBM never shows ends the cycle within
+// TestFollowSurgeCycleBoundsResends is the resend bound over generated listings and records: a cycle never sends its
+// growth size again once it has done so SurgeResizeResends times (only a folded growth of the MachinePool asks for a
+// new size), and it ends as Unanswered only while it is still wanted, no refusal is recorded, DisruptionSettleDelay has
+// passed since the last request, and IBM shows no sign of the growth; so a growth IBM never shows ends the cycle within
 // (1 + SurgeResizeResends) DisruptionSettleDelays instead of holding the Cluster's disruption token without end.
 func TestFollowSurgeCycleBoundsResends(t *testing.T) {
 	zones := []string{"z1", "z2"}
@@ -1092,7 +1093,7 @@ func TestFollowSurgeCycleBoundsResends(t *testing.T) {
 		g := NewWithT(t)
 		g.Expect(err).NotTo(HaveOccurred())
 		if rec.ResizeRequests >= SurgeResizeResends && step.NewBase == 0 {
-			g.Expect(step.SendResize).To(BeZero(), "P9: no request after SurgeResizeResends resends: %+v", rec)
+			g.Expect(step.SendResize).To(BeZero(), "no request after SurgeResizeResends resends: %+v", rec)
 		}
 		if step.Unanswered {
 			live := poolLiveByZone(workers, poolTestPoolID, zones)

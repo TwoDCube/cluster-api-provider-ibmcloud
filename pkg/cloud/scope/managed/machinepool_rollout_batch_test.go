@@ -42,7 +42,7 @@ import (
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/util/drain"
 )
 
-// The in-place batch of the rolling update strategy (maxSurge 0, maxUnavailable above 1; D-r3rs-46): the rollout
+// The in-place batch of the rolling update strategy (maxSurge 0, maxUnavailable above 1): the rollout
 // fixture's four workers are a minor behind under the Automatic policy, w0 and w2 in us-south-1, w1 and w3 in
 // us-south-2, and maxUnavailable 2 makes one batch replace a worker of each zone at once (PickReplacementBatch). IBM
 // took two concurrent replaceWorker calls on one pool, in one zone and in two (observed on IBM Cloud 2026-11-29,
@@ -163,7 +163,7 @@ func TestMachinePoolScopeRolloutBatch(t *testing.T) {
 	t.Run("a batch whose victims are no longer due is given up", testRolloutBatchGivenUp)
 	t.Run("a lost status with two marked Nodes resumes as one batch while maxUnavailable allows it", testRolloutBatchResumes)
 	t.Run("the batches of a 3-zone pool take two zones each over the whole rollout", testRolloutBatchesSpreadOverRollout)
-	// Removals CAPIBM did not ask for, before its call (completeB review round 1, D-r3rs-54).
+	// Removals CAPIBM did not ask for, before its call.
 	t.Run("a victim a person removes before the call gives the whole batch up", testRolloutBatchPartRemovedOutOfBand)
 	t.Run("a victim removed before the call gives up a batch of its own zone too", testRolloutBatchSameZoneRemovedOutOfBand)
 	t.Run("auto-rebalance turned off during the drain holds the call", testRolloutPreCallAutobalance)

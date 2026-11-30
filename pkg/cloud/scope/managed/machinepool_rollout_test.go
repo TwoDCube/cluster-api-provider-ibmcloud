@@ -307,7 +307,7 @@ func TestReplaceProgress(t *testing.T) {
 			want: ReplaceProgressResult{Progress: RemovalProgress{Removing: true, Removed: true, ReplacementCreated: true, ReplacementReady: true}}},
 		{name: "a victim IBM no longer lists, the pool still short", in: ReplaceProgressInput{Workers: readyWorkers(4)[1:], NodeReadySince: ready, Zones: 2},
 			want: ReplaceProgressResult{Progress: RemovalProgress{Removing: true, Removed: true}}},
-		// H10: a worker that never joined and that the CA rotation counts and replaces anyway (w2, no Node) is waited for by no
+		// A worker that never joined and that the CA rotation counts and replaces anyway (w2, no Node) is waited for by no
 		// replace, so that two such workers of one pool do not hold each other for good; it still fills its place.
 		{name: "a worker without a Node that the rollout does not replace holds the replace from starting",
 			in:   ReplaceProgressInput{Workers: readyWorkers(4), StillPublished: []string{"w0"}, NodeReadySince: withoutNode(ready, "w2")},
@@ -338,7 +338,7 @@ func TestReplaceProgress(t *testing.T) {
 			in: ReplaceProgressInput{Victims: []string{"w0", "w1"}, Workers: withState(readyWorkers(4), WorkerStateDeleting, "w0"),
 				StillPublished: []string{"w0", "w1"}, NodeReadySince: ready}},
 		// Before CAPIBM's call (BeforeCall) a victim IBM removes or no longer lists was removed without CAPIBM's call: one
-		// is enough to report the batch as removing, and its own removal as removed (completeB review round 1).
+		// is enough to report the batch as removing, and its own removal as removed.
 		{name: "before the call, one victim of a batch that IBM removes is removed out of band",
 			in: ReplaceProgressInput{Victims: []string{"w0", "w1"}, Workers: withState(readyWorkers(4), WorkerStateDeleting, "w1"),
 				StillPublished: []string{"w0", "w1"}, BeforeCall: true, NodeReadySince: ready},
@@ -485,16 +485,16 @@ func TestVersionUpdateHoldsWorkers(t *testing.T) {
 			wantHold: true, wantMessage: "IBMCloudManagedControlPlane dev reports a control plane update in progress (RollingOut); workers are " +
 				"replaced once it has finished"},
 		// While the CA rotation waits for the workers, IBM refuses minor updates until the rotation has completed and applies
-		// its own patches meanwhile (H8, Confirmed by the IKS API team, 2026-11-28), and the rotation waits for these
+		// its own patches meanwhile (Confirmed by the IKS API team, 2026-11-28), and the rotation waits for these
 		// workers: neither a queued update nor a patch holds them (it would hold both for good, or wait for a patch for
 		// nothing); an update IBM applies now that is not a patch still does.
 		{name: "a control plane patch IBM only shows queued does not hold the CA rotation's replacements",
 			cp: withCACutoff(cp("normal", "1.36.5_1537", "1.36.6_1540", false))},
 		{name: "RollingOut for a queued control plane patch does not hold the CA rotation's replacements",
 			cp: withCACutoff(cp("normal", "1.36.5_1537", "1.36.6_1540", true))},
-		{name: "H8: a patch IBM applies now does not hold the CA rotation's replacements",
+		{name: "a patch IBM applies now does not hold the CA rotation's replacements",
 			cp: withCACutoff(cp("updating", "1.36.5_1537", "1.36.6_1540", false))},
-		{name: "H8: a patch IBM applies now with RollingOut does not hold the CA rotation's replacements",
+		{name: "a patch IBM applies now with RollingOut does not hold the CA rotation's replacements",
 			cp: withCACutoff(cp("updating", "1.36.5_1537", "1.36.6_1540", true))},
 		{name: "a minor update IBM applies now still holds the CA rotation's replacements",
 			cp: withCACutoff(cp("updating", "1.36.5_1537", "1.37.1_1550", false)), wantHold: true,
@@ -1975,7 +1975,7 @@ func TestMachinePoolScopeRolloutReports(t *testing.T) {
 				"CAPIBM replaces none of them on its own, and spec.rollout.after 2026-11-15T11:59:00Z lies before the cutoff: set " +
 				"spec.rollout.after to a time after 2026-11-16T10:00:00Z to replace them, drained, as spec.rollout.strategy says, with IBM's update " +
 				"(onto the control plane's minor and IBM's newest fix pack of it), or set spec.workerUpdates.policy: Automatic"},
-		// H10: a listing the control plane took after the cutoff also holds workers IBM created in between, so a Manual
+		// A listing the control plane took after the cutoff also holds workers IBM created in between, so a Manual
 		// pool's spec.rollout.after replaces a worker that only the listing counts (here w3, which never joined) only at or
 		// after the listing's time, which the message names (the control plane's message names the same time).
 		{name: "under Manual a CA rotation with a later listing names the listing's time for a worker only it counts",
@@ -2962,7 +2962,7 @@ func TestNextControlPlaneMinor(t *testing.T) {
 }
 
 // TestCARotationListingOf pins how a pool reads IBM's listing of the cluster's workers that the control plane recorded
-// for its CA rotation (H10): only while the rotation waits for the workers (CARotationCutoff), sorted, with the time it
+// for its CA rotation: only while the rotation waits for the workers (CARotationCutoff), sorted, with the time it
 // was taken (a Manual pool's spec.rollout.after is compared with it), and DuringCreate exactly for a listing taken in
 // create_in_progress.
 func TestCARotationListingOf(t *testing.T) {
@@ -3000,7 +3000,7 @@ func TestCARotationListingOf(t *testing.T) {
 	}
 }
 
-// TestSummarizeRolloutCountsWorkersThatNeverJoined pins the pool's count of a CA rotation (status.caRotation, H10): every
+// TestSummarizeRolloutCountsWorkersThatNeverJoined pins the pool's count of a CA rotation (status.caRotation): every
 // worker IBM created before the cutoff by the listing at the rotation's start, also one without a Node, which IBM's
 // rotate counts; a worker IBM created after the listing (a replacement) is not counted, whether or not it joined yet.
 func TestSummarizeRolloutCountsWorkersThatNeverJoined(t *testing.T) {
@@ -3050,7 +3050,7 @@ func TestSummarizeRolloutCountsWorkersThatNeverJoined(t *testing.T) {
 	g.Expect(summary.Next.Decision.DueBecause).To(Equal(WorkerUpdatePatchAvailable))
 	g.Expect(summary.ReplacedWithoutNode).To(BeEmpty())
 
-	// Without the listing (the rule before H10, or a listing too long to record) only the Node tells.
+	// Without the listing (one too long to record) only the Node tells.
 	in.CARotationListing = CARotationListing{}
 	summary, err = SummarizeRollout(in)
 	g.Expect(err).NotTo(HaveOccurred())

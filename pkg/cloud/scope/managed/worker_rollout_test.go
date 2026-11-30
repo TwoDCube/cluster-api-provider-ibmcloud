@@ -885,7 +885,7 @@ func TestPickReplacementRejects(t *testing.T) {
 	}
 }
 
-// TestCreatedBeforeCARotationCutoff pins how CAPIBM tells that IBM created a worker before a CA rotation's cutoff (H10):
+// TestCreatedBeforeCARotationCutoff pins how CAPIBM tells that IBM created a worker before a CA rotation's cutoff:
 // IBM reports no creation date for a worker, so the Node tells for a worker whose Node is older, and the control
 // plane's listing at the rotation's start for every other: a listing taken during the create step holds every worker
 // IBM had created then (also one whose Node joined after the cutoff, or that never joined); a listing taken later,
@@ -948,7 +948,7 @@ func TestCreatedBeforeCARotationCutoff(t *testing.T) {
 }
 
 // TestClassifyWorkerWithCARotationListing pins the CA rotation's classes of a worker IBM's listing at the rotation's
-// start places before the cutoff, with or without a Node (H10): due for the rotation under Automatic; under Manual only
+// start places before the cutoff, with or without a Node: due for the rotation under Automatic; under Manual only
 // reported, and due for spec.rollout.after once it has passed and lies at or after the listing's time (IBM created every
 // listed worker before it, so before such a rollout.after), never for one before it, and never without a CA rotation. A
 // listing taken after the cutoff (CAPIBM first saw the create step later) also holds workers IBM created between the
@@ -1036,7 +1036,7 @@ func TestClassifyWorkerWithCARotationListing(t *testing.T) {
 
 // TestPickReplacementTakesAWorkerWithoutANodeFirst pins that a due worker without a Node goes first, with the unhealthy
 // ones, although IBM lists it healthy: it adds no capacity, and while it is left every other replace of the pool waits
-// for it (DisruptionGates.OthersAvailable), so a CA rotation would stall on it otherwise (H10).
+// for it (DisruptionGates.OthersAvailable), so a CA rotation would stall on it otherwise.
 func TestPickReplacementTakesAWorkerWithoutANodeFirst(t *testing.T) {
 	g := NewWithT(t)
 	now := rolloutNow()

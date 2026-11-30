@@ -63,7 +63,7 @@ const (
 	// after its last change of IBM's pool ends (SurgeRefillIncomplete). CAPIBM's choice, not an IBM fact: IBM retries a
 	// worker that is not in a definitive failed state without end (confirmed by the IKS API team, 2026-11-23), so CAPIBM
 	// bounds its own wait, which otherwise kept the Cluster's disruption token, and with it every other pool's removals,
-	// for as long as IBM kept the worker pending. A growth took about 4.3 minutes when observed (nwr F3); observed on
+	// for as long as IBM kept the worker pending. A growth took about 4.3 minutes when observed; observed on
 	// IBM Cloud 2026-11-29 (eu-de): IBM listed the new workers of a resize within 1.1 seconds of its 202, in every zone
 	// at once, and they were deployed after 3 min 39 s to 3 min 56 s and Ready after at most 4 min 12 s (IKS
 	// 1.36.5_1540, cx2.2x4, three zones), Ready after 6 min 36 s on ROKS (4.21, bx2.4x16), and 4.2 minutes during a CA
@@ -83,7 +83,7 @@ const (
 	// (status.disruption.surge.rateLimitRetryTime). When IBM's pool still shows no sign of the growth
 	// DisruptionSettleDelay after the last, the cycle ends with the SurgeRefused hold, whose message carries IBM's latest
 	// answer (status.disruption.surge.lastResizeError) and whose backoff (3, 6, 12, 24, 48, then every 60 minutes) spaces
-	// the next cycles, as R3-SPEC asks for a refused growth ("any code"). Without the bound, a growth IBM never took kept
+	// the next cycles, as for any growth IBM refuses, whatever its code. Without the bound, a growth IBM never took kept
 	// the Cluster's disruption token, and with it every other pool's removals, for as long as IBM kept failing, and each
 	// request moved the time SurgeReadyDeadline counts from. The resize back, which cannot be dropped (IBM's pool is
 	// grown), keeps its record instead: once it has sent 1 + SurgeResizeResends requests IBM's pool does not show, it
@@ -1457,7 +1457,7 @@ func GrowthResendTime(rec infrav1.SurgeCycleStatus) time.Time {
 //
 // No give-back starts while a zone holds fewer than base + surge live workers before SurgeReadyDeadline: IBM may still
 // create a worker there that it does not list yet, and the give-back ends with the resize back, which would then leave
-// IBM to choose which worker of that zone goes (F1, F3: never IBM's choice). The deadline bounds that wait as it bounds
+// IBM to choose which worker of that zone goes (never IBM's choice). The deadline bounds that wait as it bounds
 // the wait for a new worker that is not available: a zone IBM does not give its new worker by then (a subnet without
 // free addresses, auto-rebalance turned off in the zone during the cycle, a worker IBM dropped) gives the cycle's
 // workers back as SurgeWorkerStuck, naming the zone, so the cycle does not keep the Cluster's disruption token without

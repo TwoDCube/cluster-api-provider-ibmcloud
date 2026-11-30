@@ -59,6 +59,11 @@ import (
 //     and for its own workers to be available (never for a worker it did not create), at most SurgeReadyDeadline, and
 //     ends.
 //
+// The availability bound holds for every removal of the cycle once a worker the pool had before the cycle is gone
+// (poolWorkerGone): a victim IBM did not take is left out or held rather than sent again while the bound fails
+// (narrowAfterCall), and a removal of the cycle's own workers alone waits for it as well (ownRemovalAllowed). Only a
+// removal that gives back what the cycle added, while the pool still holds every worker it had, goes without it.
+//
 // Every IBM call is preceded by a persist of its intent (status and annotation): a restart resumes from IBM's state and
 // never resizes twice or removes a worker it did not choose. IBM's refusal of a growth is reported with IBM's answer and
 // retried with backoff (status.rollout.surgeHold); CAPIBM never falls back to the in-place path on its own.
@@ -540,7 +545,7 @@ func (c *surgeCycle) gate() (DisruptionReason, string) {
 }
 
 // disruptionGate returns the reason and message of the disruption gates that hold a planned cycle: CheckDisruption
-// (rules 1 and 2), every worker of the pool that is not due available (a cycle waits for all of them, as a replace
+// (its rules 1 and 2), every worker of the pool that is not due available (a cycle waits for all of them, as a replace
 // does), and no drain of another pool.
 func (c *surgeCycle) disruptionGate(ctx context.Context, plan SurgeCyclePlan) (DisruptionReason, string, error) {
 	s, ro := c.s, c.ro
@@ -1084,7 +1089,9 @@ func (c *surgeCycle) versionNotes(ids []string) string {
 // chooseVictims chooses the cycle's victims (SelectSurgeVictims) and starts their removal: the due workers and own
 // workers of every zone's excess and the maxUnavailable extras, or, for a give-back (giveBack set), only the cycle's own
 // workers. A choice the availability bound blocks waits in Surging with the token released; an empty choice goes to the
-// resize back. Marked workers that are not chosen are uncordoned.
+// resize back. Marked workers that are not chosen are uncordoned. A give-back is chosen without the bound (ownOnlyInput)
+// and goes only while ownRemovalAllowed: once a worker the pool had before the cycle is gone (a cycle rebuilt after
+// clusterctl move whose removal IBM had taken in part), it waits in Surging as a blocked choice does.
 func (c *surgeCycle) chooseVictims(ctx context.Context, giveBack *SurgeCycleStep) Outcome {
 	s := c.s
 	rec := c.record()
@@ -1095,6 +1102,14 @@ func (c *surgeCycle) chooseVictims(ctx context.Context, giveBack *SurgeCycleStep
 	victims, err := SelectSurgeVictims(in)
 	if err != nil {
 		return Transient(fmt.Errorf("choosing the workers of the rolling update of pool %s: %w", s.Pool.Spec.PoolName, err))
+	}
+	if giveBack != nil && !c.ownRemovalAllowed(victims.Victims) {
+		if err := c.token.Release(ctx); err != nil {
+			return Transient(err)
+		}
+		return c.wait(ReasonWorkersNotReady, c.boundWaitMessage("the rolling update cycle gives its new workers back, but "+
+			"a worker the pool had before the cycle is gone", victims.Victims, "keeps its new workers up and gives them back"),
+			IntervalGuarded)
 	}
 	if victims.Blocked {
 		if err := c.token.Release(ctx); err != nil {
@@ -1120,9 +1135,10 @@ func (c *surgeCycle) victimsInput() SurgeVictimsInput {
 
 // ownOnlyInput is SelectSurgeVictims' input for a removal of the cycle's own workers only (a give-back, or the round
 // for workers IBM added after the cycle's removal): no due worker, no extras, and no availability bound, which must not
-// keep the cycle from removing workers that took no capacity the pool had before it (the bound is checked again before
-// the IBM call with the same rule, victimsStillWanted). A failed worker is left out while removeWorker is not known to
-// take one (removeWorkerTakesFailedWorkers).
+// keep the cycle from removing workers that took no capacity the pool had before it. The callers apply the bound
+// themselves once a worker the pool had before the cycle is gone (ownRemovalAllowed), and the same rule is checked again
+// before the IBM call (victimsStillWanted). A failed worker is left out while removeWorker is not known to take one
+// (removeWorkerTakesFailedWorkers).
 func (c *surgeCycle) ownOnlyInput() SurgeVictimsInput {
 	in := c.victimsInput()
 	in.Due = nil
@@ -1297,11 +1313,13 @@ func (c *surgeCycle) removeCall(victims []string) removalCall {
 // remove runs one step of the cycle's removal of its victims (phases Draining to WaitingForRemoval) through
 // DecideDisruptionStep with operation Surge. Before the IBM call a victim that is neither due nor the cycle's own any
 // more, or a listing in which the victims would take the pool's available workers below the desired workers minus
-// maxUnavailable, sends the cycle back to Surging (uncordon, choose again). After the call the victims IBM took run to
-// their end (a removal by name cannot be undone, and IBM retries an accepted one until it is done); a victim IBM did
-// not take is sent again only under the same two rules, and is otherwise left out of the removal (narrowAfterCall).
-// While the workload cluster is not connected no call that removes a due worker is decided, the first or a repeated
-// one: neither rule can be read without it. ctx is the reconcile context.
+// maxUnavailable, sends the cycle back to where the victims were chosen (uncordon, choose again). After the call the
+// victims IBM took run to their end (a removal by name cannot be undone, and IBM retries an accepted one until it is
+// done); a victim IBM did not take is sent again only under the same two rules, and is otherwise left out of the removal,
+// or, for the cycle's own, held until the bound holds (narrowAfterCall). A removal of the cycle's own workers only keeps
+// the bound once a worker the pool had before the cycle is gone (ownRemovalAllowed). While the workload cluster is not
+// connected no call that either rule applies to is decided, the first or a repeated one: neither can be read without
+// it. ctx is the reconcile context.
 func (c *surgeCycle) remove(ctx context.Context) Outcome {
 	s, ro := c.s, c.ro
 	disruption := s.Pool.Status.Disruption
@@ -1332,7 +1350,7 @@ func (c *surgeCycle) remove(ctx context.Context) Outcome {
 			toSend = chosen.Remove
 		}
 	}
-	if ro.workload.client == nil && len(toSend) > 0 && !c.ownOnly(toSend) {
+	if ro.workload.client == nil && len(toSend) > 0 && (!c.ownOnly(toSend) || !c.boundExempt(victims)) {
 		// Before a call that removes due workers, the first or one repeated for victims IBM did not take, they are checked
 		// against the due list and the availability bound (victimsStillWanted, narrowAfterCall), and neither can be read
 		// without the workload cluster: the due list needs the Nodes' creation times, the bound their Ready conditions.
@@ -1340,12 +1358,18 @@ func (c *surgeCycle) remove(ctx context.Context) Outcome {
 		// without the workload cluster; read as wanted, a drain that timed out let the call go out unchecked. So the cycle
 		// keeps its choice, its cordons and the token, and makes no IBM call until the workload cluster is connected, as
 		// the in-place path does (holdForNodeDate, holdForNarrowing). The workload cluster's Nodes being unreachable, no
-		// other pool of the Cluster can drain meanwhile either.
-		return c.wait(ReasonWaitingForWorkloadCluster, fmt.Sprintf("the workload cluster is not connected, so CAPIBM can "+
-			"read neither whether %s %s still due nor whether removing %s keeps the available workers at or above the %d "+
-			"desired minus maxUnavailable %d; the cycle keeps its choice and makes no IBM call until it is connected",
-			listWorkers(toSend), verbFor(len(toSend), "is", "are"), verbFor(len(toSend), "it", "them"),
-			int64(c.record().BaseSizePerZone)*int64(len(c.zones)), c.strategy.MaxUnavailable), IntervalGuarded)
+		// other pool of the Cluster can drain meanwhile either. A call of the cycle's own workers alone needs the bound
+		// unless the removal only gives back what the cycle added (boundExempt), so it waits the same way; without the
+		// Nodes every worker would read as unavailable, and its removal as one that costs nothing.
+		unread := fmt.Sprintf("can read neither whether %s %s still due nor whether removing %s keeps", listWorkers(toSend),
+			verbFor(len(toSend), "is", "are"), verbFor(len(toSend), "it", "them"))
+		if c.ownOnly(toSend) {
+			unread = fmt.Sprintf("cannot read whether removing %s, the cycle's own, keeps", listWorkers(toSend))
+		}
+		return c.wait(ReasonWaitingForWorkloadCluster, fmt.Sprintf("the workload cluster is not connected, so CAPIBM "+
+			"%s the available workers at or above the %d desired minus maxUnavailable %d; the cycle keeps its choice and "+
+			"makes no IBM call until it is connected", unread, int64(c.record().BaseSizePerZone)*int64(len(c.zones)),
+			c.strategy.MaxUnavailable), IntervalGuarded)
 	}
 	if outcome, narrowed := c.narrowAfterCall(ctx, runner, toSend); narrowed {
 		return outcome
@@ -1447,14 +1471,16 @@ func (c *surgeCycle) observation(ctx context.Context, runner *removalRunner, cho
 // victimsStillWanted is the trigger of the cycle's removal before its IBM call: every victim is still due or the cycle's
 // own, and removing them keeps the pool's available workers at or above the desired workers minus maxUnavailable, less
 // the workers that never joined and that the CA rotation replaces anyway (SelectSurgeVictims' bound,
-// surgeAvailabilityFloor, read from this listing). False sends the cycle back to Surging (applyRemoval, StepAbort).
+// surgeAvailabilityFloor, read from this listing). False sends the cycle back to where the victims were chosen
+// (applyRemoval, StepAbort): to Surging, or, for the extra round of settleZonesAboveBase, to the resize back.
 //
-// The bound applies as the victims were chosen with it: a removal of the cycle's own workers only (a give-back, or the
-// round for workers IBM added after the cycle's removal) was chosen without it (ownOnlyInput), because those workers
-// took no capacity the pool had before the cycle, so it is not checked for them here either. Checking it would send a
-// give-back back to Surging whenever a worker it does not remove is unavailable with maxUnavailable 0, where FollowSurgeCycle
-// decides the same give-back again: a loop that keeps the Cluster's disruption token and the surge workers up until the
-// broken worker recovers.
+// The bound applies as the victims were chosen with it. A removal of the cycle's own workers only (a give-back, or the
+// round for workers IBM added after the cycle's removal) was chosen under ownRemovalAllowed, and is checked with it
+// here: without the bound while no worker the pool had before the cycle is gone, because such a removal only gives back
+// what the cycle added. Checking the bound then would send a give-back back to Surging whenever a worker it does not
+// remove is unavailable with maxUnavailable 0, where FollowSurgeCycle decides the same give-back again: a loop that
+// keeps the Cluster's disruption token and the surge workers up until the broken worker recovers. Once a worker the
+// pool had is gone (poolWorkerGone), the removal keeps the bound, or removes no available worker.
 func (c *surgeCycle) victimsStillWanted() bool {
 	victims := c.s.Pool.Status.Disruption.WorkerIDs
 	for _, id := range victims {
@@ -1462,7 +1488,10 @@ func (c *surgeCycle) victimsStillWanted() bool {
 			return false
 		}
 	}
-	return c.ownOnly(victims) || c.boundHolds(victims)
+	if c.ownOnly(victims) {
+		return c.ownRemovalAllowed(victims)
+	}
+	return c.boundHolds(victims)
 }
 
 // dueOrOwn reports whether worker id is due in this reconcile (the cycle's due list) or one of the cycle's own new
@@ -1495,29 +1524,145 @@ func (c *surgeCycle) boundHolds(victims []string) bool {
 		ro.summary.ReplacedWithoutNode, available)
 }
 
+// poolWorkerGone reports whether a worker the pool had before the cycle is gone: a zone of the cycle holds fewer live
+// workers that are not the cycle's own than the cycle's base (status.disruption.surge.baseSizePerZone). That is the
+// case once IBM took the removal of a due worker of the cycle (its zone then counts on the cycle's new worker in its
+// place), and also after another actor removed or replaced a worker of the pool.
+//
+// Until then a removal of the cycle's own workers only gives back what the cycle added: the pool keeps every worker it
+// had before the cycle, so the removal never leaves it with fewer available workers than it would hold without the
+// cycle, and the availability bound does not apply to it (a give-back must not wait for a broken worker it does not
+// remove; ownOnlyInput). Once a worker the pool had is gone, a new worker of the cycle stands in for it, and removing an
+// available new worker anywhere in the pool takes the pool below the desired workers as surely as removing a due worker
+// would, for example when the new worker in the zone of the removed one turned unavailable since. From then on every
+// removal of the cycle keeps the bound (ownRemovalAllowed).
+//
+// It reads IBM's listing only, so a cycle rebuilt from the surge-cycle annotation after clusterctl move, which knows
+// neither its victims nor what IBM took, decides as the cycle before the move would. A growth of the MachinePool folded
+// into the cycle raises the base above the workers the pool had, so after a fold it reports true as well: the cycle's
+// own removals then keep the bound of the larger desired size, the size the MachinePool asks for.
+func (c *surgeCycle) poolWorkerGone() bool {
+	ro, rec := c.ro, c.record()
+	before := make(map[string]int64, len(c.zones))
+	for _, w := range ro.workers {
+		if w.PoolID == ro.pool.ID && liveWorker(w) && slices.Contains(c.zones, w.Zone) &&
+			!surgeWorkerOfCycle(w.ID, rec.NewestWorkerBefore) {
+			before[w.Zone]++
+		}
+	}
+	for _, z := range c.zones {
+		if before[z] < int64(rec.BaseSizePerZone) {
+			return true
+		}
+	}
+	return false
+}
+
+// ownRemovalAllowed reports whether a removal of the cycle's own workers only (a give-back, the extra round of
+// settleZonesAboveBase) may go now: always while no worker the pool had before the cycle is gone (poolWorkerGone), and
+// otherwise only while it keeps the availability bound (boundHolds) or takes away no available worker, which costs the
+// pool nothing (a stuck or failed new worker, or one IBM is still provisioning).
+//
+// Parameters:
+//   - victims: the removal's workers, each the cycle's own.
+func (c *surgeCycle) ownRemovalAllowed(victims []string) bool {
+	return !c.poolWorkerGone() || c.boundHolds(victims) || !c.anyAvailable(victims)
+}
+
+// boundExempt reports whether a removal is exempt from the availability bound: it removes only the cycle's own workers,
+// and no worker the pool had before the cycle is gone (poolWorkerGone), so it only gives back what the cycle added.
+//
+// Parameters:
+//   - victims: the removal's workers (status.disruption.workerIDs).
+func (c *surgeCycle) boundExempt(victims []string) bool {
+	return c.ownOnly(victims) && !c.poolWorkerGone()
+}
+
+// anyAvailable reports whether one of ids is a live, available worker of the pool (workerAvailable): one whose removal
+// lowers the pool's available workers.
+//
+// Parameters:
+//   - ids: worker IDs.
+func (c *surgeCycle) anyAvailable(ids []string) bool {
+	for _, id := range ids {
+		if w, listed := workerByID(c.ro.workers, id); listed && w.PoolID == c.ro.pool.ID && liveWorker(w) &&
+			workerAvailable(w, c.readySince, c.minReady, c.now) {
+			return true
+		}
+	}
+	return false
+}
+
+// unavailableKept returns the pool's live workers in the cycle's zones that are not available and that a removal of
+// victims keeps, sorted, except those of RolloutSummary.ReplacedWithoutNode, which the bound does not wait for: the
+// workers a removal that the availability bound holds waits for, as SelectSurgeVictims names them when it blocks.
+//
+// Parameters:
+//   - victims: the removal's workers.
+func (c *surgeCycle) unavailableKept(victims []string) []string {
+	ro := c.ro
+	var ids []string
+	for _, w := range ro.workers {
+		if w.PoolID == ro.pool.ID && liveWorker(w) && slices.Contains(c.zones, w.Zone) && !slices.Contains(victims, w.ID) &&
+			!slices.Contains(ro.summary.ReplacedWithoutNode, w.ID) && !workerAvailable(w, c.readySince, c.minReady, c.now) {
+			ids = append(ids, w.ID)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// boundWaitMessage is the WorkersUpToDate message of a removal of the cycle's own workers that the availability bound
+// holds once a worker the pool had before the cycle is gone (ownRemovalAllowed): what the removal would take, the
+// bound, the workers it waits for, and the ways out. It is deterministic, so the reconciles of the wait write the same
+// message.
+//
+// Parameters:
+//   - what: the removal in words, for example "IBM did not take the removal of worker w5, the cycle's own new worker".
+//   - victims: the removal's workers.
+//   - meanwhile: what the cycle does until the bound holds, for example "keeps its Node cordoned and sends the removal
+//     again".
+func (c *surgeCycle) boundWaitMessage(what string, victims []string, meanwhile string) string {
+	waiting := "too few workers of the pool are available"
+	if ids := c.unavailableKept(victims); len(ids) > 0 {
+		waiting = listWorkers(ids) + " " + verbFor(len(ids), "is", "are") + " not available"
+	}
+	return fmt.Sprintf("%s, and removing %s now would leave fewer available workers than the %d desired minus "+
+		"maxUnavailable %d while %s; the cycle %s once enough workers are available; repair or replace a worker that stays "+
+		"broken, or raise maxUnavailable", what, listWorkers(victims),
+		int64(c.record().BaseSizePerZone)*int64(len(c.zones)), c.strategy.MaxUnavailable, waiting, meanwhile)
+}
+
 // narrowAfterCall leaves out of the cycle's removal the victims a repeated removeWorker would send that are no longer
 // wanted, once IBM took the call for some victims but not for these (a 5xx, a 429 or a timeout on a later call of the
 // send loop, or a restart between two calls; IBM's listing shows every removal it took DisruptionSettleDelay after the
 // call, observed on IBM Cloud 2026-11-26). A removal by name cannot be undone, so the victims IBM took run to their end,
 // but a victim IBM did not take is still in the pool as it was, and sending it again is a new decision that the rules
 // of the first call apply to:
-//   - it is the cycle's own new worker (always wanted: removing it only gives back what the cycle added), or due in this
-//     reconcile; a worker that stopped being due since (spec.rollout.after cleared or moved ahead on a Manual pool, the
-//     policy set back to Manual, rotateAfter removed) is never replaced, as the in-place batch drops it
-//     (NarrowReplaceBatch);
+//   - it is the cycle's own new worker, or due in this reconcile; a worker that stopped being due since
+//     (spec.rollout.after cleared or moved ahead on a Manual pool, the policy set back to Manual, rotateAfter removed) is
+//     never replaced, as the in-place batch drops it (NarrowReplaceBatch);
 //   - and the removal keeps the pool's available workers at or above the desired workers minus maxUnavailable
-//     (boundHolds over every victim): a new worker of the cycle that turned unavailable since the first call (a Node
-//     NotReady, health critical) must not let the repeated call take the pool below desired.
+//     (boundHolds over every victim), unless it is exempt from the bound (boundExempt: a give-back that removes only
+//     what the cycle added): a new worker of the cycle that turned unavailable since the first call (a Node NotReady,
+//     health critical) must not let the repeated call take the pool below desired.
 //
-// The victims that fail either rule (all victims that are not the cycle's own, when the bound fails) are uncordoned
-// (only CAPIBM's own changes), NodeUncordoned is emitted, and status.disruption.workerIDs records the removal without
-// them; it requeues at once to decide the narrowed removal on a fresh listing. Dropping such a victim is safe: its zone
-// keeps the cycle's new worker as well, so it holds more than the base, and once the removal ends the resize back
-// removes the cycle's own surplus there by name (settleZonesAboveBase), never the dropped worker; a dropped worker that
-// is still due goes in a later cycle. When IBM took none of the victims, nothing is narrowed here: the removal is then
-// wanted or given up as a whole, as before the call (the observation's trigger, DecideDisruptionStep's CallNotTaken).
-// It returns narrowed false when nothing was left out; the caller has held a call that needs the workload cluster while
-// it is not connected (remove), so the Nodes can be uncordoned here.
+// A victim that is not the cycle's own and fails either rule (every such untaken victim, when the bound fails) is left
+// out: its Node is uncordoned (only CAPIBM's own changes; NodeUncordoned is emitted when a Node was uncordoned, a victim
+// that never joined has none), status.disruption.workerIDs records the removal without it, and the reconcile requeues to
+// decide the narrowed removal on a fresh listing. Leaving such a victim out is safe: its zone keeps the cycle's new
+// worker as well, so it holds more than the base, and once the removal ends the extra round of settleZonesAboveBase
+// gives the cycle's own surplus there back by name, never the left-out worker, and only within the bound, which the
+// cycle keeps for every later removal once a worker the pool had is gone (poolWorkerGone); a left-out worker that is
+// still due goes in a later cycle.
+//
+// A victim that is the cycle's own and that the bound holds is never left out (the cycle would only choose it again)
+// and never sent again while the bound fails: the removal holds (WorkersNotReady, the Node cordoned, the Cluster's
+// disruption token kept for the removal IBM is carrying out) and sends it again once the bound holds, unless no such
+// victim is available, whose removal costs the pool nothing. When IBM took none of the victims, nothing is narrowed or
+// held here: the removal is then wanted or given up as a whole, as before the call (the observation's trigger,
+// DecideDisruptionStep's CallNotTaken). It returns handled false when nothing was left out or held; the caller has held
+// a call that needs the workload cluster while it is not connected (remove), so the Nodes can be uncordoned here.
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -1530,21 +1675,45 @@ func (c *surgeCycle) narrowAfterCall(ctx context.Context, runner *removalRunner,
 	if disruption.IBMRequestTime.IsZero() || len(untaken) == 0 || len(untaken) == len(victims) {
 		return Outcome{}, false
 	}
-	bound := c.ownOnly(victims) || c.boundHolds(victims)
-	var drop, notDue []string
+	bound := c.boundExempt(victims) || c.boundHolds(victims)
+	var drop, notDue, heldOwn []string
 	for _, id := range untaken {
-		own := surgeWorkerOfCycle(id, c.record().NewestWorkerBefore)
 		switch {
-		case own:
+		case surgeWorkerOfCycle(id, c.record().NewestWorkerBefore):
+			if !bound {
+				heldOwn = append(heldOwn, id)
+			}
 		case !c.dueOrOwn(id):
 			drop, notDue = append(drop, id), append(notDue, id)
 		case !bound:
 			drop = append(drop, id)
 		}
 	}
-	if len(drop) == 0 {
-		return Outcome{}, false
+	if len(drop) > 0 {
+		return c.leaveOut(ctx, runner, drop, notDue, bound), true
 	}
+	if len(heldOwn) > 0 && c.anyAvailable(heldOwn) {
+		slices.Sort(heldOwn)
+		return c.wait(ReasonWorkersNotReady, c.boundWaitMessage(fmt.Sprintf("IBM did not take the removal of %s of the "+
+			"cycle's own new workers", listWorkers(heldOwn)), heldOwn, fmt.Sprintf("keeps %s cordoned and sends the removal "+
+			"again", verbFor(len(heldOwn), "its Node", "their Nodes"))), IntervalGuarded), true
+	}
+	return Outcome{}, false
+}
+
+// leaveOut leaves the victims in drop out of the cycle's removal after a call IBM took only in part (narrowAfterCall):
+// it uncordons their Nodes, records the removal without them, emits NodeUncordoned when a Node was uncordoned, and
+// requeues with a WorkersUpToDate message that says why.
+//
+// Parameters:
+//   - ctx is the reconcile context.
+//   - runner is the removal's runner, for the uncordon.
+//   - drop are the untaken victims to leave out; none is the cycle's own.
+//   - notDue are those of drop that are no longer due.
+//   - bound is false when the availability bound fails, which leaves out every untaken victim that is not the cycle's
+//     own.
+func (c *surgeCycle) leaveOut(ctx context.Context, runner *removalRunner, drop, notDue []string, bound bool) Outcome {
+	disruption := &c.s.Pool.Status.Disruption
 	slices.Sort(drop)
 	why := fmt.Sprintf("%s no longer due", listWorkers(notDue)+" "+verbFor(len(notDue), "is", "are"))
 	if !bound {
@@ -1556,22 +1725,30 @@ func (c *surgeCycle) narrowAfterCall(ctx context.Context, runner *removalRunner,
 	}
 	reverted, outcome, held := runner.uncordon(ctx, c.ro.account, drop, disruption.Phase, false)
 	if held {
-		return outcome, true
+		return outcome
 	}
-	kept := slices.DeleteFunc(slices.Clone(victims), func(id string) bool { return slices.Contains(drop, id) })
+	kept := slices.DeleteFunc(slices.Clone(disruption.WorkerIDs), func(id string) bool { return slices.Contains(drop, id) })
 	disruption.WorkerIDs = kept
-	c.s.params.Recorder.Eventf(c.s.Pool, corev1.EventTypeNormal, EventNodeUncordoned,
-		"reverted CAPIBM's cordon of %d Nodes of pool %s: IBM did not take the removal of %s, and %s; the rolling update "+
-			"cycle leaves %s out and goes on with %s", reverted, c.s.Pool.Spec.PoolName, listWorkers(drop), why,
-		verbFor(len(drop), "it", "them"), listWorkers(kept))
-	return c.wait(ReasonReplacingWorker, fmt.Sprintf("IBM did not take the removal of %s, and %s: CAPIBM uncordoned %s and "+
-		"goes on with %s; a zone left above the base gives the cycle's own new worker back", listWorkers(drop), why,
-		verbFor(len(drop), "it", "them"), listWorkers(kept)), IntervalDrainRetry), true
+	if reverted > 0 {
+		c.s.params.Recorder.Eventf(c.s.Pool, corev1.EventTypeNormal, EventNodeUncordoned,
+			"reverted CAPIBM's cordon of %d Nodes of pool %s: IBM did not take the removal of %s, and %s; the rolling update "+
+				"cycle leaves %s out and goes on with %s", reverted, c.s.Pool.Spec.PoolName, listWorkers(drop), why,
+			verbFor(len(drop), "it", "them"), listWorkers(kept))
+	}
+	uncordoned := ""
+	if reverted > 0 {
+		uncordoned = ", with CAPIBM's cordon reverted,"
+	}
+	return c.wait(ReasonReplacingWorker, fmt.Sprintf("IBM did not take the removal of %s, and %s: the rolling update cycle "+
+		"leaves %s out%s and goes on with %s; a zone left above the base gives the cycle's own new worker back once the "+
+		"availability bound allows", listWorkers(drop), why, verbFor(len(drop), "it", "them"), uncordoned, listWorkers(kept)),
+		IntervalDrainRetry)
 }
 
 // ownOnly reports whether every one of victims is the cycle's own worker (a give-back, or the extra round of
-// settleZonesAboveBase): such a removal was chosen from IBM's listing alone, without the due list and without the
-// availability bound (ownOnlyInput).
+// settleZonesAboveBase): such a removal is chosen from IBM's listing alone, without the due list and without the
+// availability bound (ownOnlyInput), which it keeps only once a worker the pool had before the cycle is gone
+// (ownRemovalAllowed).
 //
 // Parameters:
 //   - victims: the removal's workers (status.disruption.workerIDs).
@@ -1662,7 +1839,11 @@ func (c *surgeCycle) applyRemovalStep(ctx context.Context, runner *removalRunner
 
 // backToSurging carries out StepAbort of the cycle's removal before its IBM call: the victims are no longer all wanted
 // (one is neither due nor the cycle's own, or the availability bound no longer holds), or IBM removed them out of band.
-// It uncordons the victims, keeps the token and goes back to Surging, where the victims are chosen again.
+// It uncordons the victims, keeps the token and goes back to where they were chosen: to Surging, or, for the extra
+// round of settleZonesAboveBase (status.disruption.surge.extraRemovalRounds set by the round's start), to the resize
+// back, which chooses the round again (settleZonesAboveBase) and records it only once it starts again. Surging would not
+// do for the extra round: its zones were left short by the cycle's removal, which Surging takes for a growth IBM has
+// not finished.
 func (c *surgeCycle) backToSurging(ctx context.Context, runner *removalRunner, d DisruptionDecision) Outcome {
 	s := c.s
 	reverted, outcome, held := runner.uncordon(ctx, c.ro.account, runner.victims, s.Pool.Status.Disruption.Phase, false)
@@ -1675,10 +1856,16 @@ func (c *surgeCycle) backToSurging(ctx context.Context, runner *removalRunner, d
 			s.Pool.Spec.PoolName, d.Message)
 	}
 	disruption := &s.Pool.Status.Disruption
+	extraRound := disruption.Surge.ExtraRemovalRounds > 0
 	disruption.Phase, disruption.WorkerIDs = infrav1.WorkerDisruptionPhaseSurging, nil
 	disruption.DrainStartTime, disruption.VolumeDetachStartTime, disruption.IBMRequestTime = metav1.Time{}, metav1.Time{}, metav1.Time{}
 	conditions.Set(s.Pool, metav1.Condition{Type: infrav1.IBMCloudManagedMachinePoolDrainingCondition,
 		Status: metav1.ConditionFalse, Reason: infrav1.IBMCloudManagedMachinePoolNotDrainingReason})
+	if extraRound {
+		disruption.Phase, disruption.Surge.ExtraRemovalRounds = infrav1.WorkerDisruptionPhaseWaitingForRemoval, 0
+		return c.wait(ReasonSettlingPoolSize, "the cycle's own workers chosen above the base changed before IBM was asked "+
+			"to remove them; choosing again", IntervalGuarded)
+	}
 	return c.wait(ReasonSurging, "the workers chosen for removal changed before IBM was asked to remove them; choosing again",
 		IntervalGuarded)
 }
@@ -1767,7 +1954,8 @@ func (c *surgeCycle) resizeBack(ctx context.Context) Outcome {
 		s.rolloutRecheckAt = notBefore
 		return c.wait(ReasonSettlingPoolSize, ResizeBackWait(sent, target, notBefore), interval)
 	}
-	// The base is raised in the persist that precedes the resize to it (rs-design 7.9), with a count of its own.
+	// The base is raised in the persist that precedes the resize to it, with a count of its own: a base raised in a
+	// reconcile that only waits would read as a resize already sent.
 	if err := c.raiseBase(target); err != nil {
 		return Transient(err)
 	}
@@ -1901,6 +2089,13 @@ func (c *surgeCycle) removingWorkers() []string {
 // of unchosen workers holds is not taken for one that ran. It returns handled false when no zone holds more than the
 // base.
 //
+// A zone also holds more than the base when the cycle left out a victim IBM did not take (narrowAfterCall): the zone
+// then keeps that worker and the cycle's new one. The round gives the new one back, never the left-out worker, and,
+// since a worker the pool had before the cycle is gone by then, only within the availability bound
+// (ownRemovalAllowed): while removing it would leave fewer available workers than the desired workers minus
+// maxUnavailable, for example because the cycle's new worker in another zone turned unavailable, the round waits with
+// WorkersNotReady, the token released, and starts once the bound holds.
+//
 // Parameters:
 //   - ctx is the reconcile context.
 //   - base is the size per zone the resize back asks for (resizeBackTarget): the recorded base, or a larger MachinePool
@@ -1919,6 +2114,7 @@ func (c *surgeCycle) settleZonesAboveBase(ctx context.Context, base int64) (Outc
 	if len(above) == 0 {
 		return Outcome{}, false
 	}
+	holds := verbFor(len(above), "holds", "hold")
 	in := c.ownOnlyInput()
 	in.BaseSizePerZone, in.MaxUnavailable = base, base*int64(len(c.zones))
 	victims, err := SelectSurgeVictims(in)
@@ -1927,8 +2123,16 @@ func (c *surgeCycle) settleZonesAboveBase(ctx context.Context, base int64) (Outc
 			s.Pool.Spec.PoolName, err)), true
 	}
 	if rec.ExtraRemovalRounds == 0 && int64(len(victims.Victims)) == excess {
-		c.report(ReasonSettlingPoolSize, fmt.Sprintf("%s hold more than the base of %d workers after the cycle's removal; "+
-			"removing the cycle's %s by name instead of resizing the pool above its base", listZones(above), base,
+		if !c.ownRemovalAllowed(victims.Victims) {
+			if err := c.token.Release(ctx); err != nil {
+				return Transient(err), true
+			}
+			return c.wait(ReasonWorkersNotReady, c.boundWaitMessage(fmt.Sprintf("%s %s more than the base of %d workers "+
+				"after the cycle's removal, and a worker the pool had before the cycle is gone", listZones(above), holds, base),
+				victims.Victims, "removes "+verbFor(len(victims.Victims), "it", "them")+" by name"), IntervalGuarded), true
+		}
+		c.report(ReasonSettlingPoolSize, fmt.Sprintf("%s %s more than the base of %d workers after the cycle's removal; "+
+			"removing the cycle's %s by name instead of resizing the pool above its base", listZones(above), holds, base,
 			listWorkers(victims.Victims)))
 		return c.startRemoval(ctx, victims, true), true
 	}
@@ -1949,10 +2153,10 @@ func (c *surgeCycle) settleZonesAboveBase(ctx context.Context, base int64) (Outc
 			"(its auto-rebalance) and remove the workers above the base by name; the cycle resizes the pool back once every "+
 			"zone holds %d workers", listZones(above), ro.pool.Name, base), IntervalGuarded), true
 	}
-	return c.wait(ReasonWaitingForPoolSize, fmt.Sprintf("%s hold more than the base after the cycle's removal, not only with the cycle's "+
+	return c.wait(ReasonWaitingForPoolSize, fmt.Sprintf("%s %s more than the base after the cycle's removal, not only with the cycle's "+
 		"own workers; CAPIBM neither resizes pool %s above its base nor removes a worker it did not create: remove "+
 		"the workers above the base by name; the cycle resizes the pool back once every zone holds %d workers",
-		listZones(above), ro.pool.Name, base), IntervalGuarded), true
+		listZones(above), holds, ro.pool.Name, base), IntervalGuarded), true
 }
 
 // unremovableFailed returns the cycle's own live workers in a definitive failed state that the cycle leaves to a person
@@ -1994,7 +2198,7 @@ func maxTime(a, b time.Time) time.Time {
 // its own gates (WaitingForPoolSize names a short zone, WorkersNotReady a worker that is not available).
 //
 // The refill is waited for only while IBM's pool asks for the base and the MachinePool asks for no more: a MachinePool
-// that grew (rs-design 7.9: "then resize to N' at once"), or IBM's pool at another size than the base (a resize to a
+// that grew (the cycle then resizes to the new size at once), or IBM's pool at another size than the base (a resize to a
 // raised base that IBM's pool does not show yet, or another actor's resize), goes back to resizeBack, which sends the
 // size again with its backoff, so that the wait never reports the pool at a size IBM was not asked for. ctx is the
 // reconcile context.
