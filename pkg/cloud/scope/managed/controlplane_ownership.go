@@ -289,7 +289,7 @@ func (s *ControlPlaneScope) cpNotFoundSince(now time.Time) time.Time {
 	if cp.DeletionTimestamp != nil {
 		deleted = cp.DeletionTimestamp.Truncate(time.Second)
 	}
-	if err == nil && !since.After(now) && !since.Before(deleted) && !pausedAfter(cp, since) {
+	if err == nil && !since.After(now) && !since.Before(deleted) && !pausedAfter(cp, since, now) {
 		return since
 	}
 	since = now.UTC().Truncate(time.Second)
@@ -298,28 +298,41 @@ func (s *ControlPlaneScope) cpNotFoundSince(now time.Time) time.Time {
 }
 
 // pausedAfter reports whether obj was paused after since: its Paused condition (clusterv1.PausedCondition) last changed
-// after since. A paused object (Cluster.spec.paused, or the cluster.x-k8s.io/paused annotation on obj) returns from
-// Reconcile at Cluster API's util/paused EnsurePausedCondition, which sets the condition with a new lastTransitionTime
-// and persists it at each flip, before the scope exists; no reconcile of the pause runs any CAPIBM code, so the pause
-// leaves no other trace. A scope only runs for an object that is not paused, so a change after since is an unpause
-// (or the first time the condition was set) after the series began, and the time in between was not checked. The
-// series of 404 checks of a deletion (cpNotFoundSince here, poolNotFoundSince for a pool) starts again then, so that a
-// pause, which Cluster API offers exactly to stop a controller while someone looks at an object, never counts towards
-// DeleteLookupGracePeriod. The condition is read, never written, so a pause writes nothing on top of Cluster API's own
-// condition, and a restart in the middle of a pause loses nothing: the condition is on the object.
+// after since and not after now. A paused object (Cluster.spec.paused, or the cluster.x-k8s.io/paused annotation on
+// obj) returns from Reconcile at Cluster API's util/paused EnsurePausedCondition, which sets the condition with a new
+// lastTransitionTime and persists it at each flip, before the scope exists; no reconcile of the pause runs any CAPIBM
+// code, so the pause leaves no other trace. A scope only runs for an object that is not paused, so a change after since
+// is an unpause (or the first time the condition was set) after the series began, and the time in between was not
+// checked. The series of 404 checks of a deletion (cpNotFoundSince here, poolNotFoundSince for a pool) starts again
+// then, so that a pause, which Cluster API offers exactly to stop a controller while someone looks at an object, never
+// counts towards DeleteLookupGracePeriod. The condition is read, never written, so a pause writes nothing on top of
+// Cluster API's own condition, and a restart in the middle of a pause loses nothing: the condition is on the object.
 //
-// The condition's time comes from the wall clock of the process that flipped it (EnsurePausedCondition uses time.Now),
-// and since from this scope's clock; in production both are the controller's wall clock (clock.RealClock) and the
-// flip happens in this controller. Both are kept to the second, so the check right after an unpause, in the same
-// second, starts a series that the next check keeps. An object without the condition (a scope test) counts as not
-// paused.
+// The condition's time comes from the wall clock of the process that flipped it (Cluster API's conditions.Set stamps
+// metav1.Now, to the second), and since and now come from this scope's clock. In production both are a controller's
+// wall clock (clock.RealClock), but not always the same controller's: with several replicas the flip can come from the
+// leader before a leader change, whose clock may run ahead of this one, and an edit of the status can set any time. A
+// change after now is therefore not counted (yet). Counting it would start the series again at every check, because the
+// new start always lies before such a time: each check would write a new start, each write would trigger the next
+// reconcile at once (neither managed controller filters its own object on generation), and the series would never age,
+// so that the deletion of a cluster that is gone would never finish. Once the clock passes such a time, the next check
+// starts the series again, once, and the checks after it keep the new start, as after any unpause; the next real flip
+// replaces an edited time. The cost is a window as long as the skew, in which a check after an unpause stamped ahead of
+// this clock still continues the series from before the pause. Both times are kept to the second, so the check right
+// after an unpause, in the same second, starts a series that the next check keeps. An object without the condition (a
+// scope test) counts as not paused.
 //
 // Parameters:
 //   - obj is the deleting object (control plane or pool).
 //   - since is the start of the series on record.
-func pausedAfter(obj conditions.Getter, since time.Time) bool {
+//   - now is the scope clock's time of this check; a change of the condition after it is not counted.
+func pausedAfter(obj conditions.Getter, since, now time.Time) bool {
 	paused := conditions.Get(obj, clusterv1.PausedCondition)
-	return paused != nil && paused.LastTransitionTime.After(since)
+	if paused == nil {
+		return false
+	}
+	changed := paused.LastTransitionTime.Time
+	return changed.After(since) && !changed.After(now)
 }
 
 // endNotFoundSeriesUnlessChecked ends the series of checks of a run of 404 answers at the end of a deletion reconcile
