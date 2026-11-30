@@ -25,7 +25,7 @@ import (
 	infrav1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/v1alpha1"
 )
 
-// TestCheckDisruptionSurgeIsAReplacement checks that IBM's cluster minimum (rule 3) never holds a surge cycle's removal,
+// TestCheckDisruptionSurgeIsAReplacement checks that IBM's cluster minimum (CheckDisruption's rule 3) never holds a surge cycle's removal,
 // as it never holds an in-place replacement (ClusterMinimumHoldsReplace): the cycle returns the pool to its size, and its
 // own availability bound is the stricter guard. Rules 1 and 2 still apply.
 func TestCheckDisruptionSurgeIsAReplacement(t *testing.T) {
