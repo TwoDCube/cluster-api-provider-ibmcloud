@@ -44,10 +44,11 @@ const (
 	// rolling update is in flight (status.disruption.surge): in the same persist as the record and before the resize
 	// that grows the pool, rewritten whenever the record's base or request time changes, and removed in the persist
 	// that ends the cycle, whatever size IBM's pool has then. Its value is the JSON object
-	// {"baseSizePerZone":N,"surgePerZone":S,"newestWorkerBefore":"<worker ID>","resizeRequestTime":"<RFC 3339>"}.
-	// clusterctl move does not move status, so this is the durable copy of the facts IBM's state cannot give back: how
-	// big the pool was, by how much the cycle grew it, which workers are the cycle's own (IBM's worker IDs grow with
-	// age), and when the latest resize was sent. On a pool whose status.disruption is empty the controller resumes the
+	// {"baseSizePerZone":N,"sizePerZoneBefore":B,"surgePerZone":S,"newestWorkerBefore":"<worker ID>",
+	// "resizeRequestTime":"<RFC 3339>"}. clusterctl move does not move status, so this is the durable copy of the facts
+	// IBM's state cannot give back: the size the pool returns to and the size it had when the cycle began, by how much
+	// the cycle grew it, which workers are the cycle's own (IBM's worker IDs grow with age), and when the latest resize
+	// was sent. On a pool whose status.disruption is empty the controller resumes the
 	// cycle from it; while status.disruption is present the status wins and the annotation is rewritten from it. A value
 	// that does not parse, or that IBM's pool contradicts, holds the pool's rollout and size changes (WorkersUpToDate
 	// InvalidConfiguration) until a person removes it, because a guess could remove a worker that is not due. Never set
@@ -690,10 +691,21 @@ type SurgeCycleStatus struct {
 	// baseSizePerZone is the size per zone the pool returns to at the end of the cycle: the MachinePool's when the
 	// cycle began, raised when the MachinePool asks for more workers during the cycle, in the write that precedes the
 	// resize to the larger size (or once IBM's pool shows it), so that the record and the surge-cycle annotation never
-	// name a base below the size IBM was last asked for, nor one IBM was never asked for.
+	// name a base below the size IBM was last asked for, nor one IBM was never asked for. sizePerZoneBefore keeps the
+	// size the cycle began with.
 	// +required
 	// +kubebuilder:validation:Minimum=1
 	BaseSizePerZone int32 `json:"baseSizePerZone,omitempty"`
+
+	// sizePerZoneBefore is the pool's size per zone when the cycle began, which every zone of the pool then held:
+	// baseSizePerZone before a growth of the MachinePool raised it, never changed during the cycle. While every zone
+	// still holds that many live workers that are not the cycle's own, the pool has lost no worker it had before the
+	// cycle, and a removal that only gives back the cycle's new workers goes even while another worker of the pool is
+	// not available; once a zone holds fewer, every removal of the cycle keeps at least the desired workers minus
+	// maxUnavailable available. Absent in a cycle recorded without it, which reads baseSizePerZone in its place.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	SizePerZoneBefore int32 `json:"sizePerZoneBefore,omitempty"`
 
 	// surgePerZone is the number of workers per zone the cycle adds: maxSurge resolved, at most the most due workers of
 	// any zone. IBM is asked for baseSizePerZone + surgePerZone workers per zone, an absolute size, so a request sent

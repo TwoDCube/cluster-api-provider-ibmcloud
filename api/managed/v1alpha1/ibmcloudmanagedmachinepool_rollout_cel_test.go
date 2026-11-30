@@ -260,6 +260,31 @@ func TestIBMCloudManagedMachinePoolRolloutStatusValidation(t *testing.T) {
 			}},
 		},
 		{
+			name: "size_per_zone_before_accepted",
+			status: infrav1.IBMCloudManagedMachinePoolStatus{Disruption: infrav1.WorkerDisruptionStatus{
+				Operation: infrav1.WorkerDisruptionOperationSurge, Phase: infrav1.WorkerDisruptionPhaseSurging,
+				WorkerIDs: []string{"kube-w-1"},
+				Surge: infrav1.SurgeCycleStatus{BaseSizePerZone: 3, SizePerZoneBefore: 2, SurgePerZone: 1,
+					NewestWorkerBefore: "kube-w-1"},
+			}},
+			stored: func(g *WithT, stored infrav1.IBMCloudManagedMachinePoolStatus) {
+				// A pruned size would make a restarted cycle read a growth of the MachinePool folded into it as a worker
+				// the pool lost, and hold its give-back for a worker it does not remove.
+				g.Expect(stored.Disruption.Surge.SizePerZoneBefore).To(Equal(int32(2)))
+				g.Expect(stored.Disruption.Surge.BaseSizePerZone).To(Equal(int32(3)))
+			},
+		},
+		{
+			name: "size_per_zone_before_below_one_rejected",
+			status: infrav1.IBMCloudManagedMachinePoolStatus{Disruption: infrav1.WorkerDisruptionStatus{
+				Operation: infrav1.WorkerDisruptionOperationSurge, Phase: infrav1.WorkerDisruptionPhaseSurging,
+				WorkerIDs: []string{"kube-w-1"},
+				Surge: infrav1.SurgeCycleStatus{BaseSizePerZone: 2, SizePerZoneBefore: -1, SurgePerZone: 1,
+					NewestWorkerBefore: "kube-w-1"},
+			}},
+			wantErr: "status.disruption.surge.sizePerZoneBefore",
+		},
+		{
 			name: "replace_without_worker_ids_rejected",
 			status: infrav1.IBMCloudManagedMachinePoolStatus{Disruption: infrav1.WorkerDisruptionStatus{
 				Operation: infrav1.WorkerDisruptionOperationReplace, Phase: infrav1.WorkerDisruptionPhaseDraining,
