@@ -109,6 +109,33 @@ func TestResizeBackWait(t *testing.T) {
 	}
 }
 
+// TestSurgeLeftOutText is the decision table of how a message names the victims a cycle leaves out of its removal
+// after IBM took the call in part (leaveOut): the workers, and which of them are the cycle's own new workers (newer than
+// status.disruption.surge.newestWorkerBefore, w3 here), so that a message never reads as if a worker the pool had were
+// left out when only the cycle's new worker was. Long lists stay bounded by listWorkers.
+func TestSurgeLeftOutText(t *testing.T) {
+	c := &surgeCycle{s: &MachinePoolScope{Pool: &infrav1.IBMCloudManagedMachinePool{Status: infrav1.IBMCloudManagedMachinePoolStatus{
+		Disruption: infrav1.WorkerDisruptionStatus{Surge: infrav1.SurgeCycleStatus{NewestWorkerBefore: "w3"}}}}}}
+	for _, tc := range []struct {
+		name string
+		drop []string
+		want string
+	}{
+		{name: "a worker the pool had", drop: []string{"w1"}, want: "worker w1"},
+		{name: "workers the pool had", drop: []string{"w0", "w1"}, want: "workers w0, w1"},
+		{name: "one new worker of the cycle", drop: []string{"w5"}, want: "worker w5, the cycle's own new worker"},
+		{name: "new workers of the cycle", drop: []string{"w5", "w6"}, want: "workers w5, w6, the cycle's own new workers"},
+		{name: "a worker the pool had and a new one", drop: []string{"w1", "w5"},
+			want: "workers w1, w5, of which worker w5 is the cycle's own"},
+		{name: "a long mixed list stays bounded", drop: []string{"w0", "w1", "w2", "w5", "w6", "w7", "w8"},
+			want: "workers w0, w1, w2 and 4 more, of which workers w5, w6, w7 and 1 more are the cycle's own"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			NewWithT(t).Expect(c.leftOutText(tc.drop)).To(Equal(tc.want))
+		})
+	}
+}
+
 // newSurgeFixture is the rollout fixture with the default strategy (maxSurge 1, maxUnavailable 0) on the Manual pool of
 // two zones with two workers each, and spec.rollout.after passed a minute ago, which makes every worker due (their
 // Nodes are a day old).
@@ -633,7 +660,14 @@ func testSurgeShortZoneGivesBack(t *testing.T) {
 		ContainSubstring("zone us-south-2 still without its new worker 60 minutes after the resize"))))
 	g.Expect(f.cordoned()).NotTo(ContainElements(sdNodeName("w0"), sdNodeName("w1")), "no due worker is drained")
 
-	// w4's Node runs no pod: the removal by name follows the volume detach wait.
+	// w4's Node runs no pod: the drain only cordons it (and excludes it from load balancers), then the volume detach
+	// wait, then the removal by name.
+	g.Expect(f.cordoned()).To(ContainElement("node-w4"), "the victim's Node is cordoned although it holds no pod")
+	g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseDraining))
+	f.expect()
+	f.clock.Step(20 * time.Second)
+	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNode))))
+	g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach))
 	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w4").Return(nil))...)
 	f.clock.Step(20 * time.Second)
 	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonReplacingWorker))))
