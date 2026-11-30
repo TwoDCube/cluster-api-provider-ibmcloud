@@ -207,6 +207,10 @@ func (f *rolloutFixture) ended(g Gomega) {
 func TestMachinePoolScopeSurgeEdgeCases(t *testing.T) {
 	t.Run("a give-back removes its workers although a worker it keeps is broken (maxUnavailable 0)", testSurgeGiveBackWithBrokenWorker)
 	t.Run("a cancelled rollout gives back although a worker it keeps is broken", testSurgeTriggerGoneWithBrokenWorker)
+	t.Run("a give-back after a MachinePool growth folded into the cycle does not wait for a worker it keeps", testSurgeFoldGiveBackWithBrokenWorker)
+	t.Run("a give-back after a fold for a failed new worker removes that worker, never waits for it", testSurgeFoldFailedWorkerGivenBack)
+	t.Run("a worker the pool had that is gone after a fold still makes the give-back keep the bound", testSurgeFoldThenWorkerGoneKeepsBound)
+	t.Run("a cycle rebuilt after a move from a fold reads the size before the cycle from its annotation", testSurgeMovedAfterFold)
 	t.Run("a cycle rebuilt after a move waits until IBM lists its victims deleted", testSurgeMovedDuringRemoval)
 	t.Run("no settle before IBM lists a new worker in every zone", testSurgeSettleWaitsForEveryZone)
 	t.Run("a worker IBM adds after the removal is removed by name, never kept by a resize", testSurgeZoneAboveBase)
@@ -323,6 +327,160 @@ func testSurgeTriggerGoneWithBrokenWorker(t *testing.T) {
 	f.ibmPool = ibmPool("workers", 2, "us-south-1", "us-south-2")
 	f.step(time.Minute)
 	f.ended(g)
+}
+
+// foldedCycle runs the first reconcile of a default cycle, lists its new workers w4 (us-south-1) and w5 (us-south-2)
+// deployed and Ready, and grows the MachinePool from 2 to 3 workers per zone while the cycle waits for them: the cycle
+// folds the growth in (base 3, IBM asked for 4) and keeps 2 as the size before it. IBM then lists its pool at 4 per zone
+// with w6 (us-south-1) and w7 (us-south-2) deployed and Ready as well. No worker the pool had before the cycle (w0 to
+// w3) is gone, and every worker is available.
+func (f *rolloutFixture) foldedCycle(calls *surgeCalls) {
+	f.t.Helper()
+	g := NewWithT(f.t)
+	g.Expect(f.step(0)).To(Equal(NotDone(IntervalPoolTransition, string(ReasonSurging))))
+	f.ibmPool = ibmPool("workers", 3, "us-south-1", "us-south-2")
+	f.addSurgeWorkers(WorkerStateDeployed, poolTestNow)
+	f.machinePool.Spec.Replicas = ptr.To[int32](6)
+	f.step(time.Minute)
+	g.Expect(calls.resizes()).To(Equal([]int64{3, 4}), "the growth is folded into the cycle: base 3 plus its surge")
+	surge := f.pool.Status.Disruption.Surge
+	g.Expect([]int32{surge.BaseSizePerZone, surge.SizePerZoneBefore}).To(Equal([]int32{3, 2}))
+	f.ibmPool = ibmPool("workers", 4, "us-south-1", "us-south-2")
+	for i, w := range []kubernetesservice.Worker{poolWorker("w6", "us-south-1", WorkerStateDeployed, "normal"),
+		poolWorker("w7", "us-south-2", WorkerStateDeployed, "normal")} {
+		f.workers = append(f.workers, w)
+		node := victimNode(fmt.Sprintf("10.0.9.%d", 3+i), w.ID)
+		node.CreationTimestamp = metav1.NewTime(poolTestNow)
+		node.Status.Conditions[0].LastTransitionTime = metav1.NewTime(poolTestNow)
+		g.Expect(f.workload.Create(context.Background(), node)).To(Succeed())
+	}
+}
+
+// testSurgeFoldGiveBackWithBrokenWorker: testSurgeTriggerGoneWithBrokenWorker after a growth of the MachinePool was
+// folded into the cycle (foldedCycle). The owner moves spec.rollout.after ahead while w2, a worker the give-back keeps,
+// is critical. The fold raised the base above the workers the pool had, but none of them is gone, so the give-back
+// removes the cycle's surplus above the new base (w6, w7) without waiting for w2, resizes back to the MachinePool's 3
+// and ends, keeping every worker the pool had and w4 and w5.
+func testSurgeFoldGiveBackWithBrokenWorker(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	calls := f.recordSurgeCalls()
+	f.foldedCycle(calls)
+	f.setWorker("w2", func(w *kubernetesservice.Worker) { w.HealthState = "critical" })
+	f.pool.Spec.Rollout.After = metav1.NewTime(poolTestNow.Add(24 * time.Hour))
+	f.stepUntil(time.Minute, 10, func() bool { return len(calls.removes()) > 0 })
+	g.Expect(calls.removes()).To(Equal([]string{"w6", "w7"}), "the give-back does not wait for w2, which it keeps")
+	g.Expect(f.cordoned()).NotTo(ContainElement(sdNodeName("w2")))
+	g.Expect(f.pool.Status.Rollout.SurgeHold.Reason).To(BeEmpty(), "a cancelled rollout is no failure")
+	f.workers = withState(f.workers, WorkerStateDeleted, "w6", "w7")
+	f.stepUntil(time.Minute, 6, func() bool { return len(calls.resizes()) == 3 })
+	g.Expect(calls.resizes()).To(Equal([]int64{3, 4, 3}), "the resize back asks for the MachinePool's new size")
+	f.ibmPool = ibmPool("workers", 3, "us-south-1", "us-south-2")
+	f.step(time.Minute)
+	f.ended(g)
+}
+
+// testSurgeFoldFailedWorkerGivenBack: after a fold (foldedCycle), w5, the cycle's first new worker in us-south-2, fails
+// to provision. The give-back keeps one new worker per zone (the base is 3), and keeps a working one: it removes the
+// failed w5 itself, and w6, the newest in us-south-1, so it never waits for w5 to become available; it records the hold
+// once and ends with w4 and w7 in the pool.
+func testSurgeFoldFailedWorkerGivenBack(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	calls := f.recordSurgeCalls()
+	f.foldedCycle(calls)
+	f.setWorker("w5", func(w *kubernetesservice.Worker) {
+		w.ActualState, w.Message = "provision_failed", "Insufficient IP addresses in subnet"
+	})
+	f.step(time.Minute)
+	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w5", "w6"}), "the failed new worker, not the working w7")
+	f.stepUntil(time.Minute, 10, func() bool { return len(calls.removes()) > 0 })
+	g.Expect(calls.removes()).To(Equal([]string{"w5", "w6"}))
+	g.Expect(f.pool.Status.Rollout.SurgeHold.Reason).To(Equal(infrav1.PoolSurgeHoldSurgeWorkerFailed))
+	g.Expect(f.warnings(string(ReasonSurgeWorkerFailed))).To(Equal(1))
+	f.workers = withState(f.workers, WorkerStateDeleted, "w5", "w6")
+	f.stepUntil(time.Minute, 6, func() bool { return len(calls.resizes()) == 3 })
+	g.Expect(calls.resizes()).To(Equal([]int64{3, 4, 3}))
+	f.ibmPool = ibmPool("workers", 3, "us-south-1", "us-south-2")
+	f.step(time.Minute)
+	f.ended(g)
+}
+
+// testSurgeFoldThenWorkerGoneKeepsBound: after a fold (foldedCycle), another actor removes w1, a worker the pool had
+// before the cycle (IBM lists it deleted), and w2 is critical when the owner moves spec.rollout.after ahead.
+// us-south-2 then holds fewer workers that are not the cycle's own than the pool had before the cycle, so a new worker
+// of the cycle stands in for w1, and the fold does not hide that: once the zone's wait for its fourth worker ends
+// (SurgeReadyDeadline), the give-back keeps the availability bound of the 6 desired workers and waits with
+// WorkersNotReady, the token released, while removing w6 would leave 5 available; it removes only w6 once w2 is
+// healthy again.
+func testSurgeFoldThenWorkerGoneKeepsBound(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	calls := f.recordSurgeCalls()
+	f.foldedCycle(calls)
+	f.workers = withState(f.workers, WorkerStateDeleted, "w1")
+	f.setWorker("w2", func(w *kubernetesservice.Worker) { w.HealthState = "critical" })
+	f.pool.Spec.Rollout.After = metav1.NewTime(poolTestNow.Add(24 * time.Hour))
+	for range int(SurgeReadyDeadline/time.Minute) + 10 {
+		f.step(time.Minute)
+	}
+	g.Expect(calls.removes()).To(BeEmpty(), "w6 stays while w2 is critical")
+	g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWorkersNotReady)))
+	g.Expect(f.upToDate().Message).To(ContainSubstring("the rolling update cycle gives its new workers back, but a worker " +
+		"the pool had before the cycle is gone, and removing worker w6 now would leave fewer available workers than the 6 " +
+		"desired minus maxUnavailable 0 while worker w2 is not available"))
+	g.Expect(f.lease()).To(BeNil(), "the waiting give-back releases the Cluster's disruption token")
+
+	f.setWorker("w2", func(w *kubernetesservice.Worker) { w.HealthState = "normal" })
+	f.stepUntil(time.Minute, 20, func() bool { return len(calls.removes()) > 0 })
+	g.Expect(calls.removes()).To(Equal([]string{"w6"}), "only the cycle's surplus above the base, never a worker the pool had")
+	g.Expect(availableBesides(f, "w6")).To(BeNumerically(">=", 6))
+}
+
+// testSurgeMovedAfterFold: the state of testSurgeFoldGiveBackWithBrokenWorker moved by clusterctl, which drops
+// status.disruption: the cycle is rebuilt from its annotation, which carries the size before the cycle, so the give-back
+// of the cancelled rollout removes w6 and w7 although w2 is critical, as the cycle before the move would. An annotation
+// written without the size (by a CAPIBM before the field existed) is read with the base in its place, the safe side:
+// the same give-back then keeps the availability bound and waits for w2.
+func testSurgeMovedAfterFold(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		withoutSize bool
+		wantRemoves []string
+		wantReason  DisruptionReason
+	}{
+		{name: "the annotation carries the size before the cycle", wantRemoves: []string{"w6", "w7"},
+			wantReason: ReasonReplacingWorker},
+		{name: "an annotation without it keeps the bound", withoutSize: true, wantReason: ReasonWorkersNotReady},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			f := newSurgeFixture(t)
+			calls := f.recordSurgeCalls()
+			f.foldedCycle(calls)
+			g.Expect(f.pool.Annotations[infrav1.SurgeCycleAnnotation]).To(ContainSubstring(`"sizePerZoneBefore":2`))
+			if tc.withoutSize {
+				rec := f.pool.Status.Disruption.Surge
+				rec.SizePerZoneBefore = 0
+				encoded, err := encodeSurgeAnnotation(rec)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(encoded).NotTo(ContainSubstring("sizePerZoneBefore"))
+				f.pool.Annotations[infrav1.SurgeCycleAnnotation] = encoded
+			}
+			f.pool.Status.Disruption, f.pool.Status.Rollout = infrav1.WorkerDisruptionStatus{}, infrav1.PoolRolloutStatus{}
+			f.setWorker("w2", func(w *kubernetesservice.Worker) { w.HealthState = "critical" })
+			f.pool.Spec.Rollout.After = metav1.NewTime(poolTestNow.Add(24 * time.Hour))
+			for range 20 {
+				if len(calls.removes()) > 0 {
+					break
+				}
+				f.step(time.Minute)
+			}
+			g.Expect(f.pool.Status.Disruption.Operation).To(Equal(infrav1.WorkerDisruptionOperationSurge), "rebuilt from the annotation")
+			g.Expect(calls.removes()).To(Equal(tc.wantRemoves))
+			g.Expect(f.upToDate().Reason).To(Equal(string(tc.wantReason)))
+		})
+	}
 }
 
 // testSurgeMovedDuringRemoval: a cycle moved by clusterctl after its removeWorker calls comes back from its annotation,
@@ -1180,7 +1338,8 @@ func testSurgeCARotationCount(t *testing.T) {
 }
 
 // testSurgeResizeBackRaisesBase: the MachinePool asks for 4 workers per zone while the victims are removed: the resize
-// back raises the base first (record and annotation) and asks IBM for 4, never for 2.
+// back raises the base first (record and annotation) and asks IBM for 4, never for 2. The size the pool had before the
+// cycle stays 2.
 func testSurgeResizeBackRaisesBase(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -1192,7 +1351,9 @@ func testSurgeResizeBackRaisesBase(t *testing.T) {
 	g.Expect(calls.resizes()).To(Equal([]int64{3, 4}))
 	persisted := calls.last(t).persisted
 	g.Expect(persisted.disruption.Surge.BaseSizePerZone).To(Equal(int32(4)), "the raised base is persisted before the resize")
+	g.Expect(persisted.disruption.Surge.SizePerZoneBefore).To(Equal(int32(2)), "raising the base keeps the size before")
 	g.Expect(persisted.annotations[infrav1.SurgeCycleAnnotation]).To(ContainSubstring(`"baseSizePerZone":4`))
+	g.Expect(persisted.annotations[infrav1.SurgeCycleAnnotation]).To(ContainSubstring(`"sizePerZoneBefore":2`))
 }
 
 // testSurgeRefillRaisesBase: the MachinePool grows while the cycle waits for its refill: it resizes to the new base at
@@ -1209,12 +1370,14 @@ func testSurgeRefillRaisesBase(t *testing.T) {
 }
 
 // testSurgeFoldPersisted: the MachinePool grows to 3 per zone while the cycle waits for its new workers: the new base
-// and the request time are persisted, the annotation with them, before IBM is asked for 4.
+// and the request time are persisted, the annotation with them, before IBM is asked for 4. The size the pool had before
+// the cycle (2, recorded with the growth) is never raised: it is what tells a fold from a worker the pool lost.
 func testSurgeFoldPersisted(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
 	calls := f.recordSurgeCalls()
 	g.Expect(f.step(0)).To(Equal(NotDone(IntervalPoolTransition, string(ReasonSurging))))
+	g.Expect(calls.last(t).persisted.disruption.Surge.SizePerZoneBefore).To(Equal(int32(2)), "recorded before the growth")
 	f.ibmPool = ibmPool("workers", 3, "us-south-1", "us-south-2")
 	f.addSurgeWorkers("provisioning", time.Time{})
 	f.machinePool.Spec.Replicas = ptr.To[int32](6)
@@ -1222,8 +1385,10 @@ func testSurgeFoldPersisted(t *testing.T) {
 	g.Expect(calls.resizes()).To(Equal([]int64{3, 4}))
 	fold := calls.last(t)
 	g.Expect(fold.persisted.disruption.Surge.BaseSizePerZone).To(Equal(int32(3)))
+	g.Expect(fold.persisted.disruption.Surge.SizePerZoneBefore).To(Equal(int32(2)))
 	g.Expect(fold.persisted.disruption.Surge.ResizeRequestTime.Time).To(Equal(fold.at))
 	g.Expect(fold.persisted.annotations[infrav1.SurgeCycleAnnotation]).To(ContainSubstring(`"baseSizePerZone":3`))
+	g.Expect(fold.persisted.annotations[infrav1.SurgeCycleAnnotation]).To(ContainSubstring(`"sizePerZoneBefore":2`))
 }
 
 // testSurgeResendThenRefused: IBM's answer to the growth is lost (a 500): the cycle stays; IBM's pool still shows the
@@ -1615,9 +1780,9 @@ func testSurgeStrategyPastCEL(t *testing.T) {
 }
 
 // testSurgeIntentPersistedBeforeEveryCall (crash safety): every IBM call of a cycle follows a Persist that wrote its
-// intent, the surge-cycle annotation with it: the growth (Surging, base, surge, watermark, request time), each removal
-// (WaitingForIBM with ibmRequestTime and lastDisruptionTime at the call) and the resize back (lastDisruptionTime at the
-// call). Each call's snapshot is the one a crash right after it would leave.
+// intent, the surge-cycle annotation with it: the growth (Surging, base, size before the cycle, surge, watermark, request
+// time), each removal (WaitingForIBM with ibmRequestTime and lastDisruptionTime at the call) and the resize back
+// (lastDisruptionTime at the call). Each call's snapshot is the one a crash right after it would leave.
 func testSurgeIntentPersistedBeforeEveryCall(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -1636,8 +1801,8 @@ func testSurgeIntentPersistedBeforeEveryCall(t *testing.T) {
 	g.Expect(growth.persisted.disruption.Surge.ResizeRequestTime.Time).To(Equal(growth.at))
 	parsed, err := ParseSurgeAnnotation(growth.persisted.annotations[infrav1.SurgeCycleAnnotation], poolTestNow)
 	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(parsed).To(Equal(infrav1.SurgeCycleStatus{BaseSizePerZone: 2, SurgePerZone: 1, NewestWorkerBefore: "w3",
-		ResizeRequestTime: metav1.NewTime(growth.at)}))
+	g.Expect(parsed).To(Equal(infrav1.SurgeCycleStatus{BaseSizePerZone: 2, SizePerZoneBefore: 2, SurgePerZone: 1,
+		NewestWorkerBefore: "w3", ResizeRequestTime: metav1.NewTime(growth.at)}))
 	for _, remove := range []surgeCall{remove0, remove1} {
 		g.Expect(remove.persisted.disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForIBM))
 		g.Expect(remove.persisted.disruption.IBMRequestTime.Time).To(Equal(remove.at))

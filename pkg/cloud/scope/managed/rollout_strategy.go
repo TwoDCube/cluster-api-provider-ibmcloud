@@ -44,10 +44,10 @@ import (
 //
 // A surge cycle grows IBM's pool by s' workers in every zone (IBM sizes pools per zone, so a growth is uniform), waits
 // until the new workers are available, then removes, per zone, as many workers as the zone holds above the cycle's base:
-// due workers first, then the cycle's own new workers, newest first, so that a zone without a due worker gives back its
-// own new worker and a worker that is not due is never replaced (Manual stays manual). Up to maxUnavailable more due
-// workers may go across the pool. One availability bound covers every removal, as Deployment's does: the available
-// workers that stay never fall below the desired workers minus maxUnavailable.
+// due workers first, then the cycle's own new workers (broken ones first, then newest first), so that a zone without a
+// due worker gives back its own new worker and a worker that is not due is never replaced (Manual stays manual). Up to
+// maxUnavailable more due workers may go across the pool. One availability bound covers every removal, as Deployment's
+// does: the available workers that stay never fall below the desired workers minus maxUnavailable.
 
 const (
 	// MaxPoolWorkers is the most workers spec.providerIDList can list (its MaxItems). It lists every worker IBM does not
@@ -695,8 +695,9 @@ type SurgeVictimsInput struct {
 	MinReadySeconds int32
 	Now             time.Time
 	// Marked are the pool's workers whose Node carries this pool's drain-owner marker: a cycle rebuilt after a
-	// clusterctl move, or one sent back to Surging after a drain. A marked worker that is due or the cycle's own is
-	// preferred in its zone (it is already drained); every other marked worker goes to Unchosen.
+	// clusterctl move, or one sent back to Surging after a drain. A marked worker that is due is preferred in its zone
+	// (it is already drained), and so is a marked worker of the cycle's own, after the zone's failed and unavailable own
+	// workers, whose removal costs the pool nothing; every other marked worker goes to Unchosen.
 	Marked []string
 	// ReplacedWithoutNode are the pool's due workers that never joined the cluster as a Node and that the control
 	// plane's CA rotation counts and replaces anyway (RolloutSummary.ReplacedWithoutNode). They never held capacity,
@@ -727,15 +728,18 @@ type SurgeVictims struct {
 
 // SelectSurgeVictims chooses the workers a surge cycle drains and removes once its new workers are available. Per zone
 // the excess is the zone's live workers minus the base, and the zone gives up that many: its due workers first (marked
-// ones, then unavailable ones, then in replacement order), then the cycle's own new workers (IDs above the watermark),
-// newest first. Then up to MaxUnavailable more due workers across the pool (Extras), unavailable ones first, then one
-// zone at a time in turn. One availability bound covers the whole set, as Deployment's does
-// (scaleDownOldReplicaSetsForRollingUpdate): the pool's available workers that are not victims must stay at or above
-// BaseSizePerZone x zones - MaxUnavailable, less the workers of ReplacedWithoutNode that the pool holds, which never
-// held capacity (surgeAvailabilityFloor). Extras are taken only while it holds; when every zone's excess alone breaks
-// it (a worker that is not due became unavailable while the cycle waited), no victim is chosen (Blocked). An unavailable
-// victim costs the bound nothing, which is why unavailable due workers go first. A worker that is neither due nor the
-// cycle's own is never a victim. It is pure.
+// ones, then unavailable ones, then in replacement order), then the cycle's own new workers (IDs above the watermark):
+// failed ones first, then the other unavailable ones, then marked ones, then newest first. Then up to MaxUnavailable
+// more due workers across the pool (Extras), unavailable ones first, then one zone at a time in turn. One availability
+// bound covers the whole set, as Deployment's does (scaleDownOldReplicaSetsForRollingUpdate): the pool's available
+// workers that are not victims must stay at or above BaseSizePerZone x zones - MaxUnavailable, less the workers of
+// ReplacedWithoutNode that the pool holds, which never held capacity (surgeAvailabilityFloor). Extras are taken only
+// while it holds; when every zone's excess alone breaks it (a worker that is not due became unavailable while the cycle
+// waited), no victim is chosen (Blocked). An unavailable victim costs the bound nothing, which is why unavailable due
+// workers go first, and why a zone that keeps some of the cycle's own workers (a growth of the MachinePool folded into
+// the cycle, or the extra round for workers IBM added) gives back the broken ones: a give-back for a failed or stuck new
+// worker then removes that worker instead of a healthy one, and never waits for it. A worker that is neither due nor
+// the cycle's own is never a victim. It is pure.
 //
 // Parameters:
 //   - in: the observation; see SurgeVictimsInput.
@@ -845,7 +849,10 @@ func (sel *surgeSelector) marked(id string) bool {
 }
 
 // order sorts a zone's candidates: due workers first (marked, then unavailable, then the replacement order), then the
-// cycle's own (marked, then newest first).
+// cycle's own (failed, then otherwise unavailable, then marked, then newest first). An own worker that is failed or not
+// available goes before a marked one: its removal costs the pool nothing and needs no drain worth keeping, while the
+// zone would otherwise keep a broken new worker in place of a working one (a failed worker stays failed; IBM does not
+// recover it), and a marked worker the zone keeps is only uncordoned (Unchosen).
 func (sel *surgeSelector) order(a, b surgeCandidate) int {
 	if a.due != b.due {
 		return compareBool(!a.due, !b.due)
@@ -854,7 +861,8 @@ func (sel *surgeSelector) order(a, b surgeCandidate) int {
 		return cmp.Or(compareBool(!sel.marked(a.w.ID), !sel.marked(b.w.ID)), compareBool(sel.available(a.w), sel.available(b.w)),
 			cmp.Compare(sel.dueRank[a.w.ID], sel.dueRank[b.w.ID]))
 	}
-	return cmp.Or(compareBool(!sel.marked(a.w.ID), !sel.marked(b.w.ID)), -compareWorkerIDs(a.w.ID, b.w.ID))
+	return cmp.Or(compareBool(!workerFailed(a.w), !workerFailed(b.w)), compareBool(sel.available(a.w), sel.available(b.w)),
+		compareBool(!sel.marked(a.w.ID), !sel.marked(b.w.ID)), -compareWorkerIDs(a.w.ID, b.w.ID))
 }
 
 // takeExcess chooses, per zone, as many candidates as the zone holds live workers above the base.

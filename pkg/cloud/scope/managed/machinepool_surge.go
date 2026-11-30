@@ -98,8 +98,11 @@ const (
 var removeWorkerTakesFailedWorkers = RemoveWorkerTakesFailedWorkers
 
 // surgeCycleRecord is the value of the surge-cycle annotation: the facts of a cycle IBM's state cannot give back.
+// SizePerZoneBefore is a pointer so that an explicit 0 is told apart from a value written without it (a cycle recorded
+// before the field existed), which is read with baseSizePerZone in its place (surgeCycle.sizeBefore).
 type surgeCycleRecord struct {
 	BaseSizePerZone    int32  `json:"baseSizePerZone"`
+	SizePerZoneBefore  *int32 `json:"sizePerZoneBefore,omitempty"`
 	SurgePerZone       int32  `json:"surgePerZone"`
 	NewestWorkerBefore string `json:"newestWorkerBefore"`
 	ResizeRequestTime  string `json:"resizeRequestTime,omitempty"`
@@ -109,6 +112,9 @@ type surgeCycleRecord struct {
 func encodeSurgeAnnotation(rec infrav1.SurgeCycleStatus) (string, error) {
 	value := surgeCycleRecord{BaseSizePerZone: rec.BaseSizePerZone, SurgePerZone: rec.SurgePerZone,
 		NewestWorkerBefore: rec.NewestWorkerBefore}
+	if rec.SizePerZoneBefore != 0 {
+		value.SizePerZoneBefore = ptr.To(rec.SizePerZoneBefore)
+	}
 	if !rec.ResizeRequestTime.IsZero() {
 		value.ResizeRequestTime = rfc3339(rec.ResizeRequestTime.Time)
 	}
@@ -120,13 +126,17 @@ func encodeSurgeAnnotation(rec infrav1.SurgeCycleStatus) (string, error) {
 }
 
 // ParseSurgeAnnotation reads the surge-cycle annotation. A value without resizeRequestTime is read with now, the safe
-// side: the cycle is then kept for one more DisruptionSettleDelay before it counts as over. It is pure.
+// side: the cycle is then kept for one more DisruptionSettleDelay before it counts as over. A value without
+// sizePerZoneBefore (written before the field existed) leaves it 0, and the cycle then reads baseSizePerZone in its
+// place, the safe side as well: a growth of the MachinePool folded into the cycle then reads as a worker the pool lost,
+// so every removal of the cycle keeps the availability bound. It is pure.
 //
 // Parameters:
 //   - value: the annotation's value.
 //   - now: the controller's clock reading.
 //
-// It returns an error naming what is wrong when the value does not parse or names a base or surge below 1 or no worker.
+// It returns an error naming what is wrong when the value does not parse, names a base or surge below 1 or no worker,
+// or names a sizePerZoneBefore below 1 or above the base (a cycle only ever raises its base).
 func ParseSurgeAnnotation(value string, now time.Time) (infrav1.SurgeCycleStatus, error) {
 	var rec surgeCycleRecord
 	decoder := json.NewDecoder(strings.NewReader(value))
@@ -139,8 +149,12 @@ func ParseSurgeAnnotation(value string, now time.Time) (infrav1.SurgeCycleStatus
 			"a surge of at least 1 and a worker ID", infrav1.SurgeCycleAnnotation, rec.BaseSizePerZone, rec.SurgePerZone,
 			rec.NewestWorkerBefore)
 	}
-	out := infrav1.SurgeCycleStatus{BaseSizePerZone: rec.BaseSizePerZone, SurgePerZone: rec.SurgePerZone,
-		NewestWorkerBefore: rec.NewestWorkerBefore}
+	if before := rec.SizePerZoneBefore; before != nil && (*before < 1 || *before > rec.BaseSizePerZone) {
+		return infrav1.SurgeCycleStatus{}, fmt.Errorf("annotation %s names sizePerZoneBefore %d with base %d; want a size "+
+			"of at least 1 and at most the base", infrav1.SurgeCycleAnnotation, *before, rec.BaseSizePerZone)
+	}
+	out := infrav1.SurgeCycleStatus{BaseSizePerZone: rec.BaseSizePerZone, SizePerZoneBefore: ptr.Deref(rec.SizePerZoneBefore, 0),
+		SurgePerZone: rec.SurgePerZone, NewestWorkerBefore: rec.NewestWorkerBefore}
 	out.ResizeRequestTime.Time = now
 	if rec.ResizeRequestTime != "" {
 		sent, err := time.Parse(time.RFC3339, rec.ResizeRequestTime)
@@ -503,8 +517,10 @@ func (c *surgeCycle) start(ctx context.Context) Outcome {
 	}
 	s.Pool.Status.Disruption = infrav1.WorkerDisruptionStatus{Operation: infrav1.WorkerDisruptionOperationSurge,
 		Phase: infrav1.WorkerDisruptionPhaseSurging, WorkerIDs: plan.PlannedVictims,
-		Surge: infrav1.SurgeCycleStatus{BaseSizePerZone: clampInt32(c.desired), SurgePerZone: clampInt32(plan.SurgePerZone),
-			NewestWorkerBefore: plan.NewestWorkerBefore, ResizeRequestTime: metav1.NewTime(c.now),
+		// PlanSurgeCycle started the cycle only with every zone at c.desired live workers: the size before the cycle.
+		Surge: infrav1.SurgeCycleStatus{BaseSizePerZone: clampInt32(c.desired), SizePerZoneBefore: clampInt32(c.desired),
+			SurgePerZone: clampInt32(plan.SurgePerZone), NewestWorkerBefore: plan.NewestWorkerBefore,
+			ResizeRequestTime:   metav1.NewTime(c.now),
 			TargetWorkerVersion: s.Pool.Status.TargetWorkerVersion,
 			Cycle:               SurgeCycleNumber(infrav1.SurgeCycleStatus{}, s.Pool.Status.Rollout.CompletedCycles)}}
 	c.report(ReasonSurging, fmt.Sprintf("asking IBM to grow the pool from %d to %d workers per zone for %d of %d due "+
@@ -1088,10 +1104,12 @@ func (c *surgeCycle) versionNotes(ids []string) string {
 
 // chooseVictims chooses the cycle's victims (SelectSurgeVictims) and starts their removal: the due workers and own
 // workers of every zone's excess and the maxUnavailable extras, or, for a give-back (giveBack set), only the cycle's own
-// workers. A choice the availability bound blocks waits in Surging with the token released; an empty choice goes to the
-// resize back. Marked workers that are not chosen are uncordoned. A give-back is chosen without the bound (ownOnlyInput)
-// and goes only while ownRemovalAllowed: once a worker the pool had before the cycle is gone (a cycle rebuilt after
-// clusterctl move whose removal IBM had taken in part), it waits in Surging as a blocked choice does.
+// workers, its failed and unavailable ones first (a zone that keeps some of them after a growth of the MachinePool was
+// folded in keeps its working ones). A choice the availability bound blocks waits in Surging with the token released;
+// an empty choice goes to the resize back. Marked workers that are not chosen are uncordoned. A give-back is chosen
+// without the bound (ownOnlyInput) and goes only while ownRemovalAllowed: once a worker the pool had before the cycle
+// is gone (a cycle rebuilt after clusterctl move whose removal IBM had taken in part), it waits in Surging as a blocked
+// choice does; a fold alone is no such loss (poolWorkerGone).
 func (c *surgeCycle) chooseVictims(ctx context.Context, giveBack *SurgeCycleStep) Outcome {
 	s := c.s
 	rec := c.record()
@@ -1525,7 +1543,7 @@ func (c *surgeCycle) boundHolds(victims []string) bool {
 }
 
 // poolWorkerGone reports whether a worker the pool had before the cycle is gone: a zone of the cycle holds fewer live
-// workers that are not the cycle's own than the cycle's base (status.disruption.surge.baseSizePerZone). That is the
+// workers that are not the cycle's own than the pool held in every zone when the cycle began (sizeBefore). That is the
 // case once IBM took the removal of a due worker of the cycle (its zone then counts on the cycle's new worker in its
 // place), and also after another actor removed or replaced a worker of the pool.
 //
@@ -1537,10 +1555,17 @@ func (c *surgeCycle) boundHolds(victims []string) bool {
 // would, for example when the new worker in the zone of the removed one turned unavailable since. From then on every
 // removal of the cycle keeps the bound (ownRemovalAllowed).
 //
-// It reads IBM's listing only, so a cycle rebuilt from the surge-cycle annotation after clusterctl move, which knows
-// neither its victims nor what IBM took, decides as the cycle before the move would. A growth of the MachinePool folded
-// into the cycle raises the base above the workers the pool had, so after a fold it reports true as well: the cycle's
-// own removals then keep the bound of the larger desired size, the size the MachinePool asks for.
+// It compares against the size the cycle began with, never against the base: a growth of the MachinePool folded into
+// the cycle (FollowSurgeCycle's NewBase, or the resize back's raiseBase) raises the base above the workers the pool
+// had, and compared against it every zone would read as one that lost a worker. A give-back after a fold would then keep
+// the bound of the larger size and wait without end for a broken worker it does not remove, or for the failed new
+// worker it gives back for. Without the cycle the MachinePool's growth would have added new workers to the same old
+// ones, so the give-back after a fold, which keeps every old worker and the zone's best new ones (SelectSurgeVictims
+// gives back the failed and unavailable ones first), leaves the pool no worse off than that growth would.
+//
+// It reads IBM's listing and the record only, so a cycle rebuilt from the surge-cycle annotation after clusterctl move,
+// which carries the size before the cycle but neither its victims nor what IBM took, decides as the cycle before the
+// move would.
 func (c *surgeCycle) poolWorkerGone() bool {
 	ro, rec := c.ro, c.record()
 	before := make(map[string]int64, len(c.zones))
@@ -1550,12 +1575,25 @@ func (c *surgeCycle) poolWorkerGone() bool {
 			before[w.Zone]++
 		}
 	}
+	size := c.sizeBefore()
 	for _, z := range c.zones {
-		if before[z] < int64(rec.BaseSizePerZone) {
+		if before[z] < size {
 			return true
 		}
 	}
 	return false
+}
+
+// sizeBefore is the pool's size per zone when the cycle began (status.disruption.surge.sizePerZoneBefore), which every
+// zone then held (PlanSurgeCycle starts a cycle only from a pool exactly at the MachinePool's size), or, for a cycle
+// recorded without it, the base (baseSizePerZone): the safe side, since a base a fold raised only makes poolWorkerGone
+// report true sooner, and every removal of the cycle then keeps the availability bound.
+func (c *surgeCycle) sizeBefore() int64 {
+	rec := c.record()
+	if rec.SizePerZoneBefore > 0 {
+		return int64(rec.SizePerZoneBefore)
+	}
+	return int64(rec.BaseSizePerZone)
 }
 
 // ownRemovalAllowed reports whether a removal of the cycle's own workers only (a give-back, the extra round of
@@ -2081,13 +2119,13 @@ func (c *surgeCycle) removingWorkers() []string {
 // worker another actor added. The resize back never goes above the base for them: the cycle would end with IBM's pool
 // above the MachinePool's size, and the normal scale-down would then remove a worker in its own order, one that is not
 // due included. Instead the cycle's own workers above the base are removed by name, in one round
-// (status.disruption.surge.extraRemovalRounds), newest first; a zone whose excess that round cannot cover, or that IBM
-// fills again after it, holds the cycle with the Cluster's disruption token released and the record and annotation
-// kept: SurgeWorkerFailed while the excess is a failed surge worker removeWorker does not take, WaitingForPoolSize
-// otherwise. The cycle goes on once every zone holds the base again. The round is recorded only once it has started
-// (startRemoval: the token held and the victims recorded in phase Draining), so that a round the token or the uncordon
-// of unchosen workers holds is not taken for one that ran. It returns handled false when no zone holds more than the
-// base.
+// (status.disruption.surge.extraRemovalRounds), broken ones first, then newest first (SelectSurgeVictims); a zone whose
+// excess that round cannot cover, or that IBM fills again after it, holds the cycle with the Cluster's disruption token
+// released and the record and annotation kept: SurgeWorkerFailed while the excess is a failed surge worker removeWorker
+// does not take, WaitingForPoolSize otherwise. The cycle goes on once every zone holds the base again. The round is
+// recorded only once it has started (startRemoval: the token held and the victims recorded in phase Draining), so that
+// a round the token or the uncordon of unchosen workers holds is not taken for one that ran. It returns handled false
+// when no zone holds more than the base.
 //
 // A zone also holds more than the base when the cycle left out a victim IBM did not take (narrowAfterCall): the zone
 // then keeps that worker and the cycle's new one. The round gives the new one back, never the left-out worker, and,

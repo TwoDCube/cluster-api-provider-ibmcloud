@@ -572,10 +572,67 @@ func TestSelectSurgeVictims(t *testing.T) {
 	})
 }
 
+// TestSelectSurgeVictimsOwnOrder is the decision table of the order in which a zone gives back the cycle's own workers
+// when it keeps some of them: a growth of the MachinePool from 2 to 3 workers per zone folded into a cycle with the
+// watermark ad, so that each zone holds its 2 old workers and 2 new ones (ba and bc in us-south-1, bb and bd in
+// us-south-2) and gives one new worker back. Nothing is due, and MaxUnavailable covers the pool, as for a give-back
+// (ownOnlyInput). A failed new worker goes first, then one that is not available otherwise, then a marked one, then the
+// newest: a give-back for a failed or stuck worker removes that worker and keeps a working one.
+func TestSelectSurgeVictimsOwnOrder(t *testing.T) {
+	zones := []string{"us-south-1", "us-south-2"}
+	newWorkers := []kubernetesservice.Worker{poolWorker("kube-c-p-ba", "us-south-1", WorkerStateDeployed, "normal"),
+		poolWorker("kube-c-p-bb", "us-south-2", WorkerStateDeployed, "normal"),
+		poolWorker("kube-c-p-bc", "us-south-1", WorkerStateDeployed, "normal"),
+		poolWorker("kube-c-p-bd", "us-south-2", WorkerStateDeployed, "normal")}
+	for _, tc := range []struct {
+		name     string
+		failed   []string
+		notReady []string
+		marked   []string
+		want     SurgeVictims
+	}{
+		{name: "every new worker available: the newest of each zone",
+			want: SurgeVictims{Victims: []string{"kube-c-p-bc", "kube-c-p-bd"}, OwnSurplus: []string{"kube-c-p-bc", "kube-c-p-bd"}}},
+		{name: "a failed new worker goes before a newer working one", failed: []string{"kube-c-p-bb"},
+			want: SurgeVictims{Victims: []string{"kube-c-p-bb", "kube-c-p-bc"}, OwnSurplus: []string{"kube-c-p-bb", "kube-c-p-bc"}}},
+		{name: "a new worker without a Ready Node goes before a newer working one", notReady: []string{"kube-c-p-ba"},
+			want: SurgeVictims{Victims: []string{"kube-c-p-ba", "kube-c-p-bd"}, OwnSurplus: []string{"kube-c-p-ba", "kube-c-p-bd"}}},
+		{name: "a failed new worker goes before one that is only not available", failed: []string{"kube-c-p-ba"},
+			notReady: []string{"kube-c-p-bc"},
+			want:     SurgeVictims{Victims: []string{"kube-c-p-ba", "kube-c-p-bd"}, OwnSurplus: []string{"kube-c-p-ba", "kube-c-p-bd"}}},
+		{name: "an unavailable new worker goes before a marked one, which is uncordoned", notReady: []string{"kube-c-p-ba"},
+			marked: []string{"kube-c-p-bc"},
+			want: SurgeVictims{Victims: []string{"kube-c-p-ba", "kube-c-p-bd"}, OwnSurplus: []string{"kube-c-p-ba", "kube-c-p-bd"},
+				Unchosen: []string{"kube-c-p-bc"}}},
+		{name: "among working new workers a marked one goes before the newest", marked: []string{"kube-c-p-bb"},
+			want: SurgeVictims{Victims: []string{"kube-c-p-bb", "kube-c-p-bc"}, OwnSurplus: []string{"kube-c-p-bb", "kube-c-p-bc"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			workers := append(surgePool(2, zones...), newWorkers...)
+			for i := range workers {
+				if slices.Contains(tc.failed, workers[i].ID) {
+					workers[i].ActualState = "provision_failed"
+				}
+			}
+			ready := readyAll(workers)
+			for _, id := range append(slices.Clone(tc.failed), tc.notReady...) {
+				delete(ready, id)
+			}
+			got, err := SelectSurgeVictims(SurgeVictimsInput{Workers: workers, PoolID: poolTestPoolID, Zones: zones,
+				BaseSizePerZone: 3, NewestWorkerBefore: "kube-c-p-ad", MaxUnavailable: 6, ReadySince: ready, Now: poolTestNow,
+				Marked: tc.marked})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(got).To(Equal(tc.want))
+		})
+	}
+}
+
 // TestSelectSurgeVictimsProperties checks the safety properties over generated listings: a victim is always due or the
 // cycle's own (the due-only rule); the available workers that stay are at least the desired workers minus
 // maxUnavailable, or nothing is chosen (the availability bound); no zone loses more than its excess plus the extras;
-// and with every worker available and maxUnavailable 0 a cycle is never blocked.
+// with every worker available and maxUnavailable 0 a cycle is never blocked; and no zone gives back an available new
+// worker of the cycle while it keeps one that is not available.
 func TestSelectSurgeVictimsProperties(t *testing.T) {
 	zones := []string{"z1", "z2", "z3"}
 	rng := rand.New(rand.NewPCG(28, 11)) //nolint:gosec // G404: reproducible test inputs, not security relevant
@@ -645,6 +702,20 @@ func TestSelectSurgeVictimsProperties(t *testing.T) {
 			g.Expect(slices.Contains(marked, id)).To(BeTrue(), "only marked workers are uncordoned: %s", id)
 		}
 		g.Expect(int64(len(got.Extras))).To(BeNumerically("<=", u))
+		// No broken new worker kept for a working one: a zone never gives back an available new worker of the cycle while
+		// it keeps one that is not available.
+		for _, victim := range got.OwnSurplus {
+			v, _ := workerByID(workers, victim)
+			if !workerAvailable(v, ready, 0, poolTestNow) {
+				continue
+			}
+			for _, w := range workers {
+				if w.Zone == v.Zone && surgeWorkerOfCycle(w.ID, watermark) && !slices.Contains(got.Victims, w.ID) {
+					g.Expect(workerAvailable(w, ready, 0, poolTestNow)).To(BeTrue(),
+						"zone %s gives back the available %s and keeps the unavailable %s", v.Zone, victim, w.ID)
+				}
+			}
+		}
 	}
 }
 
@@ -1225,15 +1296,19 @@ func TestSurgeWorkerNotApplied(t *testing.T) {
 	g.Expect(SurgeWorkerNotApplied(worker("1.36.5_1545", "1.36.5_1545", "UBUNTU_20_64"), in)).To(BeTrue(), "another operating system")
 }
 
-// TestParseSurgeAnnotation covers the annotation's round trip and its validation.
+// TestParseSurgeAnnotation covers the annotation's round trip and its validation: a value without resizeRequestTime or
+// without sizePerZoneBefore (written before the field existed) is read on the safe side, and a sizePerZoneBefore below
+// 1 or above the base (which a cycle only ever raises) is refused.
 func TestParseSurgeAnnotation(t *testing.T) {
 	g := NewWithT(t)
 	rec := surgeRecord(poolTestNow.Truncate(time.Second))
+	rec.BaseSizePerZone, rec.SizePerZoneBefore = 3, 2 // a growth of the MachinePool from 2 to 3 folded in
 	encoded, err := encodeSurgeAnnotation(rec)
 	g.Expect(err).NotTo(HaveOccurred())
 	got, err := ParseSurgeAnnotation(encoded, poolTestNow.Add(time.Hour))
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(got.BaseSizePerZone).To(Equal(rec.BaseSizePerZone))
+	g.Expect(got.SizePerZoneBefore).To(Equal(int32(2)))
 	g.Expect(got.SurgePerZone).To(Equal(rec.SurgePerZone))
 	g.Expect(got.NewestWorkerBefore).To(Equal(rec.NewestWorkerBefore))
 	g.Expect(got.ResizeRequestTime.Time).To(BeTemporally("==", rec.ResizeRequestTime.Time))
@@ -1241,10 +1316,19 @@ func TestParseSurgeAnnotation(t *testing.T) {
 	legacy, err := ParseSurgeAnnotation(`{"baseSizePerZone":1,"surgePerZone":1,"newestWorkerBefore":"w"}`, poolTestNow)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(legacy.ResizeRequestTime.Time).To(Equal(poolTestNow), "no request time reads as now, the safe side")
+	g.Expect(legacy.SizePerZoneBefore).To(BeZero(), "no size before the cycle: the cycle reads its base instead")
+	withoutSize := rec
+	withoutSize.SizePerZoneBefore = 0
+	encoded, err = encodeSurgeAnnotation(withoutSize)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(encoded).NotTo(ContainSubstring("sizePerZoneBefore"), "a record without the size writes none, never a 0")
 
 	for _, bad := range []string{`{`, `{"baseSizePerZone":0,"surgePerZone":1,"newestWorkerBefore":"w"}`,
 		`{"baseSizePerZone":1,"surgePerZone":1,"newestWorkerBefore":""}`, `{"baseSizePerZone":1,"surgePerZone":1,"newestWorkerBefore":"w","x":1}`,
-		`{"baseSizePerZone":1,"surgePerZone":1,"newestWorkerBefore":"w","resizeRequestTime":"yesterday"}`} {
+		`{"baseSizePerZone":1,"surgePerZone":1,"newestWorkerBefore":"w","resizeRequestTime":"yesterday"}`,
+		`{"baseSizePerZone":2,"sizePerZoneBefore":0,"surgePerZone":1,"newestWorkerBefore":"w"}`,
+		`{"baseSizePerZone":2,"sizePerZoneBefore":-1,"surgePerZone":1,"newestWorkerBefore":"w"}`,
+		`{"baseSizePerZone":2,"sizePerZoneBefore":3,"surgePerZone":1,"newestWorkerBefore":"w"}`} {
 		_, err := ParseSurgeAnnotation(bad, poolTestNow)
 		g.Expect(err).To(MatchError(ContainSubstring(infrav1.SurgeCycleAnnotation)), bad)
 	}
