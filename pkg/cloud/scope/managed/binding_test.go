@@ -864,6 +864,54 @@ func TestDecideBindingRow5(t *testing.T) {
 			mutate: func(in *BindingInput) {
 				in.Endpoint = controlplanev1.APIEndpoint{Host: "c999.eu-de.containers.cloud.ibm.com", Port: 30101}
 			}},
+		// Delete mode (rows 5b and 7b): the same name, the same resource group and the recorded endpoint are the strongest
+		// evidence a lookup by name gives, so a cluster CAPIBM cannot prove keeps the finalizer (OwnershipNotProven), never
+		// row 7's removal without a DELETE.
+		{name: "row5b_deleting_failing_proof_keeps_the_finalizer", action: BindingTerminal, row: "5b",
+			reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedOwnershipNotProvenReason,
+			message: "IBM cluster example-test-cluster-probe-iks (ID iksclusterid00000001, created 2026-11-16T03:05:33+0000), whose masterURL " +
+				"matches spec.controlPlaneEndpoint, passes the candidate checks, but CAPIBM cannot prove that this control " +
+				"plane owns it: the Secret's credential did not pass the cluster-admin access review on it (the API server did " +
+				"not answer). CAPIBM does not delete it and keeps the finalizer " + controlplanev1.IBMCloudManagedControlPlaneFinalizer +
+				". Put a fresh admin kubeconfig of that cluster (ibmcloud ks cluster config --admin) into the kubeconfig Secret, " +
+				"and CAPIBM deletes the cluster once the proof passes; or, if it belongs to this Cluster, delete it in IBM Cloud, " +
+				"and CAPIBM removes the finalizer once IBM no longer lists it alive; otherwise remove the finalizer by hand, " +
+				"which leaves the IBM cluster running",
+			mutate: func(in *BindingInput) {
+				in.Proof, in.ProofFailure, in.Deleting = OwnershipProofFailed, "the API server did not answer", true
+			}},
+		{name: "row5b_deleting_proof_not_attempted_asks_for_it", action: BindingTerminal, row: "5b", proofNeeded: true,
+			reason:  controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedOwnershipNotProvenReason,
+			message: "owns it: the cluster-admin access review with the Secret's credential has not run. CAPIBM does not delete it",
+			mutate:  func(in *BindingInput) { in.Deleting = true }},
+		{name: "row5b_deleting_wins_over_an_attempt_of_unknown_outcome", action: BindingTerminal, row: "5b",
+			reason:  controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedOwnershipNotProvenReason,
+			message: "Put a fresh admin kubeconfig of that cluster",
+			mutate: func(in *BindingInput) {
+				in.Proof, in.Deleting = OwnershipProofFailed, true
+				in.Intent = bindingUnknownIntent(bindingCreated.Add(-time.Minute), bindingCreated.Add(time.Minute))
+			}},
+		{name: "row7b_deleting_stale_endpoint_keeps_the_finalizer", action: BindingTerminal, row: "7b",
+			reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedOwnershipNotProvenReason,
+			message: "IBM cluster example-test-cluster-probe-iks (ID iksclusterid00000001, created 2026-11-16T03:05:33+0000) " +
+				"(spec.controlPlaneEndpoint c999.eu-de.containers.cloud.ibm.com:30101 does not match its control plane URL " +
+				"https://c111.eu-de.containers.cloud.ibm.com:30101; IBM never gives a control plane URL to another cluster, but it can " +
+				"move a cluster's control plane, for example to port 443 when an OpenShift control plane goes from 4.21 to 4.22, so it may " +
+				"still be the cluster this control plane recorded) passes the candidate checks, but CAPIBM cannot prove that this " +
+				"control plane owns it. CAPIBM does not delete it and keeps the finalizer " +
+				controlplanev1.IBMCloudManagedControlPlaneFinalizer + ". If it belongs to this Cluster, delete it in IBM Cloud",
+			mutate: func(in *BindingInput) {
+				in.Endpoint = controlplanev1.APIEndpoint{Host: "c999.eu-de.containers.cloud.ibm.com", Port: 30101}
+				in.Proof, in.Deleting = OwnershipProofProven, true
+			}},
+		{name: "row7_deleting_wrong_resource_group_is_still_row_7", action: BindingTerminal, row: "7",
+			reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedClusterNameConflictReason,
+			mutate: func(in *BindingInput) {
+				in.ResourceGroupID, in.Proof, in.Deleting = "fedcba9876543210fedcba9876543210", OwnershipProofFailed, true
+			}},
+		{name: "row7_deleting_switched_off_keeps_row_7", adoptOff: true, action: BindingTerminal, row: "7",
+			reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedClusterNameConflictReason,
+			mutate: func(in *BindingInput) { in.Proof, in.Deleting = OwnershipProofFailed, true }},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
