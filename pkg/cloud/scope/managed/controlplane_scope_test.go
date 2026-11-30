@@ -232,6 +232,15 @@ func TestControlPlaneClassifyCall(t *testing.T) {
 			wantMessage: "IBM Cloud refused getting IBM cluster dev with HTTP 403: the credentials of the CAPIBM " +
 				"controller identity need the Administrator platform role and the Manager service role of Kubernetes Service on " +
 				"resource group 0123456789abcdef0123456789abcdef; the IAM page of the managed Kubernetes book lists every role"},
+		// IBM's 404 A0022 (the resource group of X-Auth-Resource-Group, observed on IBM Cloud 2026-11-29) is a refusal too,
+		// with its own status and the resource group named first.
+		{name: "404 A0022", err: apiError(http.StatusNotFound, "A0022"),
+			wantReason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedPermissionDeniedReason, wantKind: OutcomeTerminal,
+			wantMessage: "IBM Cloud refused getting IBM cluster dev with HTTP 404 (IBM code A0022): IBM does not find resource " +
+				"group 0123456789abcdef0123456789abcdef, or the credentials of the CAPIBM controller identity cannot see it; check " +
+				"spec.resourceGroup.id of the IBMCloudManagedCluster and that the credentials have the Administrator platform " +
+				"role and the Manager service role of Kubernetes Service on that resource group; the IAM page of the managed " +
+				"Kubernetes book lists every role"},
 		{name: "429", err: apiError(http.StatusTooManyRequests, ""),
 			wantReason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedIBMAPIErrorReason, wantKind: OutcomeRateLimited,
 			wantTransient: true, wantMessage: "IBM Cloud rate limited CAPIBM (HTTP 429) while getting IBM cluster dev; CAPIBM retries"},
