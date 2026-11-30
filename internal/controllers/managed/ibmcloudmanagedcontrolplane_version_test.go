@@ -288,20 +288,29 @@ func TestControlPlaneMasterUpdateRequest(t *testing.T) {
 		expectMasterUpdate(g, f.controlPlane().Status.MasterUpdate, masterRecorded("4.22_openshift", 0, 1))
 	})
 
-	t.Run("409 already requested is UpgradePending", func(t *testing.T) {
-		g := NewWithT(t)
-		f := newMasterFixture(t, "1.37", nil)
-		f.expectUpgrades()
-		f.expectRequest(cpCluster("normal"), nil, "1.37", ibmError(kubernetesservice.OpUpdateMaster, http.StatusConflict, ""))
+	// IBM's 409 says that some update is pending (E0118 to any updateMaster while one is, observed on IBM Cloud
+	// 2026-11-29), not that it is this request: UpgradePending with the request on record but without acceptedTime, which
+	// row 1 records once IBM shows the requested minor as its target.
+	for _, code := range []string{"", "E0118"} {
+		name := strings.TrimSpace("409 " + code)
+		t.Run(name+" already requested is UpgradePending without acceptedTime", func(t *testing.T) {
+			g := NewWithT(t)
+			f := newMasterFixture(t, "1.37", nil)
+			f.expectUpgrades()
+			f.expectRequest(cpCluster("normal"), nil, "1.37", ibmError(kubernetesservice.OpUpdateMaster, http.StatusConflict, code))
 
-		result, err := f.reconcile()
+			result, err := f.reconcile()
 
-		g.Expect(err).NotTo(HaveOccurred(), "a 409 is never an error")
-		expectRequeue(g, result, 2*time.Minute)
-		upToDate, rolling := f.masterConditions()
-		g.Expect(upToDate.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradePendingReason))
-		g.Expect(rolling.Status).To(Equal(metav1.ConditionTrue))
-	})
+			g.Expect(err).NotTo(HaveOccurred(), "a 409 is never an error")
+			expectRequeue(g, result, 2*time.Minute)
+			upToDate, rolling := f.masterConditions()
+			g.Expect(upToDate.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradePendingReason))
+			g.Expect(rolling.Status).To(Equal(metav1.ConditionTrue))
+			expectMasterUpdate(g, f.controlPlane().Status.MasterUpdate, masterRecorded("1.37", 0, 1))
+			g.Expect(f.controlPlane().Status.MasterUpdate.AcceptedTime.IsZero()).To(BeTrue(),
+				"the 409 does not say that IBM took this request")
+		})
+	}
 
 	// IBM's refusals of a request while a CA rotation starts or the master refreshes (observed on IBM Cloud 2026-11-26):
 	// IBM took nothing. The record of the request stays with the Held condition until IBM's state shows the hold, which

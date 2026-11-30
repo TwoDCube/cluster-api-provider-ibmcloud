@@ -518,8 +518,8 @@ func (s *ControlPlaneScope) afterOutboundRequest(ctx context.Context, clients *c
 		logIBMRefusal(ctx, &controlPlaneCallError{identity: clients.identity, op: kubernetesservice.OpSetOutboundTrafficProtection,
 			action: callAction, err: err})
 		return refusal(controlplanev1.IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDatePermissionDeniedReason,
-			fmt.Sprintf("%s; CAPIBM asks again at %s", cpPermissionDeniedMessage(clients.identity.Description, callAction, cpIBMCode(err),
-				s.InfraCluster.Spec.ResourceGroup.ID), bindingTime(retryAt)))
+			fmt.Sprintf("%s; CAPIBM asks again at %s", cpPermissionDeniedMessage(clients.identity.Description, callAction, cpIBMStatus(err),
+				cpIBMCode(err), s.InfraCluster.Spec.ResourceGroup.ID), bindingTime(retryAt)))
 	case class == kubernetesservice.ClassRateLimited:
 		decideAgain(change)
 		return outboundStep{outcome: RateLimited(kubernetesservice.RateLimitBackoff(err))}

@@ -1125,6 +1125,95 @@ func TestCARotationRolloutFrom(t *testing.T) {
 	now := cutoff.Add(2 * time.Hour)
 	g.Expect(caRotationReplacementOf("", cutoff.Add(time.Minute), from, now)).To(Equal(caWaitsForRollout))
 	g.Expect(caRotationReplacementOf("", from, from, now)).To(Equal(caReplacedByRollout))
+
+	// A pool whose counted workers all have a Node older than the cutoff (workersByListing 0) is replaced by any
+	// rollout.after at or after the cutoff, also after a late listing; a pool that did not report the count is asked for
+	// the later time, which replaces every worker it may count.
+	late := cutoff.Add(45 * time.Minute)
+	g.Expect(caPoolRolloutFrom(cutoff, late, ptr.To[int32](0))).To(Equal(cutoff))
+	g.Expect(caPoolRolloutFrom(cutoff, late, ptr.To[int32](1))).To(Equal(late))
+	g.Expect(caPoolRolloutFrom(cutoff, late, nil)).To(Equal(late), "an older report without the count")
+	g.Expect(caPoolRolloutFrom(cutoff, cutoff.Add(-5*time.Second), ptr.To[int32](2))).To(Equal(cutoff), "a listing before the cutoff")
+}
+
+// TestDecideCARotationRolloutTimePerPool: after a clusterctl move the control plane lists the cluster's workers only
+// at ready_for_rotation, well after the cutoff. Each Manual pool is asked for the time its own counted workers need
+// (caPoolRolloutFrom): the cutoff when the Nodes date them all, so that a spec.rollout.after set after the cutoff
+// before the move, which already replaces them, counts as replacing (no WaitingForWorkerRollout, no request for a
+// later time that would replace again the workers replaced since the cutoff); the listing's time only for a pool with
+// a worker that the listing alone counts (one that never joined).
+func TestDecideCARotationRolloutTimePerPool(t *testing.T) {
+	load := func(step string) *kubernetesservice.Cluster {
+		c := loadCluster(t, "roks-getCluster-ca-"+step+".json")
+		return &c
+	}
+	rotateAfter := time.Date(2026, 11, 26, 0, 55, 0, 0, time.UTC)
+	cutoff := time.Date(2026, 11, 26, 1, 45, 6, 0, time.UTC)
+	now := time.Date(2026, 11, 26, 3, 0, 0, 0, time.UTC) // the listing's time: CAPIBM lists the workers at its first look
+	beforeMove := cutoff.Add(15 * time.Minute)
+	// decide returns the condition for the managed pools of IBM pools p1, p2 and p3, after the record without a start
+	// (as after a move) took its listing.
+	decide := func(t *testing.T, managed ...CARotationPool) metav1.Condition {
+		t.Helper()
+		g := NewWithT(t)
+		listed, err := DecideCARotation(CARotationInput{RotateAfter: rotateAfter, Cluster: load("ready_for_rotation"), Now: now,
+			Workers: CARotationClusterWorkers{Listed: true, IBM: loadWorkers(t, "roks-getWorkers-normal.json")}})
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(listed.Record.Workers.ListTime.Time).To(Equal(now))
+		g.Expect(listed.Record.ReplaceWorkersCreatedBefore.Time).To(Equal(cutoff))
+		pools := CARotationPools{Listed: true, IBM: []kubernetesservice.WorkerPool{{ID: "p1", Name: "default", SizePerZone: 2},
+			{ID: "p2", Name: "spare", SizePerZone: 1}, {ID: "p3", Name: "gpu", SizePerZone: 1}}, Managed: managed}
+		action, err := DecideCARotation(CARotationInput{RotateAfter: rotateAfter, Record: listed.Record, Cluster: load("ready_for_rotation"),
+			Pools: pools, Now: now})
+		g.Expect(err).NotTo(HaveOccurred())
+		return action.Condition
+	}
+	report := func(left int32, byListing *int32) infrav1.PoolCARotationStatus {
+		return infrav1.PoolCARotationStatus{WorkersCreatedBefore: metav1.NewTime(cutoff), WorkersToReplace: ptr.To(left),
+			WorkersByListing: byListing}
+	}
+
+	t.Run("a pool whose Nodes date every worker counts its rollout.after after the cutoff as replacing", func(t *testing.T) {
+		g := NewWithT(t)
+		c := decide(t, CARotationPool{Name: "dev-default", PoolID: "p1", RolloutAfter: beforeMove, Report: report(2, ptr.To[int32](0))})
+		g.Expect(c.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateReplacingWorkersReason))
+		g.Expect(c.Message).To(ContainSubstring("left: dev-default: 2 workers"))
+		g.Expect(c.Message).NotTo(ContainSubstring("waiting for its spec.rollout.after"))
+		g.Expect(c.Message).NotTo(ContainSubstring("set spec.rollout.after"))
+	})
+
+	t.Run("each waiting pool is asked for its own time", func(t *testing.T) {
+		g := NewWithT(t)
+		c := decide(t,
+			CARotationPool{Name: "dev-default", PoolID: "p1", RolloutAfter: beforeMove, Report: report(2, ptr.To[int32](0))},
+			CARotationPool{Name: "dev-spare", PoolID: "p2", RolloutAfter: beforeMove, Report: report(1, ptr.To[int32](1))},
+			CARotationPool{Name: "dev-gpu", PoolID: "p3", Report: report(1, ptr.To[int32](0))})
+		g.Expect(c.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateReplacingWorkersReason),
+			"dev-default replaces its workers")
+		g.Expect(c.Message).To(ContainSubstring("left: dev-default: 2 workers, dev-gpu: 1 worker, waiting for its spec.rollout.after " +
+			"(Manual policy), dev-spare: 1 worker, waiting for its spec.rollout.after (Manual policy); CAPIBM replaces no worker of " +
+			"a Manual pool on its own: set spec.rollout.after of dev-gpu to a time after 2026-11-26T01:45:06Z, and of dev-spare " +
+			"to a time after 2026-11-26T03:00:00Z (when CAPIBM listed the cluster's workers for the rotation; the cutoff is " +
+			"2026-11-26T01:45:06Z), which replaces the workers"))
+	})
+
+	t.Run("pools with the same time are named together", func(t *testing.T) {
+		g := NewWithT(t)
+		c := decide(t,
+			CARotationPool{Name: "dev-default", PoolID: "p1", Report: report(2, ptr.To[int32](0))},
+			CARotationPool{Name: "dev-gpu", PoolID: "p3", Report: report(1, ptr.To[int32](0))})
+		g.Expect(c.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForWorkerRolloutReason))
+		g.Expect(c.Message).To(ContainSubstring("set spec.rollout.after of dev-default, dev-gpu to a time after " +
+			"2026-11-26T01:45:06Z, which replaces the workers"))
+	})
+
+	t.Run("a report without the count is asked for the listing's time, as before", func(t *testing.T) {
+		g := NewWithT(t)
+		c := decide(t, CARotationPool{Name: "dev-default", PoolID: "p1", RolloutAfter: beforeMove, Report: report(2, nil)})
+		g.Expect(c.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForWorkerRolloutReason))
+		g.Expect(c.Message).To(ContainSubstring("set spec.rollout.after of dev-default to a time after 2026-11-26T03:00:00Z " +
+			"(when CAPIBM listed the cluster's workers for the rotation; the cutoff is 2026-11-26T01:45:06Z)"))
+	})
 }
 
 // TestDecideCARotationROKS runs the decision over the ROKS 4.22 captures of the same night: the same rows, other dates.
@@ -1302,6 +1391,15 @@ func TestCARotationCallOutcome(t *testing.T) {
 			wantReason: "RotationRefused", wantRecheck: sent.Add(caRefusalRetry),
 			wantMessage: []string{"IBM Cloud refused asking for a new CA of IBM cluster iksclusterid00000001 with HTTP 403 (IBM code " +
 				"E0033): the credentials of the CAPIBM controller identity need", "CAPIBM asks again at " + refusalAgain}},
+		// IBM's 404 A0022 (the resource group of the request, observed on IBM Cloud 2026-11-29) names its own status and the
+		// resource group, never a 403.
+		{name: "404 A0022 to createCA is RotationRefused naming the resource group", op: kubernetesservice.OpCreateCA,
+			err:    described(kubernetesservice.OpCreateCA, http.StatusNotFound, "A0022", "The specified resource group cannot be found."),
+			action: create, wantHandled: true, wantTerminal: true, wantReason: "RotationRefused", wantRecheck: sent.Add(caRefusalRetry),
+			wantMessage: []string{"IBM Cloud refused asking for a new CA of IBM cluster iksclusterid00000001 with HTTP 404 (IBM code " +
+				"A0022, \"The specified resource group cannot be found.\"): IBM does not find resource group rg-1, or the " +
+				"credentials of the CAPIBM controller identity cannot see it; check spec.resourceGroup.id",
+				"CAPIBM asks again at " + refusalAgain}},
 		{name: "403 with a description quotes it after the code", op: kubernetesservice.OpCreateCA,
 			err:    described(kubernetesservice.OpCreateCA, http.StatusForbidden, "E0033", "You are not authorized to complete this action."),
 			action: create, wantHandled: true, wantTerminal: true, wantReason: "RotationRefused", wantRecheck: sent.Add(caRefusalRetry),

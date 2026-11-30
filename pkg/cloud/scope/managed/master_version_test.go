@@ -1186,7 +1186,8 @@ func TestDecideMasterAction(t *testing.T) {
 			in: func() MasterVersionInput {
 				in := fx.roks("4.22")
 				in.MasterUpdate = masterRequested("4.22_openshift", 15*time.Minute, 1)
-				refused := masterUpdateOutcome(kubernetesservice.ClassPermissionDenied, nil, in.MasterUpdate, "the CAPIBM controller identity")
+				refused := masterUpdateOutcome(kubernetesservice.ClassPermissionDenied, &kubernetesservice.APIError{Operation: kubernetesservice.OpUpdateMaster,
+					StatusCode: http.StatusForbidden}, in.MasterUpdate, "the CAPIBM controller identity")
 				in.CurrentUpToDate, in.Generation = masterCurrent(refused.Reason, refused.Message, masterGeneration), masterGeneration
 				return in
 			}},
@@ -1880,6 +1881,14 @@ func TestMasterInputFailure(t *testing.T) {
 			call: workersCall, err: answer(kubernetesservice.OpListWorkers, http.StatusForbidden, ""), wantReason: masterPermissionDeniedReason,
 			wantMessage: "IBM Cloud Kubernetes Service refused " + workersCall + " with HTTP 403, so the master update to 1.37 waits: " +
 				"the credentials of " + identity + " " + roles + "; " + retry},
+		// IBM's 404 A0022 (the resource group of the request, observed on IBM Cloud 2026-11-29) keeps its status and names
+		// the resource group before the roles.
+		{name: "404 A0022 to ListWorkers is PermissionDenied naming the resource group", in: iks, op: kubernetesservice.OpListWorkers,
+			call: workersCall, err: answer(kubernetesservice.OpListWorkers, http.StatusNotFound, "A0022"), wantReason: masterPermissionDeniedReason,
+			wantMessage: "IBM Cloud Kubernetes Service refused " + workersCall + " with HTTP 404 (IBM code A0022), so the master " +
+				"update to 1.37 waits: IBM does not find the cluster's resource group, or the credentials of " + identity +
+				" cannot see it; check spec.resourceGroup.id of the IBMCloudManagedCluster and that the credentials have the " +
+				"Administrator platform role and the Manager service role of Kubernetes Service on that resource group; " + retry},
 		{name: "ROKS names the OpenShift minor", in: func() MasterVersionInput { return fx.roks("4.22") },
 			op: kubernetesservice.OpListWorkers, call: workersCall, err: answer(kubernetesservice.OpListWorkers, http.StatusForbidden, "E3c1a"),
 			wantReason: masterPermissionDeniedReason,
@@ -2139,7 +2148,12 @@ func TestMasterUpdateDeniedPrefix(t *testing.T) {
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(outcome.Message).To(HavePrefix(masterUpdateDeniedPrefix(version)))
 	}
-	g.Expect(masterUpdateDeniedPrefix("1.37")).To(Equal("IBM Cloud Kubernetes Service refused the master update to 1.37 with HTTP 403"))
+	g.Expect(masterUpdateDeniedPrefix("1.37")).To(Equal("IBM Cloud Kubernetes Service refused the master update to 1.37 with HTTP "),
+		"the prefix ends before the status, so a 403 and IBM's 404 A0022 are both records of the refusal")
+	a0022 := &kubernetesservice.APIError{Operation: kubernetesservice.OpUpdateMaster, StatusCode: http.StatusNotFound, Code: "A0022"}
+	outcome, err := MasterUpdateCallOutcome(a0022, masterRequested("1.37", 0, 1), "the CAPIBM controller identity")
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(outcome.Message).To(HavePrefix(masterUpdateDeniedPrefix("1.37") + "404"))
 	g.Expect(masterWorkersDenied).NotTo(HavePrefix(masterUpdateDeniedPrefix("1.37")))
 	g.Expect(masterDenied).NotTo(HavePrefix(masterUpdateDeniedPrefix("1.3")), "the version is followed by the status")
 }
@@ -2164,6 +2178,7 @@ func TestMasterUpdateCallOutcome(t *testing.T) {
 		class    kubernetesservice.ErrorClass
 		handled  bool
 		accepted bool
+		pending  bool
 		terminal bool
 		held     bool
 		reason   string
@@ -2171,14 +2186,25 @@ func TestMasterUpdateCallOutcome(t *testing.T) {
 	}{
 		{name: "accepted", err: nil, class: kubernetesservice.ClassNone, handled: true, accepted: true,
 			message: []string{"IBM accepted the master update to 1.37"}},
-		{name: "409 already requested is upgrade pending", class: kubernetesservice.ClassMasterUpdateAlreadyRequested,
+		// A 409 says that some update is pending, not that it is this request: never recorded as IBM taking it.
+		{name: "409 without a code is a pending update, not an acceptance", class: kubernetesservice.ClassMasterUpdateAlreadyRequested,
 			err:     &kubernetesservice.APIError{Operation: kubernetesservice.OpUpdateMaster, StatusCode: http.StatusConflict},
-			handled: true, accepted: true, message: []string{"IBM already has the master update to 1.37"}},
+			handled: true, pending: true, message: []string{"IBM answered that an update of the control plane is already " +
+				"pending; CAPIBM waits for IBM to show which one before it counts the update to 1.37 as taken"}},
+		{name: "409 E0118 is a pending update, not an acceptance", class: kubernetesservice.ClassMasterUpdateAlreadyRequested,
+			err:     liveAPIError(t, "error-E0118-updateMaster-update-pending.json", kubernetesservice.OpUpdateMaster, http.StatusConflict),
+			handled: true, pending: true, message: []string{"already pending (IBM code E0118); CAPIBM waits"}},
 		{name: "403 is PermissionDenied even with skip text", err: forbidden, class: kubernetesservice.ClassPermissionDenied,
 			handled: true, terminal: true, reason: masterPermissionDeniedReason,
 			message: []string{"refused the master update to 1.37 with HTTP 403 (IBM code E3c1a):",
 				"the credentials of the CAPIBM controller identity need the Administrator platform role and the Manager service role of Kubernetes Service",
 				"not IBM's refusal to skip versions; CAPIBM requests the update again at 2026-11-20T13:00:00Z"}},
+		{name: "404 A0022 is PermissionDenied with its status and the resource group", class: kubernetesservice.ClassPermissionDenied,
+			err:     &kubernetesservice.APIError{Operation: kubernetesservice.OpUpdateMaster, StatusCode: http.StatusNotFound, Code: "A0022"},
+			handled: true, terminal: true, reason: masterPermissionDeniedReason,
+			message: []string{"refused the master update to 1.37 with HTTP 404 (IBM code A0022): IBM does not find the cluster's " +
+				"resource group, or the credentials of the CAPIBM controller identity cannot see it; check spec.resourceGroup.id",
+				"CAPIBM requests the update again at 2026-11-20T13:00:00Z"}},
 		{name: "403 without code", class: kubernetesservice.ClassPermissionDenied, handled: true, terminal: true,
 			reason:  masterPermissionDeniedReason,
 			err:     &kubernetesservice.APIError{Operation: kubernetesservice.OpUpdateMaster, StatusCode: http.StatusForbidden},
@@ -2222,6 +2248,7 @@ func TestMasterUpdateCallOutcome(t *testing.T) {
 			g.Expect(got.Class).To(Equal(tc.class))
 			g.Expect(got.Handled).To(Equal(tc.handled))
 			g.Expect(got.Accepted).To(Equal(tc.accepted))
+			g.Expect(got.UpdatePending).To(Equal(tc.pending))
 			g.Expect(got.Terminal).To(Equal(tc.terminal))
 			g.Expect(got.Held).To(Equal(tc.held))
 			g.Expect(got.Reason).To(Equal(tc.reason))
@@ -2296,6 +2323,74 @@ func TestMasterUpdateCallOutcome(t *testing.T) {
 	})
 }
 
+// TestMasterUpdatePendingAnswerIsNotAcceptance follows IBM's answer that an update is already pending (409 E0118)
+// through the reconciles after it. IBM gives that answer to every updateMaster while any update it accepted is pending,
+// whatever version is asked, and takes nothing new (observed on IBM Cloud 2026-11-29), so the request is not recorded
+// as taken: when the pending update is a patch of the old minor, its end leads to a new request, never to row 11's
+// terminal UpgradeFailed; when it is the request itself (sent again after a lost answer), row 1 records the acceptance
+// once IBM shows the target.
+func TestMasterUpdatePendingAnswerIsNotAcceptance(t *testing.T) {
+	fx := loadMasterFixtures(t)
+	g := NewWithT(t)
+	e0118 := liveAPIError(t, "error-E0118-updateMaster-update-pending.json", kubernetesservice.OpUpdateMaster, http.StatusConflict)
+
+	// The reconcile that requests the update: its getCluster did not show the patch IBM started meanwhile.
+	requested, err := DecideMasterAction(fx.iks("1.37"))
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(requested.RequestUpdate).To(BeTrue())
+	outcome, err := MasterUpdateCallOutcome(e0118, requested.MasterUpdate, "the CAPIBM controller identity")
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(outcome.UpdatePending).To(BeTrue())
+	g.Expect(outcome.Accepted).To(BeFalse(), "the answer does not say which update is pending")
+	record := requested.MasterUpdate
+	g.Expect(record.AcceptedTime.IsZero()).To(BeTrue())
+
+	t.Run("an IBM patch of the old minor records nothing", func(t *testing.T) {
+		g := NewWithT(t)
+		next := fx.iks("1.37")
+		next.Now = masterNow.Add(10 * time.Minute)
+		next.Cluster.MasterKubeVersion, next.Cluster.TargetVersion = "1.36.5_1537 --> 1.36.6_1540 (pending)", "1.36.6_1540"
+		next.Cluster.MasterState = "updating"
+		next.MasterUpdate = record
+		got, err := DecideMasterAction(next)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(got.UpdatePending).To(BeTrue())
+		g.Expect(got.RequestUpdate).To(BeFalse())
+		g.Expect(got.AcceptedTime.IsZero()).To(BeTrue(), "the patch is not CAPIBM's request")
+	})
+
+	t.Run("after the patch the request is sent again, never judged failed", func(t *testing.T) {
+		g := NewWithT(t)
+		next := fx.iks("1.37")
+		next.Now = masterNow.Add(40 * time.Minute)
+		next.Cluster.MasterKubeVersion, next.Cluster.TargetVersion = "1.36.6_1540", "1.36.6_1540"
+		next.MasterUpdate = record
+		got, err := DecideMasterAction(next)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(got.UpToDate.Reason).NotTo(Equal(controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradeFailedReason))
+		g.Expect(got.RequestUpdate).To(BeTrue())
+		g.Expect(got.MasterUpdate.Attempts).To(Equal(record.Attempts + 1))
+
+		// The same reconcile with the answer recorded as an acceptance is the false terminal this guards against.
+		next.MasterUpdate.AcceptedTime = record.LastRequestTime
+		wrong, err := DecideMasterAction(next)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(wrong.UpToDate.Reason).To(Equal(controlplanev1.IBMCloudManagedControlPlaneMasterVersionUpToDateUpgradeFailedReason))
+	})
+
+	t.Run("the request itself, once IBM shows it, is recorded as taken", func(t *testing.T) {
+		g := NewWithT(t)
+		next := fx.iks("1.37")
+		next.Now = masterNow.Add(time.Minute)
+		next.Cluster.MasterKubeVersion, next.Cluster.TargetVersion = "1.36.5_1537 --> 1.37.1_1517 (pending)", "1.37.1_1517"
+		next.MasterUpdate = record
+		got, err := DecideMasterAction(next)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(got.UpdatePending).To(BeTrue())
+		g.Expect(got.AcceptedTime.Time).To(Equal(next.Now))
+	})
+}
+
 // TestMasterUpdateRefusalIsKept follows an UpdateMaster 403 through the reconciles after it: the condition the caller
 // writes from MasterUpdateCallOutcome is read back by DecideMasterAction and kept, without a call or a worker listing,
 // until the retry time its message names; then the update is requested again.
@@ -2342,6 +2437,25 @@ func TestMasterUpdateRefusalIsKept(t *testing.T) {
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(got.RequestUpdate).To(BeTrue())
 		g.Expect(got.MasterUpdate.Attempts).To(Equal(int32(2)))
+	})
+
+	// IBM's 404 A0022 refusal (the resource group, observed on IBM Cloud 2026-11-29) is the same record with another
+	// status: the refusal row reads it back by the prefix, which ends before the status.
+	t.Run("UpdateMaster 404 A0022 kept like a 403", func(t *testing.T) {
+		g := NewWithT(t)
+		a0022 := &kubernetesservice.APIError{Operation: kubernetesservice.OpUpdateMaster, StatusCode: http.StatusNotFound, Code: "A0022"}
+		refused, err := MasterUpdateCallOutcome(a0022, requested.MasterUpdate, "the CAPIBM controller identity")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(refused.Message).To(HavePrefix(masterUpdateDeniedPrefix("1.37") + "404 (IBM code A0022)"))
+		next := fx.iks("1.37")
+		next.Now, next.Generation = masterNow.Add(15*time.Minute), masterGeneration
+		next.MasterUpdate = requested.MasterUpdate
+		next.CurrentUpToDate = masterCurrent(refused.Reason, refused.Message, masterGeneration)
+		next.Workers, next.WorkersListed = nil, false
+		got, err := DecideMasterAction(next)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(got.UpToDate).To(Equal(masterCondition(refused.Reason, refused.Message)))
+		g.Expect(got.RequestUpdate).To(BeFalse())
 	})
 }
 
