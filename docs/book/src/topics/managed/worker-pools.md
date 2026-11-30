@@ -249,7 +249,11 @@ spec:
   replaces counts as none of them, because it never held capacity, so it does not hold a cycle back. Once a cycle
   has removed a worker the pool had, every later removal of the cycle keeps that bound as well, also one of its own new
   workers (`WorkersNotReady`, naming the workers it waits for); only a cycle that gives its new workers back while the
-  pool still holds every worker it had does so whatever the other workers' state. When IBM took a cycle's removal only
+  pool still holds every worker it had does so whatever the other workers' state. A larger `replicas` folded into the
+  cycle is no such loss: the cycle compares with the size the pool had when it began
+  (`status.disruption.surge.sizePerZoneBefore`), not with the raised size. A zone that keeps some of the cycle's new
+  workers gives back its failed and unavailable ones first, so a give-back for a failed or stuck new worker removes that
+  worker rather than a working one. When IBM took a cycle's removal only
   in part (a timeout, a 5xx or a 429 to one of its `removeWorker` calls), CAPIBM asks IBM again for a worker IBM did
   not take only while that worker is still due, or the cycle's own, and the bound holds: a due worker that fails either
   rule is left out of the cycle, its Node uncordoned (event `NodeUncordoned`), and replaced in a later cycle, while its
@@ -502,8 +506,8 @@ restarts), `drain-owner` (`<namespace>/<pool>`; a second pool waits for it while
 the drain resumes from these markers and IBM's worker states. The volume detach wait is timed from
 `status.disruption.volumeDetachStartTime` of the `IBMCloudManagedMachinePool`; if that status is lost, the wait starts
 again, which can only make it longer. A surge cycle is recorded in `status.disruption` (operation `Surge`, with
-`status.disruption.surge`: its base size, the workers it adds per zone, the newest worker before it and the time of its
-resize) and, because `clusterctl move` does not move status, in the annotation
+`status.disruption.surge`: its base size, the size the pool had when it began, the workers it adds per zone, the newest
+worker before it and the time of its resize) and, because `clusterctl move` does not move status, in the annotation
 `ibmcloudmanagedmachinepool.infrastructure.cluster.x-k8s.io/surge-cycle` on the `IBMCloudManagedMachinePool`, which
 CAPIBM writes before every resize and removes when the cycle ends. After a move CAPIBM resumes the cycle from it and
 IBM's listing: the workers above the recorded newest worker are the cycle's own, so it never removes a worker that is
