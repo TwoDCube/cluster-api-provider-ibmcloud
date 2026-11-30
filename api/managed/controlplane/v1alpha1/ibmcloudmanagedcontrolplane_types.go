@@ -490,10 +490,13 @@ type CertificateAuthoritySpec struct {
 	// CertificateAuthorityUpToDate names it (WaitingForWorkerRollout while nothing else moves), and setting the pool's
 	// spec.rollout.after to a time after the one the messages name (the cutoff,
 	// status.certificateAuthority.rotation.replaceWorkersCreatedBefore, or the later time of CAPIBM's listing of the
-	// workers, status.certificateAuthority.rotation.workers.listTime) replaces them the same way. A replacement deletes the worker before IBM creates the new one, so a 1-worker
-	// cluster has no worker meanwhile. Once every pool reports its workers replaced, CAPIBM asks IBM to rotate to the
-	// new CA (IBM's "ca rotate", 30 to 45 minutes), which removes the old CA and invalidates every certificate it
-	// issued. A whole rotation takes two to three hours plus the worker replacements. CAPIBM refreshes the kubeconfig
+	// workers, status.certificateAuthority.rotation.workers.listTime, for a pool with a worker that only this listing
+	// counts) replaces them the same way. With the pool's default spec.rollout.strategy a replacement adds a worker to the
+	// zone before it removes the old one, so a 1-worker cluster keeps a worker throughout; replaced in place (maxSurge 0),
+	// a worker is deleted before IBM creates the new one, so a 1-worker cluster has no worker meanwhile. Once every pool
+	// reports its workers replaced, CAPIBM asks IBM to rotate to the new CA (IBM's "ca rotate", 30 to 45 minutes), which
+	// removes the old CA and invalidates every certificate it issued. A whole rotation takes two to three hours plus the
+	// worker replacements. CAPIBM refreshes the kubeconfig
 	// Secret at every step. Control plane updates wait while IBM rotates, and a rotation waits for a control plane
 	// update in flight.
 	// A CA rotation IBM already runs (for example one started with the CLI) that began while this request was not yet

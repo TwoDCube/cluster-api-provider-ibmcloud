@@ -172,7 +172,9 @@ const (
 	IBMCloudManagedControlPlaneIBMClusterProvisionedDeletedOutOfBandReason = "DeletedOutOfBand"
 
 	// IBMCloudManagedControlPlaneIBMClusterProvisionedPermissionDeniedReason surfaces for IBM 403 answers and A0656; the
-	// message names the missing role.
+	// message names the missing role. It also surfaces for IBM's 404 A0022 ("The specified resource group cannot be
+	// found."), which says that IBM does not find the request's resource group or the credentials cannot see it: the
+	// message then names IBM's status and spec.resourceGroup.id before the role, never a cluster that is gone.
 	IBMCloudManagedControlPlaneIBMClusterProvisionedPermissionDeniedReason = "PermissionDenied"
 
 	// IBMCloudManagedControlPlaneIBMClusterProvisionedIBMAPIErrorReason surfaces any other classified IBM Cloud API error.
@@ -431,8 +433,9 @@ const (
 	IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateChangeRefusedReason = "ChangeRefused"
 
 	// IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDatePermissionDeniedReason surfaces when IBM refused the
-	// change with HTTP 401 or 403, or the IAM token service refused the credentials: the message names the credentials
-	// and what to fix, and CAPIBM asks again an hour after the refused request.
+	// change with HTTP 401 or 403, with 404 A0022 (IBM does not find the request's resource group, or the credentials
+	// cannot see it), or the IAM token service refused the credentials: the message names the credentials and what to
+	// fix, and CAPIBM asks again an hour after the refused request.
 	IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDatePermissionDeniedReason = "PermissionDenied"
 
 	// IBMCloudManagedControlPlaneOutboundTrafficProtectionUpToDateNotReportedReason surfaces, with status Unknown, while
@@ -488,13 +491,16 @@ const (
 	IBMCloudManagedControlPlaneDeletingPossibleOwnClusterFoundReason = "PossibleOwnClusterFound"
 
 	// IBMCloudManagedControlPlaneDeletingOwnershipNotProvenReason surfaces when the cluster to delete cannot be proven to be
-	// ours.
+	// ours, and while IBM answers the lookup of the cluster with 404 in the resource group of spec.resourceGroup.id but
+	// its account-wide listing still shows the cluster (or, with no cluster ID known, a cluster of its name) alive.
 	IBMCloudManagedControlPlaneDeletingOwnershipNotProvenReason = "OwnershipNotProven"
 
 	// IBMCloudManagedControlPlaneDeletingIBMClusterNotVisibleReason surfaces when a known cluster ID returns 404 while the
 	// stored kubeconfig still authenticates, so the credentials cannot see the cluster.
 	IBMCloudManagedControlPlaneDeletingIBMClusterNotVisibleReason = "IBMClusterNotVisible"
 
-	// IBMCloudManagedControlPlaneDeletingPermissionDeniedReason surfaces for an IBM 403 during deletion.
+	// IBMCloudManagedControlPlaneDeletingPermissionDeniedReason surfaces for an IBM 403 during deletion, and for IBM's
+	// 404 A0022 (IBM does not find the request's resource group, or the credentials cannot see it), which never counts
+	// as a cluster that is gone.
 	IBMCloudManagedControlPlaneDeletingPermissionDeniedReason = "PermissionDenied"
 )
