@@ -262,7 +262,7 @@ on record, binds the cluster as soon as IBM lists it, and asks IBM again about e
 | `BindingMismatch` | `status.clusterID` names an IBM cluster whose name, resource group, distribution or provider differ from this control plane | nothing is changed; check whether the spec or the IBM cluster was edited |
 | `OwnershipNotProven` | the Secret's `cluster-id` names a cluster, but its credential does not pass the cluster-admin check there | [Recovering from OwnershipNotProven](./clusterctl-move.md#recovering-from-ownershipnotproven) |
 | `OwnershipNotProven` (message "... but IBM does not report the cluster's \<field\> yet (IBM sets it once the control plane is deployed), so the proof has not run ...") | with [`spec.endpoints.management`](./kubeconfig-and-security.md#the-management-endpoint) `Private` or `VirtualPrivateEndpoint`, the proof goes only to the URL that value selects, and IBM does not report it yet | nothing: it is a wait, not a failed proof, and CAPIBM checks every minute; a new Secret does not help |
-| `IBMClusterNotFound` | a known cluster ID or the endpoint exists, but IBM returns 404 in the resource group CAPIBM sends | CAPIBM never re-creates a cluster that existed and changes nothing in IBM Cloud; if the cluster was deleted, delete the Cluster. IBM answers the same 404 (`G0004`) for a live cluster outside the resource group of `spec.resourceGroup.id` of the `IBMCloudManagedCluster` (observed on IBM Cloud for a group the credentials cannot see), so if the cluster still exists, check that field; the pools then report `PermissionDenied` with IBM code `A0022` ("The specified resource group cannot be found."), never a missing pool. IBM never moves a cluster to another resource group, and the field cannot change, but the `IBMCloudManagedCluster` CAPIBM reads can name another group: `Cluster.spec.infrastructureRef` was pointed at another `IBMCloudManagedCluster`, the `IBMCloudManagedCluster` was re-created with another value, or (when the ID comes from the kubeconfig Secret's `cluster-id`, for example for a newly created `IBMCloudManagedCluster` that adopts a cluster) it never named the cluster's group. The credentials' account and IAM scope can also hide a live cluster. If the message says that IBM accepted the create request, IBM has not listed the new cluster yet (no documented maximum delay; an IBM incident can queue a create): CAPIBM checks every 15 minutes and goes on once IBM lists it; open an IBM support case if it does not appear |
+| `IBMClusterNotFound` | a known cluster ID or the endpoint exists, but IBM returns 404 in the resource group CAPIBM sends | CAPIBM never re-creates a cluster that existed and changes nothing in IBM Cloud; if the cluster was deleted, delete the Cluster. IBM answers the same 404 (`G0004`) for a live cluster outside the resource group of `spec.resourceGroup.id` of the `IBMCloudManagedCluster` (observed on IBM Cloud for a group the credentials cannot see), so if the cluster still exists, check that field; the pools then report `IBMAPIError` with `HTTP 404, code A0022` ("The specified resource group cannot be found."; the message names `spec.resourceGroup.id`), never a missing pool. IBM never moves a cluster to another resource group, and the field cannot change, but the `IBMCloudManagedCluster` CAPIBM reads can name another group: `Cluster.spec.infrastructureRef` was pointed at another `IBMCloudManagedCluster`, the `IBMCloudManagedCluster` was re-created with another value, or (when the ID comes from the kubeconfig Secret's `cluster-id`, for example for a newly created `IBMCloudManagedCluster` that adopts a cluster) it never named the cluster's group. The credentials' account and IAM scope can also hide a live cluster. If the message says that IBM accepted the create request, IBM has not listed the new cluster yet (no documented maximum delay; an IBM incident can queue a create): CAPIBM checks every 15 minutes and goes on once IBM lists it; open an IBM support case if it does not appear |
 | `DeletedOutOfBand` | IBM shows the cluster as deleting or deleted while the Cluster is not being deleted | delete the Cluster |
 | `CreateFailed` | IBM reports `create_failed` or `deploy_failed` | delete this Cluster and create it again; CAPIBM never deletes the failed cluster on its own |
 
@@ -401,8 +401,11 @@ the worker replacements; these are the cases that need you:
 * **`WaitingForWorkerRollout`**: every pool left keeps the Manual policy, and CAPIBM replaces no worker of a Manual
   pool on its own, for a CA rotation neither. The message names each pool ("\<pool\>: 2 workers, waiting for its
   spec.rollout.after (Manual policy)") and the time to set it after: the cutoff, or, when CAPIBM listed the cluster's
-  workers for the rotation later (`status.certificateAuthority.rotation.workers.listTime`), that time; each such pool
-  reports `WorkersUpToDate=False`, reason `CARotationWaitingForRollout`, with the same time. Set each pool's
+  workers for the rotation later (`status.certificateAuthority.rotation.workers.listTime`, for example after a
+  `clusterctl move`), that time for a pool with a worker that only the listing counts (one that never joined the
+  cluster as a Node); a pool whose workers all have a Node older than the cutoff is asked for the cutoff, so that the
+  workers it replaced since then are not replaced again. Each such pool reports `WorkersUpToDate=False`, reason
+  `CARotationWaitingForRollout`, with the same time. Set each pool's
   `spec.rollout.after` to a time after it
   ([Rolling workers on request](./upgrades.md#rolling-workers-on-request-specrolloutafter)), or set its
   `spec.workerUpdates.policy: Automatic`; the replacements then follow as for any rollout, and the rotation goes on once
@@ -519,11 +522,13 @@ updates stay held, until `rotateAfter` is set again.
   manual, so CAPIBM replaces these workers only once you set `spec.rollout.after` to a time after the one the message
   names (or set `spec.workerUpdates.policy: Automatic`). A CA rotation waits for them (`CertificateAuthorityUpToDate`
   `WaitingForWorkerRollout`, [above](#the-ca-rotation-does-not-finish)).
-* **`PermissionDenied` with IBM code `A0022`** ("The specified resource group cannot be found."): IBM does not find the
-  resource group CAPIBM sends with every request (`spec.resourceGroup.id` of the `IBMCloudManagedCluster`), or the
-  credentials cannot see it; IBM answered so for the worker, pool and kubeconfig requests and the cluster listing
-  (observed on IBM Cloud 2026-11-29). Check that the field names the cluster's resource group and that the credentials
-  have access to that group. CAPIBM never reads this answer as a missing cluster, pool or worker.
+* **`IBMAPIError` with `HTTP 404, code A0022`** ("The specified resource group cannot be found."; the control plane
+  reports the same answer as `PermissionDenied` with `HTTP 404 (IBM code A0022)`): IBM does not find the resource group
+  CAPIBM sends with every request (`spec.resourceGroup.id` of the `IBMCloudManagedCluster`), or the credentials cannot
+  see it; IBM answered so for the worker, pool and kubeconfig requests and the cluster listing (observed on IBM Cloud
+  2026-11-29). The message says so ("IBM does not find resource group \<id\>, or these credentials cannot see it; check
+  spec.resourceGroup.id ..."). Check that the field names the cluster's resource group and that the credentials have
+  access to that group. CAPIBM never reads this answer as a missing cluster, pool or worker.
 * **`DrainBlocked`** (`Draining` condition): a PodDisruptionBudget refuses an eviction; the message lists the pods and
   budgets. Add capacity, fix the budget, or set `nodeDrainTimeoutSeconds` on the `MachinePool`. CAPIBM never forces.
 * **`WaitingForVolumeDetach`** (`Draining` condition): the drained Nodes still have volumes attached; the message lists

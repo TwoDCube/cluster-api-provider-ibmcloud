@@ -345,8 +345,8 @@ asks for a replacement waits for it:
   plane's `CertificateAuthorityUpToDate` names the pool (`WaitingForWorkerRollout` while nothing else moves). Set the
   pool's `spec.rollout.after` to a time after the one both messages name (the cutoff,
   `status.certificateAuthority.rotation.replaceWorkersCreatedBefore`, or the later time at which the control plane listed
-  the cluster's workers for the rotation, `status.certificateAuthority.rotation.workers.listTime`) to replace them; the
-  rotation goes on once every pool reports none left.
+  the cluster's workers for the rotation, `status.certificateAuthority.rotation.workers.listTime`, for a pool with a
+  worker that only that listing counts) to replace them; the rotation goes on once every pool reports none left.
 
 Under `Automatic` CAPIBM replaces the workers for each of these itself, with the same `update=true`. Neither policy
 decides the version of workers IBM **adds**:
