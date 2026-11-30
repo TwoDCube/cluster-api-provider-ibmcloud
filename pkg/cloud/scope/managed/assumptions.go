@@ -1744,7 +1744,7 @@ func PoolMutationAllowed(state string, op PoolOperation) bool {
 // replaceWorker in that zone would remove its worker without creating the replacement (ReasonAutoRebalanceDisabled
 // holds the replace back meanwhile). The resize goes to a size that no zone holds more workers than, so it removes
 // none: CAPIBM never relies on the order in which IBM's resize picks workers. Confirmed by the IKS API team
-// (2026-11-23) for the direction: "We should not rely on magic, target removing an individual worker" (F1, F3), so
+// (2026-11-23) for the direction: "We should not rely on magic, target removing an individual worker", so
 // CAPIBM removes the chosen workers by name through the per-worker delete endpoint instead of relying on the order of
 // resizeWorkerPool; the behaviour this constant depends on is observed, not confirmed. Observed on IBM Cloud
 // 2026-11-26 (IKS 1.36, eu-de): five removals by name each removed exactly the named worker, kept the pool's size per
