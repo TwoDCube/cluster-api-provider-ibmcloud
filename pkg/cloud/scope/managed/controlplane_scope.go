@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -577,7 +578,7 @@ func (s *ControlPlaneScope) classifyCall(callErr *controlPlaneCallError, resourc
 			outcome: NotDone(IntervalSteadyState, reason)}
 	case kubernetesservice.ClassPermissionDenied, kubernetesservice.ClassInfrastructureKeyDenied:
 		reason := controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedPermissionDeniedReason
-		message := cpPermissionDeniedMessage(identity, callErr.action, reference, resourceGroupID)
+		message := cpPermissionDeniedMessage(identity, callErr.action, cpIBMStatus(callErr.err), reference, resourceGroupID)
 		return cpProblem{reason: reason, message: message, outcome: Terminal(reason, message)}
 	case kubernetesservice.ClassRateLimited:
 		return cpProblem{reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedIBMAPIErrorReason,
@@ -638,18 +639,53 @@ func credentialsRejection(identity, action string, err error) string {
 	return fmt.Sprintf("IBM Cloud rejected the credentials of %s with HTTP 401 while %s", identity, action)
 }
 
-// cpPermissionDeniedMessage is the condition message of an IBM 403 outside CreateCluster: it names the missing roles
-// and the identity by its Description.
+// cpPermissionDeniedMessage is the condition message of an IBM answer of class kubernetesservice.ClassPermissionDenied
+// outside CreateCluster, with IBM's own HTTP status. The class holds two answers (kubernetesservice.Classify): a 403,
+// for which the message names the missing roles and the identity by its Description; and IBM's 404 A0022 ("The
+// specified resource group cannot be found."), which IBM sends when it does not find the resource group of
+// X-Auth-Resource-Group or the credentials cannot see it (observed on IBM Cloud 2026-11-29, eu-de, IKS 1.36.5_1537), for
+// which the message names that resource group and spec.resourceGroup.id before the roles (cpPermissionDeniedFix). A
+// fixed "403" would send the reader after a status IBM never answered.
 //
 // Parameters:
 //   - identity is the Description of the identity IBM refused.
 //   - action says what the call did.
+//   - status is IBM's HTTP status (cpIBMStatus); 0 when the error carries none, and the message then names none.
 //   - reference follows the HTTP status: IBM's code (cpIBMCode), or a caller's longer text naming IBM's code and
 //     description; "" when IBM sent neither.
 //   - resourceGroupID is the resource group the roles are needed on.
-func cpPermissionDeniedMessage(identity, action, reference, resourceGroupID string) string {
-	return fmt.Sprintf("IBM Cloud refused %s with HTTP 403%s: the credentials of %s need %s on resource group %s; %s",
-		action, reference, identity, cpKubernetesServiceRoles, resourceGroupID, cpIAMPageHint)
+func cpPermissionDeniedMessage(identity, action string, status int, reference, resourceGroupID string) string {
+	return fmt.Sprintf("IBM Cloud refused %s%s%s: %s; %s", action, cpHTTPStatus(status), reference,
+		cpPermissionDeniedFix(identity, status, "resource group "+resourceGroupID), cpIAMPageHint)
+}
+
+// cpHTTPStatus is the " with HTTP <status>" part of a refusal message; "" for status 0 (no IBM answer).
+//
+// Parameters:
+//   - status is IBM's HTTP status (cpIBMStatus).
+func cpHTTPStatus(status int) string {
+	if status == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" with HTTP %d", status)
+}
+
+// cpPermissionDeniedFix says what to fix after an IBM answer of class kubernetesservice.ClassPermissionDenied: for
+// IBM's 404 A0022, the only 404 of the class, that IBM does not find the resource group or the credentials cannot see
+// it, so spec.resourceGroup.id and the credentials' access to that group come first; for a 403, the roles the
+// credentials need. It is pure and deterministic.
+//
+// Parameters:
+//   - identity is the Description of the identity IBM refused.
+//   - status is IBM's HTTP status (cpIBMStatus).
+//   - group names the resource group, for example "resource group <id>" or "the cluster's resource group".
+func cpPermissionDeniedFix(identity string, status int, group string) string {
+	if status == http.StatusNotFound {
+		return fmt.Sprintf("IBM does not find %s, or the credentials of %s cannot see it; check spec.resourceGroup.id of "+
+			"the IBMCloudManagedCluster and that the credentials have %s on that resource group", group, identity,
+			cpKubernetesServiceRoles)
+	}
+	return fmt.Sprintf("the credentials of %s need %s on %s", identity, cpKubernetesServiceRoles, group)
 }
 
 // cpIBMStatus returns the HTTP status of an IBM answer, or 0 when err is not one.
