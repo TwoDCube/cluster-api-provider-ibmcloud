@@ -195,8 +195,9 @@ func (s *MachinePoolScope) deleteWithoutClusterID() (Outcome, bool) {
 
 // observeClusterForDelete reads the IBM cluster and returns its state. A cluster that IBM is deleting, or that is gone,
 // takes the pool with it, so the deletion ends; a 404 counts as gone only once the workload cluster no longer answers
-// (clusterGoneForDelete). An answer with the cluster ends a run of 404 answers: the record of the run is removed, so
-// that a later 404 starts a new run with its own grace period.
+// and IBM's account-wide cluster listing does not show the cluster alive (clusterGoneForDelete). An answer with the
+// cluster ends a run of 404 answers: the record of the run is removed, so that a later 404 starts a new run with its
+// own grace period.
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -206,7 +207,7 @@ func (s *MachinePoolScope) observeClusterForDelete(ctx context.Context, clients 
 	cluster, err := clients.kubernetes.GetCluster(ctx, clusterID, s.InfraCluster.Spec.ResourceGroup.ID)
 	switch {
 	case kubernetesservice.Classify(kubernetesservice.OpGetCluster, err) == kubernetesservice.ClassNotFound:
-		return "", s.clusterGoneForDelete(ctx, clusterID, err), true
+		return "", s.clusterGoneForDelete(ctx, clients, clusterID, err), true
 	case err != nil:
 		return "", s.ibmProblem(clients, kubernetesservice.OpGetCluster, fmt.Sprintf("reading IBM cluster %s", clusterID), err), true
 	case cluster == nil:
@@ -237,18 +238,22 @@ func (s *MachinePoolScope) observeClusterForDelete(ctx context.Context, clients 
 // cluster answered in the run, at a 404 check or at any other reconcile of the deletion (noteWorkloadAnswer), the
 // finalizer stays; otherwise it stays for DeleteLookupGracePeriod after the start of the current series of 404 checks,
 // which a 404 check that follows another report (notFoundSeriesInterrupted) or a pause of the pool (poolNotFoundSince)
-// starts again, and after that until the
-// ClusterCache of this controller process has tried to connect to the workload cluster since the start of the series,
-// and failed. Cluster API keeps that health checking state only in memory, so after a restart no earlier try counts,
-// and a deletion whose grace period ran out while the controller was stopped still waits for one. Only then does the
-// cluster count as gone, as IBM deletes a cluster's pools with it. While the finalizer stays, no IBM call is made and
-// Deleting says why and names the ways out. Any other error of the cache is transient.
+// starts again, and after that until the ClusterCache of this controller process has tried to connect to the workload
+// cluster since the start of the series, and failed. Cluster API keeps that health checking state only in memory, so
+// after a restart no earlier try counts, and a deletion whose grace period ran out while the controller was stopped
+// still waits for one. Even then the workload cluster's silence does not rule out a live cluster that the request's
+// resource group hides (a re-pointed Cluster.spec.infrastructureRef, with a workload cluster that the management
+// cluster cannot reach), so IBM's account-wide cluster listing, which names no cluster and carries no resource group,
+// must not show the cluster alive either (keepWhileListedAlive). Only then does the cluster count as gone, as IBM
+// deletes a cluster's pools with it. While the finalizer stays, Deleting says why and names the ways out, and no IBM
+// call is made beyond GetCluster and, at that last step, the listing. Any other error of the cache is transient.
 //
 // Parameters:
 //   - ctx is the reconcile context.
+//   - clients are this reconcile's IBM clients.
 //   - clusterID is the IBM cluster ID GetCluster named.
 //   - err is GetCluster's 404; the message names its IBM code, never its description or incident.
-func (s *MachinePoolScope) clusterGoneForDelete(ctx context.Context, clusterID string, err error) Outcome {
+func (s *MachinePoolScope) clusterGoneForDelete(ctx context.Context, clients *poolClients, clusterID string, err error) Outcome {
 	connected, health, cacheErr := s.workloadView(ctx)
 	if cacheErr != nil {
 		return Transient(fmt.Errorf("getting the workload cluster client of Cluster %s to check whether IBM cluster %s is "+
@@ -309,9 +314,156 @@ func (s *MachinePoolScope) clusterGoneForDelete(ctx context.Context, clusterID s
 		s.report(waiting, message)
 		return NotDone(IntervalDelete, waiting)
 	default:
-		ctrl.LoggerFrom(ctx).Info("IBM reports no IBM cluster and the workload cluster is not connected; the pool went with "+
-			"its cluster", "ibmCluster", clusterID, "resourceGroup", group, "notFoundSince", bindingTime(since))
+		if outcome, kept := s.keepWhileListedAlive(ctx, clients, clusterID, answer); kept {
+			return outcome
+		}
+		ctrl.LoggerFrom(ctx).Info("IBM reports no IBM cluster, the workload cluster is not connected, and IBM's account-wide "+
+			"cluster listing does not show the cluster alive; the pool went with its cluster", "ibmCluster", clusterID,
+			"resourceGroup", group, "notFoundSince", bindingTime(since))
 		return Done()
+	}
+}
+
+// keepWhileListedAlive keeps the finalizer of a pool deletion whose GetCluster IBM answered with 404, at the last step
+// of clusterGoneForDelete (PoolClusterGone: the workload cluster has not answered in the run, the grace period is over
+// and this controller's connection attempt failed), while IBM's account-wide cluster listing still shows that cluster
+// alive. It is the pool's counterpart of the control plane's check before binding row 4 lets its finalizer go
+// (ControlPlaneScope.keepWhileListedAlive). The lookup sent spec.resourceGroup.id of the IBMCloudManagedCluster that
+// Cluster.spec.infrastructureRef names, and that group is not the cluster's when the reference was pointed at an
+// IBMCloudManagedCluster of another resource group; IBM may then answer 404 for a live cluster (not yet verified against
+// IBM Cloud, see assumptions.go "Binding:"). The workload cluster cannot rule that out when the management cluster
+// cannot reach its API server (a network outage, a private-only endpoint) or the API server rejects a kubeconfig that
+// the control plane, which sees the same 404, no longer refreshes; removing the finalizer would then leave the IBM pool
+// and its billed workers running unmanaged. The listing names no cluster, so it carries no resource group and shows the
+// clusters of every resource group the credentials can see (IBM's API description; not yet verified across resource
+// groups). It is sent only at this step, once the workload cluster's evidence is complete, not on every reconcile of the
+// deletion: a deletion that the listing keeps lists once per recheck.
+//
+// The listing stands in for the GetCluster that the resource group prevented, so it ends the deletion in every case in
+// which a GetCluster answer would (DecidePoolClusterListing). Any other listed state keeps the finalizer with
+// IBMClusterNotVisible, which continues the series of 404 checks (notFoundSeriesInterrupted), so that the next check
+// lists again; nothing else is sent to IBM. A cluster IBM lists in another resource group is checked again at
+// IntervalTerminalRecheck, and the message names that group and the ways out; one IBM lists in the group the lookup
+// sent, or without a group, is checked again at IntervalDelete, because IBM's two answers disagree (most likely a read
+// lag). A failed listing keeps the finalizer too (listingProblem). kept is false when IBM does not list the cluster
+// alive; the pool then counts as gone with its cluster.
+//
+// Parameters:
+//   - ctx is the reconcile context.
+//   - clients are this reconcile's IBM clients.
+//   - clusterID is the IBM cluster ID GetCluster named.
+//   - answer is IBM's 404 to GetCluster as the messages name it ("HTTP 404, code A0006").
+func (s *MachinePoolScope) keepWhileListedAlive(ctx context.Context, clients *poolClients, clusterID, answer string) (Outcome, bool) {
+	listed, err := clients.kubernetes.ListClusters(ctx)
+	if err != nil {
+		return s.listingProblem(clients, clusterID, err), true
+	}
+	group := s.InfraCluster.Spec.ResourceGroup.ID
+	notVisible := MachinePoolIBMClusterNotVisibleReason
+	finalizer := infrav1.IBMCloudManagedMachinePoolFinalizer
+	listing, c := DecidePoolClusterListing(listed, clusterID, group)
+	switch listing {
+	case PoolClusterListedInAnotherGroup:
+		s.report(notVisible, fmt.Sprintf("IBM Cloud answered %s for IBM cluster %s in resource group %s, spec.resourceGroup.id "+
+			"of IBMCloudManagedCluster %s, which Cluster.spec.infrastructureRef names, but lists the cluster in resource group "+
+			"%s (state %s), so neither the cluster nor IBM worker pool %s is gone; CAPIBM never counts a pool as gone with a "+
+			"cluster that IBM lists alive, keeps the finalizer %s and removes nothing. If that reference was pointed at another "+
+			"IBMCloudManagedCluster, point it back at the one with spec.resourceGroup.id %s, and CAPIBM removes the IBM pool; "+
+			"or delete the cluster in IBM Cloud, and CAPIBM removes the finalizer once IBM no longer lists it alive; or remove "+
+			"the finalizer by hand, which leaves the IBM pool alone", answer, clusterID, group, s.InfraCluster.Name,
+			c.ResourceGroupID, c.State, s.Pool.Spec.PoolName, finalizer, c.ResourceGroupID))
+		return NotDone(IntervalTerminalRecheck, notVisible), true
+	case PoolClusterListedInTheGroup:
+		s.report(notVisible, fmt.Sprintf("IBM Cloud answered %s for IBM cluster %s in resource group %s, but its listing of "+
+			"the account still shows the cluster (resource group %q, state %s); CAPIBM counts IBM worker pool %s as gone with "+
+			"its cluster only once IBM no longer lists the cluster alive, so it keeps the finalizer %s, removes nothing and "+
+			"checks again every minute", answer, clusterID, group, c.ResourceGroupID, c.State, s.Pool.Spec.PoolName, finalizer))
+		return NotDone(IntervalDelete, notVisible), true
+	default:
+		return Outcome{}, false
+	}
+}
+
+// listingProblem reports a failed account-wide cluster listing of keepWhileListedAlive; the finalizer stays in every
+// case. A 401, a 403, a 429 and a transient failure are reported as ibmProblem reports them for any pool call. A 400 and
+// a 404 are not: the listing names no cluster and no pool and carries none of the pool's spec fields, so ibmProblem's
+// texts for them ("IBM finds no such cluster or pool", "check <spec fields>") would send the operator to a wrong cause.
+// They are reported as IBM's answer to the listing, and the listing is sent again at IntervalSteadyState instead of
+// waiting for a human (IntervalTerminalRecheck), since nothing in the pool can have caused them. Every report here
+// replaces the reason of the 404 check, so the next 404 check starts a new series (notFoundSeriesInterrupted), which
+// only lengthens the wait; a transient failure reports nothing and keeps the series.
+//
+// Parameters:
+//   - clients are this reconcile's IBM clients; their identity made the call.
+//   - clusterID is the IBM cluster ID the listing is sent for.
+//   - err is ListClusters' error.
+func (s *MachinePoolScope) listingProblem(clients *poolClients, clusterID string, err error) Outcome {
+	action := fmt.Sprintf("listing the IBM clusters of the account to check whether IBM cluster %s is gone", clusterID)
+	switch kubernetesservice.Classify(kubernetesservice.OpListClusters, err) {
+	case kubernetesservice.ClassBadRequest, kubernetesservice.ClassNotFound:
+		status, code := 0, ""
+		var apiErr *kubernetesservice.APIError
+		if errors.As(err, &apiErr) {
+			status, code = apiErr.StatusCode, apiErr.Code
+		}
+		answer := fmt.Sprintf("HTTP %d", status)
+		if code != "" {
+			answer += ", code " + code
+		}
+		reason := MachinePoolIBMAPIErrorReason
+		s.report(reason, fmt.Sprintf("IBM Cloud answered %s while %s; the listing names no cluster or pool, so CAPIBM keeps the "+
+			"finalizer %s and lists again; the controller log has IBM's description", answer, action,
+			infrav1.IBMCloudManagedMachinePoolFinalizer))
+		return NotDone(IntervalSteadyState, reason)
+	default:
+		return s.ibmProblem(clients, kubernetesservice.OpListClusters, action, err)
+	}
+}
+
+// PoolClusterListing is what IBM's account-wide cluster listing shows of a cluster whose GetCluster IBM answered with
+// 404 in a pool deletion (DecidePoolClusterListing).
+type PoolClusterListing string
+
+const (
+	// PoolClusterNotListedAlive means: IBM does not list the cluster, or lists it in a state in which a GetCluster answer
+	// would end the pool deletion (ClusterStateGoneOutOfBand); the pool counts as gone with its cluster.
+	PoolClusterNotListedAlive PoolClusterListing = "NotListedAlive"
+	// PoolClusterListedInAnotherGroup means: IBM lists the cluster alive in another resource group than the one the
+	// lookup sent (Cluster.spec.infrastructureRef names an IBMCloudManagedCluster of another resource group).
+	PoolClusterListedInAnotherGroup PoolClusterListing = "ListedInAnotherResourceGroup"
+	// PoolClusterListedInTheGroup means: IBM lists the cluster alive in the resource group the lookup sent, or without a
+	// resource group, so IBM's two answers disagree.
+	PoolClusterListedInTheGroup PoolClusterListing = "ListedInTheResourceGroup"
+)
+
+// DecidePoolClusterListing judges IBM's account-wide cluster listing for a pool deletion whose GetCluster IBM answered
+// with 404 (keepWhileListedAlive). The listing stands in for the GetCluster that the resource group prevented, so a
+// listed state ends the deletion exactly when a GetCluster answer with that state would end it in
+// observeClusterForDelete (ClassifyClusterState gives ClusterStateGoneOutOfBand: deleting, deleted, aborted and
+// delete_failed). That is where the pool differs from the control plane, whose listing check keeps its finalizer for
+// delete_failed: the control plane owns the cluster and reports DeleteFailed for a cluster IBM could not delete, while
+// a pool goes with such a cluster, as it does when GetCluster reports that state. Every other state, an unknown or
+// empty one included, is alive. It returns the verdict and the listed entry (the zero value when IBM does not list the
+// cluster); a cluster listed twice is judged by its first entry.
+//
+// Parameters:
+//   - listed is IBM's listing (kubernetesservice.ListClusters).
+//   - clusterID is the IBM cluster ID GetCluster named.
+//   - resourceGroupID is the resource group the GetCluster sent (spec.resourceGroup.id of the IBMCloudManagedCluster).
+func DecidePoolClusterListing(listed []kubernetesservice.ListedCluster, clusterID, resourceGroupID string) (PoolClusterListing,
+	kubernetesservice.ListedCluster) {
+	index := slices.IndexFunc(listed, func(c kubernetesservice.ListedCluster) bool { return c.ID == clusterID })
+	if index < 0 {
+		return PoolClusterNotListedAlive, kubernetesservice.ListedCluster{}
+	}
+	c := listed[index]
+	switch {
+	case ClassifyClusterState(c.State) == ClusterStateGoneOutOfBand:
+		return PoolClusterNotListedAlive, c
+	case c.ResourceGroupID == "" || c.ResourceGroupID == resourceGroupID:
+		return PoolClusterListedInTheGroup, c
+	default:
+		return PoolClusterListedInAnotherGroup, c
 	}
 }
 
@@ -330,7 +482,7 @@ func (s *MachinePoolScope) clusterGoneForDelete(ctx context.Context, clusterID s
 //   - interrupted is notFoundSeriesInterrupted: the reconcile before this 404 check reported another reason, so the
 //     recorded start no longer begins a series of consecutive 404 checks and is replaced; the answered record stays.
 func (s *MachinePoolScope) poolNotFoundSince(now time.Time, interrupted bool) time.Time {
-	if since, recorded := s.recordedNotFoundSince(now); recorded && !interrupted && !pausedAfter(s.Pool, since) {
+	if since, recorded := s.recordedNotFoundSince(now); recorded && !interrupted && !pausedAfter(s.Pool, since, now) {
 		return since
 	}
 	since := now.UTC().Truncate(time.Second)
@@ -461,7 +613,9 @@ const (
 	// or the ClusterCache of this controller process has not tried to connect since the series began. CAPIBM waits for
 	// the cache (WaitingForWorkloadCluster) and checks again.
 	PoolClusterRecheck PoolClusterNotFoundVerdict = "Recheck"
-	// PoolClusterGone means: the cluster counts as gone, and the pool with it; the finalizer goes.
+	// PoolClusterGone means: the workload cluster's evidence is complete and counts the cluster as gone, and the pool with
+	// it; the finalizer goes unless IBM's account-wide cluster listing still shows the cluster alive
+	// (keepWhileListedAlive).
 	PoolClusterGone PoolClusterNotFoundVerdict = "Gone"
 )
 
@@ -488,7 +642,9 @@ type PoolClusterNotFoundInput struct {
 // the run of 404 answers keeps its finalizer. Any other waits until the series of 404 checks is DeleteLookupGracePeriod
 // old and this controller's ClusterCache has tried and failed to connect since the series began, so that neither a
 // restart nor a stopped controller turns a cache that has not tried yet into evidence; a cluster that was deleted out
-// of band, whose API server never answers again, then still loses its pools' finalizers. in is what was observed.
+// of band, whose API server never answers again, then still loses its pools' finalizers, once IBM's account-wide
+// cluster listing does not show it alive either (keepWhileListedAlive, which runs only after this verdict). in is what
+// was observed.
 func DecidePoolClusterNotFound(in PoolClusterNotFoundInput) PoolClusterNotFoundVerdict {
 	switch {
 	case in.Connected:

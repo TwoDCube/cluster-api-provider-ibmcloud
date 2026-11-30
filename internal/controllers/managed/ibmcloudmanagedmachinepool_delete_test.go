@@ -396,9 +396,11 @@ func TestIBMCloudManagedMachinePoolReconcileDeleteIBMClusterNotFound(t *testing.
 			"that is gone from one IBM does not find in that resource group; it checks again every minute and counts IBM "+
 			"worker pool "+f.pool.Spec.PoolName+" as gone with its cluster once a connection attempt has failed", time.Minute)
 
-		// A try fails: the cluster counts as gone, and the finalizer goes.
+		// A try fails and IBM's account-wide listing does not show the cluster: the cluster counts as gone, and the
+		// finalizer goes.
 		r.ClusterCache = triedClusterCache{ClusterCache: clustercache.NewFakeEmptyClusterCache(),
 			health: clustercache.HealthCheckingState{LastProbeTime: f.clock.Now(), ConsecutiveFailures: 1}}
+		f.ibm.EXPECT().ListClusters(gomock.Any()).Return(nil, nil)
 		_, err = f.reconcile(r)
 		g.Expect(err).NotTo(HaveOccurred())
 		err = f.mgmt.Get(context.Background(), client.ObjectKeyFromObject(f.pool), &infrav1.IBMCloudManagedMachinePool{})
@@ -483,9 +485,10 @@ func TestIBMCloudManagedMachinePoolReconcileDeleteIBMClusterNotFound(t *testing.
 		g.Expect(deleting.Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyWaitingForWorkloadClusterReason))
 		g.Expect(deleting.Message).To(ContainSubstring("it checks again every minute until 2026-11-16T13:15:00Z"))
 
-		// 30 minutes of 404 checks later, another failed try: the finalizer goes.
+		// 30 minutes of 404 checks later, another failed try and no listed cluster: the finalizer goes.
 		f.clock.SetTime(mpTestNow.Add(75 * time.Minute))
 		restarted(f, r)
+		f.ibm.EXPECT().ListClusters(gomock.Any()).Return(nil, nil)
 		_, err = f.reconcile(r)
 		g.Expect(err).NotTo(HaveOccurred())
 		err = f.mgmt.Get(context.Background(), client.ObjectKeyFromObject(f.pool), &infrav1.IBMCloudManagedMachinePool{})
@@ -542,8 +545,99 @@ func TestIBMCloudManagedMachinePoolReconcileDeleteIBMClusterNotFound(t *testing.
 		g.Expect(deleting.Reason).To(Equal(infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyWaitingForWorkloadClusterReason))
 		g.Expect(deleting.Message).To(ContainSubstring("it checks again every minute until 2026-11-16T13:05:00Z"))
 
-		// 30 minutes of 404 checks after the unpause, another failed try: the finalizer goes.
+		// 30 minutes of 404 checks after the unpause, another failed try and no listed cluster: the finalizer goes.
 		f.clock.SetTime(mpTestNow.Add(65 * time.Minute))
+		restarted(f, r)
+		f.ibm.EXPECT().ListClusters(gomock.Any()).Return(nil, nil)
+		_, err = f.reconcile(r)
+		g.Expect(err).NotTo(HaveOccurred())
+		err = f.mgmt.Get(context.Background(), client.ObjectKeyFromObject(f.pool), &infrav1.IBMCloudManagedMachinePool{})
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the finalizer went, and the object with it")
+	})
+
+	// A Paused lastTransitionTime after the controller's clock (a leader whose clock ran ahead of this one, or an edited
+	// status). Counted at once, it lay after every new start, so every 404 check wrote a new start, each write triggered
+	// the next reconcile (the controller has no generation predicate on its own object), and the pool of a cluster that
+	// is gone never lost its finalizer. Such a time is not counted until the clock passes it (pausedAfter), so the
+	// checks write nothing and the grace period ends.
+	t.Run("a Paused time ahead of the clock writes nothing and the grace period still ends", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newMachinePoolFixture(t)
+		f.deletingMachinePool(t)
+		f.clusterCache = clustercache.NewFakeEmptyClusterCache()
+		r := f.reconciler()
+		// One 404 check a minute from +0 to +30.
+		f.ibm.EXPECT().GetCluster(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(nil, notFound).Times(31)
+		_, err := f.reconcile(r)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(f.stored().Annotations).To(HaveKeyWithValue(managedscope.PoolIBMClusterNotFoundSinceAnnotation, since))
+		f.alignPausedTransition(t, mpTestNow.Add(6*time.Hour))
+		version := f.stored().ResourceVersion
+
+		for minute := time.Duration(1); minute < 30; minute++ {
+			f.clock.SetTime(mpTestNow.Add(minute * time.Minute))
+			result, err := f.reconcile(r)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(result.RequeueAfter).To(BeNumerically("~", time.Minute, 15*time.Second))
+			stored := f.stored()
+			g.Expect(stored.ResourceVersion).To(Equal(version), "the 404 check at minute %d writes nothing", minute)
+			g.Expect(stored.Annotations).To(HaveKeyWithValue(managedscope.PoolIBMClusterNotFoundSinceAnnotation, since))
+		}
+
+		// 30 minutes of 404 checks after the first, right after a restart with one failed try, and no listed cluster: the
+		// finalizer goes.
+		f.clock.SetTime(mpTestNow.Add(30 * time.Minute))
+		restarted(f, r)
+		f.ibm.EXPECT().ListClusters(gomock.Any()).Return(nil, nil)
+		_, err = f.reconcile(r)
+		g.Expect(err).NotTo(HaveOccurred())
+		err = f.mgmt.Get(context.Background(), client.ObjectKeyFromObject(f.pool), &infrav1.IBMCloudManagedMachinePool{})
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the finalizer went, and the object with it")
+	})
+
+	// Cluster.spec.infrastructureRef names an IBMCloudManagedCluster of another resource group than the IBM cluster's, so
+	// IBM answers the pool's lookup with 404, and the management cluster cannot reach the workload cluster. Without the
+	// account-wide listing the finalizer went after 30 minutes and one failed try, and the IBM pool and its workers kept
+	// running unmanaged.
+	t.Run("a cluster IBM lists alive in another resource group keeps the finalizer until IBM lists it as deleting", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newMachinePoolFixture(t)
+		calls := f.deletingMachinePool(t)
+		f.clusterCache = clustercache.NewFakeEmptyClusterCache()
+		r := f.reconciler()
+		otherGroup := "ffffffffffffffffffffffffffffffff"
+		listed := func(state string) []kubernetesservice.ListedCluster {
+			return []kubernetesservice.ListedCluster{{ID: mpTestClusterID, Name: "c", ResourceGroupID: otherGroup, State: state}}
+		}
+		f.ibm.EXPECT().GetCluster(gomock.Any(), mpTestClusterID, testResourceGroupID).Return(nil, notFound).Times(3)
+		gomock.InOrder(
+			f.ibm.EXPECT().ListClusters(gomock.Any()).Return(listed("normal"), nil),
+			f.ibm.EXPECT().ListClusters(gomock.Any()).Return(listed("deleting"), nil),
+		)
+		_, err := f.reconcile(r)
+		g.Expect(err).NotTo(HaveOccurred())
+
+		// 30 minutes of 404 checks later, right after a restart with one failed try: IBM lists the cluster alive in its
+		// own resource group, so the finalizer stays, persisted with its reason and message.
+		f.clock.SetTime(mpTestNow.Add(managedscope.DeleteLookupGracePeriod))
+		restarted(f, r)
+		result, err := f.reconcile(r)
+		g.Expect(err).NotTo(HaveOccurred())
+		expectKept(g, f, result, managedscope.MachinePoolIBMClusterNotVisibleReason, "IBM Cloud answered HTTP 404, code "+
+			"A0006 for IBM cluster "+mpTestClusterID+" in resource group "+testResourceGroupID+", spec.resourceGroup.id of "+
+			"IBMCloudManagedCluster "+f.infra.Name+", which Cluster.spec.infrastructureRef names, but lists the cluster in "+
+			"resource group "+otherGroup+" (state normal), so neither the cluster nor IBM worker pool "+f.pool.Spec.PoolName+
+			" is gone; CAPIBM never counts a pool as gone with a cluster that IBM lists alive, keeps the finalizer "+
+			infrav1.IBMCloudManagedMachinePoolFinalizer+" and removes nothing. If that reference was pointed at another "+
+			"IBMCloudManagedCluster, point it back at the one with spec.resourceGroup.id "+otherGroup+", and CAPIBM removes "+
+			"the IBM pool; or delete the cluster in IBM Cloud, and CAPIBM removes the finalizer once IBM no longer lists it "+
+			"alive; or remove the finalizer by hand, which leaves the IBM pool alone", 15*time.Minute)
+		g.Expect(f.stored().Annotations).To(HaveKeyWithValue(managedscope.PoolIBMClusterNotFoundSinceAnnotation, since),
+			"the series goes on, so the next check lists again")
+		g.Expect(calls.all()).To(BeEmpty(), "nothing is cordoned")
+
+		// The cluster is deleted in IBM Cloud: IBM lists it as deleting, and the pool goes with it.
+		f.clock.SetTime(mpTestNow.Add(managedscope.DeleteLookupGracePeriod + 15*time.Minute))
 		restarted(f, r)
 		_, err = f.reconcile(r)
 		g.Expect(err).NotTo(HaveOccurred())
@@ -554,12 +648,14 @@ func TestIBMCloudManagedMachinePoolReconcileDeleteIBMClusterNotFound(t *testing.
 
 // alignPausedTransition sets the lastTransitionTime of the persisted pool's Paused condition to at. Cluster API's
 // EnsurePausedCondition stamps a flip with the wall clock (conditions.Set uses metav1.Now), while the reconciler of
-// these tests runs on a fake clock; in production both are the controller's wall clock, which this restores for the
-// flip that just happened.
+// these tests runs on a fake clock that lies before it, and pausedAfter does not count a flip after the scope clock's
+// now: without this, a flip in a test would not count at all. In production the flip and the checks after it read a
+// controller's wall clock, which this restores for the flip that just happened. A time after the fake clock stands for
+// a stamp from a clock ahead of the controller's, or an edited status.
 //
 // Parameters:
 //   - t is the running test.
-//   - at is the fake clock's time of the flip.
+//   - at is the time of the flip on the fake clock.
 func (f *machinePoolFixture) alignPausedTransition(t *testing.T, at time.Time) {
 	t.Helper()
 	g := NewWithT(t)

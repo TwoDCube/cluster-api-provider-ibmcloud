@@ -69,8 +69,8 @@ type KubernetesService interface {
 	// Cloud 2026-11-29 (eu-de, IKS 1.36.5_1537 cx2.2x4): with credentials IAM scopes to one resource group the listing
 	// without the header answered HTTP 200 with every cluster those credentials see, each with its resourceGroup, exactly
 	// as with their group's header. That a cluster of another resource group is listed is not yet verified against IBM
-	// Cloud (no credentials with access to two groups, and no cluster elsewhere, were available). The control plane's
-	// delete flow uses it to check that a cluster which IBM answers with 404 in the
+	// Cloud (no credentials with access to two groups, and no cluster elsewhere, were available). The delete flows of
+	// the control plane and of a pool use it to check that a cluster which IBM answers with 404 in the
 	// IBMCloudManagedCluster's resource group is not listed alive in another one. SDK VpcGetClustersWithContext (GET
 	// /v2/vpc/getClusters?provider=vpc-gen2).
 	ListClusters(ctx context.Context) ([]ListedCluster, error)
