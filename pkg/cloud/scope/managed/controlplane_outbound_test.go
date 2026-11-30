@@ -461,6 +461,11 @@ func TestOutboundTrafficProtectionStepRequests(t *testing.T) {
 			wantMessage: []string{"with HTTP 400 (IBM code Ef9cc): the control plane is not in the deployed state"}},
 		{name: "a 404 is refused", answer: otpAPIError(http.StatusNotFound, "G0004"),
 			wantReason: refused, wantOutcome: OutcomeNotDone, wantRequeue: time.Hour, wantEvent: "Warning OutboundTrafficProtectionChangeRefused"},
+		{name: "a 404 A0022 is PermissionDenied naming the resource group", answer: otpAPIError(http.StatusNotFound, "A0022"),
+			wantReason: permissionDenied, wantOutcome: OutcomeNotDone, wantRequeue: time.Hour,
+			wantMessage: []string{"IBM Cloud refused disabling outbound traffic protection of IBM cluster iksclusterid00000001 " +
+				"with HTTP 404 (IBM code A0022): IBM does not find resource group 0123456789abcdef0123456789abcdef, or the " +
+				"credentials of", "check spec.resourceGroup.id", "CAPIBM asks again at 2026-11-27T11:00:00Z"}},
 		{name: "a 403 is PermissionDenied with the roles", answer: otpAPIError(http.StatusForbidden, ""),
 			wantReason: permissionDenied, wantOutcome: OutcomeNotDone, wantRequeue: time.Hour,
 			wantMessage: []string{"IBM Cloud refused disabling outbound traffic protection of IBM cluster iksclusterid00000001 with HTTP 403",

@@ -154,12 +154,14 @@ const (
 	// reports ExternallyAutoscaled when the pool shows autoscaleEnabled, else PermissionDenied.
 	ClassAutoscaled ErrorClass = "Autoscaled"
 	// ClassVersionUpdateAlreadyRequested is a 409 on UpdateControlPlaneVersion without a more specific code ("The
-	// specified value is already set on the cluster"): a re-POST before IBM shows the update as pending. Never an
-	// error; the caller keeps polling. A 409 E27fd is ClassCARotationInProgress instead: IBM took nothing then. IBM's
-	// code for an update that is already pending is E0118 (codeVersionUpdatePending): observed on IBM Cloud 2026-11-29
-	// (eu-de, IKS cx2.2x4/1.36.5_1537), IBM answered 409 E0118 "The master could not be updated. Wait a few minutes and
-	// try again." to every updateMaster after it had accepted one, whatever version was asked (the running minor too),
-	// and the pending update went on unchanged; so it is this class too, whatever its status.
+	// specified value is already set on the cluster"), for example a re-POST before IBM shows the update as pending.
+	// Never an error; the caller keeps polling. A 409 E27fd is ClassCARotationInProgress instead: IBM took nothing
+	// then. IBM's code for an update that is already pending is E0118 (codeControlPlaneUpdatePending): observed on IBM
+	// Cloud 2026-11-29 (eu-de, IKS cx2.2x4/1.36.5_1537), IBM answered 409 E0118 "The master could not be updated. Wait
+	// a few minutes and try again." to every updateMaster after it had accepted one, whatever version was asked (the
+	// running minor too), and the pending update went on unchanged; so it is this class too, whatever its status. The
+	// class says that some update is pending, not that it is the one requested: IBM took nothing new, and the caller
+	// learns which update runs from IBM's cluster record, never from this answer.
 	ClassVersionUpdateAlreadyRequested ErrorClass = "VersionUpdateAlreadyRequested"
 	// ClassVersionSkipNotAllowed is a 403 on UpdateControlPlaneVersion whose IBM error code specifically identifies
 	// IBM's refusal to skip versions ("The master is more than two versions behind the targeted version"). No retry
@@ -233,9 +235,9 @@ const (
 	// codeControlPlaneNotDeployed is IBM's "the master must be in the deployed state" code on updateMaster (400,
 	// observed on IBM Cloud 2026-11-26 while IBM refreshed the control plane).
 	codeControlPlaneNotDeployed = "Ef9cc"
-	// codeVersionUpdatePending is IBM's "The master could not be updated. Wait a few minutes and try again." code on
+	// codeControlPlaneUpdatePending is IBM's "The master could not be updated. Wait a few minutes and try again." code on
 	// updateMaster while an update IBM accepted is pending (409, observed on IBM Cloud 2026-11-29).
-	codeVersionUpdatePending = "E0118"
+	codeControlPlaneUpdatePending = "E0118"
 )
 
 // versionSkipRefusalCodes are the IBM error codes that specifically identify UpdateControlPlaneVersion's refusal to
@@ -435,7 +437,7 @@ func classifyUpdateControlPlaneVersion(apiErr *APIError, skipCodes []string) Err
 		return ClassCARotationInProgress
 	case apiErr.Code == codeControlPlaneNotDeployed:
 		return ClassControlPlaneNotDeployed
-	case apiErr.Code == codeVersionUpdatePending, apiErr.StatusCode == http.StatusConflict:
+	case apiErr.Code == codeControlPlaneUpdatePending, apiErr.StatusCode == http.StatusConflict:
 		// E0118 is listed by its code so that the table states what was observed; IBM sent it with 409.
 		return ClassVersionUpdateAlreadyRequested
 	case apiErr.StatusCode == http.StatusForbidden && apiErr.Code != "" && slices.Contains(skipCodes, apiErr.Code):

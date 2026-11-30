@@ -20,6 +20,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -1653,9 +1654,21 @@ type VersionUpdateCallResult struct {
 	// this way.
 	Handled bool
 
-	// Accepted is true when IBM took the request (204) or already had it (409, ClassVersionUpdateAlreadyRequested):
-	// VersionUpToDate=False UpgradePending, RollingOut=True, poll at versionUpdatePoll.
+	// Accepted is true when IBM took the request (204): VersionUpToDate=False UpgradePending, RollingOut=True,
+	// poll at versionUpdatePoll, and status.versionUpdateRequest.acceptedTime records that IBM took it.
 	Accepted bool
+
+	// UpdatePending is true when IBM answered that an update of the control plane is already pending (409,
+	// ClassVersionUpdateAlreadyRequested: IBM's code E0118, or a 409 without a more specific code). The answer does not
+	// say which update: IBM answered E0118 to every updateMaster while an update it had accepted was pending, whatever
+	// version was asked, and took nothing new (observed on IBM Cloud 2026-11-29, eu-de, IKS cx2.2x4/1.36.5_1537). The
+	// pending update may be this request, sent again after its first answer was lost, or another one, such as a patch
+	// IBM applies to the old minor or an update someone else requested. So the caller polls as for an accepted request,
+	// but records no acceptedTime: DecideControlPlaneAction records it once IBM shows its pending target on the
+	// requested minor (row 1, requestInFlight). Until then the grace row holds the next request, and once another
+	// update ends with the control plane still on the old minor the request is sent again; recorded as accepted, row 11
+	// would report a terminal UpgradeFailed for a request IBM never took.
+	UpdatePending bool
 
 	// Held is true when IBM refused the request for a state that passes without anyone acting, and took nothing (observed
 	// on IBM Cloud 2026-11-26): a CA rotation in progress (409 E27fd, ClassCARotationInProgress, reason
@@ -1742,15 +1755,22 @@ func versionUpdateOutcome(class kubernetesservice.ErrorClass, err error, request
 		result.Accepted = true
 		result.Message = fmt.Sprintf("IBM accepted the control plane update to %s", version)
 	case kubernetesservice.ClassVersionUpdateAlreadyRequested:
-		result.Accepted = true
-		result.Message = fmt.Sprintf("IBM already has the control plane update to %s; waiting for it to start", version)
+		// Not Accepted: the answer says that some update is pending, not that it is this one (UpdatePending).
+		result.UpdatePending = true
+		result.Message = fmt.Sprintf("IBM answered that an update of the control plane is already pending%s; CAPIBM waits "+
+			"for IBM to show which one before it counts the update to %s as taken", controlPlaneIBMReference(err), version)
 	case kubernetesservice.ClassPermissionDenied:
+		// IBM's status: a 403 (a missing role) or its 404 A0022 (the resource group), cpPermissionDeniedFix. The class
+		// comes with an IBM answer (kubernetesservice.Classify); one without a status reads as the 403 the class names.
+		status := cpIBMStatus(err)
+		if status == 0 {
+			status = http.StatusForbidden
+		}
 		result.Terminal, result.Reason = true, controlPlanePermissionDeniedReason
-		result.Message = versionUpdateDeniedPrefix(version) + fmt.Sprintf("%s: the credentials of %s need the Administrator "+
-			"platform role and the Manager service role of Kubernetes Service on the cluster's resource group. CAPIBM "+
-			"requests only a version IBM's upgrade path lists for the cluster, so this is not IBM's refusal to skip "+
-			"versions; CAPIBM requests the update "+
-			"again at %s", controlPlaneIBMReference(err), identityDescription, bindingTime(request.LastRequestTime.Add(VersionUpdateResendAfter)))
+		result.Message = versionUpdateDeniedPrefix(version) + fmt.Sprintf("%d%s: %s. CAPIBM requests only a version IBM's "+
+			"upgrade path lists for the cluster, so this is not IBM's refusal to skip versions; CAPIBM requests the update "+
+			"again at %s", status, controlPlaneIBMReference(err), cpPermissionDeniedFix(identityDescription, status, "the cluster's resource group"),
+			bindingTime(request.LastRequestTime.Add(VersionUpdateResendAfter)))
 	case kubernetesservice.ClassVersionSkipNotAllowed:
 		result.Terminal = true
 		result.Reason = controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateVersionSkipNotAllowedReason
@@ -1775,15 +1795,16 @@ func versionUpdateOutcome(class kubernetesservice.ErrorClass, err error, request
 	return result
 }
 
-// versionUpdateDeniedPrefix returns the start of the PermissionDenied message of IBM's 403 to UpdateControlPlaneVersion
-// for version (versionUpdateOutcome). It is the record of that refusal, which the refusal row reads
-// (ControlPlaneVersionInput.refusal):
-// a 403 to a call for an input of the decision has the same reason but another message (controlPlaneInputFailure).
+// versionUpdateDeniedPrefix returns the start of the PermissionDenied message of IBM's refusal of
+// UpdateControlPlaneVersion for version (versionUpdateOutcome), up to IBM's HTTP status, which follows it: 403, or 404
+// for IBM's A0022. It is the record of that refusal, which the refusal row reads (ControlPlaneVersionInput.refusal), so
+// it does not depend on the status, and a message recorded with "with HTTP 403" by an earlier version still matches it;
+// a refusal of a call for an input of the decision has the same reason but another message (controlPlaneInputFailure).
 //
 // Parameters:
 //   - version: the version UpdateControlPlaneVersion was sent, status.versionUpdateRequest.version.
 func versionUpdateDeniedPrefix(version string) string {
-	return fmt.Sprintf("IBM Cloud Kubernetes Service refused the control plane update to %s with HTTP 403", version)
+	return fmt.Sprintf("IBM Cloud Kubernetes Service refused the control plane update to %s with HTTP ", version)
 }
 
 // versionUpdateSkipPrefix returns the start of the VersionSkipNotAllowed message of IBM's version-skip refusal of
@@ -1876,9 +1897,10 @@ func controlPlaneInputFailure(in ControlPlaneVersionInput, class kubernetesservi
 	reference := controlPlaneIBMReference(err)
 	switch status := cpIBMStatus(err); {
 	case class == kubernetesservice.ClassPermissionDenied:
+		// IBM's status: a 403 (a missing role) or its 404 A0022 (the resource group), cpPermissionDeniedFix.
 		return controlPlaneCondition(controlPlanePermissionDeniedReason, fmt.Sprintf("IBM Cloud Kubernetes Service refused %s with "+
-			"HTTP 403%s, so the control plane update to %s waits: the credentials of %s need %s on the cluster's resource group; %s",
-			action, reference, v.desired, identityDescription, cpKubernetesServiceRoles, retry)), true
+			"HTTP %d%s, so the control plane update to %s waits: %s; %s", action, status, reference, v.desired,
+			cpPermissionDeniedFix(identityDescription, status, "the cluster's resource group"), retry)), true
 	case status != 0:
 		return controlPlaneCondition(controlplanev1.IBMCloudManagedControlPlaneVersionUpToDateIBMAPIErrorReason,
 			fmt.Sprintf("IBM Cloud Kubernetes Service refused %s with HTTP %d%s, so the control plane update to %s waits; %s, and "+

@@ -505,11 +505,13 @@ func (s *ControlPlaneScope) heldControlPlaneRequest(request controlplanev1.Versi
 
 // afterControlPlaneRequest decides again with the request and IBM's answer on record, so that this reconcile writes
 // what the next one computes: the refusal row keeps a Terminal answer, row 10 an accepted or failed request. An
-// accepted request (204, or 409 for an update IBM already has) gets status.versionUpdateRequest.acceptedTime, the
-// record that IBM took it. It returns the outcome of the answer: Terminal for a refusal (the controller logs it; the
-// control plane's own poll and the resend time bring the next look), the control plane update poll for an accepted
-// request, and controlPlaneCallFailed's handling for any other answer, whose next request follows the grace row because
-// status.versionUpdateRequest records the attempt.
+// accepted request (204) gets status.versionUpdateRequest.acceptedTime, the record that IBM took it. IBM's answer that
+// an update is already pending (409, VersionUpdateCallResult.UpdatePending) gets none: it does not say that the pending
+// update is this one, so row 1 records the acceptance once IBM shows its target on the requested minor. It returns the
+// outcome of the answer:
+// Terminal for a refusal (the controller logs it; the control plane's own poll and the resend time bring the next
+// look), the update poll for an accepted request and for a pending one, and controlPlaneCallFailed's handling for any
+// other answer, whose next request follows the grace row because status.versionUpdateRequest records the attempt.
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -535,7 +537,7 @@ func (s *ControlPlaneScope) afterControlPlaneRequest(ctx context.Context, in Con
 	switch {
 	case result.Terminal:
 		step.outcome = Terminal(result.Reason, result.Message)
-	case result.Accepted:
+	case result.Accepted, result.UpdatePending:
 		step.outcome = NotDone(IntervalVersionUpdate, after.UpToDate.Reason)
 	default:
 		step.outcome = s.controlPlaneCallFailed(ctx, failure)

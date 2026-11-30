@@ -301,7 +301,8 @@ const (
 	// for the cluster, so a 403 is not a version-skip refusal); the update is requested again an hour after the refused
 	// request. It also surfaces when, after a raise of spec.version, IBM refused for lack of permission a call that the
 	// update needs before it can be requested (reading the upgrade path or listing the workers); that call is made again
-	// at the next poll of the control plane.
+	// at the next poll of the control plane. IBM's 404 A0022 (it does not find the request's resource group, or the
+	// credentials cannot see it) reads the same way, with its own status and spec.resourceGroup.id named first.
 	IBMCloudManagedControlPlaneVersionUpToDatePermissionDeniedReason = "PermissionDenied"
 )
 

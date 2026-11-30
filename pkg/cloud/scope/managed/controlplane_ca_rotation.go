@@ -273,6 +273,26 @@ func caRotationRolloutFrom(cutoff, listTime time.Time) time.Time {
 	return cutoff
 }
 
+// caPoolRolloutFrom returns the rollout time of one pool (caRotationRolloutFrom for its own workers): the cutoff when
+// the pool counts no worker by IBM's listing alone (status.caRotation.workersByListing 0), since every worker it counts
+// then has a Node older than the cutoff, which a rollout.after at or after the cutoff replaces; otherwise the later of
+// the cutoff and the listing's time. Asking such a pool for the later time would also make every worker it replaced for
+// this rotation between the cutoff and a late listing due again (a listing taken at ready_for_rotation, after a
+// clusterctl move lost the record of the create step), a second full rollout of a Manual pool for nothing. It is pure;
+// the pool's and the control plane's messages name it, so both tell the owner the same time.
+//
+// Parameters:
+//   - cutoff: the rotation's replaceWorkersCreatedBefore.
+//   - listTime: status.certificateAuthority.rotation.workers.listTime; the zero time when no listing is recorded.
+//   - byListing: the pool's status.caRotation.workersByListing for this cutoff; nil when the pool did not report it
+//     (an older report), which gives the later time, the one that replaces every worker the pool may count.
+func caPoolRolloutFrom(cutoff, listTime time.Time, byListing *int32) time.Time {
+	if byListing != nil && *byListing == 0 {
+		return cutoff
+	}
+	return caRotationRolloutFrom(cutoff, listTime)
+}
+
 // caRotationReplacementOf decides how the workers of one pool that a CA rotation needs replaced are replaced. It is
 // pure.
 //
@@ -792,8 +812,7 @@ func (in CARotationInput) decideReady(record controlplanev1.CertificateAuthority
 	action := CARotationAction{Record: record, Unmanaged: in.unmanagedPools()}
 	action.WarnUnmanaged = len(action.Unmanaged) > 0 && (in.Current == nil || !strings.Contains(in.Current.Message, caUnmanagedNote))
 	note := in.earlyStartNote(started) + unmanagedNote(action.Unmanaged)
-	from := caRotationRolloutFrom(cutoff, record.Workers.ListTime.Time)
-	if left := in.workersLeft(cutoff, from); len(left.pools) > 0 {
+	if left := in.workersLeft(cutoff, record.Workers.ListTime.Time); len(left.pools) > 0 {
 		action.Poll = IntervalSteadyState
 		reason := controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateReplacingWorkersReason
 		if len(left.waiting) == len(left.pools) {
@@ -801,7 +820,7 @@ func (in CARotationInput) decideReady(record controlplanev1.CertificateAuthority
 			reason = controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateWaitingForWorkerRolloutReason
 		}
 		action.Condition = caCondition(metav1.ConditionFalse, reason, fmt.Sprintf("%s; left: %s%s%s%s", replacing,
-			strings.Join(left.pools, ", "), waitingForRolloutNote(left.waiting, cutoff, from), in.versionUpdateNote(), note))
+			strings.Join(left.pools, ", "), waitingForRolloutNote(left.waiting, cutoff), in.versionUpdateNote(), note))
 		return action
 	}
 	rotating := controlplanev1.IBMCloudManagedControlPlaneCertificateAuthorityUpToDateRotatingCertificateAuthorityReason
@@ -1046,21 +1065,30 @@ type caWorkersLeft struct {
 	// "dev-spare: 1 worker, waiting for its spec.rollout.after (Manual policy)", "dev-gpu: 3 workers, replaced from
 	// 2026-11-28T10:00:00Z (spec.rollout.after)" or "dev-new: not counted yet".
 	pools []string
-	// waiting are the names of the pools that wait for their owner (caWaitsForRollout), sorted.
-	waiting []string
+	// waiting are the pools that wait for their owner (caWaitsForRollout), with each pool's rollout time, sorted by name.
+	waiting []caWaitingPool
+}
+
+// caWaitingPool is a Manual pool that waits for its owner's spec.rollout.after (caWorkersLeft.waiting).
+type caWaitingPool struct {
+	// name is the IBMCloudManagedMachinePool's name.
+	name string
+	// from is the pool's rollout time (caPoolRolloutFrom): a spec.rollout.after at or after it replaces every worker the
+	// pool counts for the rotation.
+	from time.Time
 }
 
 // workersLeft returns, per IBMCloudManagedMachinePool with an IBM pool, what it still has to replace for cutoff, and
-// how it is replaced (caRotationReplacementOf, against the rotation's rollout time from): CAPIBM replaces the workers
-// of an Automatic pool and of a Manual pool whose spec.rollout.after asks for them, a Manual pool whose
+// how it is replaced (caRotationReplacementOf, against the pool's own rollout time, caPoolRolloutFrom): CAPIBM replaces
+// the workers of an Automatic pool and of a Manual pool whose spec.rollout.after asks for them, a Manual pool whose
 // spec.rollout.after lies ahead replaces them from then on, and any other Manual pool waits for its owner. Both lists
 // are empty when every pool reported 0 for exactly that cutoff. A pool that has not reported for this cutoff yet is
 // "not counted yet". A pool IBM no longer lists has no workers to replace.
 //
 // Parameters:
 //   - cutoff: the record's replaceWorkersCreatedBefore.
-//   - from: the rotation's rollout time (caRotationRolloutFrom).
-func (in CARotationInput) workersLeft(cutoff, from time.Time) caWorkersLeft {
+//   - listTime: the record's workers.listTime, when CAPIBM listed the cluster's workers for the rotation.
+func (in CARotationInput) workersLeft(cutoff, listTime time.Time) caWorkersLeft {
 	ibmPools := map[string]bool{}
 	for _, pool := range in.Pools.IBM {
 		ibmPools[pool.ID] = true
@@ -1079,10 +1107,11 @@ func (in CARotationInput) workersLeft(cutoff, from time.Time) caWorkersLeft {
 			continue
 		}
 		entry := fmt.Sprintf("%s: %d %s", pool.Name, *report.WorkersToReplace, plural(int(*report.WorkersToReplace), "worker"))
+		from := caPoolRolloutFrom(cutoff, listTime, report.WorkersByListing)
 		switch caRotationReplacementOf(pool.Policy, pool.RolloutAfter, from, in.Now) {
 		case caWaitsForRollout:
 			entry += ", waiting for its spec.rollout.after (Manual policy)"
-			left.waiting = append(left.waiting, pool.Name)
+			left.waiting = append(left.waiting, caWaitingPool{name: pool.Name, from: from})
 		case caRolloutScheduled:
 			entry += fmt.Sprintf(", replaced from %s (spec.rollout.after)", bindingTime(pool.RolloutAfter))
 		case caReplacedByCAPIBM, caReplacedByRollout:
@@ -1090,29 +1119,41 @@ func (in CARotationInput) workersLeft(cutoff, from time.Time) caWorkersLeft {
 		left.pools = append(left.pools, entry)
 	}
 	slices.Sort(left.pools)
-	slices.Sort(left.waiting)
+	slices.SortFunc(left.waiting, func(a, b caWaitingPool) int { return strings.Compare(a.name, b.name) })
 	return left
 }
 
 // waitingForRolloutNote is the part of a ReplacingWorkers or WaitingForWorkerRollout message that tells the owner how
 // the Manual pools that wait for them get their workers replaced; "" when no pool waits. CAPIBM never replaces the
 // workers of a Manual pool on its own, for a CA rotation neither: the owner's spec.rollout.after, set to a time after
-// the rotation's rollout time (caRotationRolloutFrom), replaces every worker the rotation counts (drained, as the
+// the pool's rollout time (caPoolRolloutFrom), replaces every worker the rotation counts in that pool (drained, as the
 // pool's spec.rollout.strategy says, with IBM's update), and the Automatic policy would let CAPIBM replace them (and
-// take IBM's updates from then on).
+// take IBM's updates from then on). Pools with the same rollout time are named together, in the order of their first
+// pool's name; a pool whose workers all have a Node older than the cutoff is asked for the cutoff, never for the time
+// of a later listing, which would make the workers it replaced since the cutoff due again.
 //
 // Parameters:
 //   - waiting: caWorkersLeft.waiting.
 //   - cutoff: the record's replaceWorkersCreatedBefore.
-//   - from: the rotation's rollout time.
-func waitingForRolloutNote(waiting []string, cutoff, from time.Time) string {
+func waitingForRolloutNote(waiting []caWaitingPool, cutoff time.Time) string {
 	if len(waiting) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("; CAPIBM replaces no worker of a Manual pool on its own: set spec.rollout.after of %s to a time "+
-		"after %s, which replaces the workers, drained, as the pool's spec.rollout.strategy says (with IBM's update, onto "+
-		"the control plane's minor), or set spec.workerUpdates.policy: Automatic", strings.Join(waiting, ", "),
-		caRolloutFromText(cutoff, from))
+	var times []time.Time
+	names := map[time.Time][]string{}
+	for _, pool := range waiting {
+		if _, seen := names[pool.from]; !seen {
+			times = append(times, pool.from)
+		}
+		names[pool.from] = append(names[pool.from], pool.name)
+	}
+	parts := make([]string, 0, len(times))
+	for _, from := range times {
+		parts = append(parts, fmt.Sprintf("of %s to a time after %s", strings.Join(names[from], ", "), caRolloutFromText(cutoff, from)))
+	}
+	return fmt.Sprintf("; CAPIBM replaces no worker of a Manual pool on its own: set spec.rollout.after %s, which replaces "+
+		"the workers, drained, as the pool's spec.rollout.strategy says (with IBM's update, onto the control plane's minor), "+
+		"or set spec.workerUpdates.policy: Automatic", strings.Join(parts, ", and "))
 }
 
 // caRolloutFromText names the rotation's rollout time (caRotationRolloutFrom) in the messages that ask the owner of a
@@ -1360,7 +1401,7 @@ func CARotationCallOutcome(op kubernetesservice.Operation, err error, action CAR
 			resourceGroupID, again), true), nil
 	case class == kubernetesservice.ClassPermissionDenied:
 		retry := sent.Add(caRefusalRetry)
-		message := cpPermissionDeniedMessage(identityDescription, what, reference, resourceGroupID) +
+		message := cpPermissionDeniedMessage(identityDescription, what, cpIBMStatus(err), reference, resourceGroupID) +
 			fmt.Sprintf("; CAPIBM asks again at %s or after a change of the spec", bindingTime(retry))
 		return CARotationCallResult{Handled: true, Terminal: true, RecheckAt: retry, Condition: refusal(refused, message)}, nil
 	case class == kubernetesservice.ClassBadRequest:
@@ -1747,7 +1788,8 @@ func (s *ControlPlaneScope) caListingRefusal(callErr *controlPlaneCallError) str
 		if s.InfraCluster != nil {
 			resourceGroupID = s.InfraCluster.Spec.ResourceGroup.ID
 		}
-		return cpPermissionDeniedMessage(callErr.identity.Description, callErr.action, reference, resourceGroupID)
+		return cpPermissionDeniedMessage(callErr.identity.Description, callErr.action, cpIBMStatus(callErr.err), reference,
+			resourceGroupID)
 	}
 	return fmt.Sprintf("IBM Cloud refused %s with HTTP %d%s; the controller log has IBM's description", callErr.action,
 		cpIBMStatus(callErr.err), reference)
