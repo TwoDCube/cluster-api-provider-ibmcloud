@@ -295,8 +295,12 @@ ends nothing and counts towards the 30 minutes, so after such a stop of 30 minut
 reach the API server ends the deletion. Before you stop the controller for longer than a few minutes, pause the
 Clusters whose control plane carries the `ibm-cluster-not-found-since` annotation, and unpause them once the controller
 runs again and the control plane's `Paused` condition is `True` ([Trust model](./trust-model.md)). A kubeconfig that
-is rejected (401, a certificate that no longer verifies) removes the finalizer at once. A lookup that finds the cluster
-again ends the record, and a later 404 starts a new 30 minutes.
+is rejected (401, a certificate that no longer verifies, a value that is not a kubeconfig), and a kubeconfig Secret
+that is gone or no longer holds a CAPIBM kubeconfig of that cluster, remove the finalizer at once, also after the
+kubeconfig authenticated earlier in the deletion. For the cluster that `status.clusterID` names, the
+`LeftoverResources` event then says that the cluster is deleted; check it in IBM Cloud if its credential may only have
+expired or been revoked ([Trust model](./trust-model.md)). A lookup that finds the cluster again ends the record, and a
+later 404 starts a new 30 minutes.
 
 A Cluster deleted right after its create request may name an IBM cluster that IBM does not list yet: one IBM accepted
 ("IBM Cloud does not list cluster \<id\> yet; CAPIBM sent its create request at \<time\> and waits until \<time\> for
@@ -356,14 +360,30 @@ example after a controller restart); check `spec.resourceGroup.id` of the `IBMCl
 IAM scope of the credentials, or remove the finalizer by hand to leave the IBM pool alone. When the workload cluster has
 not answered since the 404, the deletion waits in `WaitingForWorkloadCluster` until 30 minutes after the first 404 of
 the current series of 404 checks, and after that until the controller's own attempt to connect to the workload cluster
-has failed (right after a restart it has not tried yet); only then does the pool count as gone with its cluster (IBM
-deletes a cluster's pools with it), and its finalizer goes. A reconcile in between that reports another reason (for
+has failed (right after a restart it has not tried yet). A reconcile in between that reports another reason (for
 example `IBMAPIError` or `WaitingForInfrastructure`) ends that series, and so does a pause of the Cluster or of the pool
 (annotation `cluster.x-k8s.io/paused`); the next 404 starts the 30 minutes again. An IBM call that failed and is retried
 does not end it, because Cluster API keeps trying to connect to the workload cluster in the meantime, and CAPIBM records
 what it sees. Time in which the controller does not reconcile the pool at all (stopped, crash-looping, or without the
 leader lease) ends nothing and counts towards the 30 minutes; after such a stop the restarted controller's first failed
 connection attempt is enough. Pause the Cluster before such a stop, as for the control plane above.
+
+Even then the workload cluster's silence does not prove that the cluster is gone: with `Cluster.spec.infrastructureRef`
+pointed at an `IBMCloudManagedCluster` of another resource group, IBM may answer 404 for a live cluster, and a
+management cluster that cannot reach the workload cluster's API server (a network outage, a private-only endpoint)
+sees no answer. So CAPIBM lists the clusters of the account (`getClusters`, which names no cluster and so carries no
+resource group) as the last step, and only when IBM does not list the cluster alive does the pool count as gone with
+its cluster (IBM deletes a cluster's pools with it) and its finalizer go. A cluster IBM lists as `deleting`, `deleted`,
+`aborted` or `delete_failed` is not alive, as when the lookup reports that state. When IBM lists it alive in another
+resource group, the deletion waits in `IBMClusterNotVisible` ("IBM Cloud answered HTTP 404 ... but lists the cluster in
+resource group \<other\> (state \<state\>), so neither the cluster nor IBM worker pool \<pool\> is gone; ..."), removes
+nothing and lists again every 15 minutes: point `infrastructureRef` back at the `IBMCloudManagedCluster` of the
+cluster's resource group, and CAPIBM removes the IBM pool; or delete the cluster in IBM Cloud, and the finalizer goes
+once IBM no longer lists it alive; or remove the finalizer by hand to leave the IBM pool alone. When IBM lists it alive
+in the resource group CAPIBM sends ("... but its listing of the account still shows the cluster ..."), IBM's two answers
+disagree, and CAPIBM checks again every minute. A listing that fails keeps the finalizer as well: a 401, 403, 400 or
+404 is reported as `IBMAPIError` and starts the 30 minutes again, and a 5xx or a timeout is retried. The listing shows
+only the clusters the credentials can see ([Trust model](./trust-model.md)).
 
 ## Keep the gate on until the deletion is done
 
