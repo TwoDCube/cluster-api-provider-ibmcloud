@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -1099,6 +1100,16 @@ func (s *MachinePoolScope) ibmProblemOn(report func(reason, message string), cli
 		// transient failure with the fast backoff.
 		message := fmt.Sprintf("IBM Cloud refused %s (%s) while %s; grant it %s (the IAM roles of the managed Kubernetes book)",
 			clients.identity.Description, answer, action, poolKubernetesServiceRoles)
+		if statusCode == http.StatusNotFound && s.InfraCluster != nil {
+			// IBM's 404 A0022, the only 404 of the class ("The specified resource group cannot be found.", observed on IBM
+			// Cloud 2026-11-29 for the worker, pool and kubeconfig requests): IBM does not find the resource group of the
+			// request or the credentials cannot see it, so spec.resourceGroup.id comes before the roles. It never means a
+			// missing cluster, pool or worker.
+			message = fmt.Sprintf("IBM Cloud refused %s (%s) while %s: IBM does not find resource group %s, or these "+
+				"credentials cannot see it; check spec.resourceGroup.id of IBMCloudManagedCluster %s and that the credentials "+
+				"have %s on that resource group (the IAM roles of the managed Kubernetes book)", clients.identity.Description,
+				answer, action, s.InfraCluster.Spec.ResourceGroup.ID, s.InfraCluster.Name, poolKubernetesServiceRoles)
+		}
 		report(reason, message)
 		return Terminal(reason, message)
 	case kubernetesservice.ClassBadRequest:
