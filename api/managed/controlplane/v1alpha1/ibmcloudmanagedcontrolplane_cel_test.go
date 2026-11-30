@@ -1297,7 +1297,7 @@ func TestIBMCloudManagedControlPlaneStatusValidation(t *testing.T) {
 			wantErr: "status.certificateAuthority.rotation.step: Too long",
 		},
 		{
-			// IBM's listing of the workers at the rotation's start (H10) names the step it was taken in: only the two steps
+			// IBM's listing of the workers at the rotation's start names the step it was taken in: only the two steps
 			// in which CAPIBM lists them, because the pools read the listing differently in each.
 			name: "ca_rotation_workers_of_another_step_rejected",
 			status: controlplanev1.IBMCloudManagedControlPlaneStatus{
