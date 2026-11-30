@@ -246,7 +246,15 @@ spec:
   2026-11-29). The available
   workers never fall below the desired workers minus `maxUnavailable`, so with the defaults never below the desired
   workers; a worker that never joined the cluster as a Node and that a [CA rotation](./kubeconfig-and-security.md#ca-rotation)
-  replaces counts as none of them, because it never held capacity, so it does not hold a cycle back. A 1-worker IKS pool goes 1 → 2 → 1, a 2-worker ROKS pool 2 → 3 → 2 per due worker, an HA pool (3 zones × 2)
+  replaces counts as none of them, because it never held capacity, so it does not hold a cycle back. Once a cycle
+  has removed a worker the pool had, every later removal of the cycle keeps that bound as well, also one of its own new
+  workers (`WorkersNotReady`, naming the workers it waits for); only a cycle that gives its new workers back while the
+  pool still holds every worker it had does so whatever the other workers' state. When IBM took a cycle's removal only
+  in part (a timeout, a 5xx or a 429 to one of its `removeWorker` calls), CAPIBM asks IBM again for a worker IBM did
+  not take only while that worker is still due, or the cycle's own, and the bound holds: a due worker that fails either
+  rule is left out of the cycle, its Node uncordoned (event `NodeUncordoned`), and replaced in a later cycle, while its
+  zone gives back the cycle's own new worker instead once the bound allows; a new worker of the cycle is kept, its Node
+  cordoned, until the bound holds again. A 1-worker IKS pool goes 1 → 2 → 1, a 2-worker ROKS pool 2 → 3 → 2 per due worker, an HA pool (3 zones × 2)
   2 → 3 → 2 per zone, replacing three workers per cycle.
 * **In place** (`maxSurge: 0` with `maxUnavailable` at least 1): each due worker is replaced with `replaceWorker`
   (`update=true`): IBM deletes it, then creates its replacement, so the pool runs short meanwhile
@@ -425,7 +433,8 @@ stalled scale-up by scaling back down) skips checks 1 and 2. A surge cycle holds
 (one pool of the Cluster at a time). It releases the token earlier, while nothing of the pool is cordoned or being
 removed by it, in these cases:
 
-* while it waits because removing a due worker would break its availability bound (`WorkersNotReady`);
+* while it waits because removing a due worker, or a new worker of its own in a zone it holds above the pool's size
+  once a worker the pool had is gone, would break its availability bound (`WorkersNotReady`);
 * while IBM's pool asks for more workers than the cycle's grown size, which no record explains (`WaitingForPoolSize`);
 * before its resize back, while it holds for a person: a zone holds more than the pool's size with workers the cycle
   did not create, or again after the cycle removed its own extra workers there once (`WaitingForPoolSize`), or a failed

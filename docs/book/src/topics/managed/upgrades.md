@@ -637,7 +637,9 @@ own ([Troubleshooting](./troubleshooting.md#a-rolling-update-does-not-surge)). A
 when removing a due worker would leave fewer available workers than the desired workers minus `maxUnavailable` (a
 worker that is not due became unavailable); its new workers stay up and the Cluster's disruption token is released
 meanwhile. A worker that never joined the cluster as a Node and that a CA rotation replaces does not count among the
-desired workers there: it never held capacity.
+desired workers there: it never held capacity. Once a cycle has removed a worker the pool had, the bound holds for its later removals of its
+own new workers too, so a new worker that turns unavailable after the cycle removed the worker it replaces keeps
+another new worker in place until it is available again.
 
 While a rollout runs, `WorkersUpToDate` carries the step (`DrainingNode`, `ReplacingWorker`, `WaitingForReplacement`)
 or `RollingOut` between workers, with a message such as "replaced 2 of 6; ...". During a change of the pool's
