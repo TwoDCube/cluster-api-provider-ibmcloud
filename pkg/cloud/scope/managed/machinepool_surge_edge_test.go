@@ -32,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
+	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/controllers/clustercache"
 
 	controlplanev1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/controlplane/v1alpha1"
@@ -229,7 +230,12 @@ func TestMachinePoolScopeSurgeEdgeCases(t *testing.T) {
 	t.Run("a call IBM took for no victim is given up as a whole when only some victims stop being due", testSurgeUntakenCallMixedGivenUp)
 	t.Run("a victim IBM did not take is left out while a new worker in another zone is unavailable, and its zone gives the cycle's worker back only within the bound", testSurgePartialRemovalBoundAcrossZones)
 	t.Run("a removal of the cycle's own worker that is not available goes although the bound fails", testSurgePartialRemovalUnavailableOwnGoes)
-	t.Run("a victim of the cycle's own that IBM did not take is held, never sent again, while the bound fails", testSurgePartialRemovalOwnVictimHeld)
+	t.Run("an available victim of the cycle's own that IBM did not take is left out while the bound fails, the token released, and given back within the bound", testSurgePartialRemovalOwnVictimLeftOut)
+	t.Run("a victim of the cycle's own that IBM did not take and that is not available is sent again although the bound fails", testSurgePartialRemovalUnavailableOwnVictimSent)
+	t.Run("a victim the extra round leaves out holds the cycle for a person, never a second round", testSurgeExtraRoundLeavesOwnVictimOut)
+	t.Run("the extra round drains and waits for volume detach with its own time limits", testSurgeExtraRoundOwnDrainTimes)
+	t.Run("a removal cordons its victims' Nodes before the IBM call although they hold no pod", testSurgeGiveBackCordonsNodesWithoutPods)
+	t.Run("a victim's Node registered again without the cordon is cordoned again before the call, also beside a drain that ran out of time", testSurgeNodeRegisteredAgainCordonedAgain)
 	t.Run("a victim of the cycle's own that IBM did not take is not sent again while the workload cluster is not connected", testSurgePartialRemovalOwnVictimWaitsForWorkload)
 	t.Run("a cycle rebuilt after a move whose removal IBM took in part gives back only within the bound", testSurgeMovedAfterPartialRemoval)
 	t.Run("an extra round the bound stops before its call goes back to the resize back, not to Surging", testSurgeExtraRoundBackToResizeBack)
@@ -588,7 +594,8 @@ func testSurgeZoneRefilledAgain(t *testing.T) {
 	f.workers = withState(f.workers, WorkerStateDeleted, "w6")
 	f.addWorker("w7", "us-south-1", poolTestNow)
 	f.stepUntil(time.Minute, 6, func() bool { return f.upToDate().Reason == string(ReasonWaitingForPoolSize) })
-	g.Expect(f.upToDate().Message).To(ContainSubstring("IBM added workers to zone us-south-1 (3 workers) again"))
+	g.Expect(f.upToDate().Message).To(ContainSubstring("zone us-south-1 (3 workers) still holds more than the base of 2 " +
+		"workers after the cycle's one removal round above the base: IBM added workers there again"))
 	g.Expect(f.lease()).To(BeNil(), "the hold releases the Cluster's token")
 	g.Expect(f.pool.Status.Disruption.Operation).To(Equal(infrav1.WorkerDisruptionOperationSurge), "the record is kept")
 	g.Expect(f.pool.Annotations).To(HaveKey(infrav1.SurgeCycleAnnotation))
@@ -980,7 +987,7 @@ func testSurgePartialRemovalUnavailableOwnGoes(t *testing.T) {
 	g.Expect(calls.resizes()).To(Equal([]int64{3, 2}))
 }
 
-// testSurgePartialRemovalOwnVictimWaitsForWorkload: the victims of testSurgePartialRemovalOwnVictimHeld (the due w0 and
+// testSurgePartialRemovalOwnVictimWaitsForWorkload: the victims of testSurgePartialRemovalOwnVictimLeftOut (the due w0 and
 // the cycle's own w5; IBM took w0's removal only) with the workload cluster not connected. Whether the repeated call
 // for w5 keeps the bound needs the Nodes' Ready conditions, and without them every worker reads as unavailable, so w5's
 // removal would read as one that costs nothing: the cycle sends nothing and waits for the workload cluster, and sends
@@ -1015,12 +1022,16 @@ func testSurgePartialRemovalOwnVictimWaitsForWorkload(t *testing.T) {
 	g.Expect(calls.removes()).To(Equal([]string{"w0", "w5", "w5"}))
 }
 
-// testSurgePartialRemovalOwnVictimHeld: us-south-2 has no due worker (w1 and w3 joined after spec.rollout.after), so
+// testSurgePartialRemovalOwnVictimLeftOut: us-south-2 has no due worker (w1 and w3 joined after spec.rollout.after), so
 // the cycle's victims are the due w0 and its own w5. IBM takes w0's removal and answers w5's with a 500; then w4, the
-// cycle's new worker in w0's zone, turns critical. Sending w5 again would leave 3 available workers of the 4 desired:
-// the cycle's own victim is neither left out nor sent again, but held, its Node cordoned and the token kept for the
-// removal IBM carries out, until w4 is healthy again.
-func testSurgePartialRemovalOwnVictimHeld(t *testing.T) {
+// cycle's new worker in w0's zone, turns critical. Sending w5 again would leave 3 available workers of the 4 desired,
+// and so, in schedulable workers, would keeping w5's Node cordoned, which the bound counts as available: w5 is left out,
+// its Node uncordoned, while IBM still removes w0, whose removal runs to its end with the token. Once IBM lists w0
+// deleted, us-south-2 holds three workers, and the resize back's extra round waits for the bound with the Cluster's
+// disruption token released, for as long as w4 stays critical (12 hours here), with no Node of the cycle cordoned and
+// no IBM call. Once w4 is healthy again, w5 is drained again (the pod it took meanwhile is evicted) and given back by
+// name within the bound, and the cycle resizes back and ends.
+func testSurgePartialRemovalOwnVictimLeftOut(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
 	f.renewNode("w1", poolTestNow.Add(-30*time.Second))
@@ -1033,26 +1044,281 @@ func testSurgePartialRemovalOwnVictimHeld(t *testing.T) {
 	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0", "w5"}))
 	f.stepUntil(20*time.Second, 6, func() bool { return len(calls.removes()) == 2 })
 	g.Expect(calls.removes()).To(Equal([]string{"w0", "w5"}))
+	g.Expect(f.cordoned()).To(ContainElement("10.0.9.2"), "w5's Node (addSurgeWorkers) is drained for the call")
 	f.workers = withState(f.workers, WorkerStateDeleting, "w0")
 	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "critical" })
-	f.workers = withState(f.workers, WorkerStateDeleted, "w0")
-	for range 2*int(DisruptionSettleDelay/time.Minute) + 10 {
-		f.step(time.Minute)
-	}
+	f.stepUntil(time.Minute, 2*int(DisruptionSettleDelay/time.Minute)+4, func() bool {
+		return !slices.Contains(f.pool.Status.Disruption.WorkerIDs, "w5")
+	})
+	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0"}), "the removal goes on with the worker IBM took")
 	g.Expect(calls.removes()).To(Equal([]string{"w0", "w5"}), "w5 is not sent again while w4 is critical")
-	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0", "w5"}), "the cycle's own victim is never left out")
-	g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWorkersNotReady)))
-	g.Expect(f.upToDate().Message).To(ContainSubstring("IBM did not take the removal of worker w5 of the cycle's own new " +
-		"workers, and removing worker w5 now would leave fewer available workers than the 4 desired minus maxUnavailable 0 " +
-		"while worker w4 is not available; the cycle keeps its Node cordoned and sends the removal again once enough " +
-		"workers are available"))
-	g.Expect(f.cordoned()).To(ContainElement("10.0.9.2"), "w5's Node (addSurgeWorkers) stays cordoned")
+	g.Expect(f.cordoned()).NotTo(ContainElement("10.0.9.2"), "w5's Node is uncordoned")
+	g.Expect(f.events()).To(ContainElement("Normal NodeUncordoned reverted CAPIBM's cordon of 1 Nodes of pool workers: IBM " +
+		"did not take the removal of worker w5, the cycle's own new worker, and removing it would leave fewer available " +
+		"workers than the 4 desired minus maxUnavailable 0; the rolling update cycle leaves it out and goes on with worker w0"))
+	g.Expect(f.upToDate().Message).To(ContainSubstring("IBM did not take the removal of worker w5, the cycle's own new " +
+		"worker, and removing it would leave fewer available workers than the 4 desired minus maxUnavailable 0: the " +
+		"rolling update cycle leaves it out, with CAPIBM's cordon reverted, and goes on with worker w0; a zone left above " +
+		"the base gives the cycle's own new worker back once the availability bound allows"))
 	g.Expect(f.lease()).NotTo(BeNil(), "the token stays with the removal IBM carries out")
 
+	f.workers = withState(f.workers, WorkerStateDeleted, "w0")
+	for range 12 * 12 { // 12 hours in 5-minute reconciles
+		f.step(5 * time.Minute)
+	}
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w5"}), "no IBM call while w4 is critical")
+	g.Expect(calls.resizes()).To(Equal([]int64{3}), "no resize back while us-south-2 holds more than the base")
+	g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWorkersNotReady)))
+	g.Expect(f.upToDate().Message).To(ContainSubstring("zone us-south-2 (3 workers) holds more than the base of 2 workers " +
+		"after the cycle's removal, and a worker the pool had before the cycle is gone, and removing worker w5 now would " +
+		"leave fewer available workers than the 4 desired minus maxUnavailable 0 while worker w4 is not available"))
+	g.Expect(f.lease()).To(BeNil(), "the waiting round releases the Cluster's disruption token")
+	g.Expect(f.cordoned()).NotTo(ContainElement("10.0.9.2"), "w5 serves the workload meanwhile")
+	g.Expect(f.pool.Status.Disruption.Surge.ExtraRemovalRounds).To(BeZero(), "the round has not run")
+	g.Expect(f.pool.Status.Rollout.RemovedWorkers).To(HaveValue(Equal(int32(1))), "w0, the worker IBM took, is counted")
+	// Uncordoned, w5 takes workload again.
+	g.Expect(f.workload.Create(context.Background(), workloadPod("web-w5", "10.0.9.2"))).To(Succeed())
+
 	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "normal" })
-	f.stepUntil(time.Minute, 6, func() bool { return len(calls.removes()) == 3 })
-	g.Expect(calls.removes()).To(Equal([]string{"w0", "w5", "w5"}))
-	g.Expect(availableBesides(f, "w5")).To(BeNumerically(">=", 4))
+	f.stepUntil(time.Minute, 20, func() bool { return len(calls.removes()) == 3 })
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w5", "w5"}), "the extra round gives w5 back by name")
+	g.Expect(f.cordoned()).To(ContainElement("10.0.9.2"), "w5 is drained again before the call")
+	g.Expect(f.calls.all()).To(ContainElement("evict apps/web-w5"), "the pod w5 took meanwhile is evicted")
+	g.Expect(availableBesides(f, "w5")).To(BeNumerically(">=", 4), "w5 goes only while 4 workers stay available")
+	g.Expect(f.pool.Status.Disruption.Surge.ExtraRemovalRounds).To(Equal(int32(1)))
+	f.workers = withState(f.workers, WorkerStateDeleted, "w5")
+	f.stepUntil(time.Minute, 20, func() bool { return len(calls.resizes()) == 2 })
+	g.Expect(calls.resizes()).To(Equal([]int64{3, 2}))
+	f.ibmPool = ibmPool("workers", 2, "us-south-1", "us-south-2")
+	f.step(time.Minute)
+	f.ended(g)
+}
+
+// testSurgePartialRemovalUnavailableOwnVictimSent: the victims of testSurgePartialRemovalOwnVictimLeftOut, but w5, the
+// cycle's own victim IBM did not take, turns critical as well as w4. The bound fails (3 available workers besides w5),
+// yet removing w5 takes away no available worker: it is neither left out nor uncordoned, and the removal is sent again
+// for it once DisruptionSettleDelay has passed, rather than giving it back in an extra round later.
+func testSurgePartialRemovalUnavailableOwnVictimSent(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	f.renewNode("w1", poolTestNow.Add(-30*time.Second))
+	f.renewNode("w3", poolTestNow.Add(-30*time.Second))
+	calls := f.recordSurgeCalls()
+	calls.refuseOnce = map[string]error{"w5": &kubernetesservice.APIError{Operation: kubernetesservice.OpRemoveWorker,
+		StatusCode: http.StatusInternalServerError, Code: "E0004"}}
+	f.grown(calls, poolTestNow)
+	f.step(5 * time.Minute)
+	f.stepUntil(20*time.Second, 6, func() bool { return len(calls.removes()) == 2 })
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w5"}))
+	f.workers = withState(f.workers, WorkerStateDeleted, "w0")
+	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "critical" })
+	f.setWorker("w5", func(w *kubernetesservice.Worker) { w.HealthState = "critical" })
+	g.Expect(availableBesides(f, "w5")).To(Equal(3), "the bound fails: w4 is critical")
+	f.stepUntil(time.Minute, 2*int(DisruptionSettleDelay/time.Minute)+4, func() bool { return len(calls.removes()) == 3 })
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w5", "w5"}), "w5's removal costs the pool nothing")
+	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0", "w5"}), "w5 is never left out")
+	g.Expect(f.events()).NotTo(ContainElement(HavePrefix("Normal NodeUncordoned")))
+}
+
+// testSurgeExtraRoundLeavesOwnVictimOut: only w0 and w1 are due; after their removal IBM adds w6 to us-south-1 and w7
+// to us-south-2, so both zones hold three workers, and the extra round drains w6 and w7 (both took workload) and
+// removes them by name. IBM takes w6's removal and answers w7's with a 500; then w4 turns critical, so sending w7 again
+// would leave 3 available workers of the 4 desired: w7 is left out, its Node uncordoned (event NodeUncordoned), and the
+// message says that this round is the cycle's one. Once IBM lists
+// w6 deleted, us-south-2 still holds three workers, and the cycle holds as WaitingForPoolSize with the token released
+// and no Node of the cycle cordoned. It runs no second round, also once w4 is healthy again: the one round is what keeps
+// the cycle from following workers IBM adds again without end, and IBM's listing cannot tell w7 from such a worker.
+// Once a person removed w7, the cycle resizes back and ends.
+func testSurgeExtraRoundLeavesOwnVictimOut(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	f.renewNode("w2", poolTestNow.Add(-30*time.Second))
+	f.renewNode("w3", poolTestNow.Add(-30*time.Second))
+	calls := f.recordSurgeCalls()
+	f.toRemoval(calls)
+	f.workers = withState(f.workers, WorkerStateDeleted, "w0", "w1")
+	f.addWorker("w6", "us-south-1", poolTestNow)
+	f.addWorker("w7", "us-south-2", poolTestNow)
+	for _, id := range []string{"w6", "w7"} {
+		g.Expect(f.workload.Create(context.Background(), workloadPod("web-"+id, "node-"+id))).To(Succeed())
+	}
+	calls.refuseOnce = map[string]error{"w7": &kubernetesservice.APIError{Operation: kubernetesservice.OpRemoveWorker,
+		StatusCode: http.StatusInternalServerError, Code: "E0004"}}
+	f.stepUntil(20*time.Second, 20, func() bool { return len(calls.removes()) == 4 })
+	g.Expect(f.cordoned()).To(ContainElements("node-w6", "node-w7"), "the round drains its workers before the call")
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1", "w6", "w7"}))
+	g.Expect(f.pool.Status.Disruption.Surge.ExtraRemovalRounds).To(Equal(int32(1)))
+	f.workers = withState(f.workers, WorkerStateDeleting, "w6")
+	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "critical" })
+	f.stepUntil(time.Minute, 2*int(DisruptionSettleDelay/time.Minute)+4, func() bool {
+		return !slices.Contains(f.pool.Status.Disruption.WorkerIDs, "w7")
+	})
+	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w6"}))
+	g.Expect(f.cordoned()).NotTo(ContainElement("node-w7"))
+	g.Expect(f.events()).To(ContainElement("Normal NodeUncordoned reverted CAPIBM's cordon of 1 Nodes of pool workers: IBM " +
+		"did not take the removal of worker w7, the cycle's own new worker, and removing it would leave fewer available " +
+		"workers than the 4 desired minus maxUnavailable 0; the rolling update cycle leaves it out and goes on with worker w6"))
+	g.Expect(f.upToDate().Message).To(ContainSubstring("IBM did not take the removal of worker w7, the cycle's own new " +
+		"worker, and removing it would leave fewer available workers than the 4 desired minus maxUnavailable 0: the " +
+		"rolling update cycle leaves it out, with CAPIBM's cordon reverted, and goes on with worker w6; this is the " +
+		"cycle's one removal round above the base, so a zone it leaves above the base holds the cycle until the workers " +
+		"above the base are removed by name"))
+
+	f.workers = withState(f.workers, WorkerStateDeleted, "w6")
+	f.stepUntil(time.Minute, 20, func() bool { return f.upToDate().Reason == string(ReasonWaitingForPoolSize) })
+	g.Expect(f.upToDate().Message).To(ContainSubstring("zone us-south-2 (3 workers) still holds more than the base of 2 " +
+		"workers after the cycle's one removal round above the base: IBM added workers there again, or did not take the " +
+		"round's removal of a worker that the round then left out because too few workers were available to send it again"))
+	g.Expect(f.lease()).To(BeNil(), "the hold releases the Cluster's disruption token")
+	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "normal" })
+	for range 12 {
+		f.step(10 * time.Minute)
+	}
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1", "w6", "w7"}), "no second round, also once w4 is healthy")
+	g.Expect(calls.resizes()).To(Equal([]int64{3}), "no resize above the base")
+	g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWaitingForPoolSize)))
+	g.Expect(f.cordoned()).NotTo(ContainElement("node-w7"))
+
+	f.workers = withState(f.workers, WorkerStateDeleted, "w7")
+	f.stepUntil(time.Minute, 6, func() bool { return len(calls.resizes()) == 2 })
+	g.Expect(calls.resizes()).To(Equal([]int64{3, 2}))
+	f.ibmPool = ibmPool("workers", 2, "us-south-1", "us-south-2")
+	f.step(time.Minute)
+	f.ended(g)
+}
+
+// testSurgeExtraRoundOwnDrainTimes: the extra round of testSurgeZoneAboveBase on a MachinePool with
+// nodeVolumeDetachTimeoutSeconds 600, starting 12 minutes after the cycle's removal began its volume detach wait. The
+// round is a removal of its own: its drain and its volume detach wait start with it, so w6, whose volume is still
+// attached, is not removed while the round's own detach limit runs, and IBM is asked to remove it once the volume is
+// detached. With the times of the cycle's removal the detach limit had run out before the round began, and IBM was
+// asked to remove w6 with its volume attached.
+func testSurgeExtraRoundOwnDrainTimes(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	f.machinePool.Spec.Template.Spec.Deletion.NodeVolumeDetachTimeoutSeconds = ptr.To[int32](600)
+	f.renewNode("w2", poolTestNow.Add(-30*time.Second))
+	f.renewNode("w3", poolTestNow.Add(-30*time.Second))
+	calls := f.recordSurgeCalls()
+	f.toRemoval(calls)
+	g.Expect(f.pool.Status.Disruption.VolumeDetachStartTime.IsZero()).To(BeFalse(), "the cycle's removal waited for detach")
+	f.workers = withState(f.workers, WorkerStateDeleted, "w0", "w1")
+	for range 12 {
+		f.step(time.Minute)
+	}
+	f.addWorker("w6", "us-south-1", poolTestNow)
+	g.Expect(f.workload.Create(context.Background(), attachedVolume("node-w6"))).To(Succeed())
+	f.stepUntil(20*time.Second, 10, func() bool { return slices.Equal(f.pool.Status.Disruption.WorkerIDs, []string{"w6"}) })
+	roundStart := f.clock.Now()
+	g.Expect(f.pool.Status.Disruption.Surge.ExtraRemovalRounds).To(Equal(int32(1)))
+	g.Expect(f.pool.Status.Disruption.DrainStartTime.Time).To(BeTemporally("==", roundStart), "the round's drain starts with it")
+	for range 15 { // 5 minutes, within the round's detach limit of 600 seconds
+		f.step(20 * time.Second)
+	}
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1"}), "w6's volume is still attached")
+	g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach))
+	g.Expect(f.pool.Status.Disruption.VolumeDetachStartTime.Time).To(BeTemporally(">=", roundStart), "the round's own detach wait")
+	g.Expect(f.workload.Delete(context.Background(), attachedVolume("node-w6"))).To(Succeed())
+	f.stepUntil(20*time.Second, 10, func() bool { return len(calls.removes()) == 3 })
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1", "w6"}))
+}
+
+// testSurgeGiveBackCordonsNodesWithoutPods: the owner moves spec.rollout.after of the Manual pool ahead once IBM grew
+// it, so the cycle gives its new workers w4 and w5 back; their Nodes hold no pod to evict. The drain still cordons both
+// Nodes and excludes them from load balancers before IBM is asked to remove the workers, as before every removal of a
+// worker (Cluster API's drain before it deletes a Machine), so that neither the scheduler nor a load balancer sends them
+// anything while IBM removes them. Under the exclude-node-draining annotation nothing is cordoned, by design, and the
+// removal goes on.
+func testSurgeGiveBackCordonsNodesWithoutPods(t *testing.T) {
+	for _, excluded := range []bool{false, true} {
+		t.Run(fmt.Sprintf("exclude-node-draining %t", excluded), func(t *testing.T) {
+			g := NewWithT(t)
+			f := newSurgeFixture(t)
+			if excluded {
+				f.pool.Annotations = map[string]string{clusterv1.ExcludeNodeDrainingAnnotation: ""}
+			}
+			calls := f.recordSurgeCalls()
+			f.grown(calls, poolTestNow)
+			f.pool.Spec.Rollout.After = metav1.NewTime(poolTestNow.Add(24 * time.Hour))
+			var atCall []corev1.Node
+			for range 30 {
+				f.step(20 * time.Second)
+				if len(calls.removes()) > 0 {
+					atCall = readNodes(t, f.workload)
+					break
+				}
+			}
+			g.Expect(calls.removes()).To(Equal([]string{"w4", "w5"}), "the cycle gives its own new workers back")
+			victims := 0
+			for _, node := range atCall {
+				if node.Name != "10.0.9.1" && node.Name != "10.0.9.2" {
+					continue
+				}
+				victims++
+				if excluded {
+					g.Expect(node.Spec.Unschedulable).To(BeFalse(), node.Name)
+					g.Expect(node.Labels).NotTo(HaveKey(corev1.LabelNodeExcludeBalancers), node.Name)
+					continue
+				}
+				g.Expect(node.Spec.Unschedulable).To(BeTrue(), "%s is cordoned before the removal by name", node.Name)
+				g.Expect(node.Labels).To(HaveKeyWithValue(corev1.LabelNodeExcludeBalancers, "true"), node.Name)
+			}
+			g.Expect(victims).To(Equal(2))
+		})
+	}
+}
+
+// testSurgeNodeRegisteredAgainCordonedAgain: the give-back of testSurgeGiveBackCordonsNodesWithoutPods with
+// nodeDrainTimeoutSeconds 60, held in its volume detach wait by a volume still attached to w4's Node. Meanwhile both
+// drains pass their time limit, and w5's Node is registered again without CAPIBM's cordon (its Node object deleted and
+// created again). w4's drain alone reads as timed out, which would let the removal go on; w5's Node is cordoned and
+// excluded from load balancers again before IBM is asked to remove the workers.
+func testSurgeNodeRegisteredAgainCordonedAgain(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	f := newSurgeFixture(t)
+	f.machinePool.Spec.Template.Spec.Deletion.NodeDrainTimeoutSeconds = ptr.To[int32](60)
+	calls := f.recordSurgeCalls()
+	f.grown(calls, poolTestNow)
+	g.Expect(f.workload.Create(ctx, attachedVolume("10.0.9.1"))).To(Succeed())
+	f.pool.Spec.Rollout.After = metav1.NewTime(poolTestNow.Add(24 * time.Hour))
+	f.stepUntil(20*time.Second, 30, func() bool {
+		return f.pool.Status.Disruption.Phase == infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach
+	})
+	g.Expect(f.cordoned()).To(ContainElements("10.0.9.1", "10.0.9.2"))
+	for range 6 {
+		f.step(20 * time.Second)
+	}
+	g.Expect(calls.removes()).To(BeEmpty(), "w4's volume is still attached")
+	for _, node := range readNodes(t, f.workload) {
+		if node.Name != "10.0.9.2" {
+			continue
+		}
+		g.Expect(f.workload.Delete(ctx, &node)).To(Succeed())
+		node.ResourceVersion, node.Spec.Unschedulable, node.Annotations = "", false, nil
+		delete(node.Labels, corev1.LabelNodeExcludeBalancers)
+		g.Expect(f.workload.Create(ctx, &node)).To(Succeed())
+	}
+	g.Expect(f.cordoned()).NotTo(ContainElement("10.0.9.2"))
+	g.Expect(f.workload.Delete(ctx, attachedVolume("10.0.9.1"))).To(Succeed())
+	var atCall []corev1.Node
+	for range 30 {
+		f.step(20 * time.Second)
+		if len(calls.removes()) > 0 {
+			atCall = readNodes(t, f.workload)
+			break
+		}
+	}
+	g.Expect(calls.removes()).To(Equal([]string{"w4", "w5"}), "the cycle gives its own new workers back")
+	found := false
+	for _, node := range atCall {
+		if node.Name == "10.0.9.2" {
+			found = true
+			g.Expect(node.Spec.Unschedulable).To(BeTrue(), "w5's Node is cordoned again before the removal by name")
+			g.Expect(node.Labels).To(HaveKeyWithValue(corev1.LabelNodeExcludeBalancers, "true"))
+		}
+	}
+	g.Expect(found).To(BeTrue())
 }
 
 // testSurgeMovedAfterPartialRemoval: the state of testSurgePartialRemovalBoundAcrossZones (IBM removed w0 but never took
