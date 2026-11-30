@@ -1565,6 +1565,14 @@ func TestMachinePoolScopeIBMProblemOn(t *testing.T) {
 			wantKind: OutcomeTerminal,
 			wantMessage: "IBM Cloud refused the test identity (HTTP 403, code E3e8a) while " + action + "; grant it the Administrator " +
 				"platform role and the Manager service role on Kubernetes Service (the IAM roles of the managed Kubernetes book)"},
+		// IBM's 404 A0022 (the resource group of the request, observed on IBM Cloud 2026-11-29): the same reason with its
+		// own status, and the resource group named before the roles; never a missing worker.
+		{name: "404 A0022 names the resource group", err: apiError(kubernetesservice.OpReplaceWorker, http.StatusNotFound, "A0022"),
+			wantKind: OutcomeTerminal,
+			wantMessage: "IBM Cloud refused the test identity (HTTP 404, code A0022) while " + action + ": IBM does not find " +
+				"resource group " + testResourceGroupID + ", or these credentials cannot see it; check spec.resourceGroup.id of " +
+				"IBMCloudManagedCluster dev and that the credentials have the Administrator platform role and the Manager service " +
+				"role on Kubernetes Service on that resource group (the IAM roles of the managed Kubernetes book)"},
 		{name: "400 asks for a human", err: apiError(kubernetesservice.OpReplaceWorker, http.StatusBadRequest, "E9999"),
 			wantKind: OutcomeTerminal,
 			wantMessage: "IBM Cloud refused the request (HTTP 400, code E9999) while " + action + "; check spec.flavor and " +
@@ -1577,6 +1585,7 @@ func TestMachinePoolScopeIBMProblemOn(t *testing.T) {
 			g := NewWithT(t)
 			f := newPoolFixture(t)
 			scope := f.scope()
+			scope.InfraCluster = f.infra // loaded by the flows before any IBM call; the A0022 message names its group
 			clients := &poolClients{identity: credentials.Identity{Key: credentials.ControllerKey(), Description: "the test identity"}, kubernetes: f.ibm}
 			var reported []string
 			outcome := scope.ibmProblemOn(func(reason, message string) { reported = append(reported, reason+": "+message) },
