@@ -557,12 +557,15 @@ spec:
                         type: integer
                       extraRemovalRounds:
                         description: |-
-                          extraRemovalRounds counts the removal rounds this cycle ran for workers IBM added to a zone after the cycle's
-                          removal, which left the zone above baseSizePerZone once every chosen worker was deleted. CAPIBM never resizes the
-                          pool above its base for them (the normal scale-down would then remove a worker that is not due) and removes them by
-                          name, the cycle's own by their IDs, in at most one round: should IBM add workers again, the cycle holds
-                          (WorkersUpToDate WaitingForPoolSize, the Cluster's disruption token released) until the zone is back at the base.
-                          Not in the surge-cycle annotation, so a cycle rebuilt after clusterctl move may run one more round.
+                          extraRemovalRounds counts the removal rounds this cycle ran for the zones that held more than baseSizePerZone once
+                          every chosen worker was deleted: zones IBM added workers to after the cycle's removal, and zones whose worker IBM
+                          did not take the removal of and that the cycle left out, which then kept the cycle's new worker as well. CAPIBM
+                          never resizes the pool above its base for them (the normal scale-down would then remove a worker that is not due)
+                          and removes the cycle's own workers there by name, by their IDs, in at most one round: should a zone still hold more
+                          than the base after it (IBM added workers again, or IBM did not take the round's removal of a worker that too few
+                          available workers then kept from being sent again), the cycle holds (WorkersUpToDate WaitingForPoolSize, the
+                          Cluster's disruption token released) until the zone is back at the base. Not in the surge-cycle annotation, so a
+                          cycle rebuilt after clusterctl move may run one more round.
                         format: int32
                         minimum: 1
                         type: integer
