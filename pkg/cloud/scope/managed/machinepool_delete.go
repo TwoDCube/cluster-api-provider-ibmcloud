@@ -330,14 +330,17 @@ func (s *MachinePoolScope) clusterGoneForDelete(ctx context.Context, clients *po
 // alive. It is the pool's counterpart of the control plane's check before binding row 4 lets its finalizer go
 // (ControlPlaneScope.keepWhileListedAlive). The lookup sent spec.resourceGroup.id of the IBMCloudManagedCluster that
 // Cluster.spec.infrastructureRef names, and that group is not the cluster's when the reference was pointed at an
-// IBMCloudManagedCluster of another resource group; IBM may then answer 404 for a live cluster (not yet verified against
-// IBM Cloud, see assumptions.go "Binding:"). The workload cluster cannot rule that out when the management cluster
-// cannot reach its API server (a network outage, a private-only endpoint) or the API server rejects a kubeconfig that
-// the control plane, which sees the same 404, no longer refreshes; removing the finalizer would then leave the IBM pool
-// and its billed workers running unmanaged. The listing names no cluster, so it carries no resource group and shows the
-// clusters of every resource group the credentials can see (IBM's API description; not yet verified across resource
-// groups). It is sent only at this step, once the workload cluster's evidence is complete, not on every reconcile of the
-// deletion: a deletion that the listing keeps lists once per recheck.
+// IBMCloudManagedCluster of another resource group. IBM then answers 404 G0004 for a live cluster, as for one that is
+// gone (observed on IBM Cloud 2026-11-29, eu-de, IKS 1.36.5_1537 cx2.2x4, for a resource group the credentials cannot
+// see; for a group they can see that does not hold the cluster not yet verified against IBM Cloud, see assumptions.go
+// "Binding:"). The workload cluster cannot rule that out when the management cluster cannot reach its API server (a
+// network outage, a private-only endpoint) or the API server rejects a kubeconfig that the control plane, which sees
+// the same 404, no longer refreshes; removing the finalizer would then leave the IBM pool and its billed workers
+// running unmanaged. The listing names no cluster, so it carries no resource group and shows the clusters of every
+// resource group the credentials can see (IBM's API description; observed on IBM Cloud 2026-11-29 to answer with every
+// cluster of credentials scoped to one group; not yet verified across resource groups). It is sent only at this step,
+// once the workload cluster's evidence is complete, not on every reconcile of the deletion: a deletion that the listing
+// keeps lists once per recheck.
 //
 // The listing stands in for the GetCluster that the resource group prevented, so it ends the deletion in every case in
 // which a GetCluster answer would (DecidePoolClusterListing). Any other listed state keeps the finalizer with
