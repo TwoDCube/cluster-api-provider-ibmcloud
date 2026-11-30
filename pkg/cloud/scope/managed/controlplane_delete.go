@@ -175,8 +175,9 @@ func (s *ControlPlaneScope) actOnDeleteBinding(ctx context.Context, clients *con
 
 // deleteUnprovenCluster handles a terminal binding decision in delete mode: the finalizer stays while the cluster may
 // be this control plane's (PossibleOwnClusterFound, BindingMismatch, OwnershipNotProven), and goes when it cannot be
-// (a cluster that is gone, or a same-named cluster with no create attempt of unknown outcome). Each kept finalizer's
-// message names the ways out that can change the decision.
+// (a cluster that is gone, or a same-named cluster with neither a create attempt of unknown outcome nor the recorded
+// spec.controlPlaneEndpoint, which rows 5b and 7b keep the finalizer for). Each kept finalizer's message names the ways
+// out that can change the decision.
 //
 // Parameters:
 //   - ctx is the reconcile context.
@@ -201,11 +202,17 @@ func (s *ControlPlaneScope) deleteUnprovenCluster(ctx context.Context, clients *
 		return NotDone(IntervalTerminalRecheck, reason), false
 	case controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedOwnershipNotProvenReason:
 		// Row 2b is decided by the proof of possession with the kubeconfig Secret's credential, so a fresh admin
-		// kubeconfig of that cluster can still bind and then delete it.
+		// kubeconfig of that cluster can still bind and then delete it. Rows 5b and 7b, a same-named cluster with the
+		// recorded endpoint that CAPIBM cannot prove, are decided in delete mode only, and their messages name their own
+		// ways out (endpointCandidateNotProven). Every one keeps the finalizer and is decided again at the recheck, so a
+		// proof that failed because the API server did not answer runs again.
 		reason := controlplanev1.IBMCloudManagedControlPlaneDeletingOwnershipNotProvenReason
-		s.setDeleting(reason, decision.Message+fmt.Sprintf("; CAPIBM never deletes it: put a fresh admin kubeconfig (ibmcloud ks "+
-			"cluster config --admin) into the kubeconfig Secret, or remove the finalizer %s by hand to orphan the IBM cluster",
-			finalizer))
+		message := decision.Message
+		if decision.Row == "2b" {
+			message += fmt.Sprintf("; CAPIBM never deletes it: put a fresh admin kubeconfig (ibmcloud ks cluster config "+
+				"--admin) into the kubeconfig Secret, or remove the finalizer %s by hand to orphan the IBM cluster", finalizer)
+		}
+		s.setDeleting(reason, message)
 		return NotDone(IntervalTerminalRecheck, reason), false
 	case controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedIBMClusterNotFoundReason:
 		if decision.Row == "4" {
@@ -233,7 +240,8 @@ func (s *ControlPlaneScope) deleteUnprovenCluster(ctx context.Context, clients *
 		}
 		return Done(), true
 	default:
-		// Row 7 without an attempt of unknown outcome: a same-named cluster CAPIBM cannot prove it created.
+		// Row 7 without an attempt of unknown outcome and without spec.controlPlaneEndpoint evidence (rows 5b and 7b): a
+		// same-named cluster CAPIBM cannot prove it created.
 		if decision.Cluster != nil {
 			s.recordNotDeleted(decision.Cluster)
 		}
@@ -306,13 +314,14 @@ func (s *ControlPlaneScope) keepWhileListedAlive(ctx context.Context, clients *c
 // lookup with 404 G0004 as for a cluster that is gone (observed on IBM Cloud 2026-11-29, by ID and by name, for a group
 // the credentials cannot see). Without this check the finalizer went and left the live cluster, which binding row 5
 // could have proven by its endpoint and deleted, running unmanaged and billed. The listing carries no resource group
-// and shows the clusters of every group the credentials can see (observed on IBM Cloud 2026-11-29 with credentials
-// scoped to one group). A listed cluster of that name in any state but deleting, deleted and aborted keeps the
-// finalizer with OwnershipNotProven and no DELETE is sent: CAPIBM never deletes a cluster outside the resource group
-// of the IBMCloudManagedCluster it works with, and a name alone does not prove the cluster is this Cluster's, so the
-// message names where IBM lists it and the ways out. kept is false when IBM lists no such cluster alive; the deletion
-// then ends. A failed listing keeps the finalizer and is reported like every other IBM call of the delete flow
-// (deleteCallProblem).
+// and shows the clusters of every group the credentials can see (IBM's API description; observed on IBM Cloud
+// 2026-11-29 to answer with every cluster of credentials scoped to one group; not yet verified across resource groups,
+// see assumptions.go "Binding:" for the fallback). A listed cluster of that name in any state but deleting, deleted and
+// aborted keeps the finalizer with OwnershipNotProven and no DELETE is sent: CAPIBM never deletes a cluster outside the
+// resource group of the IBMCloudManagedCluster it works with, and a name alone does not prove the cluster is this
+// Cluster's, so the message names where IBM lists it and the ways out. kept is false when IBM lists no such cluster
+// alive; the deletion then ends. A failed listing keeps the finalizer and is reported like every other IBM call of the
+// delete flow (deleteCallProblem).
 //
 // Parameters:
 //   - ctx is the reconcile context.

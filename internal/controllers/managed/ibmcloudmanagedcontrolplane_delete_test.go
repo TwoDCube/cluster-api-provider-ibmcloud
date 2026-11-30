@@ -777,19 +777,33 @@ func TestControlPlaneDeleteBinding(t *testing.T) {
 		g.Expect(f.events()).To(BeEmpty())
 	})
 
-	t.Run("row 7 with an endpoint and no intent removes the finalizer with a warning", func(t *testing.T) {
+	// Row 7b: the same-named cluster in the IBMCloudManagedCluster's resource group passes the candidate checks while
+	// spec.controlPlaneEndpoint is set (an IBM cluster existed for this control plane), but its masterURL is not the
+	// recorded one, which IBM changes when it moves the cluster's API server: it may still be this control plane's
+	// cluster, so no DELETE is sent and the finalizer stays, as for a cluster of that name in another resource group
+	// (row 8).
+	t.Run("row 7b with a stale endpoint and no intent keeps the finalizer", func(t *testing.T) {
 		g := NewWithT(t)
 		objs := newDeletingCPObjects()
 		objs.cp.Status.ClusterID = ""
 		objs.cp.Spec.ControlPlaneEndpoint = controlplanev1.APIEndpoint{Host: "c999.us-south.containers.cloud.ibm.com", Port: 31000}
 		f := newCPFixture(t, objs)
-		f.expectLookupByName(cpCluster("normal"))
+		f.expectLookupByName(cpCluster("normal")) // no DeleteCluster expectation
 
 		_, err := f.reconcile()
 
 		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(f.controlPlane()).To(BeNil())
-		g.Expect(f.events()).To(HaveLen(1))
+		cp := f.controlPlane()
+		g.Expect(cp).NotTo(BeNil(), "the finalizer stays")
+		condition := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneDeletingCondition, metav1.ConditionTrue,
+			controlplanev1.IBMCloudManagedControlPlaneDeletingOwnershipNotProvenReason)
+		g.Expect(condition.Message).To(ContainSubstring("IBM cluster dev (ID iksclusterid00000001, created " +
+			"2026-11-16T03:05:33+0000) (spec.controlPlaneEndpoint c999.us-south.containers.cloud.ibm.com:31000 does not match " +
+			"its control plane URL https://c111.us-south.containers.cloud.ibm.com:30101;"))
+		g.Expect(condition.Message).To(ContainSubstring("CAPIBM does not delete it and keeps the finalizer " +
+			controlplanev1.IBMCloudManagedControlPlaneFinalizer + ". If it belongs to this Cluster, delete it in IBM Cloud"))
+		g.Expect(condition.Message).NotTo(ContainSubstring("fresh admin kubeconfig"), "the proof cannot bind a stale endpoint")
+		g.Expect(f.events()).To(BeEmpty(), "no IBMClusterNotDeleted: the cluster may be this control plane's")
 	})
 
 	// Row 4 through the kubeconfig Secret's cluster-id (status.clusterID lost, for example after a move): that ID is
