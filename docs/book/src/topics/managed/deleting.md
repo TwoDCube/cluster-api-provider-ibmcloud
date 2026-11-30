@@ -331,6 +331,17 @@ request CAPIBM sent at \<time\> for cluster \<name\> (ID \<id\>) in resource gro
 cluster, and IBM Cloud reports no cluster \<id\> now, so CAPIBM deleted none; ..."), and no `LeftoverResources` event,
 since that cluster may never have existed. If a cluster with that ID appears later, delete it in IBM Cloud.
 
+A control plane that knows no cluster ID (no `status.clusterID`, no `cluster-id` in its kubeconfig Secret) but has
+`spec.controlPlaneEndpoint` set had an IBM cluster. When IBM answers the lookup by the cluster's name with 404 in the
+resource group of `spec.resourceGroup.id`, CAPIBM first lists the account's clusters (without a resource group, as for
+a known cluster above): while the listing shows a cluster of that name alive, the finalizer stays and no `DELETE` is
+sent (`OwnershipNotProven`, naming the resource group IBM lists it in; point `Cluster.spec.infrastructureRef` back at
+the `IBMCloudManagedCluster` of that group, and CAPIBM proves the cluster by its endpoint and deletes it). Otherwise the
+finalizer goes with a Warning event `IBMClusterNotDeleted` ("spec.controlPlaneEndpoint (\<host:port\>) says an IBM
+cluster existed for this Cluster, but IBM Cloud lists no cluster named \<name\> alive in any resource group these
+credentials can see, so CAPIBM deleted none; ..."): if the cluster still exists where the credentials cannot see it,
+delete it in IBM Cloud.
+
 Likewise, deleting a pool object leaves the IBM pool alone, with the Warning event `WorkerPoolNotRemoved`, when another
 `IBMCloudManagedMachinePool` of the Cluster that is not being deleted itself still claims the same `poolName` (so
 deleting every claimant removes the IBM pool), or when the IBM pool has another flavor and so is not this object's pool

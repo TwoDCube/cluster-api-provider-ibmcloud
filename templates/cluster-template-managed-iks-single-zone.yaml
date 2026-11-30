@@ -64,8 +64,10 @@ metadata:
   name: "${CLUSTER_NAME}-default"
 spec:
   clusterName: "${CLUSTER_NAME}"
-  # 2 workers in the one zone: with 1, a replacement leaves the cluster without a worker until IBM's new one is up, and
-  # IBM's ALB budget blocks its drain until nodeDrainTimeoutSeconds is set. No rollout needs a temporary worker. See
+  # 2 workers in the one zone, so that both Ingress ALB replicas run. With 1, the default rollout strategy (below) still
+  # keeps a worker while it is replaced (1 -> 2 -> 1; it needs quota and a free subnet address for the second); replaced
+  # in place (maxSurge: 0), the cluster has no worker until IBM's new one is up, and IBM's ALB budget blocks the drain
+  # until nodeDrainTimeoutSeconds is set. See
   # https://cluster-api-ibmcloud.sigs.k8s.io/topics/managed/topology.html#smaller-topologies-are-not-ha
   replicas: ${WORKER_MACHINE_COUNT:=2}
   template:

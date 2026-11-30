@@ -144,8 +144,8 @@ CAPIBM then does what IBM documents for a migration of the operating system
      workers moved; every worker whose Node is older is replaced then.
 
    Every [disruption check](#one-disruption-at-a-time) applies except the cluster minimum, which holds no replacement
-   (a 1-worker IKS cluster has no worker while its only one is replaced), and replacements wait while the master
-   updates.
+   (with the default surge a 1-worker IKS cluster keeps a worker throughout; replaced in place, `maxSurge: 0`, it has
+   no worker while its only one is replaced), and replacements wait while the control plane updates.
 
 While no worker removal of the pool is in flight, the request goes before the pool's other work in the same reconcile,
 so a growth the `MachinePool` asks for at the same time already comes on the new operating system. Plan the time of a
@@ -542,7 +542,8 @@ Events: `DrainStarted`, `DrainCompleted`, `NodeUncordoned`, `WorkerReplaceReques
   and removals during every step of a rotation (observed on IBM Cloud 2026-11-29). Under `Manual` CAPIBM replaces none
   of them on its own: `WorkersUpToDate=False`, reason `CARotationWaitingForRollout`, counts them, names the cutoff and
   says to set `spec.rollout.after` to a time after it (or after the later time of the control plane's listing, which
-  it then names), which then replaces them the same way (reason `RolloutRequested`). Either way `status.caRotation`
+  it then names, while the pool has a worker that only that listing counts: `status.caRotation.workersByListing`),
+  which then replaces them the same way (reason `RolloutRequested`). Either way `status.caRotation`
   tells the control plane how many of the pool's workers are left (`workersToReplace` for the cutoff
   `workersCreatedBefore`), and the control plane rotates only once every pool reports none. A worker in that listing
   without a Node is counted and replaced too (first of its pool, since it adds no capacity; no replace of the pool

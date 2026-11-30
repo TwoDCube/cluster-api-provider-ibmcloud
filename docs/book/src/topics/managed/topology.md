@@ -71,14 +71,17 @@ The single-zone flavors and every topology smaller than 3 zones × 2 workers are
 * IBM reports the cluster's **ingress status as `warning` or `critical`**. This is expected and informational: it
   always happens with fewer than 2 workers per zone, and also on any topology without a public gateway. CAPIBM never
   looks at the ingress status; it does not affect `Available` or any other condition.
-* A **1-worker IKS cluster has no worker while that one is replaced**: a rollout (your `spec.rollout.after`, or under
-  `Automatic` a newer version, a CA rotation or a change of the operating system) replaces it without a temporary
-  second worker (IBM's cluster minimum of 1 does not hold a replace),
-  so every workload is down until the new worker is `Ready`, and the drain needs `nodeDrainTimeoutSeconds`, because
-  IBM's ALB budget refuses the eviction of its one ALB replica. `WORKER_MACHINE_COUNT=1` (IKS single zone only) gives
-  such a cluster.
-* A **2-worker ROKS cluster** (`managed-roks-single-zone`) runs on 1 worker while one is replaced; it needs no
-  temporary third worker (IBM's cluster minimum of 2 does not hold a replace either). Removals still respect the
+* A **1-worker IKS cluster** keeps a worker throughout a rollout (your `spec.rollout.after`, or under `Automatic` a
+  newer version, a CA rotation or a change of the operating system) with the default
+  [rolling update strategy](./worker-pools.md#rolling-update-strategy): the surge adds a second worker first and
+  removes the old one once the new one is `Ready` (1 → 2 → 1), which needs IBM quota and a free subnet address for one
+  more worker. `WORKER_MACHINE_COUNT=1` (IKS single zone only) gives such a cluster. Replaced **in place**
+  (`maxSurge: 0`), it has **no worker while that one is replaced** (IBM's cluster minimum of 1 does not hold a
+  replace), so every workload is down until the new worker is `Ready`, and the drain needs `nodeDrainTimeoutSeconds`,
+  because IBM's ALB budget refuses the eviction of its one ALB replica.
+* A **2-worker ROKS cluster** (`managed-roks-single-zone`) goes 2 → 3 → 2 for each worker the default surge
+  replaces, with the same need for quota and a free subnet address; replaced in place (`maxSurge: 0`), it runs on 1
+  worker while one is replaced (IBM's cluster minimum of 2 does not hold a replace either). Removals still respect the
   minimum: neither cluster can be scaled down below it.
 * ROKS needs **at least 2 workers in total** in the initial pool at create time (an OpenShift minimum; at least 1 in
   each zone of the pool), so the smallest `managed-roks` cluster has 3 workers (1 in each of 3 zones, not HA) and the

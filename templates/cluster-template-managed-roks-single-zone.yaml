@@ -79,8 +79,9 @@ metadata:
   name: "${CLUSTER_NAME}-default"
 spec:
   clusterName: "${CLUSTER_NAME}"
-  # 2 workers in the one zone, the ROKS minimum; a rollout replaces them one at a time without a temporary third worker
-  # (the cluster runs on 1 worker meanwhile). See
+  # 2 workers in the one zone, the ROKS minimum. The default rollout strategy (below) replaces them one at a time with a
+  # temporary third worker (2 -> 3 -> 2; it needs quota and a free subnet address for it); replaced in place
+  # (maxSurge: 0), the cluster runs on 1 worker meanwhile. See
   # https://cluster-api-ibmcloud.sigs.k8s.io/topics/managed/topology.html#smaller-topologies-are-not-ha
   replicas: ${WORKER_MACHINE_COUNT:=2}
   template:
