@@ -281,6 +281,57 @@ func TestControlPlaneMoveBinding(t *testing.T) {
 			"until then"))
 		g.Expect(prober.calls()).To(BeEmpty())
 	})
+
+	// Binding row 5b: a moved control plane whose Secret carries no cluster-id annotation (a user-provided Secret,
+	// which CAPIBM never annotates) finds the same-named cluster in its resource group with the recorded endpoint as
+	// its masterURL, and the proof of possession fails: the API server does not answer (a network blip, a rule on the
+	// cluster's API that still allows only the old management cluster), or it rejects the credential (401). The cluster
+	// is most likely this control plane's, so no DELETE is sent and the finalizer stays; the next recheck runs the
+	// proof again, and once it passes, the cluster is deleted.
+	for name, reason := range map[string]workloadprobe.FailureReason{
+		"unreachable":  workloadprobe.FailureUnreachable,
+		"unauthorized": workloadprobe.FailureUnauthorized,
+	} {
+		t.Run("a_moved_control_plane_whose_endpoint_proof_fails_keeps_the_finalizer_"+name, func(t *testing.T) {
+			g := NewWithT(t)
+			creds := newKubeconfigCredentials(t, time.Hour)
+			secret := movedSecret(t, creds)
+			delete(secret.Annotations, controlplanev1.KubeconfigClusterIDAnnotation)
+			f, prober := newKubeconfigFixture(t, func(objs *cpObjects) {
+				withMovedStatus(objs, secret)
+				objs.cp.DeletionTimestamp = ptr.To(metav1.NewTime(cpTestStart.Add(-time.Minute)))
+			})
+			prober.setAnswer(func(probedKubeconfig) (workloadprobe.Result, error) {
+				return workloadprobe.Result{}, probeFailure(reason, "SelfSubjectReview")
+			})
+			byName := f.kube.EXPECT().GetCluster(gomock.Any(), cpTestName, testResourceGroupID).Return(cpCluster("normal"), nil)
+			gomock.InOrder(byName, f.expectCAForProof(creds.ca)) // no DeleteCluster: gomock fails the test on one
+
+			_, err := f.reconcile()
+
+			g.Expect(err).NotTo(HaveOccurred())
+			condition := expectCondition(g, expectDeleting(g, f, controlplanev1.IBMCloudManagedControlPlaneDeletingOwnershipNotProvenReason),
+				controlplanev1.IBMCloudManagedControlPlaneDeletingCondition, metav1.ConditionTrue,
+				controlplanev1.IBMCloudManagedControlPlaneDeletingOwnershipNotProvenReason)
+			g.Expect(condition.Message).To(HavePrefix("IBM cluster dev (ID " + cpIKSClusterID + ", created 2026-11-16T03:05:33+0000), " +
+				"whose masterURL matches spec.controlPlaneEndpoint, passes the candidate checks, but CAPIBM cannot prove that this " +
+				"control plane owns it: the Secret's credential did not pass the cluster-admin access review on it"))
+			g.Expect(condition.Message).To(ContainSubstring("CAPIBM does not delete it and keeps the finalizer " +
+				controlplanev1.IBMCloudManagedControlPlaneFinalizer + ". Put a fresh admin kubeconfig of that cluster"))
+			g.Expect(f.events()).NotTo(ContainElement(HavePrefix("Warning IBMClusterNotDeleted")))
+			g.Expect(prober.calls()).To(HaveLen(1))
+
+			// The next recheck proves the cluster with an answering API server, and deletes it.
+			f.clock.SetTime(cpTestStart.Add(time.Hour))
+			prober.setAnswer(alwaysPassing("v1.36.5+IKS"))
+			byName = f.kube.EXPECT().GetCluster(gomock.Any(), cpTestName, testResourceGroupID).Return(cpCluster("normal"), nil)
+			gomock.InOrder(byName, f.expectCAForProof(creds.ca), f.expectDelete(nil))
+			_, err = f.reconcile()
+
+			g.Expect(err).NotTo(HaveOccurred())
+			expectDeleting(g, f, controlplanev1.IBMCloudManagedControlPlaneDeletingDeletionRequestedReason)
+		})
+	}
 }
 
 // tokenKubeconfigValue is a kubeconfig whose user holds a bearer token, as a user-provided Secret may. The ownership
@@ -546,9 +597,9 @@ func TestControlPlaneDeleteStoredKubeconfigProbe(t *testing.T) {
 	})
 
 	// Every way a reconcile of the deletion can end without a check of the stored kubeconfig while IBM answers 404: each
-	// ends the series of checks, so that DeleteLookupGracePeriod is made of consecutive checks only. The cases run the
-	// round-3 review's scenario: one inconclusive probe, 30 minutes and more of something else, one more inconclusive
-	// probe; before the fix the second probe removed the finalizer and claimed the live cluster deleted.
+	// ends the series of checks, so that DeleteLookupGracePeriod is made of consecutive checks only. Each case runs
+	// one inconclusive probe, 30 minutes and more of something else, and one more inconclusive probe; counted as one
+	// series, the second probe would remove the finalizer and claim the live cluster deleted.
 	for _, tc := range []struct {
 		name string
 		// arrange expects the IBM calls of one reconcile without a check; the func it returns undoes what it changed.
@@ -662,9 +713,9 @@ func TestControlPlaneDeleteStoredKubeconfigProbe(t *testing.T) {
 
 	// A pause between two inconclusive probes, through the Cluster or the control plane's own annotation. A paused
 	// control plane returns from Reconcile at Cluster API's EnsurePausedCondition, before the delete flow, so no
-	// reconcile of the pause can end the series of checks; the first check after the unpause starts a new one. This is
-	// the round-3 verify review's scenario: before the fix the first check after an unpause at +35 was the second probe
-	// in total and removed the finalizer with LeftoverResources, as if 35 minutes of checks had passed.
+	// reconcile of the pause can end the series of checks; the first check after the unpause starts a new one. Counted as
+	// one series, the first check after an unpause at +35 would be the second probe in total and remove the finalizer
+	// with LeftoverResources, as if 35 minutes of checks had passed.
 	for _, tc := range []struct {
 		name string
 		// pause pauses (true) or unpauses (false) the test control plane.
