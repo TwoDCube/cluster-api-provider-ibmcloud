@@ -1527,7 +1527,7 @@ func (l *managedLane) prepareRollout(ctx context.Context, c client.Client, workl
 
 // expectRecycled checks, in an Eventually, that a recycle of the rollout pool after rollout.after is over: WorkersUpToDate
 // True, nothing in flight, the pool at its size with none of the workers it had before, and every Node newer than
-// rollout.after and on the control plane's minor (update=true and a surge worker both land there, G2 and G4).
+// rollout.after and on the control plane's minor (update=true and a surge worker both land there).
 //
 // Parameters:
 //   - ctx bounds the requests.
@@ -1650,7 +1650,7 @@ func (l *managedLane) rolloutSurge(specCtx SpecContext) {
 // with update=true for each of the pool's 6 workers (RolloutRequested), IBM's pool never above its size and never more
 // than one worker short, so never fewer than 5 Ready and schedulable Nodes (the pool size samples,
 // managedtools.CheckPoolSizeSamples with surge 0 and maxUnavailable 1), every old worker replaced, drained through the
-// Eviction API (the pinned probe pods), and every replacement on the control plane's minor (G2: update=true always lands
+// Eviction API (the pinned probe pods), and every replacement on the control plane's minor (update=true always lands
 // there). The other worker of each zone keeps the zone's Ingress ALB replica meanwhile. The step sets the strategy back
 // to the default at its end, so that the steps after it run the lane's default.
 func (l *managedLane) rolloutInPlace(specCtx SpecContext) {
