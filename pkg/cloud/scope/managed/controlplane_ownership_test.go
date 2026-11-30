@@ -389,9 +389,14 @@ func TestEndNotFoundSeriesUnlessChecked(t *testing.T) {
 }
 
 // TestPausedAfter pins how a pause is told from the Paused condition alone: only a change of that condition after the
-// start of the series counts, and a change in the same second does not (both times are kept to the second).
+// start of the series and not after the scope clock's now counts. A change in the same second as the start does not
+// count, and one in the same second as now does (both times are kept to the second). A change after now (a stamp from
+// a clock ahead of this one, or an edited status) does not count yet, so that it cannot start the series again at
+// every check.
 func TestPausedAfter(t *testing.T) {
 	start := time.Date(2026, 11, 16, 3, 5, 30, 0, time.UTC)
+	// The check runs 40 minutes after the start, half a second into that second; the condition's time is truncated.
+	now := start.Add(40*time.Minute + 500*time.Millisecond)
 	paused := func(status metav1.ConditionStatus, at time.Time) *controlplanev1.IBMCloudManagedControlPlane {
 		return &controlplanev1.IBMCloudManagedControlPlane{Status: controlplanev1.IBMCloudManagedControlPlaneStatus{
 			Conditions: []metav1.Condition{{Type: clusterv1.PausedCondition, Status: status, Reason: clusterv1.NotPausedReason,
@@ -407,6 +412,10 @@ func TestPausedAfter(t *testing.T) {
 		{name: "the condition changed in the second the series began", cp: paused(metav1.ConditionFalse, start)},
 		{name: "unpaused one second after the series began", cp: paused(metav1.ConditionFalse, start.Add(time.Second)), want: true},
 		{name: "unpaused 34 minutes after the series began", cp: paused(metav1.ConditionFalse, start.Add(34*time.Minute)), want: true},
+		{name: "unpaused in the second of the check", cp: paused(metav1.ConditionFalse, now.Truncate(time.Second)), want: true},
+		{name: "a flip stamped one second after the check (a clock ahead of this one) does not count yet",
+			cp: paused(metav1.ConditionFalse, now.Truncate(time.Second).Add(time.Second))},
+		{name: "a time hours after the check (an edited status) does not count yet", cp: paused(metav1.ConditionFalse, now.Add(6*time.Hour))},
 		{name: "another condition's change is not a pause", cp: &controlplanev1.IBMCloudManagedControlPlane{
 			Status: controlplanev1.IBMCloudManagedControlPlaneStatus{Conditions: []metav1.Condition{{
 				Type: controlplanev1.IBMCloudManagedControlPlaneDeletingCondition, Status: metav1.ConditionTrue,
@@ -415,7 +424,7 @@ func TestPausedAfter(t *testing.T) {
 			}}}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			NewWithT(t).Expect(pausedAfter(tc.cp, start)).To(Equal(tc.want))
+			NewWithT(t).Expect(pausedAfter(tc.cp, start, now)).To(Equal(tc.want))
 		})
 	}
 }
@@ -450,6 +459,58 @@ func TestCPNotFoundSinceStartsAgainAfterAPause(t *testing.T) {
 	next := unpaused.Add(time.Minute)
 	g.Expect(s.cpNotFoundSince(next)).To(Equal(unpaused), "the next check keeps the new series")
 	g.Expect(cp.Annotations).To(HaveKeyWithValue(ControlPlaneIBMClusterNotFoundSinceAnnotation, "2026-11-16T03:40:30Z"))
+}
+
+// TestCPNotFoundSinceCountsAPauseOnceTheClockPassesIt pins that a Paused lastTransitionTime after the scope clock's
+// now (a leader whose clock ran ahead of this one, or an edited status) starts the series again at most once. Counted
+// at once, such a time lay after every new start, so every check wrote a new start, each write triggered the next
+// reconcile, and the series never aged. Now it is not counted until the clock passes it: the series keeps its start
+// until then, starts again once when the clock passes the time, and keeps that start afterwards. The checks run once a
+// minute, as IntervalDelete schedules them.
+func TestCPNotFoundSinceCountsAPauseOnceTheClockPassesIt(t *testing.T) {
+	deleted := time.Date(2026, 11, 16, 3, 4, 30, 0, time.UTC)
+	start := time.Date(2026, 11, 16, 3, 5, 30, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		// changed is the Paused condition's lastTransitionTime.
+		changed time.Time
+		// minutes is the number of checks, one a minute after start.
+		minutes    int
+		wantWrites int
+		wantStart  string
+	}{
+		{name: "an unpause stamped 10 seconds ahead of this clock (a leader change)",
+			changed: start.Add(35*time.Minute + 10*time.Second), minutes: 60, wantWrites: 1, wantStart: "2026-11-16T03:41:30Z"},
+		{name: "a time two hours ahead (an edited status) that the clock passes",
+			changed: start.Add(2 * time.Hour), minutes: 150, wantWrites: 1, wantStart: "2026-11-16T05:05:30Z"},
+		{name: "a time six hours ahead that the deletion never reaches",
+			changed: start.Add(6 * time.Hour), minutes: 60, wantStart: "2026-11-16T03:05:30Z"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			cp := &controlplanev1.IBMCloudManagedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{
+					DeletionTimestamp: &metav1.Time{Time: deleted},
+					Annotations:       map[string]string{ControlPlaneIBMClusterNotFoundSinceAnnotation: bindingTime(start)},
+				},
+				Status: controlplanev1.IBMCloudManagedControlPlaneStatus{Conditions: []metav1.Condition{{
+					Type: clusterv1.PausedCondition, Status: metav1.ConditionFalse, Reason: clusterv1.NotPausedReason,
+					LastTransitionTime: metav1.NewTime(tc.changed),
+				}}},
+			}
+			s := &ControlPlaneScope{ControlPlane: cp}
+			writes := 0
+			for minute := 1; minute <= tc.minutes; minute++ {
+				before := cp.Annotations[ControlPlaneIBMClusterNotFoundSinceAnnotation]
+				s.cpNotFoundSince(start.Add(time.Duration(minute) * time.Minute))
+				if cp.Annotations[ControlPlaneIBMClusterNotFoundSinceAnnotation] != before {
+					writes++
+				}
+			}
+			g.Expect(writes).To(Equal(tc.wantWrites), "writes of the start in %d checks", tc.minutes)
+			g.Expect(cp.Annotations).To(HaveKeyWithValue(ControlPlaneIBMClusterNotFoundSinceAnnotation, tc.wantStart))
+		})
+	}
 }
 
 func TestRecordedAccount(t *testing.T) {

@@ -761,6 +761,51 @@ func TestControlPlaneDeleteStoredKubeconfigProbe(t *testing.T) {
 		})
 	}
 
+	// A Paused lastTransitionTime after the controller's clock: a leader whose clock ran ahead of this one stamped the
+	// unpause, or someone edited the status. Counted at once, it lay after every new start, so every check wrote a new
+	// start, each write triggered the next reconcile (the controller has no generation predicate on its own object), and
+	// a cluster that is gone never lost its finalizer. Such a time is not counted until the clock passes it
+	// (pausedAfter), so the checks write nothing and the series reaches 30 minutes.
+	t.Run("a_Paused_time_ahead_of_the_clock_writes_nothing_and_the_grace_period_still_ends", func(t *testing.T) {
+		g := NewWithT(t)
+		creds := newKubeconfigCredentials(t, time.Hour)
+		objs := newDeletingCPObjects()
+		objs.extra = append(objs.extra, movedSecret(t, creds))
+		f := newCPFixture(t, objs)
+		prober := &kubeconfigProber{t: t, answer: unreachable}
+		f.r.Prober = prober
+		waiting := controlplanev1.IBMCloudManagedControlPlaneDeletingWaitingForIBMDeletionReason
+		f.expectGetByID(nil)
+		f.expectListed()
+		_, err := f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(expectDeleting(g, f, waiting).Annotations).To(HaveKeyWithValue(managedscope.ControlPlaneIBMClusterNotFoundSinceAnnotation,
+			"2026-11-16T03:05:30Z"))
+		f.alignPausedTransition(t, cpTestStart.Add(6*time.Hour))
+		version := f.controlPlane().ResourceVersion
+
+		for minute := time.Duration(1); minute < 30; minute++ {
+			f.clock.SetTime(cpTestStart.Add(minute * time.Minute))
+			f.expectGetByID(nil)
+			f.expectListed()
+			result, err := f.reconcile()
+			g.Expect(err).NotTo(HaveOccurred())
+			expectRequeue(g, result, time.Minute)
+			cp := expectDeleting(g, f, waiting)
+			g.Expect(cp.ResourceVersion).To(Equal(version), "the check at minute %d writes nothing", minute)
+		}
+		g.Expect(prober.calls()).To(HaveLen(30))
+		g.Expect(f.events()).To(BeEmpty())
+
+		// 30 minutes of checks after the first: the cluster counts as deleted out of band.
+		f.clock.SetTime(cpTestStart.Add(30 * time.Minute))
+		gomock.InOrder(f.expectGetByID(nil), f.expectListed(), f.expectLookupByName(nil))
+		_, err = f.reconcile()
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(f.controlPlane()).To(BeNil(), "the finalizer is removed")
+		g.Expect(f.events()).To(ConsistOf(HavePrefix("Warning LeftoverResources IBM cluster iksclusterid00000001 is deleted.")))
+	})
+
 	t.Run("a_first_404_long_after_the_deletion_began_is_checked_again_for_the_grace_period_from_that_404", func(t *testing.T) {
 		g := NewWithT(t)
 		creds := newKubeconfigCredentials(t, time.Hour)
@@ -892,12 +937,14 @@ func TestControlPlaneDeleteStoredKubeconfigProbe(t *testing.T) {
 
 // alignPausedTransition sets the lastTransitionTime of the persisted control plane's Paused condition to at. Cluster
 // API's EnsurePausedCondition stamps a flip with the wall clock (conditions.Set uses metav1.Now), while the reconciler
-// of these tests runs on a fake clock; in production both are the controller's wall clock, which this restores for
-// the flip that just happened.
+// of these tests runs on a fake clock that lies before it, and pausedAfter does not count a flip after the scope
+// clock's now: without this, a flip in a test would not count at all. In production the flip and the checks after it
+// read a controller's wall clock, which this restores for the flip that just happened. A time after the fake clock
+// stands for a stamp from a clock ahead of the controller's, or an edited status.
 //
 // Parameters:
 //   - t is the running test.
-//   - at is the fake clock's time of the flip.
+//   - at is the time of the flip on the fake clock.
 func (f *cpFixture) alignPausedTransition(t *testing.T, at time.Time) {
 	t.Helper()
 	g := NewWithT(t)
