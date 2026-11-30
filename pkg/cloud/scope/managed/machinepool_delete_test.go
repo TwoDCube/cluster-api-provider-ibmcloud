@@ -39,6 +39,7 @@ import (
 	"sigs.k8s.io/cluster-api/util/conditions"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/v1alpha1"
+	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/credentials"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/kubernetesservice"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/util/drain"
 
@@ -542,6 +543,37 @@ func expectGetClusterNotFound(f *deleteFixture, code string) {
 		Return(nil, apiError(kubernetesservice.OpGetCluster, http.StatusNotFound, code))
 }
 
+// poolTestOtherGroup is a resource group of the account other than the IBMCloudManagedCluster's (testResourceGroupID).
+const poolTestOtherGroup = "ffffffffffffffffffffffffffffffff"
+
+// otherListedCluster is another cluster of the account in IBM's account-wide listing, never the pool's.
+var otherListedCluster = kubernetesservice.ListedCluster{ID: "c0othercluster000009", Name: "other",
+	ResourceGroupID: testResourceGroupID, State: "normal"}
+
+// listedCluster is the pool's IBM cluster as IBM's account-wide listing shows it.
+//
+// Parameters:
+//   - group is the resource group IBM lists it in.
+//   - state is IBM's cluster state.
+func listedCluster(group, state string) kubernetesservice.ListedCluster {
+	return kubernetesservice.ListedCluster{ID: poolTestClusterID, Name: poolTestCluster, ResourceGroupID: group, State: state}
+}
+
+// expectListed expects one account-wide cluster listing (keepWhileListedAlive) that answers clusters.
+//
+// Parameters:
+//   - f is the fixture.
+//   - clusters are the clusters IBM lists.
+func expectListed(f *deleteFixture, clusters ...kubernetesservice.ListedCluster) {
+	f.ibm.EXPECT().ListClusters(gomock.Any()).Return(clusters, nil)
+}
+
+// expectNotListed expects one account-wide cluster listing that does not show the pool's IBM cluster: the last step
+// before a pool deletion counts the pool as gone with its cluster (keepWhileListedAlive). f is the fixture.
+func expectNotListed(f *deleteFixture) {
+	expectListed(f, otherListedCluster)
+}
+
 // poolNotVisibleMessage is the Deleting message of a pool deletion kept in IBMClusterNotVisible; middle is the part
 // between the resource group and "removes IBM worker pool".
 //
@@ -609,7 +641,8 @@ func TestMachinePoolScopeDeleteEnds(t *testing.T) {
 			g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundSinceAnnotation, now))
 			g.Expect(f.pool.Annotations).NotTo(HaveKey(PoolIBMClusterNotFoundAnsweredAnnotation))
 		})
-		t.Run("the IBM cluster is gone: 404 "+code+", the grace period over since the first 404 and a failed connection since", func(t *testing.T) {
+		t.Run("the IBM cluster is gone: 404 "+code+", the grace period over since the first 404, a failed connection since, "+
+			"and IBM's listing without it", func(t *testing.T) {
 			g := NewWithT(t)
 			f := newDeleteFixture(t, nil)
 			f.pool.DeletionTimestamp = ptr.To(metav1.NewTime(poolTestNow.Add(-time.Hour)))
@@ -618,6 +651,7 @@ func TestMachinePoolScopeDeleteEnds(t *testing.T) {
 			checkedBefore(f, string(ReasonWaitingForWorkloadCluster))
 			useClusterCache(f, newProbedClusterCache(failedTries(poolTestNow.Add(-30*time.Second))))
 			expectGetClusterNotFound(f, code)
+			expectNotListed(f)
 			outcome, remove := f.scope().ReconcileDelete(context.Background())
 			g.Expect(outcome).To(Equal(Done()))
 			g.Expect(remove).To(BeTrue())
@@ -843,9 +877,11 @@ func TestMachinePoolScopeDeleteKeepsTheNotFoundRun(t *testing.T) {
 		g.Expect(remove).To(BeFalse())
 		g.Expect(outcome).To(Equal(NotDone(IntervalDelete, waiting)))
 
-		// The grace period from the first 404 is over and the latest try failed: the cluster counts as gone.
+		// The grace period from the first 404 is over, the latest try failed and IBM does not list the cluster: the cluster
+		// counts as gone.
 		f.clock.SetTime(poolTestNow.Add(DeleteLookupGracePeriod))
 		expectGetClusterNotFound(f, "A0006")
+		expectNotListed(f)
 		outcome, remove = f.scope().ReconcileDelete(context.Background())
 		g.Expect(outcome).To(Equal(Done()))
 		g.Expect(remove).To(BeTrue())
@@ -879,6 +915,7 @@ func TestMachinePoolScopeDeleteKeepsTheNotFoundRun(t *testing.T) {
 
 		useClusterCache(f, newProbedClusterCache(failedTries(poolTestNow.Add(-20*time.Second))))
 		expectGetClusterNotFound(f, "A0006")
+		expectNotListed(f)
 		outcome, remove := f.scope().ReconcileDelete(context.Background())
 		g.Expect(outcome).To(Equal(Done()))
 		g.Expect(remove).To(BeTrue())
@@ -1069,6 +1106,10 @@ func TestMachinePoolScopeDeleteNotFoundSeries(t *testing.T) {
 			interrupted(t, f, tc, 31, clustercache.NewFakeEmptyClusterCache())
 			g.Expect(f.pool.Annotations).NotTo(HaveKey(PoolIBMClusterNotFoundAnsweredAnnotation))
 
+			if tc.reported == "" {
+				// The last step before the cluster counts as gone: IBM's account-wide listing does not show it.
+				expectNotListed(f)
+			}
 			outcome, remove := restartedCheck(f, 45)
 			if tc.reported == "" {
 				// The ClusterCache kept trying through the transient failure and saw no answer: the series went on, and
@@ -1085,6 +1126,7 @@ func TestMachinePoolScopeDeleteNotFoundSeries(t *testing.T) {
 			g.Expect(f.cordoned()).To(BeEmpty())
 
 			// 30 minutes of 404 checks later, after another failed try, the cluster counts as gone.
+			expectNotListed(f)
 			outcome, remove = restartedCheck(f, 75)
 			g.Expect(outcome).To(Equal(Done()))
 			g.Expect(remove).To(BeTrue())
@@ -1111,6 +1153,7 @@ func TestMachinePoolScopeDeleteNotFoundSeries(t *testing.T) {
 		g.Expect(remove).To(BeFalse())
 		g.Expect(outcome).To(Equal(NotDone(IntervalDelete, waiting)))
 		g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundSinceAnnotation, bindingTime(at(35))))
+		expectNotListed(f)
 		outcome, remove = restartedCheck(f, 65)
 		g.Expect(outcome).To(Equal(Done()))
 		g.Expect(remove).To(BeTrue())
@@ -1134,6 +1177,50 @@ func TestMachinePoolScopeDeleteNotFoundSeries(t *testing.T) {
 		g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundAnsweredAnnotation, bindingTime(at(35))))
 		g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundSinceAnnotation, bindingTime(at(35))))
 		g.Expect(f.cordoned()).To(BeEmpty())
+	})
+
+	// A Paused time after the scope clock's now (a leader whose clock ran ahead of this one, or an edited status) is not
+	// counted until the clock passes it (pausedAfter). Counted at once, it lay after every new start, so every 404 check
+	// wrote a new start, each write triggered the next reconcile, and the deletion of a pool whose cluster is gone never
+	// finished.
+	t.Run("without an answer, a Paused time ahead of the clock writes nothing and the grace period still ends", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newDeleteFixture(t, nil)
+		firstCheck(t, f)
+		unpausedAt(f, at(6*60))
+
+		for minute := time.Duration(1); minute < 30; minute++ {
+			outcome, remove := restartedCheck(f, minute)
+			g.Expect(remove).To(BeFalse())
+			g.Expect(outcome).To(Equal(NotDone(IntervalDelete, waiting)))
+			g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundSinceAnnotation, bindingTime(at(0))),
+				"the check at minute %d keeps the start", minute)
+		}
+		expectNotListed(f)
+		outcome, remove := restartedCheck(f, 30)
+		g.Expect(outcome).To(Equal(Done()))
+		g.Expect(remove).To(BeTrue(), "30 minutes of 404 checks, a failed try and no listed cluster: the cluster counts as gone")
+		g.Expect(f.cordoned()).To(BeEmpty())
+	})
+
+	t.Run("a Paused time ahead of the clock starts the series again once, when the clock passes it", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newDeleteFixture(t, nil)
+		firstCheck(t, f)
+		unpausedAt(f, at(20).Add(10*time.Second)) // an unpause stamped by a clock 10 seconds ahead of this one
+
+		s := f.scope()
+		writes := 0
+		for minute := time.Duration(1); minute <= 60; minute++ {
+			before := f.pool.Annotations[PoolIBMClusterNotFoundSinceAnnotation]
+			s.poolNotFoundSince(at(minute), false)
+			if f.pool.Annotations[PoolIBMClusterNotFoundSinceAnnotation] != before {
+				writes++
+			}
+		}
+		g.Expect(writes).To(Equal(1), "writes of the start in 60 checks")
+		g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundSinceAnnotation, bindingTime(at(21))),
+			"the first check after the clock passed the unpause starts the series again")
 	})
 
 	t.Run("a series is kept by the reasons of the 404 check and broken by every other report", func(t *testing.T) {
@@ -1207,6 +1294,317 @@ func TestMachinePoolScopeDeleteNotFoundSeries(t *testing.T) {
 			}
 			g.Expect(f.pool.Annotations[PoolIBMClusterNotFoundSinceAnnotation]).To(Equal(tc.since), "%s: the start is the 404 check's", tc.name)
 		}
+	})
+}
+
+// TestDecidePoolClusterListing pins how a pool deletion reads IBM's account-wide cluster listing: a listed state ends the
+// deletion exactly when a GetCluster answer with that state would (ClusterStateGoneOutOfBand), and every other listed
+// state, an unknown or empty one included, is alive, in the lookup's resource group (or none) or in another one.
+func TestDecidePoolClusterListing(t *testing.T) {
+	testCases := []struct {
+		name   string
+		listed []kubernetesservice.ListedCluster
+		want   PoolClusterListing
+		entry  kubernetesservice.ListedCluster
+	}{
+		{name: "an empty listing", want: PoolClusterNotListedAlive},
+		{name: "only other clusters", listed: []kubernetesservice.ListedCluster{otherListedCluster}, want: PoolClusterNotListedAlive},
+		{name: "normal in another resource group", want: PoolClusterListedInAnotherGroup,
+			listed: []kubernetesservice.ListedCluster{otherListedCluster, listedCluster(poolTestOtherGroup, "normal")},
+			entry:  listedCluster(poolTestOtherGroup, "normal")},
+		{name: "warning in another resource group", listed: []kubernetesservice.ListedCluster{listedCluster(poolTestOtherGroup, "warning")},
+			want: PoolClusterListedInAnotherGroup, entry: listedCluster(poolTestOtherGroup, "warning")},
+		{name: "deploying in another resource group", listed: []kubernetesservice.ListedCluster{listedCluster(poolTestOtherGroup, "deploying")},
+			want: PoolClusterListedInAnotherGroup, entry: listedCluster(poolTestOtherGroup, "deploying")},
+		{name: "a state IBM does not document", listed: []kubernetesservice.ListedCluster{listedCluster(poolTestOtherGroup, "hibernating")},
+			want: PoolClusterListedInAnotherGroup, entry: listedCluster(poolTestOtherGroup, "hibernating")},
+		{name: "no state", listed: []kubernetesservice.ListedCluster{listedCluster(poolTestOtherGroup, "")},
+			want: PoolClusterListedInAnotherGroup, entry: listedCluster(poolTestOtherGroup, "")},
+		{name: "normal in the lookup's resource group", listed: []kubernetesservice.ListedCluster{listedCluster(testResourceGroupID, "normal")},
+			want: PoolClusterListedInTheGroup, entry: listedCluster(testResourceGroupID, "normal")},
+		{name: "normal without a resource group", listed: []kubernetesservice.ListedCluster{listedCluster("", "normal")},
+			want: PoolClusterListedInTheGroup, entry: listedCluster("", "normal")},
+		{name: "listed twice: the first entry decides", want: PoolClusterListedInAnotherGroup,
+			listed: []kubernetesservice.ListedCluster{listedCluster(poolTestOtherGroup, "normal"), listedCluster(poolTestOtherGroup, "deleted")},
+			entry:  listedCluster(poolTestOtherGroup, "normal")},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			got, entry := DecidePoolClusterListing(tc.listed, poolTestClusterID, testResourceGroupID)
+			g.Expect(got).To(Equal(tc.want))
+			g.Expect(entry).To(Equal(tc.entry))
+		})
+	}
+	// Every state ClassifyClusterState counts as ClusterStateGoneOutOfBand, in either resource group.
+	for _, state := range []string{"deleting", "deleted", "aborted", "delete_failed"} {
+		for _, group := range []string{poolTestOtherGroup, testResourceGroupID} {
+			t.Run(state+" in resource group "+group, func(t *testing.T) {
+				g := NewWithT(t)
+				got, entry := DecidePoolClusterListing([]kubernetesservice.ListedCluster{listedCluster(group, state)},
+					poolTestClusterID, testResourceGroupID)
+				g.Expect(got).To(Equal(PoolClusterNotListedAlive))
+				g.Expect(entry).To(Equal(listedCluster(group, state)))
+			})
+		}
+	}
+}
+
+// TestMachinePoolScopeDeleteListsTheAccountBeforeGone covers the last step before a pool deletion counts the pool as
+// gone with its cluster (keepWhileListedAlive): the workload cluster has not answered since IBM's first 404, the series
+// of 404 checks is 30 minutes old and this controller's latest connection attempt failed, which a live cluster also
+// shows when Cluster.spec.infrastructureRef names an IBMCloudManagedCluster of another resource group (so IBM answers
+// the lookup with 404) and the management cluster cannot reach the workload cluster. IBM's account-wide listing, which
+// names no cluster and carries no resource group, must not show the cluster alive. In every kept case no
+// ListWorkerPools or RemoveWorkerPool is sent (gomock fails on one) and nothing is cordoned.
+func TestMachinePoolScopeDeleteListsTheAccountBeforeGone(t *testing.T) {
+	notVisible := MachinePoolIBMClusterNotVisibleReason
+	since := poolTestNow.Add(-DeleteLookupGracePeriod)
+	// lastCheck returns a fixture whose next reconcile is a 404 check with the workload cluster's evidence complete.
+	lastCheck := func(t *testing.T) *deleteFixture {
+		t.Helper()
+		f := newDeleteFixture(t, nil)
+		f.pool.DeletionTimestamp = ptr.To(metav1.NewTime(poolTestNow.Add(-time.Hour)))
+		f.pool.Annotations = map[string]string{PoolIBMClusterNotFoundSinceAnnotation: bindingTime(since)}
+		checkedBefore(f, string(ReasonWaitingForWorkloadCluster))
+		useClusterCache(f, newProbedClusterCache(failedTries(poolTestNow.Add(-30*time.Second))))
+		expectGetClusterNotFound(f, "A0006")
+		return f
+	}
+	// kept checks what every reconcile that keeps the finalizer for a listed cluster leaves: the series and no answer.
+	kept := func(g Gomega, f *deleteFixture) {
+		g.Expect(f.pool.Annotations).To(Equal(map[string]string{PoolIBMClusterNotFoundSinceAnnotation: bindingTime(since)}),
+			"the listing writes no record: the series goes on, and the next check lists again")
+		// Before cordoned, which reads the Nodes through the same recording client.
+		g.Expect(f.calls.all()).To(BeEmpty(), "no workload-cluster call")
+		g.Expect(f.cordoned()).To(BeEmpty())
+	}
+	elsewhere := func(f *deleteFixture, state string) string {
+		return "IBM Cloud answered HTTP 404, code A0006 for IBM cluster " + poolTestClusterID + " in resource group " +
+			testResourceGroupID + ", spec.resourceGroup.id of IBMCloudManagedCluster " + f.infra.Name + ", which " +
+			"Cluster.spec.infrastructureRef names, but lists the cluster in resource group " + poolTestOtherGroup + " (state " +
+			state + "), so neither the cluster nor IBM worker pool workers is gone; CAPIBM never counts a pool as gone with a " +
+			"cluster that IBM lists alive, keeps the finalizer " + infrav1.IBMCloudManagedMachinePoolFinalizer + " and removes " +
+			"nothing. If that reference was pointed at another IBMCloudManagedCluster, point it back at the one with " +
+			"spec.resourceGroup.id " + poolTestOtherGroup + ", and CAPIBM removes the IBM pool; or delete the cluster in IBM " +
+			"Cloud, and CAPIBM removes the finalizer once IBM no longer lists it alive; or remove the finalizer by hand, which " +
+			"leaves the IBM pool alone"
+	}
+
+	for _, state := range []string{"normal", "warning", "critical", "updating"} {
+		t.Run("a cluster IBM lists "+state+" in another resource group keeps the finalizer", func(t *testing.T) {
+			g := NewWithT(t)
+			f := lastCheck(t)
+			expectListed(f, otherListedCluster, listedCluster(poolTestOtherGroup, state))
+			outcome, remove := f.scope().ReconcileDelete(context.Background())
+			g.Expect(remove).To(BeFalse(), "the IBM pool and its billed workers would keep running unmanaged")
+			g.Expect(outcome).To(Equal(NotDone(IntervalTerminalRecheck, notVisible)))
+			g.Expect(f.deleting().Status).To(Equal(metav1.ConditionTrue))
+			g.Expect(f.deleting().Reason).To(Equal(notVisible))
+			g.Expect(f.deleting().Message).To(Equal(elsewhere(f, state)))
+			kept(g, f)
+		})
+	}
+
+	t.Run("the next check lists again, and the finalizer goes once IBM lists the cluster as deleting", func(t *testing.T) {
+		g := NewWithT(t)
+		f := lastCheck(t)
+		expectListed(f, listedCluster(poolTestOtherGroup, "normal"))
+		_, remove := f.scope().ReconcileDelete(context.Background())
+		g.Expect(remove).To(BeFalse())
+
+		// 15 minutes later: IBMClusterNotVisible continues the series, so the evidence is still complete, and the
+		// listing decides again.
+		f.clock.SetTime(poolTestNow.Add(15 * time.Minute))
+		useClusterCache(f, newProbedClusterCache(failedTries(poolTestNow.Add(15*time.Minute-20*time.Second))))
+		expectGetClusterNotFound(f, "A0006")
+		expectListed(f, listedCluster(poolTestOtherGroup, "normal"))
+		outcome, remove := f.scope().ReconcileDelete(context.Background())
+		g.Expect(remove).To(BeFalse())
+		g.Expect(outcome).To(Equal(NotDone(IntervalTerminalRecheck, notVisible)))
+		kept(g, f)
+
+		// Someone deletes the cluster in IBM Cloud: IBM lists it as deleting, and the pool goes with it.
+		f.clock.SetTime(poolTestNow.Add(30 * time.Minute))
+		useClusterCache(f, newProbedClusterCache(failedTries(poolTestNow.Add(30*time.Minute-20*time.Second))))
+		expectGetClusterNotFound(f, "A0006")
+		expectListed(f, listedCluster(poolTestOtherGroup, "deleting"))
+		outcome, remove = f.scope().ReconcileDelete(context.Background())
+		g.Expect(outcome).To(Equal(Done()))
+		g.Expect(remove).To(BeTrue())
+	})
+
+	for _, where := range []struct{ name, group string }{
+		{name: "in the lookup's resource group", group: testResourceGroupID},
+		{name: "without a resource group"},
+	} {
+		group := where.group
+		t.Run("a cluster IBM lists alive "+where.name+" keeps the finalizer and checks every minute", func(t *testing.T) {
+			g := NewWithT(t)
+			f := lastCheck(t)
+			expectListed(f, listedCluster(group, "normal"))
+			outcome, remove := f.scope().ReconcileDelete(context.Background())
+			g.Expect(remove).To(BeFalse(), "IBM's two answers disagree")
+			g.Expect(outcome).To(Equal(NotDone(IntervalDelete, notVisible)))
+			g.Expect(f.deleting().Reason).To(Equal(notVisible))
+			g.Expect(f.deleting().Message).To(Equal("IBM Cloud answered HTTP 404, code A0006 for IBM cluster " + poolTestClusterID +
+				" in resource group " + testResourceGroupID + ", but its listing of the account still shows the cluster " +
+				"(resource group \"" + group + "\", state normal); CAPIBM counts IBM worker pool workers as gone with its cluster " +
+				"only once IBM no longer lists the cluster alive, so it keeps the finalizer " +
+				infrav1.IBMCloudManagedMachinePoolFinalizer + ", removes nothing and checks again every minute"))
+			kept(g, f)
+		})
+	}
+
+	for _, tc := range []struct {
+		name   string
+		listed []kubernetesservice.ListedCluster
+	}{
+		{name: "IBM lists no cluster"},
+		{name: "IBM lists only other clusters", listed: []kubernetesservice.ListedCluster{otherListedCluster}},
+		{name: "IBM lists the cluster deleted in another resource group",
+			listed: []kubernetesservice.ListedCluster{listedCluster(poolTestOtherGroup, "deleted")}},
+		{name: "IBM lists the cluster aborted in the lookup's resource group",
+			listed: []kubernetesservice.ListedCluster{listedCluster(testResourceGroupID, "aborted")}},
+		// As when GetCluster reports delete_failed (observeClusterForDelete): the pool goes with a cluster IBM could not
+		// delete.
+		{name: "IBM lists the cluster delete_failed in another resource group",
+			listed: []kubernetesservice.ListedCluster{listedCluster(poolTestOtherGroup, "delete_failed")}},
+	} {
+		t.Run(tc.name+": the pool goes with its cluster", func(t *testing.T) {
+			g := NewWithT(t)
+			f := lastCheck(t)
+			expectListed(f, tc.listed...)
+			outcome, remove := f.scope().ReconcileDelete(context.Background())
+			g.Expect(outcome).To(Equal(Done()))
+			g.Expect(remove).To(BeTrue())
+			g.Expect(f.cordoned()).To(BeEmpty())
+		})
+	}
+
+	action := "listing the IBM clusters of the account to check whether IBM cluster " + poolTestClusterID + " is gone"
+	for _, tc := range []struct {
+		name        string
+		err         error
+		want        Outcome
+		message     string
+		invalidated bool
+	}{
+		{name: "a 401", err: apiError(kubernetesservice.OpListClusters, http.StatusUnauthorized, ""),
+			want: NotDone(IntervalSteadyState, MachinePoolIBMAPIErrorReason), invalidated: true,
+			message: "IBM Cloud rejected the credentials of the CAPIBM controller identity with HTTP 401 while " + action +
+				"; CAPIBM rebuilds its authenticator and retries; check that the API key of the CAPIBM controller identity is " +
+				"valid and not deleted"},
+		{name: "a 403", err: apiError(kubernetesservice.OpListClusters, http.StatusForbidden, "E3e8a"),
+			want: Terminal(MachinePoolIBMAPIErrorReason, "IBM Cloud refused the CAPIBM controller identity (HTTP 403, code E3e8a) "+
+				"while "+action+"; grant it the Administrator platform role and the Manager service role on Kubernetes Service "+
+				"(the IAM roles of the managed Kubernetes book)"),
+			message: "IBM Cloud refused the CAPIBM controller identity (HTTP 403, code E3e8a) while " + action + "; grant it " +
+				"the Administrator platform role and the Manager service role on Kubernetes Service (the IAM roles of the " +
+				"managed Kubernetes book)"},
+		{name: "a 400", err: apiError(kubernetesservice.OpListClusters, http.StatusBadRequest, "E0001"),
+			want: NotDone(IntervalSteadyState, MachinePoolIBMAPIErrorReason),
+			message: "IBM Cloud answered HTTP 400, code E0001 while " + action + "; the listing names no cluster or pool, so " +
+				"CAPIBM keeps the finalizer " + infrav1.IBMCloudManagedMachinePoolFinalizer + " and lists again; the controller " +
+				"log has IBM's description"},
+		{name: "a 404", err: apiError(kubernetesservice.OpListClusters, http.StatusNotFound, ""),
+			want: NotDone(IntervalSteadyState, MachinePoolIBMAPIErrorReason),
+			message: "IBM Cloud answered HTTP 404 while " + action + "; the listing names no cluster or pool, so CAPIBM keeps " +
+				"the finalizer " + infrav1.IBMCloudManagedMachinePoolFinalizer + " and lists again; the controller log has " +
+				"IBM's description"},
+		{name: "a 429", err: apiError(kubernetesservice.OpListClusters, http.StatusTooManyRequests, ""),
+			want: RateLimited(kubernetesservice.MinRateLimitBackoff)},
+	} {
+		t.Run(tc.name+" to the listing keeps the finalizer", func(t *testing.T) {
+			g := NewWithT(t)
+			f := lastCheck(t)
+			f.ibm.EXPECT().ListClusters(gomock.Any()).Return(nil, tc.err)
+			outcome, remove := f.scope().ReconcileDelete(context.Background())
+			g.Expect(remove).To(BeFalse())
+			g.Expect(outcome).To(Equal(tc.want))
+			if tc.message == "" {
+				g.Expect(f.deleting().Reason).To(Equal(string(ReasonWaitingForWorkloadCluster)), "a 429 reports nothing")
+			} else {
+				g.Expect(f.deleting().Reason).To(Equal(MachinePoolIBMAPIErrorReason))
+				g.Expect(f.deleting().Message).To(Equal(tc.message))
+			}
+			if tc.invalidated {
+				g.Expect(f.builder.invalidated).To(ConsistOf(credentials.ControllerKey()))
+			} else {
+				g.Expect(f.builder.invalidated).To(BeEmpty())
+			}
+			g.Expect(f.cordoned()).To(BeEmpty())
+		})
+	}
+
+	t.Run("a transient failure of the listing keeps the finalizer and the series", func(t *testing.T) {
+		g := NewWithT(t)
+		f := lastCheck(t)
+		f.ibm.EXPECT().ListClusters(gomock.Any()).Return(nil, apiError(kubernetesservice.OpListClusters, http.StatusServiceUnavailable, ""))
+		outcome, remove := f.scope().ReconcileDelete(context.Background())
+		g.Expect(remove).To(BeFalse())
+		g.Expect(outcome.Kind).To(Equal(OutcomeTransient))
+		g.Expect(outcome.Err).To(MatchError(ContainSubstring(action)))
+		g.Expect(f.deleting().Reason).To(Equal(string(ReasonWaitingForWorkloadCluster)), "a transient failure reports nothing")
+		kept(g, f)
+
+		// The retry lists again with the series unchanged, and IBM does not list the cluster: the pool goes.
+		expectGetClusterNotFound(f, "A0006")
+		expectNotListed(f)
+		outcome, remove = f.scope().ReconcileDelete(context.Background())
+		g.Expect(outcome).To(Equal(Done()))
+		g.Expect(remove).To(BeTrue())
+	})
+
+	t.Run("a refused listing ends the series, so the next 404 check waits the grace period again", func(t *testing.T) {
+		g := NewWithT(t)
+		f := lastCheck(t)
+		f.ibm.EXPECT().ListClusters(gomock.Any()).Return(nil, apiError(kubernetesservice.OpListClusters, http.StatusForbidden, ""))
+		_, remove := f.scope().ReconcileDelete(context.Background())
+		g.Expect(remove).To(BeFalse())
+
+		f.clock.SetTime(poolTestNow.Add(15 * time.Minute))
+		useClusterCache(f, newProbedClusterCache(failedTries(poolTestNow.Add(15*time.Minute-20*time.Second))))
+		expectGetClusterNotFound(f, "A0006")
+		outcome, remove := f.scope().ReconcileDelete(context.Background())
+		g.Expect(remove).To(BeFalse())
+		g.Expect(outcome).To(Equal(NotDone(IntervalDelete, string(ReasonWaitingForWorkloadCluster))))
+		g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundSinceAnnotation,
+			bindingTime(poolTestNow.Add(15*time.Minute))))
+	})
+
+	// The scenario of the review finding: Cluster.spec.infrastructureRef names an IBMCloudManagedCluster of another
+	// resource group, IBM answers every lookup with 404 A0006, and the workload cluster does not answer for 30 minutes
+	// (every try of the ClusterCache fails). Before the listing, the finalizer went at minute 30 without removeWorkerPool.
+	t.Run("a pool of a cluster IBM lists in another resource group keeps its finalizer through the grace period and after", func(t *testing.T) {
+		g := NewWithT(t)
+		at := func(minutes time.Duration) time.Time { return poolTestNow.Add(minutes * time.Minute) }
+		f := newDeleteFixture(t, nil) // deleted a minute ago
+		listings := 0
+		f.ibm.EXPECT().ListClusters(gomock.Any()).DoAndReturn(func(context.Context) ([]kubernetesservice.ListedCluster, error) {
+			listings++
+			return []kubernetesservice.ListedCluster{otherListedCluster, listedCluster(poolTestOtherGroup, "normal")}, nil
+		}).AnyTimes()
+		for minute := time.Duration(0); minute <= 45; minute++ {
+			f.clock.SetTime(at(minute))
+			var cache clustercache.ClusterCache = newProbedClusterCache(failedTries(at(minute).Add(-5 * time.Second)))
+			if minute == 0 {
+				cache = clustercache.NewFakeEmptyClusterCache()
+			}
+			useClusterCache(f, cache)
+			expectGetClusterNotFound(f, "A0006")
+			outcome, remove := f.scope().ReconcileDelete(context.Background())
+			g.Expect(remove).To(BeFalse(), "minute %d", minute)
+			if minute < 30 {
+				g.Expect(outcome).To(Equal(NotDone(IntervalDelete, string(ReasonWaitingForWorkloadCluster))), "minute %d", minute)
+				g.Expect(listings).To(BeZero(), "no listing before the workload cluster's evidence is complete (minute %d)", minute)
+				continue
+			}
+			g.Expect(outcome).To(Equal(NotDone(IntervalTerminalRecheck, notVisible)), "minute %d", minute)
+		}
+		g.Expect(listings).To(Equal(16), "one listing per check from minute 30 on, none before")
+		g.Expect(f.deleting().Message).To(Equal(elsewhere(f, "normal")))
+		g.Expect(f.cordoned()).To(BeEmpty())
 	})
 }
 

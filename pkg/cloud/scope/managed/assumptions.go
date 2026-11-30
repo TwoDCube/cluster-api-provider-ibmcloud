@@ -105,14 +105,18 @@ const DrainBlockedEventInterval = 30 * time.Minute
 // removes the finalizer without a DELETE, so when no CAPIBM kubeconfig of that ID still authenticates it would leave a
 // live cluster running unmanaged and billed: the observation shows that case is real. The delete flow therefore lists
 // the account's clusters first (GET /v2/vpc/getClusters without X-Auth-Resource-Group, a request that names no cluster)
-// and keeps the finalizer while IBM lists the cluster alive in any resource group. Observed on IBM Cloud 2026-11-29
+// and keeps the finalizer while IBM lists the cluster alive in any resource group. A pool deletion whose lookup IBM
+// answers with 404 sends the same listing before it counts the pool as gone with its cluster, once the workload
+// cluster has given no answer for the grace period (machinepool_delete.go keepWhileListedAlive): without it, the IBM
+// pool and its billed workers would keep running unmanaged. Observed on IBM Cloud 2026-11-29
 // (eu-de, IKS 1.36.5_1537 cx2.2x4): with credentials IAM scopes to one resource group that listing answered HTTP 200
 // with every cluster they see, each with its resourceGroup. Not yet verified against IBM Cloud: that it shows the
 // clusters of every resource group; IBM's API description of the call says "If you don't include this header, all the
 // clusters in the account that you have access to are listed", but no listing could hold two groups yet. Fallback, if
 // the listing shows one resource group only: record the bound cluster's resource group from IBM's answer in the
 // control plane's status and send that group on the lookup by status.clusterID, so that row 1b decides with the
-// candidate check, as it did while that lookup sent no header.
+// candidate check, as it did while that lookup sent no header; a pool deletion's lookup of the same ID would send it
+// too.
 
 // createdDateLayout is the layout of IBM's createdDate. Observed on IBM Cloud: "2026-11-16T03:05:33+0000", a numeric
 // zone without a colon, which time.RFC3339 does not accept.

@@ -42,8 +42,8 @@ const (
 	// OpDeleteCluster is KubernetesService.DeleteCluster. It has no operation-specific rows: the delete flow never
 	// treats an answer as terminal and maps the generic classes itself.
 	OpDeleteCluster Operation = "DeleteCluster"
-	// OpListClusters is KubernetesService.ListClusters. It has no operation-specific rows: its only caller, the delete
-	// flow, maps the generic classes itself and keeps the finalizer on every error.
+	// OpListClusters is KubernetesService.ListClusters. It has no operation-specific rows: its callers, the delete flows
+	// of the control plane and of a pool, map the generic classes themselves and keep the finalizer on every error.
 	OpListClusters Operation = "ListClusters"
 	// OpCreateCA is KubernetesService.CreateCA.
 	OpCreateCA Operation = "CreateCA"
