@@ -468,7 +468,10 @@ every IBM call that removes it:
    not take a Node out of cloud load balancer pools; the label asks the VPC load balancer to stop sending traffic to the
    Node. IBM's VPC load balancers (of `LoadBalancer` Services and of IBM's ingress) honour it: the Node leaves their
    pools within about 1.5 minutes (observed on IKS 1.36), while a cordon alone leaves it there until the Node is
-   deleted. A Node with no pod to evict is cordoned and labelled all the same.
+   deleted. A Node with no pod to evict is cordoned and labelled all the same. Every later check before the IBM call first
+   cordons and labels a Node that is not cordoned for the removal, and only then reads it as drained or not: one that
+   joined after the drain began, one registered again (a Node object deleted and created again loses the cordon), one a
+   person uncordoned. A Node cordoned only then starts its own drain time limit.
 2. **Evict** pods through the Eviction API, honouring PodDisruptionBudgets and each pod's grace period, every
    20 seconds until done. DaemonSet pods, mirror pods and pods labelled `cluster.x-k8s.io/drain: skip` are left alone;
    pods labelled `cluster.x-k8s.io/drain: wait-completed` are waited for; `emptyDir` and controller-less pods are evicted
@@ -522,7 +525,10 @@ worker before it and the time of its resize) and, because `clusterctl move` does
 CAPIBM writes before every resize and removes when the cycle ends. After a move CAPIBM resumes the cycle from it and
 IBM's listing: the workers above the recorded newest worker are the cycle's own, so it never removes a worker that is
 not due. The annotation does not record which workers the cycle had asked IBM to remove, so the resumed cycle resizes
-the pool back only once IBM lists every worker it is removing deleted, and 3 minutes later. Never set or edit the
+the pool back only once IBM lists every worker it is removing deleted, and 3 minutes later. A zone that the cycle's
+removal had already left short (IBM turns its auto-rebalance off after a removal by name) holds its new worker but
+fewer workers than the grown size; the resumed cycle reads that as a worker the pool lost, not as a growth IBM still
+owes, and gives its new workers back at once, within the availability bound. Never set or edit the
 annotation; an annotation CAPIBM cannot read, or that IBM's pool contradicts, holds the
 pool's rollout and size changes (`WorkersUpToDate=False`, reason `InvalidConfiguration`) until a person removes it. An aborted operation reverts only CAPIBM's own changes: a Node a person cordoned
 stays cordoned. A `drain-owner` that names a pool object that no longer exists (for example after its finalizer was

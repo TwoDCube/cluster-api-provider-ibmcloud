@@ -95,7 +95,9 @@ at the next step boundary: it sends nothing more, and IBM finishes the step it r
    count it, IBM refuses the rotate with `Effc1`, which the condition quotes (see
    [Troubleshooting](./troubleshooting.md#the-ca-rotation-does-not-finish)). A worker that never joined is replaced too, first of
    its pool, because it adds no capacity, and no replace of the pool waits for such a worker, so several of them in one
-   pool do not hold each other. A *replacement* that never joins is different: an in-place replace (`maxSurge: 0`)
+   pool do not hold each other, unless IBM is still changing it: one IBM keeps `provision_pending` (no free address in
+   its subnet, for example) holds every worker removal of the cluster, and so the rotate, until IBM settles it
+   ([Troubleshooting](./troubleshooting.md#the-ca-rotation-does-not-finish)). A *replacement* that never joins is different: an in-place replace (`maxSurge: 0`)
    waits until its Node is Ready, which holds the pool's other replacements and the rotate, and CAPIBM does not replace
    it again on its own; a surge cycle gives its new workers back an hour after the growth (`SurgeWorkerStuck`) and
    grows the pool again with backoff, so the rotate waits as well (see

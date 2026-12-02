@@ -418,7 +418,15 @@ the worker replacements; these are the cases that need you:
   and [A rolling update does not surge](#a-rolling-update-does-not-surge)). A pool "not counted yet" has not reconciled
   since IBM created the new CA, or cannot read its Nodes. Workers that never joined the cluster as a Node and that IBM
   created before the cutoff are replaced too, first in their pool, and no replace waits for them: neither an in-place
-  replace nor a surge cycle, whose availability bound does not count them, because they never held capacity. With
+  replace nor a surge cycle, whose availability bound does not count them, because they never held capacity. The
+  exception is such a worker that IBM is still changing: one IBM keeps `provision_pending`, for example because its
+  zone's subnet has no free address (IBM retries it about every 92 seconds and never fails it, observed on IBM Cloud),
+  holds every worker removal of the cluster as any worker IBM is changing does, its own replacement for the rotation
+  included, and with them the rotate: the pool's `WorkersUpToDate` is `WaitingForSettledCluster` and names it, after
+  an hour with `WorkerOperationStuck`. CAPIBM does not replace it around that wait, under either strategy: IBM retries
+  such a worker until it recovers, and its replacement, or a surge cycle's new worker in that zone, would wait for an
+  address as well and hold the removals in turn. Free addresses in that zone's subnet; IBM gives the worker one at
+  its next attempt by itself, it deploys, and the rotation goes on. With
   `maxSurge: 0`, a *replacement* that never joins (the pool's `WorkersUpToDate` is `WaitingForReplacement` and names
   it "not yet deployed, normal and Ready") holds its replace, and with it the pool's other replacements and the
   rotate, until its Node is Ready, as a MachineDeployment rollout waits for a new Machine that never gets a Node.
@@ -704,9 +712,13 @@ the workload cluster again. A surge cycle (the default strategy) waits the same 
 cannot be read available, so it waits for them, also past the hour it otherwise gives them, and gives nothing back,
 because an empty list of due workers then only means that no Node can be dated; its removal of due workers makes no
 IBM call before the workload cluster is back (`WaitingForWorkloadCluster`: "... can read neither whether workers
-\<ids\> are still due nor whether removing them keeps the available workers at or above ..."). The cycle keeps the
-Cluster's disruption token meanwhile, which holds no other pool back: none of them can drain without the workload
-cluster either. After its resize back, the cycle's wait for the workers IBM re-creates ends after the hour as any
+\<ids\> are still due nor whether removing them keeps the available workers at or above ..."). Once a worker
+the pool had is gone, its removal of its own new workers waits the same way (a worker it left out because IBM did not
+take its removal, a zone it holds above the pool's size, or a give-back after `clusterctl move`): "... CAPIBM cannot
+read whether removing worker \<id\>, the cycle's own, keeps the available workers at or above ...", because without
+the Nodes every worker reads as unavailable and the removal as one that costs nothing. The cycle keeps the Cluster's
+disruption token meanwhile, which holds no other pool back: none of them can drain without the workload cluster
+either. After its resize back, the cycle's wait for the workers IBM re-creates ends after the hour as any
 refill does (`SurgeRefillIncomplete`). Restore access to the
 workload cluster (network, CBR rules, a valid kubeconfig Secret), or, if the pool can go, remove the whole pool with
 the annotations above.

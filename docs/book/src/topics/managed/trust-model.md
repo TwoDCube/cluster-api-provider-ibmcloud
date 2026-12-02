@@ -56,13 +56,18 @@ acts on an existing IBM cluster because of something a namespace user can write:
   deletion: when the API server answers it with 401, when its server certificate no longer verifies, or when the
   kubeconfig Secret is gone or no longer holds a CAPIBM kubeconfig of that cluster. The finalizer then goes without a
   `DELETE`, and for the cluster that `status.clusterID` names the `LeftoverResources` event says that the IBM cluster
-  is deleted (see the residual risk below). Without such evidence the deletion ends: at once for a control plane
-  without a CAPIBM kubeconfig of the cluster, and otherwise once 30 minutes have passed since the first check of the
-  current series of checks of the 404 and the kubeconfig (control plane) or the controller's own connection attempt to
-  the workload cluster (pool) has failed after that (a pool sends the account-wide listing only then). A reconcile in
-  between that reports something else (control plane: also one whose IBM call failed and is retried) ends the series,
-  and so does a pause of the Cluster or of the object; the next check starts the 30 minutes again. Time in which
-  CAPIBM does not reconcile the object at all ends nothing and counts (see the residual risk below).
+  is deleted (see the residual risk below). After CAPIBM has sent its `DELETE`, also one that IBM refused (CAPIBM
+  records its time before the call and keeps it when the call fails), the control plane records neither the
+  authentication nor the start of its checks, and the first check in which its kubeconfig does not authenticate, also
+  one the API server does not answer, ends the deletion without the 30 minutes: an API server that stops answering
+  after CAPIBM's own `DELETE` is the expected sign that IBM removed the cluster. Without such evidence the deletion
+  ends: at once for a control plane without a CAPIBM kubeconfig of the cluster, and otherwise once 30 minutes have
+  passed since the first check of the current series of checks of the 404 and the kubeconfig (control plane) or the
+  controller's own connection attempt to the workload cluster (pool) has failed after that (a pool sends the
+  account-wide listing only then). A reconcile in between that reports something else (control plane: also one whose
+  IBM call failed and is retried) ends the series, and so does a pause of the Cluster or of the object; the next check
+  starts the 30 minutes again. Time in which CAPIBM does not reconcile the object at all ends nothing and counts (see
+  the residual risk below).
 * A same-named IBM cluster that CAPIBM cannot prove it created ends in `ClusterNameConflict`; it is never adopted,
   changed or deleted.
 * Residual risk: someone who already holds cluster-admin on a workload cluster, without IBM rights, could make CAPIBM
@@ -86,7 +91,9 @@ acts on an existing IBM cluster because of something a namespace user can write:
   CAPIBM, stops the kubeconfig from working while the cluster lives, so if IBM answers 404 only because CAPIBM cannot
   see the cluster (another resource group, as above, or credentials of another account or IAM scope, for example after
   a move to a management cluster with other credentials) and the listing does not show it either, the finalizer goes
-  without a `DELETE`, and the IBM cluster keeps running. After such a deletion, look for the cluster that the
+  without a `DELETE`, and the IBM cluster keeps running. After CAPIBM sent a `DELETE` that IBM refused (for example
+  with 409 while it runs another operation on the cluster), any check in which the kubeconfig does not authenticate,
+  also one the API server does not answer, has the same effect. After such a deletion, look for the cluster that the
   `LeftoverResources` event names in IBM Cloud.
 * Residual risk: time in which the CAPIBM controller does not run (stopped, crash-looping, or without the leader
   lease) counts towards those 30 minutes, because nothing runs then that could end the series. After such a stop of 30
