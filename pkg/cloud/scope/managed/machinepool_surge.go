@@ -1226,26 +1226,24 @@ func orNone(ids []string) []string {
 
 // uncordon reverts CAPIBM's cordon of the Nodes of marked workers that the cycle does not remove now: the unchosen ones
 // of startRemoval (SurgeVictims.Unchosen), and the leftovers of a lost removal that releaseTokenUncordoned reverts
-// before a wait without the token. A worker IBM lists as being removed (WorkerBeingRemoved: deleting, or with the
-// pending operation IBM sets only on a worker it removes, PendingOperationBlocks) is left out and keeps CAPIBM's cordon,
-// its drain-owner marker and its load-balancer exclusion: its removal went out before the cycle's status was lost (a
-// clusterctl move, or a status write that never landed), and IBM takes minutes to delete it. Uncordoned meanwhile, its
-// Node would take pods, which IBM's delete then stops without eviction or PodDisruptionBudgets, and load-balancer
-// traffic, until IBM deletes the machine; the Node goes away with the worker, cordon and marker included. Keeping it
-// holds no removal longer than IBM's change of the worker does anyway: CheckDisruption rule 1 holds every worker
-// removal of the Cluster until IBM has deleted it. DecideDisruptionStep keeps the cordons of a removal IBM carries out
-// without a CAPIBM call in the same way (decideRemovedOutOfBand). It returns a hold, and true, while the workload
-// cluster is not connected.
+// before a wait without the token. A worker IBM is removing (splitBeingRemoved: deleting, or with the pending operation
+// IBM sets only on a worker it removes, PendingOperationBlocks) is left out and keeps CAPIBM's cordon, its drain-owner
+// marker and its load-balancer exclusion until IBM deletes it: its removal went out before the cycle's status was lost
+// (a clusterctl move, or a status write that never landed), or IBM took it over without a CAPIBM call while the cycle
+// drained it (backToSurging), and IBM takes minutes to delete it. Uncordoned meanwhile, its Node would take pods, which
+// IBM's delete then stops without eviction or PodDisruptionBudgets, and load-balancer traffic, until IBM deletes the
+// machine; the Node goes away with the worker, cordon and marker included. Keeping it holds no removal longer than
+// IBM's change of the worker does anyway: CheckDisruption rule 1 holds every worker removal of the Cluster until IBM
+// has deleted it. backToSurging keeps the cordons of the victims IBM removes in the same way; DecideDisruptionStep keeps
+// every cordon of the cycle's removal only while IBM removes every victim (decideRemovedOutOfBand), and sends a removal
+// IBM takes over in part back to Surging. It returns a hold, and true, while the workload cluster is not connected.
 //
 // Parameters:
 //   - ctx is the reconcile context.
 //   - workers are the marked workers to uncordon, sorted.
 //   - what closes the NodeUncordoned event: which Nodes these are, and what the cycle does with them next.
 func (c *surgeCycle) uncordon(ctx context.Context, workers []string, what string) (Outcome, bool) {
-	workers = slices.DeleteFunc(slices.Clone(workers), func(id string) bool {
-		w, listed := workerByID(c.ro.workers, id)
-		return listed && WorkerBeingRemoved(w)
-	})
+	workers, _ = splitBeingRemoved(workers, c.ro.workers)
 	if len(workers) == 0 {
 		return Outcome{}, false
 	}
@@ -1268,9 +1266,10 @@ func (c *surgeCycle) uncordon(ctx context.Context, workers []string, what string
 // pool's drain-owner marker, c.ro.marked, less those uncordon keeps), then releases the Cluster's disruption token: the
 // release of every wait in phase Surging that goes on without the token (a choice the availability bound blocks, a
 // give-back that waits for it, and IBM's pool asking for more than the grown size). In phase Surging the cycle drains
-// nothing and follows no removal call (a removal sent back to Surging was uncordoned by backToSurging), so a marked
-// worker is left over from a removal whose status was lost: a cycle rebuilt from its annotation after a clusterctl move,
-// or after a status write that never landed. IBM may still be carrying that removal out: a worker IBM is removing keeps
+// nothing and follows no removal call (backToSurging uncordoned a removal it sent back to Surging, except a victim IBM
+// removes without a CAPIBM call, which keeps its cordon until IBM deletes it), so any other marked worker is left over
+// from a removal whose status was lost: a cycle rebuilt from its annotation after a clusterctl move, or after a status
+// write that never landed. IBM may still be carrying that removal out: a worker IBM is removing keeps
 // its cordon until IBM deletes it (uncordon), and its marker and CheckDisruption rule 1 hold every other pool's removal
 // until then. Kept cordoned while the cycle waits, any other such Node would stay unschedulable and out of the load
 // balancers' pools while the availability bound counts it as available, and its drain-owner marker would hold every
@@ -1975,21 +1974,35 @@ func (c *surgeCycle) applyRemovalStep(ctx context.Context, runner *removalRunner
 
 // backToSurging carries out StepAbort of the cycle's removal before its IBM call: the victims are no longer all wanted
 // (one is neither due nor the cycle's own, or the availability bound no longer holds), or IBM removed them out of band.
-// It uncordons the victims, keeps the token and goes back to where they were chosen: to Surging, or, for the extra
-// round of settleZonesAboveBase (status.disruption.surge.extraRemovalRounds set by the round's start), to the resize
-// back, which chooses the round again (settleZonesAboveBase) and records it only once it starts again. Surging would not
-// do for the extra round: its zones were left short by the cycle's removal, which Surging takes for a growth IBM has
-// not finished.
+// It uncordons the victims IBM is not removing (below), keeps the token and goes back to where they were chosen: to
+// Surging, or, for the extra round of settleZonesAboveBase (status.disruption.surge.extraRemovalRounds set by the
+// round's start), to the resize back, which chooses the round again (settleZonesAboveBase) and records it only once it
+// starts again. Surging would not do for the extra round: its zones were left short by the cycle's removal, which
+// Surging takes for a growth IBM has not finished.
+//
+// A victim IBM is removing (splitBeingRemoved) is not uncordoned: its Node keeps CAPIBM's cordon, its drain-owner
+// marker and its load-balancer exclusion until IBM deletes it, and the NodeUncordoned event names it. Before the
+// cycle's IBM call IBM removes it without a CAPIBM call (a person's `ibmcloud ks worker rm` or `ibmcloud ks worker
+// replace` of a victim the cycle drains, or IBM's autorecovery). DecideDisruptionStep holds the removal with every
+// cordon only while IBM removes every victim (decideRemovedOutOfBand); when IBM removes only some, the removed one is
+// no longer due (SummarizeRollout skips a worker IBM removes), so the removal's reason goes away and it comes here
+// with the others. Uncordoned, that Node would take pods, which IBM's delete stops without eviction or
+// PodDisruptionBudgets, and load-balancer traffic, until IBM deletes the machine. The cycle then chooses again in
+// Surging from IBM's listing, which no longer counts that worker in its zone (the zone waits for IBM to fill it, or,
+// with IBM's auto-rebalance off there, as after a removal by name, is read as having lost a worker and gives the
+// cycle's new workers back); CheckDisruption rule 1 holds whatever it removes next until IBM has deleted the worker.
+// The in-place path keeps such a victim in its batch for the same reason (NarrowReplaceBatch).
 func (c *surgeCycle) backToSurging(ctx context.Context, runner *removalRunner, d DisruptionDecision) Outcome {
 	s := c.s
-	reverted, outcome, held := runner.uncordon(ctx, c.ro.account, runner.victims, s.Pool.Status.Disruption.Phase, false)
+	release, removing := splitBeingRemoved(runner.victims, c.ro.workers)
+	reverted, outcome, held := runner.uncordon(ctx, c.ro.account, release, s.Pool.Status.Disruption.Phase, false)
 	if held {
 		return outcome
 	}
 	if reverted > 0 {
 		s.params.Recorder.Eventf(s.Pool, corev1.EventTypeNormal, EventNodeUncordoned,
-			"reverted CAPIBM's cordon of %d Nodes of pool %s: %s; the rolling update cycle chooses its workers again", reverted,
-			s.Pool.Spec.PoolName, d.Message)
+			"reverted CAPIBM's cordon of %d Nodes of pool %s: %s%s; the rolling update cycle chooses its workers again", reverted,
+			s.Pool.Spec.PoolName, d.Message, beingRemovedNote(removing))
 	}
 	disruption := &s.Pool.Status.Disruption
 	extraRound := disruption.Surge.ExtraRemovalRounds > 0
