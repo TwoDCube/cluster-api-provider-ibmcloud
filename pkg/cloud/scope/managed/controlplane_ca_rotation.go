@@ -256,12 +256,15 @@ const (
 
 // caRotationRolloutFrom returns the earliest spec.rollout.after that replaces every worker of a Manual pool that a CA
 // rotation needs replaced: the cutoff, or the time the control plane listed the cluster's workers for the rotation when
-// that is later. A worker whose Node is older than the cutoff is older than any rollout.after at or after it; a worker
-// that the rotation counts by the listing (one that never joined, or one IBM was creating at the cutoff) is known to
-// have been created only before the listing's time, which is taken after the cutoff, so only a rollout.after at or
-// after that time replaces it (CARotationListing.CreatedBefore), and a rollout.after between the two replaces no worker
-// IBM created after it. It is pure; the pool's and the control plane's messages name it, so both tell the owner the
-// same time.
+// that is later. A worker whose Node is older than the cutoff is older than any rollout.after at or after it. A worker
+// that the rotation counts by the listing (one that never joined, or one IBM was creating at the listing) is known only
+// to have been created before the listing's time (CARotationListing.CreatedBefore). The control plane normally takes
+// the listing while IBM runs the create step, so before the cutoff, which is the end of that step
+// (CARotationReplaceWorkersCutoff): the cutoff is then the later time and replaces every such worker. Only a listing
+// taken once IBM waits for the workers (CAPIBM did not see the create step, for example after a clusterctl move) lies
+// after the cutoff; then only a rollout.after at or after the listing's time replaces such a worker, and a
+// rollout.after between the two replaces no worker IBM created after it. It is pure; the pool's and the control plane's
+// messages name it, so both tell the owner the same time.
 //
 // Parameters:
 //   - cutoff: the rotation's replaceWorkersCreatedBefore.
