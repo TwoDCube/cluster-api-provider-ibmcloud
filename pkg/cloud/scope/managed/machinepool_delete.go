@@ -302,13 +302,15 @@ func (s *MachinePoolScope) clusterGoneForDelete(ctx context.Context, clients *po
 		message := fmt.Sprintf("IBM Cloud answered %s for IBM cluster %s in resource group %s since %s, and the workload "+
 			"cluster is not connected, so CAPIBM cannot yet tell a cluster that is gone from one IBM does not find in that "+
 			"resource group; it checks again every minute until %s; then, once a connection attempt to the workload cluster "+
-			"has failed since %s, it counts IBM worker pool %s as gone with its cluster", answer, clusterID, group,
+			"has failed since %s, it counts IBM worker pool %s as gone with its cluster unless IBM's account-wide cluster listing "+
+			"shows the cluster alive", answer, clusterID, group,
 			bindingTime(since), bindingTime(graceEnds), bindingTime(since), s.Pool.Spec.PoolName)
 		if !withinGrace {
 			message = fmt.Sprintf("IBM Cloud answered %s for IBM cluster %s in resource group %s since %s, and the workload "+
 				"cluster is not connected, but this controller has not tried to connect to it since then (as after a restart), "+
 				"so CAPIBM cannot yet tell a cluster that is gone from one IBM does not find in that resource group; it checks "+
-				"again every minute and counts IBM worker pool %s as gone with its cluster once a connection attempt has failed",
+				"again every minute and counts IBM worker pool %s as gone with its cluster once a connection attempt has failed, "+
+				"unless IBM's account-wide cluster listing shows the cluster alive",
 				answer, clusterID, group, bindingTime(since), s.Pool.Spec.PoolName)
 		}
 		s.report(waiting, message)
@@ -391,10 +393,12 @@ func (s *MachinePoolScope) keepWhileListedAlive(ctx context.Context, clients *po
 // case. A 401, a 403, a 429 and a transient failure are reported as ibmProblem reports them for any pool call. A 400 and
 // a 404 are not: the listing names no cluster and no pool and carries none of the pool's spec fields, so ibmProblem's
 // texts for them ("IBM finds no such cluster or pool", "check <spec fields>") would send the operator to a wrong cause.
-// They are reported as IBM's answer to the listing, and the listing is sent again at IntervalSteadyState instead of
-// waiting for a human (IntervalTerminalRecheck), since nothing in the pool can have caused them. Every report here
-// replaces the reason of the 404 check, so the next 404 check starts a new series (notFoundSeriesInterrupted), which
-// only lengthens the wait; a transient failure reports nothing and keeps the series.
+// They are reported as IBM's answer to the listing, with IntervalSteadyState rather than IntervalTerminalRecheck,
+// because nothing in the pool can have caused them and no human needs to act first. Every report here replaces the
+// reason of the 404 check, so the next 404 check starts a new series (notFoundSeriesInterrupted): the listing is sent
+// again only once that series is DeleteLookupGracePeriod old and a connection attempt to the workload cluster has failed
+// since its start, and the steady interval only makes that series start earlier. That only lengthens the wait; a
+// transient failure reports nothing and keeps the series, so its retry lists again.
 //
 // Parameters:
 //   - clients are this reconcile's IBM clients; their identity made the call.

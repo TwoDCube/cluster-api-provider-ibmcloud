@@ -187,6 +187,38 @@ func readNodes(t *testing.T, c client.Client) []corev1.Node {
 	return nodes.Items
 }
 
+// registerNodeAgain deletes Node name of the workload cluster and creates it again for workerID, as a kubelet that
+// registers its Node again does: the new Node carries no cordon, no CAPIBM marker and no load-balancer exclusion label,
+// and no pod runs on it yet.
+//
+// Parameters:
+//   - t is the test.
+//   - workload is the workload cluster.
+//   - name is the Node.
+//   - workerID is the IBM worker the Node's provider ID names.
+func registerNodeAgain(t *testing.T, workload client.Client, name, workerID string) {
+	t.Helper()
+	g := NewWithT(t)
+	g.Expect(workload.Delete(context.Background(), &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}})).To(Succeed())
+	g.Expect(workload.Create(context.Background(), victimNode(name, workerID))).To(Succeed())
+}
+
+// cordonedFor reports whether Node name of the workload cluster carries pool's cordon as the drain step writes it:
+// unschedulable, pool's drain-owner marker, and the exclude-from-external-load-balancers label.
+//
+// Parameters:
+//   - t is the test.
+//   - workload is the workload cluster.
+//   - name is the Node.
+//   - pool is the IBMCloudManagedMachinePool that drains it.
+func cordonedFor(t *testing.T, workload client.Client, name string, pool *infrav1.IBMCloudManagedMachinePool) bool {
+	t.Helper()
+	node := &corev1.Node{}
+	NewWithT(t).Expect(workload.Get(context.Background(), client.ObjectKey{Name: name}, node)).To(Succeed())
+	_, excluded := node.Labels[corev1.LabelNodeExcludeBalancers]
+	return node.Spec.Unschedulable && excluded && hasDrainOwner(node, pool)
+}
+
 // drainStepFixture is one drain step over a fake workload cluster.
 type drainStepFixture struct {
 	calls    *workloadCalls
@@ -520,6 +552,96 @@ func TestDrainStepCheck(t *testing.T) {
 		g.Expect(result.Progress.TimedOut).To(BeTrue())
 		g.Expect(f.calls.count("list pods")).To(BeZero(), "no RemainingPods once the step moved on")
 		g.Expect(f.events()).To(BeEmpty(), "the Warning was emitted in the Draining phase")
+	})
+	// expectCordoned checks that Node name is cordoned for the fixture's pool and excluded from load balancers, with its
+	// drain started at start.
+	expectCordoned := func(t *testing.T, f *drainStepFixture, name string, start time.Time) {
+		t.Helper()
+		g := NewWithT(t)
+		node := &corev1.Node{}
+		g.Expect(f.workload.Get(context.Background(), client.ObjectKey{Name: name}, node)).To(Succeed())
+		g.Expect(node.Spec.Unschedulable).To(BeTrue(), "Node %s is cordoned", name)
+		g.Expect(node.Labels).To(HaveKeyWithValue(corev1.LabelNodeExcludeBalancers, "true"))
+		g.Expect(node.Annotations).To(HaveKeyWithValue(infrav1.NodeAnnotationPrefix+drain.MarkerDrainOwner, DrainOwner(f.pool)))
+		g.Expect(node.Annotations).To(HaveKeyWithValue(infrav1.NodeAnnotationPrefix+drain.MarkerDrainStartTime,
+			start.UTC().Format(time.RFC3339)))
+	}
+	t.Run("a victim Node without a pod is cordoned before it counts as drained", func(t *testing.T) {
+		g := NewWithT(t)
+		// A worker whose Node joined after the drain's Evict, or the victim of a surge removal, which starts in phase
+		// Draining: nothing cordoned it, and it holds no pod to evict.
+		f := newDrainStepFixture(t, nil, victimNode("10.0.0.1", "w0"))
+		nodes := readNodes(t, f.workload)
+		f.calls.all()
+		result, err := f.step(t, DrainKnobs{}).Check(context.Background(), nodes)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(result.Progress).To(Equal(DrainProgress{Done: true}))
+		g.Expect(f.calls.all()).To(Equal([]string{"cordon 10.0.0.1", "list pods 10.0.0.1"}), "the cordon comes before the read")
+		expectCordoned(t, f, "10.0.0.1", poolTestNow)
+		g.Expect(nodes[0].Spec.Unschedulable).To(BeTrue(), "the caller's Node is updated in place")
+		g.Expect(f.calls.count("evict")).To(BeZero())
+
+		result, err = f.step(t, DrainKnobs{}).Check(context.Background(), nodes)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(result.Progress).To(Equal(DrainProgress{Done: true}))
+		g.Expect(f.calls.count("cordon")).To(BeZero(), "a Node that carries the cordon is not patched again")
+	})
+	t.Run("a pod on a Node cordoned by the check sends the removal back to the drain", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newDrainStepFixture(t, nil, victimNode("10.0.0.1", "w0"), workloadPod("late-0", "10.0.0.1"))
+		result, err := f.step(t, DrainKnobs{}).Check(context.Background(), readNodes(t, f.workload))
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(result.Progress).To(Equal(DrainProgress{}), "not drained: the next step evicts")
+		g.Expect(f.calls.count("evict")).To(BeZero())
+		expectCordoned(t, f, "10.0.0.1", poolTestNow)
+	})
+	t.Run("a Node a person uncordoned is cordoned again, its drain start kept", func(t *testing.T) {
+		g := NewWithT(t)
+		f, nodes := drained(t, victimNode("10.0.0.1", "w0"))
+		node := &corev1.Node{}
+		g.Expect(f.workload.Get(context.Background(), client.ObjectKey{Name: "10.0.0.1"}, node)).To(Succeed())
+		node.Spec.Unschedulable = false
+		g.Expect(f.workload.Update(context.Background(), node)).To(Succeed())
+		nodes[0] = *node
+		f.calls.all()
+		f.clock.Step(5 * time.Minute)
+		result, err := f.step(t, DrainKnobs{}).Check(context.Background(), nodes)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(result.Progress).To(Equal(DrainProgress{Done: true}))
+		g.Expect(f.calls.count("cordon")).To(Equal(1))
+		expectCordoned(t, f, "10.0.0.1", poolTestNow)
+	})
+	t.Run("a Node registered again is cordoned with a drain start of its own", func(t *testing.T) {
+		g := NewWithT(t)
+		f, _ := drained(t, victimNode("10.0.0.1", "w0"))
+		registerNodeAgain(t, f.workload, "10.0.0.1", "w0")
+		f.clock.Step(5 * time.Minute)
+		result, err := f.step(t, DrainKnobs{NodeDrainTimeoutSeconds: ptr.To[int32](60)}).Check(context.Background(),
+			readNodes(t, f.workload))
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(result.Progress).To(Equal(DrainProgress{Done: true}), "its own drain limit has not run out")
+		expectCordoned(t, f, "10.0.0.1", f.clock.Now())
+	})
+	t.Run("a Node another pool drains is refused, and nothing is read", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newDrainStepFixture(t, nil, victimNode("10.0.0.1", "w0"))
+		cordonForGonePool(t, f.workload, "10.0.0.1", poolTestNamespace+"/other")
+		nodes := readNodes(t, f.workload)
+		f.calls.all()
+		_, err := f.step(t, DrainKnobs{}).Check(context.Background(), nodes)
+		g.Expect(err).To(MatchError(drain.ErrDrainOwnerConflict))
+		g.Expect(f.calls.count("list pods")).To(BeZero())
+	})
+	t.Run("an excluded drain cordons nothing", func(t *testing.T) {
+		g := NewWithT(t)
+		f := newDrainStepFixture(t, nil, victimNode("10.0.0.1", "w0"))
+		nodes := readNodes(t, f.workload)
+		f.calls.all()
+		result, err := f.step(t, DrainKnobs{ExcludeDraining: true, ExcludeVolumeDetachWait: true}).Check(context.Background(), nodes)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(result.Progress).To(Equal(DrainProgress{Excluded: true, DetachExcluded: true}))
+		g.Expect(f.calls.all()).To(BeEmpty())
+		g.Expect(readNodes(t, f.workload)[0].Spec.Unschedulable).To(BeFalse())
 	})
 }
 

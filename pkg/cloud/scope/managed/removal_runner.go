@@ -450,9 +450,11 @@ func (r *removalRunner) runDrain(ctx context.Context, evict bool) error {
 // call (a scale-down whose MachinePool went back up, a replace whose worker is no longer due): in every phase before the
 // call it checks the victims without evicting (DrainStep.Check), and the gates read only the exclusions. Evicting while
 // observing would only move pods for nothing when the decision then aborts the removal; the eviction runs once the
-// decision is StepDrain (drainVictims). Nothing is cordoned or evicted before this pool holds the disruption token.
-// The pool deletion, which never gives up,
-// evicts while it observes instead (poolRemoval.drainProgress).
+// decision is StepDrain (drainVictims). The check cordons every victim Node that lacks this pool's cordon before it
+// reads the Node (DrainStep.Check), so a Node with no pod to evict is never read as drained while schedulable; a
+// removal given up afterwards reverts that cordon with the others (uncordon). Nothing is cordoned or evicted before
+// this pool holds the disruption token and the removal has left the gated first step. The pool deletion, which never
+// gives up, evicts while it observes instead (poolRemoval.drainProgress).
 //
 // Parameters:
 //   - ctx is the reconcile context.

@@ -637,7 +637,8 @@ func TestMachinePoolScopeDeleteEnds(t *testing.T) {
 				poolTestClusterID + " in resource group " + testResourceGroupID + " since 2026-11-16T12:00:00Z, and the workload " +
 				"cluster is not connected, so CAPIBM cannot yet tell a cluster that is gone from one IBM does not find in that " +
 				"resource group; it checks again every minute until 2026-11-16T12:30:00Z; then, once a connection attempt to the " +
-				"workload cluster has failed since 2026-11-16T12:00:00Z, it counts IBM worker pool workers as gone with its cluster"))
+				"workload cluster has failed since 2026-11-16T12:00:00Z, it counts IBM worker pool workers as gone with its cluster unless " +
+				"IBM's account-wide cluster listing shows the cluster alive"))
 			g.Expect(f.pool.Annotations).To(HaveKeyWithValue(PoolIBMClusterNotFoundSinceAnnotation, now))
 			g.Expect(f.pool.Annotations).NotTo(HaveKey(PoolIBMClusterNotFoundAnsweredAnnotation))
 		})
@@ -899,7 +900,8 @@ func TestMachinePoolScopeDeleteKeepsTheNotFoundRun(t *testing.T) {
 			testResourceGroupID + " since 2026-11-16T11:20:00Z, and the workload cluster is not connected, but this controller " +
 			"has not tried to connect to it since then (as after a restart), so CAPIBM cannot yet tell a cluster that is gone " +
 			"from one IBM does not find in that resource group; it checks again every minute and counts IBM worker pool workers " +
-			"as gone with its cluster once a connection attempt has failed"
+			"as gone with its cluster once a connection attempt has failed, unless IBM's account-wide cluster listing shows the cluster " +
+			"alive"
 		for _, health := range []clustercache.HealthCheckingState{
 			{},                                      // right after a restart: no try yet
 			failedTries(since.Add(-time.Second)),    // a failed try older than the run
@@ -1611,6 +1613,43 @@ func TestMachinePoolScopeDeleteListsTheAccountBeforeGone(t *testing.T) {
 
 func TestMachinePoolScopeDeleteDrainsThenRemoves(t *testing.T) {
 	t.Run("the_pool_is_drained_then_removed", testScopeDeleteDrainsThenRemoves)
+	t.Run("a_Node_registered_again_during_the_detach_wait_is_cordoned_before_the_call", testScopeDeleteCordonsANodeRegisteredAgain)
+}
+
+// testScopeDeleteCordonsANodeRegisteredAgain: the pool deletion of testScopeDeleteDrainsThenRemoves has drained its
+// Nodes and waits for their volumes when w1's Node is registered again (its Node object deleted and created again,
+// which drops CAPIBM's cordon, markers and load-balancer label), with no pod on it yet. The drain check of the next
+// reconcile cordons it again before it reads it as drained, so RemoveWorkerPool goes out with every Node of the pool
+// cordoned and out of the load balancers' pools: the scheduler cannot place a pod there between the check and the call.
+func testScopeDeleteCordonsANodeRegisteredAgain(t *testing.T) {
+	g := NewWithT(t)
+	f := newDeleteFixture(t, nil)
+	reconcile := func() Outcome {
+		outcome, remove := f.scope().ReconcileDelete(context.Background())
+		g.Expect(remove).To(BeFalse())
+		return outcome
+	}
+	f.expectIBM(ourPool(""))
+	g.Expect(reconcile()).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNodes))))
+	f.clock.Step(20 * time.Second)
+	f.expectIBM(ourPool(""))
+	g.Expect(reconcile()).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNodes))))
+	g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach))
+
+	registerNodeAgain(t, f.workload, "10.0.0.2", "w1")
+	g.Expect(f.cordoned()).To(Equal([]string{"10.0.0.1", "10.0.0.3", "10.0.0.4"}))
+	f.calls.all()
+	f.clock.Step(20 * time.Second)
+	f.expectIBM(ourPool(""))
+	f.ibm.EXPECT().RemoveWorkerPool(gomock.Any(), poolTestClusterID, testResourceGroupID, poolTestPoolID).DoAndReturn(
+		func(context.Context, string, string, string) error {
+			for _, name := range []string{"10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"} {
+				g.Expect(cordonedFor(t, f.workload, name, f.pool)).To(BeTrue(), "Node %s is cordoned at the call", name)
+			}
+			return nil
+		})
+	g.Expect(reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonRemovingWorkerPool))))
+	g.Expect(f.calls.count("evict")).To(BeZero(), "no pod to evict")
 }
 
 // testScopeDeleteDrainsThenRemoves follows one stand-alone pool deletion reconcile by reconcile.

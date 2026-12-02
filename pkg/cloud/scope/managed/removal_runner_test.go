@@ -538,7 +538,7 @@ func TestRemovalRunnerDisconnectedProgress(t *testing.T) {
 }
 
 func TestRemovalRunnerRunDrain(t *testing.T) {
-	t.Run("Check observes without evicting", func(t *testing.T) {
+	t.Run("Check observes without evicting, after it cordons the victim Nodes", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newRunnerFixture(t)
 		r := f.runner(nil)
@@ -546,7 +546,12 @@ func TestRemovalRunnerRunDrain(t *testing.T) {
 		g.Expect(r.evicted).To(BeFalse())
 		g.Expect(r.drainResult.Progress.Done).To(BeFalse(), "the pods are still there")
 		g.Expect(f.calls.count("evict")).To(BeZero())
-		g.Expect(f.calls.count("cordon")).To(BeZero())
+		g.Expect(f.calls.all()).To(Equal([]string{"cordon 10.0.0.1", "cordon 10.0.0.2", "list pods 10.0.0.1",
+			"list pods 10.0.0.2"}), "every victim Node is cordoned before the check reads it")
+		g.Expect(r.victimNodes[0].Spec.Unschedulable).To(BeTrue(), "the runner keeps the Nodes as the cordon wrote them")
+
+		g.Expect(r.runDrain(context.Background(), false)).To(Succeed())
+		g.Expect(f.calls.count("cordon")).To(BeZero(), "a cordoned Node is not patched again")
 	})
 	t.Run("Evict cordons every victim Node, then evicts", func(t *testing.T) {
 		g := NewWithT(t)
@@ -851,11 +856,10 @@ func TestRemovalRunnerAdoptsGoneMarkers(t *testing.T) {
 		observe(t, f, r)
 		g.Expect(r.runDrain(context.Background(), false)).To(Succeed())
 		g.Expect(r.drainResult.Progress.TimedOut).To(BeFalse(), "the gone pool's drain started two hours ago")
-		node := &corev1.Node{}
-		g.Expect(f.workload.Get(context.Background(), client.ObjectKey{Name: "10.0.0.1"}, node)).To(Succeed())
-		g.Expect(node.Spec.Unschedulable).To(BeFalse(), "the gone pool's cordon is reverted")
-		g.Expect(node.Annotations).To(BeEmpty())
-		g.Expect(node.Labels).NotTo(HaveKey(corev1.LabelNodeExcludeBalancers))
+		// The gone pool's cordon is reverted, and the Check cordons the Node for this pool before it reads it: every
+		// marker is this pool's, and the drain time limit counts from now.
+		expectTakenOver(t, f.workload, "10.0.0.1", f.pool, poolTestNow)
+		g.Expect(r.drainResult.StartTime).To(BeTemporally("==", poolTestNow), "the old drain start decides nothing")
 		g.Expect(f.calls.count("evict")).To(BeZero())
 	})
 	t.Run("the_marker_of_a_pool_that_exists_is_left_and_Cordon_refuses_the_Node", func(t *testing.T) {
@@ -904,7 +908,8 @@ func TestRemovalRunnerAdoptsGoneMarkers(t *testing.T) {
 
 // TestRemovalRunnerCheckDrain checks the drain observation of a removal that can still be given up (the scale-down and
 // the replace): it never evicts, reads the Nodes only while this pool holds the token in a phase before the IBM call,
-// and falls back to the exclusions and the recorded drain start without the workload cluster.
+// cordons each victim Node once before it reads it, and falls back to the exclusions and the recorded drain start
+// without the workload cluster. Outside those phases it neither reads nor cordons a Node.
 func TestRemovalRunnerCheckDrain(t *testing.T) {
 	draining := infrav1.WorkerDisruptionPhaseDraining
 	knobs := DrainProgress{}
@@ -940,7 +945,7 @@ func TestRemovalRunnerCheckDrain(t *testing.T) {
 			g.Expect(again).To(Equal(got), "the observation of this reconcile is kept")
 			g.Expect(f.calls.count("list pods")).To(Equal(2*tc.wantChecks), "one pod listing per victim Node per check")
 			g.Expect(f.calls.count("evict")).To(BeZero())
-			g.Expect(f.calls.count("cordon")).To(BeZero())
+			g.Expect(f.calls.count("cordon")).To(Equal(2*tc.wantChecks), "each victim Node is cordoned once, before it is read")
 			g.Expect(r.evicted).To(BeFalse())
 		})
 	}

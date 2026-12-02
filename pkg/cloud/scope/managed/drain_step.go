@@ -42,8 +42,8 @@ import (
 // worker replace of a rollout. It turns the drain library's per-Node results into the DrainProgress that
 // DecideDisruptionStep reads and into the Draining condition message, and it emits the drain events. Which step runs,
 // and when, is DecideDisruptionStep's decision; this file only carries it out on the victim Nodes: cordon all of them
-// before evicting from any, evict with Cluster API's semantics, stop evicting once the user's time limit passed, and
-// wait for volume detach.
+// before evicting from any, and before any check reads one as drained, evict with Cluster API's semantics, stop
+// evicting once the user's time limit passed, and wait for volume detach.
 
 // Drain events, emitted on the IBMCloudManagedMachinePool.
 const (
@@ -205,30 +205,41 @@ func (d *DrainStep) Evict(ctx context.Context, nodes []corev1.Node) (DrainStepRe
 	if d.knobs.ExcludeDraining {
 		return DrainStepResult{Progress: DrainProgress{Excluded: true}}, nil
 	}
-	owner := DrainOwner(d.pool)
-	for i := range nodes {
-		// Cordon is idempotent and keeps an existing drain-start-time, so the time limit never restarts.
-		if err := d.helper.Cordon(ctx, &nodes[i], drain.CordonOptions{Owner: owner, ExcludeFromLoadBalancers: ExcludeFromLoadBalancersDuringDrain}); err != nil {
-			return DrainStepResult{}, err
-		}
+	if err := d.cordonAll(ctx, nodes); err != nil {
+		return DrainStepResult{}, err
 	}
 	return d.drainNodes(ctx, nodes, true)
 }
 
-// Check observes the drain in the phases after Draining, without evicting: a pod that came back on a drained Node
-// sends the removal back to Draining, so the IBM call is never made while evictable pods remain. A Node whose time
-// limit has passed counts as drained without any call. Once every victim is drained, it checks volume detach, unless
-// that wait is excluded, has not begun yet or has passed its time limit (checkDetach).
+// Check observes the drain without evicting, in the phases of a removal before its IBM call: a pod that came back on a
+// drained Node sends the removal back to Draining, so the IBM call is never made while evictable pods remain. A Node
+// whose time limit has passed counts as drained without any call. Once every victim is drained, it checks volume
+// detach, unless that wait is excluded, has not begun yet or has passed its time limit (checkDetach).
+//
+// Unless the drain is excluded, it first cordons every victim Node that does not carry this pool's cordon yet
+// (cordonAll), as Evict does, and only then reads it. A Node that holds no pod to evict counts as drained, so without
+// the cordon such a Node would reach the IBM call schedulable and still in the load balancers' pools, and a pod the
+// scheduler placed there after the last check would never be evicted. Evict never saw such a Node cordoned when it
+// registered after the drain began (a worker that joined late), was registered again (its Node object deleted and
+// created again, which drops the cordon and the markers), was uncordoned by a person, belongs to a removal resumed from
+// another victim's Node markers, or is the victim of a surge removal, which starts in phase Draining without the gated
+// first step. The cordon is idempotent and keeps an existing drain-start-time: a Node already cordoned costs no call and
+// no time limit restarts, and a Node cordoned here for the first time starts its own drain time limit, as one Evict
+// cordons does. Every caller holds the Cluster's disruption token and has left the gated first step, so Check never
+// cordons a Node before its removal began.
 //
 // Parameters:
 //   - ctx is the reconcile context.
-//   - nodes are the victim Nodes as read from the workload cluster.
+//   - nodes are the victim Nodes as read from the workload cluster; each Node it cordons is updated in place.
 //
-// It returns an error when a pod or volume listing fails, and when a VolumeAttachment names no PersistentVolume; that
-// error names the volume detach settings that end the wait.
+// It returns an error when a cordon, a pod or a volume listing fails, and when a VolumeAttachment names no
+// PersistentVolume; that error names the volume detach settings that end the wait.
 func (d *DrainStep) Check(ctx context.Context, nodes []corev1.Node) (DrainStepResult, error) {
 	result := DrainStepResult{Progress: DrainProgress{Excluded: d.knobs.ExcludeDraining}}
 	if !d.knobs.ExcludeDraining {
+		if err := d.cordonAll(ctx, nodes); err != nil {
+			return DrainStepResult{}, err
+		}
 		var err error
 		if result, err = d.drainNodes(ctx, nodes, false); err != nil {
 			return DrainStepResult{}, err
@@ -238,6 +249,25 @@ func (d *DrainStep) Check(ctx context.Context, nodes []corev1.Node) (DrainStepRe
 		}
 	}
 	return d.checkDetach(ctx, nodes, result)
+}
+
+// cordonAll cordons every victim Node for this pool (its drain-owner marker) and excludes it from external load
+// balancers (ExcludeFromLoadBalancersDuringDrain). drain.Helper.Cordon is idempotent: a Node that already carries the
+// cordon, the markers and the label is not patched, and an existing drain-start-time is kept, so the time limit never
+// restarts. It stops at the first Node it cannot cordon (another pool's drain-owner marker, a conflict with a change
+// made since the read) and returns that error; the caller requeues with a fresh read.
+//
+// Parameters:
+//   - ctx is the reconcile context.
+//   - nodes are the victim Nodes as read from the workload cluster; each Node it cordons is updated in place.
+func (d *DrainStep) cordonAll(ctx context.Context, nodes []corev1.Node) error {
+	opts := drain.CordonOptions{Owner: DrainOwner(d.pool), ExcludeFromLoadBalancers: ExcludeFromLoadBalancersDuringDrain}
+	for i := range nodes {
+		if err := d.helper.Cordon(ctx, &nodes[i], opts); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // drainNodes drains (evict true) or checks (evict false) every victim and aggregates the result: Done when every Node

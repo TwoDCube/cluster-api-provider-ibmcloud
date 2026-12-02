@@ -383,7 +383,8 @@ func TestIBMCloudManagedMachinePoolReconcileDeleteIBMClusterNotFound(t *testing.
 			" in resource group "+testResourceGroupID+" since "+since+", and the workload cluster is not connected, so CAPIBM "+
 			"cannot yet tell a cluster that is gone from one IBM does not find in that resource group; it checks again every "+
 			"minute until 2026-11-16T12:30:00Z; then, once a connection attempt to the workload cluster has failed since "+since+
-			", it counts IBM worker pool "+f.pool.Spec.PoolName+" as gone with its cluster", time.Minute)
+			", it counts IBM worker pool "+f.pool.Spec.PoolName+" as gone with its cluster unless IBM's account-wide cluster "+
+			"listing shows the cluster alive", time.Minute)
 		g.Expect(f.stored().Annotations).To(HaveKeyWithValue(managedscope.PoolIBMClusterNotFoundSinceAnnotation, since))
 
 		// The grace period is over, but this controller (restarted) has not tried to connect since the 404.
@@ -394,7 +395,8 @@ func TestIBMCloudManagedMachinePoolReconcileDeleteIBMClusterNotFound(t *testing.
 			" in resource group "+testResourceGroupID+" since "+since+", and the workload cluster is not connected, but this "+
 			"controller has not tried to connect to it since then (as after a restart), so CAPIBM cannot yet tell a cluster "+
 			"that is gone from one IBM does not find in that resource group; it checks again every minute and counts IBM "+
-			"worker pool "+f.pool.Spec.PoolName+" as gone with its cluster once a connection attempt has failed", time.Minute)
+			"worker pool "+f.pool.Spec.PoolName+" as gone with its cluster once a connection attempt has failed, unless IBM's "+
+			"account-wide cluster listing shows the cluster alive", time.Minute)
 
 		// A try fails and IBM's account-wide listing does not show the cluster: the cluster counts as gone, and the
 		// finalizer goes.
