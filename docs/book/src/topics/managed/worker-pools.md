@@ -262,7 +262,12 @@ spec:
   disruption token released, and its zone gives it back by name, drained again, once the bound allows (one that is not
   available is asked for again at once, since its removal costs the pool nothing). The cycle runs one such removal round
   above the pool's size; a worker that round itself leaves out keeps its zone above the size, and the cycle then holds
-  for a person (`WaitingForPoolSize`). A 1-worker IKS pool goes 1 → 2 → 1, a 2-worker ROKS pool 2 → 3 → 2 per due worker, an HA pool (3 zones × 2)
+  for a person (`WaitingForPoolSize`). A worker someone else removes while the cycle drains it, before CAPIBM's call
+  (`ibmcloud ks worker rm` or `ibmcloud ks worker replace`, or IBM's autorecovery), sends the cycle back to choose its
+  workers again: CAPIBM uncordons the other workers it drained (event `NodeUncordoned`, which names that worker), but
+  that worker's Node keeps CAPIBM's cordon, its `drain-owner` marker and its load-balancer exclusion until IBM deletes
+  the worker, and the cycle removes nothing before then (check 1 of
+  [One disruption at a time](#one-disruption-at-a-time)). A 1-worker IKS pool goes 1 → 2 → 1, a 2-worker ROKS pool 2 → 3 → 2 per due worker, an HA pool (3 zones × 2)
   2 → 3 → 2 per zone, replacing three workers per cycle.
 * **In place** (`maxSurge: 0` with `maxUnavailable` at least 1): each due worker is replaced with `replaceWorker`
   (`update=true`): IBM deletes it, then creates its replacement, so the pool runs short meanwhile
@@ -369,7 +374,9 @@ kubectl scale machinepool my-iks-compute -n default --replicas=6
   [disruption token](#one-disruption-at-a-time). If IBM removes or creates another worker of the pool meanwhile, CAPIBM
   reports it once with the Warning event `UnexpectedScaleDownVictim` and does nothing about it: a worker IBM created is
   kept by the final resize and removed by the next scale-down. Raising `replicas` again before the removal call cancels
-  the scale-down and uncordons what CAPIBM cordoned; so does raising it after a call that IBM's worker list shows it
+  the scale-down and uncordons what CAPIBM cordoned, except the Node of a worker someone else removes meanwhile
+  (`ibmcloud ks worker rm`), which keeps CAPIBM's cordon, its `drain-owner` marker and its load-balancer exclusion until
+  IBM deletes the worker (the event `NodeUncordoned` names it); so does raising it after a call that IBM's worker list shows it
   never took. Once IBM has taken the call, the scale-down runs to its end, the final resize included, even if the pool
   object fails one of the rules above meanwhile, except IBM's cluster state: while IBM reports `scaled_down` or
   `unsupported`, the missing removals and the final resize wait (`WaitingForClusterState`), with the disruption token
@@ -439,7 +446,8 @@ the token still held and the workload cluster shows none of its Nodes still drai
 failed and the operation was then no longer wanted). An operation that removes no ready worker (for example stopping a
 stalled scale-up by scaling back down) skips checks 1 and 2. A surge cycle holds the token from its growth to its end
 (one pool of the Cluster at a time). It releases the token earlier, while nothing of the pool is cordoned or being
-removed by it (apart from a worker IBM still removes for a removal whose status was lost, below), in these cases:
+removed by it (apart from a worker IBM is still removing, for a removal whose status was lost or for one someone else
+started, below), in these cases:
 
 * while it waits because removing a due worker, or a new worker of its own in a zone it holds above the pool's size
   once a worker the pool had is gone, would break its availability bound (`WorkersNotReady`); a new worker it had
