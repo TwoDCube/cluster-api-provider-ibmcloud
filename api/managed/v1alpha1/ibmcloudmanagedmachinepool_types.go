@@ -272,7 +272,9 @@ type PoolRolloutSpec struct {
 	// time its messages name (the cutoff, or the later time at which the control plane listed the cluster's workers for
 	// it, status.certificateAuthority.rotation.workers.listTime): a worker that IBM's listing places before the cutoff
 	// (status.caRotation counts it) was created before that listing, so before this time too, and is replaced also when
-	// it never joined the cluster as a Node, so that the rotation does not wait on it for good.
+	// it never joined the cluster as a Node, so that the rotation does not wait on it for good (a worker IBM keeps
+	// changing, such as one IBM keeps provision_pending while its subnet has no free address, still holds every worker
+	// removal of the cluster until IBM settles it, its own replacement included).
 	// Workers created after it are never replaced because of it; to roll again, set a later time (CAPIBM never clears
 	// or rewrites the field). RFC 3339, for example "2026-11-20T09:00:00Z".
 	// CAPI never reads this field (MachinePool has no rollout field, and the only rollout.after accessor is the control
