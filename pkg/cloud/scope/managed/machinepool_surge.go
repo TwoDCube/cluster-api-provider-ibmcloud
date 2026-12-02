@@ -842,8 +842,8 @@ func (c *surgeCycle) follow(ctx context.Context) Outcome {
 	}
 	switch {
 	case step.Hold:
-		if err := c.token.Release(ctx); err != nil {
-			return Transient(err)
+		if outcome, stopped := c.releaseTokenUncordoned(ctx); stopped {
+			return outcome
 		}
 		return c.wait(step.Reason, step.Message, IntervalGuarded)
 	case step.Drop:
@@ -1106,11 +1106,12 @@ func (c *surgeCycle) versionNotes(ids []string) string {
 // chooseVictims chooses the cycle's victims (SelectSurgeVictims) and starts their removal: the due workers and own
 // workers of every zone's excess and the maxUnavailable extras, or, for a give-back (giveBack set), only the cycle's own
 // workers, its failed and unavailable ones first (a zone that keeps some of them after a growth of the MachinePool was
-// folded in keeps its working ones). A choice the availability bound blocks waits in Surging with the token released;
-// an empty choice goes to the resize back. Marked workers that are not chosen are uncordoned. A give-back is chosen
-// without the bound (ownOnlyInput) and goes only while ownRemovalAllowed: once a worker the pool had before the cycle
-// is gone (a cycle rebuilt after clusterctl move whose removal IBM had taken in part), it waits in Surging as a blocked
-// choice does; a fold alone is no such loss (poolWorkerGone).
+// folded in keeps its working ones). A choice the availability bound blocks waits in Surging with the token released
+// and the cordons of a removal whose status was lost reverted first (releaseTokenUncordoned); an empty choice goes to
+// the resize back. Marked workers that are not chosen are uncordoned. A give-back is chosen without the bound
+// (ownOnlyInput) and goes only while ownRemovalAllowed: once a worker the pool had before the cycle is gone (a cycle
+// rebuilt after clusterctl move whose removal IBM had taken in part), it waits in Surging as a blocked choice does; a
+// fold alone is no such loss (poolWorkerGone).
 func (c *surgeCycle) chooseVictims(ctx context.Context, giveBack *SurgeCycleStep) Outcome {
 	s := c.s
 	rec := c.record()
@@ -1123,16 +1124,16 @@ func (c *surgeCycle) chooseVictims(ctx context.Context, giveBack *SurgeCycleStep
 		return Transient(fmt.Errorf("choosing the workers of the rolling update of pool %s: %w", s.Pool.Spec.PoolName, err))
 	}
 	if giveBack != nil && !c.ownRemovalAllowed(victims.Victims) {
-		if err := c.token.Release(ctx); err != nil {
-			return Transient(err)
+		if outcome, stopped := c.releaseTokenUncordoned(ctx); stopped {
+			return outcome
 		}
 		return c.wait(ReasonWorkersNotReady, c.boundWaitMessage("the rolling update cycle gives its new workers back, but "+
 			"a worker the pool had before the cycle is gone", victims.Victims, "keeps its new workers up and gives them back"),
 			IntervalGuarded)
 	}
 	if victims.Blocked {
-		if err := c.token.Release(ctx); err != nil {
-			return Transient(err)
+		if outcome, stopped := c.releaseTokenUncordoned(ctx); stopped {
+			return outcome
 		}
 		return c.wait(ReasonWorkersNotReady, fmt.Sprintf("the rolling update cycle waits for %s: removing a due worker now "+
 			"would leave fewer available workers than the %d desired minus maxUnavailable %d; the cycle's new workers stay up; "+
@@ -1240,6 +1241,29 @@ func (c *surgeCycle) uncordon(ctx context.Context, workers []string) (Outcome, b
 		c.s.params.Recorder.Eventf(c.s.Pool, corev1.EventTypeNormal, EventNodeUncordoned,
 			"reverted CAPIBM's cordon of %d Nodes of pool %s that the rolling update cycle does not remove", reverted,
 			c.s.Pool.Spec.PoolName)
+	}
+	return Outcome{}, false
+}
+
+// releaseTokenUncordoned reverts CAPIBM's cordon of the pool's marked workers (the Nodes that carry this pool's
+// drain-owner marker, c.ro.marked), then releases the Cluster's disruption token: the release of every wait in phase
+// Surging that goes on without the token (a choice the availability bound blocks, a give-back that waits for it, and
+// IBM's pool asking for more than the grown size). In phase Surging no removal of the cycle is in flight (a removal sent
+// back to Surging was uncordoned by backToSurging), so every marked worker is left over from a removal whose status was
+// lost: a cycle rebuilt from its annotation after a clusterctl move, or after a status write that never landed. Kept
+// cordoned while the cycle waits, such a Node would stay unschedulable and out of the load balancers' pools while the
+// availability bound counts it as available, and its drain-owner marker would hold every other pool's removal
+// (DisruptionToken.DrainingPools), which defeats the release; the book promises that nothing of the pool stays cordoned
+// while the cycle waits without the token. The removal the cycle starts later cordons its victims again before it reads
+// them (DrainStep.Check). While the workload cluster is not connected no marker is read (markedWorkers), so nothing is
+// uncordoned and the token is released as before. It returns an outcome, and true, when the uncordon or the release
+// fails. ctx is the reconcile context.
+func (c *surgeCycle) releaseTokenUncordoned(ctx context.Context) (Outcome, bool) {
+	if outcome, held := c.uncordon(ctx, c.ro.marked); held {
+		return outcome, true
+	}
+	if err := c.token.Release(ctx); err != nil {
+		return Transient(err), true
 	}
 	return Outcome{}, false
 }

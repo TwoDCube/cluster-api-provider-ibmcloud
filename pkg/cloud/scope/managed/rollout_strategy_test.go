@@ -738,6 +738,16 @@ func TestFollowSurgeCycle(t *testing.T) {
 	rebalanceOff.Zones[1].AutobalanceEnabled = false
 	oneZone := append(slices.Clone(old), poolWorker("kube-c-p-ba", "us-south-1", WorkerStateDeployed, "normal"))
 	sent := poolTestNow.Add(-time.Minute)
+	// us-south-1 holds its new worker kube-c-p-ba, but kube-c-p-ac, a worker it had before the cycle, is gone (a removal
+	// by name): 2 of the grown 3. depletedOff has IBM's auto-rebalance off there, as IBM leaves it after such a removal.
+	depleted := withState(newWorkers(WorkerStateDeployed), WorkerStateDeleted, "kube-c-p-ac")
+	depletedOff := ibmPool("workers", 3, zones...)
+	depletedOff.Zones[0].AutobalanceEnabled = false
+	// us-south-1 holds every worker it had before the cycle, but its new worker kube-c-p-ba went again (a give-back or an
+	// extra round that IBM took only there), deleted or still being removed.
+	ownGone := func(state string) []kubernetesservice.Worker {
+		return withState(newWorkers(WorkerStateDeployed), state, "kube-c-p-ba")
+	}
 	testCases := []struct {
 		name    string
 		workers []kubernetesservice.Worker
@@ -776,6 +786,52 @@ func TestFollowSurgeCycle(t *testing.T) {
 				g.Expect(s.GiveBackHold).To(Equal(infrav1.PoolSurgeHoldSurgeWorkerStuck))
 				g.Expect(s.ShortZones).To(Equal([]string{"us-south-2"}))
 				g.Expect(s.Stuck).To(BeEmpty(), "the worker IBM listed is available")
+			}},
+		{name: "a zone that lost a worker it had, auto-rebalance off: depleted, gives back at once without a hold",
+			workers: depleted, pool: depletedOff, sent: sent,
+			check: func(g Gomega, s SurgeCycleStep) {
+				g.Expect(s.GiveBack).To(BeTrue(), "IBM adds no worker there until the next resize: no wait ends it")
+				g.Expect(s.GiveBackHold).To(BeEmpty(), "no SurgeWorkerStuck: IBM gave the zone its new worker")
+				g.Expect(s.ShortZones).To(BeEmpty())
+				g.Expect(s.Stuck).To(BeEmpty())
+				g.Expect(s.Reason).To(BeEmpty(), "no AutoRebalanceDisabled asking a person to rebalance the pool")
+			}},
+		{name: "a zone that lost a worker it had, auto-rebalance on: wait, IBM may still refill it",
+			workers: depleted, pool: grownPool, sent: sent,
+			check: func(g Gomega, s SurgeCycleStep) {
+				g.Expect(s.GiveBack || s.Ready || s.Settle).To(BeFalse())
+				g.Expect(s.Reason).To(Equal(ReasonSurging))
+				g.Expect(s.Message).To(ContainSubstring("waiting for IBM to list the new workers in zone us-south-1 (2 of 3 workers)"))
+			}},
+		{name: "a zone that lost a worker it had, auto-rebalance on, at the deadline: gives back as SurgeWorkerStuck",
+			workers: depleted, pool: grownPool, sent: poolTestNow.Add(-SurgeReadyDeadline),
+			check: func(g Gomega, s SurgeCycleStep) {
+				g.Expect(s.GiveBack).To(BeTrue())
+				g.Expect(s.GiveBackHold).To(Equal(infrav1.PoolSurgeHoldSurgeWorkerStuck))
+				g.Expect(s.ShortZones).To(Equal([]string{"us-south-1"}))
+			}},
+		{name: "a zone whose new worker IBM lists deleted, auto-rebalance off: depleted, gives back at once without a hold",
+			workers: ownGone(WorkerStateDeleted), pool: depletedOff, sent: sent,
+			check: func(g Gomega, s SurgeCycleStep) {
+				g.Expect(s.GiveBack).To(BeTrue())
+				g.Expect(s.GiveBackHold).To(BeEmpty())
+				g.Expect(s.ShortZones).To(BeEmpty())
+				g.Expect(s.Reason).To(BeEmpty(), "no AutoRebalanceDisabled asking a person to rebalance the pool")
+				g.Expect(s.SurgeWorkers).To(Equal([]string{"kube-c-p-bb"}), "only the live new worker is given back")
+			}},
+		{name: "a zone whose new worker IBM is still removing, auto-rebalance off: depleted, gives back at once",
+			workers: ownGone(WorkerStateDeleting), pool: depletedOff, sent: sent,
+			check: func(g Gomega, s SurgeCycleStep) {
+				g.Expect(s.GiveBack).To(BeTrue())
+				g.Expect(s.GiveBackHold).To(BeEmpty())
+				g.Expect(s.SurgeWorkers).To(Equal([]string{"kube-c-p-bb"}))
+			}},
+		{name: "a zone whose new worker IBM lists deleted, auto-rebalance on: wait, IBM may still add a worker",
+			workers: ownGone(WorkerStateDeleted), pool: grownPool, sent: sent,
+			check: func(g Gomega, s SurgeCycleStep) {
+				g.Expect(s.GiveBack).To(BeFalse())
+				g.Expect(s.Reason).To(Equal(ReasonSurging))
+				g.Expect(s.Message).To(ContainSubstring("in zone us-south-1 (2 of 3 workers)"))
 			}},
 		{name: "trigger gone while IBM shows the growth but lists no new worker: wait, no give-back", workers: old, pool: grownPool,
 			sent: sent, modify: func(o *SurgeCycleObservation) { o.TriggerActive = false },

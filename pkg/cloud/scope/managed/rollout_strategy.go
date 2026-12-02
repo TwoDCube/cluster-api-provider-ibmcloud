@@ -1289,12 +1289,14 @@ type surgeView struct {
 	live      map[string]int64
 	aboveBase bool
 	// own are the cycle's live workers, sorted; ownListed is true when IBM lists any worker of the cycle, deleted too, and
-	// ownZones has each zone in which it lists one; ownLive counts the cycle's live workers per zone; failed are the own
-	// workers in a definitive failed state.
+	// ownZones has each zone in which it lists one; ownLive counts the cycle's live workers per zone, and ownGone the
+	// cycle's workers IBM lists per zone that are not live (deleted, or being removed): IBM gave the zone its new worker
+	// and it went again; failed are the own workers in a definitive failed state.
 	own       []string
 	ownListed bool
 	ownZones  map[string]bool
 	ownLive   map[string]int64
+	ownGone   map[string]int64
 	failed    []string
 	// settled is true once DisruptionSettleDelay has passed since the latest resize; unwanted while the cycle's trigger
 	// went away, maxSurge became 0, a guard fails, the MachinePool asks for fewer workers than the base, or it asks for
@@ -1318,19 +1320,21 @@ func (o SurgeCycleObservation) view() surgeView {
 	v.grown = v.base + v.surge
 	v.overLimit = !o.GuardBlocked && o.Desired > v.base && foldSurge(o.Desired, v.surge, len(o.Zones)) < 1
 	v.unwanted = !o.TriggerActive || !o.Surges || o.GuardBlocked || o.Desired < v.base || v.overLimit
-	v.ownZones, v.ownLive = map[string]bool{}, map[string]int64{}
+	v.ownZones, v.ownLive, v.ownGone = map[string]bool{}, map[string]int64{}, map[string]int64{}
 	for _, w := range o.Workers {
 		if w.PoolID != o.Pool.ID || !surgeWorkerOfCycle(w.ID, rec.NewestWorkerBefore) {
 			continue
 		}
 		v.ownListed = true
 		v.ownZones[w.Zone] = true
-		if liveWorker(w) {
-			v.own = append(v.own, w.ID)
-			v.ownLive[w.Zone]++
-			if workerFailed(w) {
-				v.failed = append(v.failed, w.ID)
-			}
+		if !liveWorker(w) {
+			v.ownGone[w.Zone]++
+			continue
+		}
+		v.own = append(v.own, w.ID)
+		v.ownLive[w.Zone]++
+		if workerFailed(w) {
+			v.failed = append(v.failed, w.ID)
 		}
 	}
 	slices.Sort(v.own)
@@ -1474,9 +1478,10 @@ func GrowthResendTime(rec infrav1.SurgeCycleStatus) time.Time {
 // workers back as SurgeWorkerStuck, naming the zone, so the cycle does not keep the Cluster's disruption token without
 // end.
 //
-// A zone that holds its new workers but lost a worker it had before the cycle to a removal by name, with IBM's
-// auto-rebalance off there, is no growth IBM still owes (a cycle rebuilt from its annotation after a clusterctl move
-// during its own removal sees one): the cycle gives its new workers back at once, without a hold (growthIncomplete).
+// A zone that lost a worker it had before the cycle, or one of the cycle's own new workers, to a removal by name after
+// IBM gave it its new workers, with IBM's auto-rebalance off there, is no growth IBM still owes (a cycle rebuilt from its
+// annotation after a clusterctl move during its own removal, its give-back or its extra round sees one): the cycle gives
+// its new workers back at once, without a hold (growthIncomplete).
 func (o SurgeCycleObservation) afterGrowth(v surgeView) SurgeCycleStep {
 	step := SurgeCycleStep{SurgeWorkers: v.own}
 	expired := !o.Now.Before(o.Record.ResizeRequestTime.Add(SurgeReadyDeadline))
@@ -1519,10 +1524,11 @@ func (o SurgeCycleObservation) afterGrowth(v surgeView) SurgeCycleStep {
 // growthIncomplete decides a cycle whose growth is not complete or whose new workers failed: the wait for zones IBM has
 // not given their new workers before SurgeReadyDeadline (shortZonesWait), the give-back for a failed new worker
 // (SurgeWorkerFailed), the give-back at the deadline for a new worker that is not available or a zone still without its
-// new worker (SurgeWorkerStuck), and the give-back without a hold for a zone that holds its new workers but lost a
-// worker it had before the cycle to a removal by name (shortZones' depleted zones), which no wait ends: IBM adds no
-// worker there while the zone's auto-rebalance is off, and the give-back keeps the availability bound (poolWorkerGone).
-// done is false when none applies.
+// new worker (SurgeWorkerStuck), and the give-back without a hold for a zone that lost a worker it had before the cycle,
+// or one of the cycle's own new workers, to a removal by name after IBM gave it its new workers (shortZones' depleted
+// zones), which no wait ends: IBM adds no worker there while the zone's auto-rebalance is off. The give-back keeps the
+// availability bound once a worker the pool had before the cycle is gone (poolWorkerGone). done is false when none
+// applies.
 //
 // Parameters:
 //   - v: the observation's view.
@@ -1573,17 +1579,22 @@ func (o SurgeCycleObservation) zonesWithoutOwn(v surgeView) []string {
 }
 
 // shortZones returns the zones of o.Zones, in their order, that hold fewer than base + surge live workers: short, the
-// zones that also hold fewer than surge live workers of the cycle (IBM has not given them their new workers yet), and
-// depleted, the zones that hold their new workers but lost a worker they had before the cycle to a removal by name,
-// after which IBM turns the zone's auto-rebalance off and adds no worker there until the next resize (observed on IBM
-// Cloud, see assumptions.go): the cycle's own removal, as a cycle rebuilt from its annotation after a clusterctl move
-// sees it, or a removal outside CAPIBM. No wait for IBM's growth ends such a zone. A zone with auto-rebalance on stays
-// short, because IBM may still add a worker there.
+// zones IBM has not given their new workers yet (fewer than surge live workers of the cycle, and none of the cycle's
+// workers gone there), and depleted, the zones that lost a worker to a removal by name after IBM gave them their new
+// workers: a worker they had before the cycle (the zone still holds its new workers), or one of the cycle's own new
+// workers (IBM lists it deleted or being removed, ownGone). After a removal by name IBM turns the zone's auto-rebalance
+// off and adds no worker there until the next resize (observed on IBM Cloud, see assumptions.go), so a zone counts as
+// depleted only with auto-rebalance off: the cycle's own removal (of its due workers, or of its new workers in a
+// give-back or in its extra round), as a cycle rebuilt from its annotation after a clusterctl move sees it, or a removal
+// outside CAPIBM. No wait for IBM's growth ends such a zone, and asking a person to rebalance the pool would make IBM add
+// a worker that the cycle then gives back. A zone with auto-rebalance on stays short, because IBM may still add a worker
+// there. The watermark counts deleted workers too (newestPoolWorker reads the whole listing), so a worker of an earlier
+// cycle is never the cycle's own and never counts as gone here.
 func (o SurgeCycleObservation) shortZones(v surgeView) (short, depleted []string) {
 	for _, z := range o.Zones {
 		switch {
 		case v.live[z] >= v.grown:
-		case v.ownLive[z] < v.surge || o.autobalanceOn(z):
+		case (v.ownLive[z] < v.surge && v.ownGone[z] == 0) || o.autobalanceOn(z):
 			short = append(short, z)
 		default:
 			depleted = append(depleted, z)

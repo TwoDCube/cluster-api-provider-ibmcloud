@@ -242,6 +242,12 @@ func TestMachinePoolScopeSurgeEdgeCases(t *testing.T) {
 	t.Run("a cycle rebuilt after a move whose removal IBM took in part gives back only within the bound", testSurgeMovedAfterPartialRemoval)
 	t.Run("a cycle rebuilt after a move reads the zone its own removal left short as a lost worker, not as a growth",
 		testSurgeMovedAfterPartialRemovalRebalanceOff)
+	t.Run("a cycle rebuilt after a move reads the zone whose new worker its give-back removed as depleted, not as a growth",
+		testSurgeMovedAfterPartialGiveBack)
+	t.Run("a cycle rebuilt after a move during its drain uncordons the drained Nodes before a blocked choice waits without the token",
+		testSurgeMovedDuringDrainBlockedUncordons)
+	t.Run("a cycle rebuilt after a move during its drain uncordons the drained Nodes before a hold goes on without the token",
+		testSurgeHoldUncordonsLeftoverCordons)
 	t.Run("an extra round the bound stops before its call goes back to the resize back, not to Surging", testSurgeExtraRoundBackToResizeBack)
 	t.Run("a victim left out that never joined emits no NodeUncordoned", testSurgePartialRemovalWithoutNode)
 	t.Run("a failing pool guard lets a taken cycle complete at its base", testSurgeGuardBlockedMidCycle)
@@ -1416,8 +1422,12 @@ func testSurgeExtraRoundWaitsForWorkloadCluster(t *testing.T) {
 // testSurgeMovedAfterPartialRemoval: the state of testSurgePartialRemovalBoundAcrossZones (IBM removed w0 but never took
 // w1's removal, w4 critical) moved by clusterctl, which drops status.disruption: the cycle is rebuilt from its
 // annotation, knows neither its victims nor what IBM took, and in time gives its new workers back (us-south-1 never
-// reaches the grown size again). IBM's listing shows that a worker the pool had is gone, so the give-back keeps the
-// bound too: w5 stays while w4 is critical (WorkersNotReady, the token released), and goes once w4 is healthy again.
+// reaches the grown size again). IBM's auto-rebalance is on in us-south-1 (the fixture's), so IBM may still refill the
+// zone: the cycle waits for it until SurgeReadyDeadline, then gives back as SurgeWorkerStuck. IBM's listing shows that a
+// worker the pool had is gone, so the give-back keeps the bound too: w5 stays while w4 is critical (WorkersNotReady, the
+// token released), and goes once w4 is healthy again. While the give-back waits without the token, w1, which IBM never
+// removed, is uncordoned (its Node schedulable, back in the load balancers' pools, without this pool's drain-owner
+// marker, which would hold every other pool's removal).
 func testSurgeMovedAfterPartialRemoval(t *testing.T) {
 	g := NewWithT(t)
 	f := newSurgeFixture(t)
@@ -1428,16 +1438,24 @@ func testSurgeMovedAfterPartialRemoval(t *testing.T) {
 	g.Expect(f.pool.Annotations).To(HaveKey(infrav1.SurgeCycleAnnotation))
 	f.pool.Status.Disruption, f.pool.Status.Rollout = infrav1.WorkerDisruptionStatus{}, infrav1.PoolRolloutStatus{}
 
-	for range 120 {
+	f.step(time.Minute)
+	g.Expect(f.upToDate().Reason).To(Equal(string(ReasonSurging)), "auto-rebalance on: IBM may still refill us-south-1")
+	g.Expect(f.upToDate().Message).To(ContainSubstring("waiting for IBM to list the new workers in zone us-south-1 (2 of 3 workers)"))
+	for range 119 {
 		f.step(time.Minute)
 	}
 	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1"}), "w5 stays while w4 is critical")
 	g.Expect(f.pool.Status.Disruption.Operation).To(Equal(infrav1.WorkerDisruptionOperationSurge), "rebuilt from the annotation")
+	g.Expect(f.pool.Status.Rollout.SurgeHold.Reason).To(Equal(infrav1.PoolSurgeHoldSurgeWorkerStuck),
+		"the give-back came at SurgeReadyDeadline")
 	g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWorkersNotReady)))
 	g.Expect(f.upToDate().Message).To(ContainSubstring("the rolling update cycle gives its new workers back, but a worker " +
 		"the pool had before the cycle is gone, and removing worker w5 now would leave fewer available workers than the 4 " +
 		"desired minus maxUnavailable 0 while worker w4 is not available"))
 	g.Expect(f.lease()).To(BeNil(), "the waiting give-back releases the Cluster's disruption token")
+	expectUncordoned(g, f, sdNodeName("w1"))
+	g.Expect(f.events()).To(ContainElement("Normal NodeUncordoned reverted CAPIBM's cordon of 1 Nodes of pool workers " +
+		"that the rolling update cycle does not remove"))
 
 	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "normal" })
 	f.stepUntil(time.Minute, 20, func() bool { return slices.Contains(calls.removes(), "w5") })
@@ -1472,6 +1490,151 @@ func testSurgeMovedAfterPartialRemovalRebalanceOff(t *testing.T) {
 	f.workers = withState(f.workers, WorkerStateDeleted, "w5")
 	f.stepUntil(time.Minute, 20, func() bool { return len(calls.resizes()) == 2 })
 	g.Expect(calls.resizes()).To(Equal([]int64{3, 2}))
+}
+
+// testSurgeMovedAfterPartialGiveBack: the cycle gives its new workers back (spec.rollout.after moved ahead, so no worker
+// is due any more), and IBM takes the removal of w4 but answers w5's with a 500 (it took nothing for w5); IBM lists w4
+// deleted and turns us-south-1's auto-rebalance off, as after every removal by name. Then clusterctl move drops the
+// status. The rebuilt cycle finds us-south-1 at 2 of the grown 3 workers without a live new worker, but with its new
+// worker w4 gone: IBM owes no growth there and adds no worker until the next resize. So the cycle neither asks for
+// `ibmcloud ks worker-pool rebalance` (which would make IBM add a worker the cycle then gives back) nor waits until
+// SurgeReadyDeadline to give back as SurgeWorkerStuck naming the zone's subnet; it gives w5 back at once, without a
+// hold, never touches a worker the pool had, and resizes back.
+func testSurgeMovedAfterPartialGiveBack(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	calls := f.recordSurgeCalls()
+	calls.refuseOnce = map[string]error{"w5": &kubernetesservice.APIError{Operation: kubernetesservice.OpRemoveWorker,
+		StatusCode: http.StatusInternalServerError, Code: "E0004"}}
+	f.grown(calls, poolTestNow)
+	f.pool.Spec.Rollout.After = metav1.NewTime(poolTestNow.Add(24 * time.Hour))
+	f.stepUntil(20*time.Second, 30, func() bool { return len(calls.removes()) == 2 })
+	g.Expect(calls.removes()).To(Equal([]string{"w4", "w5"}), "the give-back")
+	f.workers = withState(f.workers, WorkerStateDeleted, "w4")
+	autobalanceOffIn(f, "us-south-1")
+	g.Expect(f.pool.Annotations).To(HaveKey(infrav1.SurgeCycleAnnotation))
+	f.pool.Status.Disruption, f.pool.Status.Rollout = infrav1.WorkerDisruptionStatus{}, infrav1.PoolRolloutStatus{}
+
+	f.step(time.Minute)
+	g.Expect(f.pool.Status.Disruption.Operation).To(Equal(infrav1.WorkerDisruptionOperationSurge), "rebuilt from the annotation")
+	g.Expect(f.upToDate().Reason).NotTo(Equal(string(ReasonAutoRebalanceDisabled)))
+	g.Expect(f.upToDate().Message).NotTo(ContainSubstring("worker-pool rebalance"))
+	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w5"}), "the give-back of w5 starts at once")
+	f.stepUntil(time.Minute, 10, func() bool { return len(calls.removes()) == 3 })
+	g.Expect(calls.removes()).To(Equal([]string{"w4", "w5", "w5"}), "only w5 again, never a worker the pool had")
+	g.Expect(f.pool.Status.Rollout.SurgeHold.Reason).To(BeEmpty(), "no SurgeWorkerStuck hold for a zone IBM gave its new worker")
+	g.Expect(f.warnings(string(surgeHoldReason(infrav1.PoolSurgeHoldSurgeWorkerStuck)))).To(BeZero())
+	f.workers = withState(f.workers, WorkerStateDeleted, "w5")
+	f.stepUntil(time.Minute, 20, func() bool { return len(calls.resizes()) == 2 })
+	g.Expect(calls.resizes()).To(Equal([]int64{3, 2}))
+}
+
+// testSurgeMovedDuringDrainBlockedUncordons: clusterctl move drops the status while the cycle drains its victims w0
+// and w1 (their Nodes cordoned, with this pool's drain-owner marker), and w3, which is not due, breaks. The rebuilt
+// cycle chooses again, the availability bound blocks the choice, and the cycle waits without the token: it first
+// uncordons the Nodes the lost removal drained (NodeUncordoned), so they take pods and load balancer traffic again and
+// their marker holds no other pool's removal while it waits. Once w3 is healthy, the cycle drains and removes w0 and w1,
+// both cordoned again at the call.
+func testSurgeMovedDuringDrainBlockedUncordons(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	f.renewNode("w3", poolTestNow.Add(-30*time.Second))
+	calls := f.recordSurgeCalls()
+	f.grown(calls, poolTestNow)
+	f.step(5 * time.Minute)
+	g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseDraining))
+	g.Expect(f.cordoned()).To(ConsistOf(sdNodeName("w0"), sdNodeName("w1")))
+	f.pool.Status.Disruption, f.pool.Status.Rollout = infrav1.WorkerDisruptionStatus{}, infrav1.PoolRolloutStatus{}
+	f.setWorker("w3", func(w *kubernetesservice.Worker) { w.HealthState = "critical" })
+
+	f.step(time.Minute)
+	g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseSurging), "rebuilt from the annotation")
+	g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWorkersNotReady)))
+	g.Expect(f.upToDate().Message).To(ContainSubstring("the rolling update cycle waits for worker w3"))
+	g.Expect(f.lease()).To(BeNil(), "the blocked choice releases the token")
+	g.Expect(f.cordoned()).To(BeEmpty(), "the Nodes the lost removal drained are uncordoned before the release")
+	expectUncordoned(g, f, sdNodeName("w0"))
+	expectUncordoned(g, f, sdNodeName("w1"))
+	g.Expect(f.events()).To(ContainElement("Normal NodeUncordoned reverted CAPIBM's cordon of 2 Nodes of pool workers " +
+		"that the rolling update cycle does not remove"))
+	g.Expect(calls.removes()).To(BeEmpty())
+
+	f.setWorker("w3", func(w *kubernetesservice.Worker) { w.HealthState = "normal" })
+	cordonedAtCall := map[string]bool{}
+	for range 30 {
+		f.step(20 * time.Second)
+		if len(calls.removes()) > 0 {
+			for _, id := range []string{"w0", "w1"} {
+				cordonedAtCall[id] = cordonedFor(t, f.workload, sdNodeName(id), f.pool)
+			}
+			break
+		}
+	}
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1"}))
+	g.Expect(cordonedAtCall).To(Equal(map[string]bool{"w0": true, "w1": true}), "both cordoned again at the call")
+}
+
+// testSurgeHoldUncordonsLeftoverCordons: clusterctl move drops the status while the cycle drains w0 and w1, and w4, a
+// new worker of the cycle, is not healthy, so the rebuilt cycle waits for it with the token held and the drained Nodes
+// left as they are (its next choice prefers them). Then another actor resizes IBM's pool beyond the cycle's grown size:
+// the cycle holds (WaitingForPoolSize) and goes on without the token, so it first uncordons the Nodes the lost removal
+// drained, and calls IBM for nothing.
+func testSurgeHoldUncordonsLeftoverCordons(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	calls := f.recordSurgeCalls()
+	f.grown(calls, poolTestNow)
+	f.step(5 * time.Minute)
+	g.Expect(f.cordoned()).To(ConsistOf(sdNodeName("w0"), sdNodeName("w1")))
+	f.pool.Status.Disruption, f.pool.Status.Rollout = infrav1.WorkerDisruptionStatus{}, infrav1.PoolRolloutStatus{}
+	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "critical" })
+
+	f.step(time.Minute)
+	g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseSurging), "rebuilt from the annotation")
+	g.Expect(f.upToDate().Reason).To(Equal(string(ReasonSurging)), "waiting for w4")
+	g.Expect(f.lease()).NotTo(BeNil(), "the token stays with the cycle while it waits for its new worker")
+	g.Expect(f.cordoned()).To(ConsistOf(sdNodeName("w0"), sdNodeName("w1")))
+
+	f.ibmPool = ibmPool("workers", 5, "us-south-1", "us-south-2")
+	f.step(time.Minute)
+	g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWaitingForPoolSize)))
+	g.Expect(f.lease()).To(BeNil(), "the hold releases the token")
+	g.Expect(f.cordoned()).To(BeEmpty(), "the Nodes the lost removal drained are uncordoned before the release")
+	expectUncordoned(g, f, sdNodeName("w0"))
+	expectUncordoned(g, f, sdNodeName("w1"))
+	g.Expect(calls.removes()).To(BeEmpty())
+	g.Expect(calls.resizes()).To(Equal([]int64{3}), "no IBM call while IBM's pool asks for more than the grown size")
+}
+
+// autobalanceOffIn turns IBM's auto-rebalance of the fixture's IBM pool off in zone, as IBM does after a removal by name.
+func autobalanceOffIn(f *rolloutFixture, zone string) {
+	for i := range f.ibmPool.Zones {
+		if f.ibmPool.Zones[i].ID == zone {
+			f.ibmPool.Zones[i].AutobalanceEnabled = false
+		}
+	}
+}
+
+// expectUncordoned checks that Node name of the fixture's workload cluster carries none of the pool's cordon:
+// schedulable, without the pool's drain-owner marker, and not excluded from external load balancers.
+//
+// Parameters:
+//   - g is the test's Gomega.
+//   - f is the fixture.
+//   - name is the Node.
+func expectUncordoned(g Gomega, f *rolloutFixture, name string) {
+	f.t.Helper()
+	for _, node := range readNodes(f.t, f.workload) {
+		if node.Name != name {
+			continue
+		}
+		_, excluded := node.Labels[corev1.LabelNodeExcludeBalancers]
+		g.Expect(node.Spec.Unschedulable).To(BeFalse(), "Node %s is schedulable", name)
+		g.Expect(hasDrainOwner(&node, f.pool)).To(BeFalse(), "Node %s carries no drain-owner marker of the pool", name)
+		g.Expect(excluded).To(BeFalse(), "Node %s is back in the load balancers' pools", name)
+		return
+	}
+	f.t.Fatalf("the workload cluster has no Node %s", name)
 }
 
 // testSurgeExtraRoundBackToResizeBack: the extra round of testSurgePartialRemovalBoundAcrossZones starts once w4 is
