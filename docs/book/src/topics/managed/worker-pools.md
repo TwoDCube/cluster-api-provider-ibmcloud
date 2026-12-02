@@ -439,15 +439,19 @@ the token still held and the workload cluster shows none of its Nodes still drai
 failed and the operation was then no longer wanted). An operation that removes no ready worker (for example stopping a
 stalled scale-up by scaling back down) skips checks 1 and 2. A surge cycle holds the token from its growth to its end
 (one pool of the Cluster at a time). It releases the token earlier, while nothing of the pool is cordoned or being
-removed by it, in these cases:
+removed by it (apart from a worker IBM still removes for a removal whose status was lost, below), in these cases:
 
 * while it waits because removing a due worker, or a new worker of its own in a zone it holds above the pool's size
   once a worker the pool had is gone, would break its availability bound (`WorkersNotReady`); a new worker it had
   drained for a removal IBM did not take is uncordoned first, and so is every Node a removal whose status was lost
   left cordoned (a cycle resumed after `clusterctl move` during its drain, or after its removal IBM took in part), so
-  nothing of the pool stays cordoned while it waits;
+  nothing of the pool stays cordoned while it waits, except the Node of a worker IBM is still removing: that Node keeps
+  CAPIBM's cordon, its `drain-owner` marker and its load-balancer exclusion until IBM deletes the worker (minutes), so
+  that it takes no pods, which IBM's delete would stop without eviction or PodDisruptionBudgets, and no load-balancer
+  traffic; IBM's change of that worker holds every worker removal of the Cluster until then anyway (check 1);
 * while IBM's pool asks for more workers than the cycle's grown size, which no record explains (`WaitingForPoolSize`);
-  here too it first uncordons the Nodes such a lost removal left cordoned;
+  here too it first uncordons the Nodes such a lost removal left cordoned, except that of a worker IBM is still
+  removing;
 * before its resize back, while it holds for a person: a zone holds more than the pool's size with workers the cycle
   did not create, or still after the cycle's one removal round of its own extra workers there (IBM added workers
   again, or the round left out a worker whose removal IBM did not take) (`WaitingForPoolSize`), or a failed new worker
@@ -528,12 +532,13 @@ worker before it and the time of its resize) and, because `clusterctl move` does
 CAPIBM writes before every resize and removes when the cycle ends. After a move CAPIBM resumes the cycle from it and
 IBM's listing: the workers above the recorded newest worker are the cycle's own, so it never removes a worker that is
 not due. The annotation does not record which workers the cycle had asked IBM to remove, so the resumed cycle resizes
-the pool back only once IBM lists every worker it is removing deleted, and 3 minutes later. A zone that the cycle's
-removal had already left short (IBM turns its auto-rebalance off after a removal by name) holds fewer workers than the
-grown size although IBM gave it its new worker: the zone lost a worker it had before the cycle, or the new worker
-itself, which the cycle's give-back or its extra removal round removed before the move. The resumed cycle reads that
-as a worker the zone lost, not as a growth IBM still owes, and gives its remaining new workers back at once, within
-the availability bound once a worker the pool had before the cycle is gone. Never set or edit the
+the pool back only once IBM lists every worker it is removing deleted, and 3 minutes later. Until IBM deletes such a
+worker, its Node keeps CAPIBM's cordon, also when the resumed cycle uncordons the other Nodes it no longer removes. A
+zone that the cycle's removal had already left short (IBM turns its auto-rebalance off after a removal by name) holds
+fewer workers than the grown size although IBM gave it its new worker: the zone lost a worker it had before the cycle,
+or the new worker itself, which the cycle's give-back or its extra removal round removed before the move. The resumed
+cycle reads that as a worker the zone lost, not as a growth IBM still owes, and gives its remaining new workers back
+at once, within the availability bound once a worker the pool had before the cycle is gone. Never set or edit the
 annotation; an annotation CAPIBM cannot read, or that IBM's pool contradicts, holds the
 pool's rollout and size changes (`WorkersUpToDate=False`, reason `InvalidConfiguration`) until a person removes it. An aborted operation reverts only CAPIBM's own changes: a Node a person cordoned
 stays cordoned. A `drain-owner` that names a pool object that no longer exists (for example after its finalizer was
