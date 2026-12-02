@@ -68,7 +68,9 @@ acts on an existing IBM cluster because of something a namespace user can write:
   IBM call failed and is retried) ends the series, and so does a pause of the Cluster or of the object; the next check
   starts the 30 minutes again. Time in which CAPIBM does not reconcile the object at all ends nothing and counts (see
   the residual risk below).
-* A same-named IBM cluster that CAPIBM cannot prove it created ends in `ClusterNameConflict`; it is never adopted,
+* A same-named IBM cluster that CAPIBM cannot prove it created ends in `ClusterNameConflict`, or in
+  `OwnershipNotProven` when it serves the recorded `spec.controlPlaneEndpoint` and a kubeconfig Secret exists whose
+  credential fails the proof (a moved or restored user-provided Secret without `cluster-id`); it is never adopted,
   changed or deleted.
 * Residual risk: someone who already holds cluster-admin on a workload cluster, without IBM rights, could make CAPIBM
   adopt that cluster into a namespace they control. The proof may later be tightened to IBM's admin group
