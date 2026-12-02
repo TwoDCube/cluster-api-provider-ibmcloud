@@ -880,6 +880,31 @@ func TestMachinePoolScopeScaleDownWithoutVictims(t *testing.T) {
 	}
 }
 
+// TestMachinePoolScopeScaleDownCordonsEveryVictimBeforeTheCall: the scale-down of w0 and w1 has drained both Nodes and
+// waits for their volumes when w1's Node is registered again (its Node object deleted and created again, which drops
+// CAPIBM's cordon, markers and load-balancer label) with no pod on it. The drain check cordons it again before it reads
+// it as drained, so both RemoveWorker calls go out with both Nodes cordoned and out of the load balancers' pools, and
+// the scheduler cannot place a pod there between the check and the call.
+func TestMachinePoolScopeScaleDownCordonsEveryVictimBeforeTheCall(t *testing.T) {
+	g := NewWithT(t)
+	f := newScaleDownFixture(t, nil)
+	f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
+	f.cordonVictims(true)
+	registerNodeAgain(t, f.workload, sdNodeName("w1"), "w1")
+	g.Expect(f.cordoned()).To(Equal([]string{sdNodeName("w0")}))
+	f.expect()
+	remove := func(_ context.Context, _, _, id string) error {
+		g.Expect(cordonedFor(t, f.workload, sdNodeName(id), f.pool)).To(BeTrue(), "%s's Node is cordoned at the call", id)
+		return nil
+	}
+	gomock.InOrder(
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0").DoAndReturn(remove),
+		f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w1").DoAndReturn(remove),
+	)
+	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonResizing))))
+	g.Expect(f.calls.count("evict")).To(BeZero(), "no pod to evict")
+}
+
 // TestMachinePoolScopeScaleDownDrainLimits covers the MachinePool's drain knobs in a scale-down: a blocking
 // PodDisruptionBudget holds the removal until the drain time limit, which then names the pods left; a time limit also
 // runs out while the workload cluster is gone; and both exclusions need no workload cluster.
