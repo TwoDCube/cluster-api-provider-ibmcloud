@@ -452,6 +452,7 @@ func (s *ControlPlaneScope) decideBinding(ctx context.Context, clients *controlP
 		StatusClusterID: cp.Status.ClusterID,
 		SecretClusterID: secretClusterID,
 		SecretServer:    secretServer,
+		SecretPresent:   kubeconfig != nil,
 		Endpoint:        cp.Spec.ControlPlaneEndpoint,
 		Intent:          cp.Status.CreateIntent,
 		Name:            name,

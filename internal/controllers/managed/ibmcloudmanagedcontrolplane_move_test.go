@@ -191,6 +191,39 @@ func TestControlPlaneMoveBinding(t *testing.T) {
 		g.Expect(f.kubeconfigSecret()).To(Equal(before))
 	})
 
+	// Binding row 5b in normal mode: a user-provided Secret, which CAPIBM never annotates, carries no cluster-id, so the
+	// lookup goes by name and finds the cluster whose masterURL is the recorded endpoint; the proof fails on the bearer
+	// token. The way out is the Secret's credential (OwnershipNotProven), never a new cluster name (ClusterNameConflict).
+	t.Run("moved_user_provided_secret_without_a_cluster_id_that_fails_the_proof_is_ownership_not_proven", func(t *testing.T) {
+		g := NewWithT(t)
+		userProvided := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: cpTestNamespace, Name: "dev-kubeconfig",
+				Labels: map[string]string{clusterv1.ClusterNameLabel: cpTestName}},
+			Type: corev1.SecretTypeOpaque,
+			Data: map[string][]byte{"value": tokenKubeconfigValue(t)},
+		}
+		f, prober := newKubeconfigFixture(t, func(objs *cpObjects) { withMovedStatus(objs, userProvided) })
+		// The lookup by name only: no getCACert, no admin kubeconfig, no probe.
+		f.kube.EXPECT().GetCluster(gomock.Any(), cpTestName, testResourceGroupID).Return(cpCluster("normal"), nil)
+		before := f.kubeconfigSecret()
+
+		_, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		cp := f.controlPlane()
+		g.Expect(cp.Status.ClusterID).To(BeEmpty())
+		condition := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition, metav1.ConditionFalse,
+			controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedOwnershipNotProvenReason)
+		g.Expect(condition.Message).To(ContainSubstring("whose masterURL matches spec.controlPlaneEndpoint, passes the candidate checks"))
+		g.Expect(condition.Message).To(ContainSubstring("the proof needs a client-certificate kubeconfig (ibmcloud ks cluster config --admin)"))
+		g.Expect(condition.Message).To(HaveSuffix("CAPIBM does not bind it and changes nothing in IBM Cloud. Put a fresh admin " +
+			"kubeconfig of that cluster (ibmcloud ks cluster config --admin) into the kubeconfig Secret, and CAPIBM binds this " +
+			"control plane to the cluster once the proof passes"))
+		g.Expect(condition.Message).NotTo(ContainSubstring("synthetic-token"))
+		g.Expect(prober.calls()).To(BeEmpty())
+		g.Expect(f.kubeconfigSecret()).To(Equal(before))
+	})
+
 	t.Run("a_moved_control_plane_that_is_deleted_deletes_its_cluster_once_proven", func(t *testing.T) {
 		g := NewWithT(t)
 		creds := newKubeconfigCredentials(t, time.Hour)
