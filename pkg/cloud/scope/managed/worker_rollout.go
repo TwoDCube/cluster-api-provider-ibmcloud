@@ -272,11 +272,15 @@ type workerClassification struct {
 // rotation counts it by the listing and the listing was taken no later than rollout.after (IBM created every worker of
 // the listing before the listing's time, CARotationListing.CreatedBefore). That second case is how a Manual pool's
 // spec.rollout.after, set at or after the time the pool's message names (caRotationRolloutFrom: the cutoff, or the
-// listing's time when it is later), replaces also the workers that never joined, so that the rotation never waits on
-// them for good. The listing's time, not the cutoff, bounds it: the listing is taken after the cutoff and also holds
-// the workers IBM created in between, so a rollout.after between the two would otherwise replace a worker IBM created
-// after it, which the field never does. Without a CA rotation a worker without a Node is never RolloutRequested (no
-// date says that it is older than rollout.after, and a worker still joining must not be replaced).
+// listing's time when it is later), replaces also the workers that never joined, so that the rotation does not wait on
+// them for good (a worker IBM keeps changing, such as one IBM keeps provision_pending while its subnet has no free
+// address, still holds every removal of the cluster until IBM settles it, its own replacement included: CheckDisruption
+// rule 1). The listing's time, not the cutoff, bounds it: a late listing (taken once IBM waits for the workers, when
+// CAPIBM did not see the create step, for example after a clusterctl move) lies after the cutoff and also holds the
+// workers IBM created in between, so a rollout.after between the two would otherwise replace a worker IBM created after
+// it, which the field never does; a listing taken during the create step lies before the cutoff, which the pool's
+// message then names. Without a CA rotation a worker without a Node is never RolloutRequested (no date says that it is
+// older than rollout.after, and a worker still joining must not be replaced).
 //
 // Parameters:
 //   - in: the worker and its pool's settings; see workerClassification.

@@ -660,13 +660,10 @@ func testSurgeShortZoneGivesBack(t *testing.T) {
 		ContainSubstring("zone us-south-2 still without its new worker 60 minutes after the resize"))))
 	g.Expect(f.cordoned()).NotTo(ContainElements(sdNodeName("w0"), sdNodeName("w1")), "no due worker is drained")
 
-	// w4's Node runs no pod: the drain only cordons it (and excludes it from load balancers), then the volume detach
-	// wait, then the removal by name.
+	// w4's Node runs no pod: the removal's first drain check cordons it (and excludes it from load balancers) before it
+	// reads it as drained, so the removal goes on to the volume detach wait in the same reconcile, then to the removal
+	// by name.
 	g.Expect(f.cordoned()).To(ContainElement("node-w4"), "the victim's Node is cordoned although it holds no pod")
-	g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseDraining))
-	f.expect()
-	f.clock.Step(20 * time.Second)
-	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalDrainRetry, string(ReasonDrainingNode))))
 	g.Expect(f.pool.Status.Disruption.Phase).To(Equal(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach))
 	gomock.InOrder(append(f.expect(), f.ibm.EXPECT().RemoveWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w4").Return(nil))...)
 	f.clock.Step(20 * time.Second)

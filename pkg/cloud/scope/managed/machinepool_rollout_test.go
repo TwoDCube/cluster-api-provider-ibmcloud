@@ -1230,6 +1230,29 @@ func TestMachinePoolScopeRolloutReleasesAnIdleToken(t *testing.T) {
 	})
 }
 
+// TestMachinePoolScopeRolloutCordonsTheVictimBeforeTheCall: the in-place replace of w0 has drained its Node and waits
+// for its volumes when the Node is registered again (its Node object deleted and created again, which drops CAPIBM's
+// cordon, markers and load-balancer label) with no pod on it. The drain check cordons it again before it reads it as
+// drained, so ReplaceWorker goes out with the Node cordoned and out of the load balancers' pools, and the scheduler
+// cannot place a pod there between the check and the call.
+func TestMachinePoolScopeRolloutCordonsTheVictimBeforeTheCall(t *testing.T) {
+	g := NewWithT(t)
+	f := newRolloutFixture(t, nil)
+	f.minorBehind("w0")
+	f.inPhase(infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach)
+	f.drainedVictim()
+	registerNodeAgain(t, f.workload, sdNodeName("w0"), "w0")
+	g.Expect(f.cordoned()).To(BeEmpty())
+	f.expect()
+	f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, "w0", true).DoAndReturn(
+		func(context.Context, string, string, string, bool) error {
+			g.Expect(cordonedFor(t, f.workload, sdNodeName("w0"), f.pool)).To(BeTrue(), "w0's Node is cordoned at the call")
+			return nil
+		})
+	g.Expect(f.reconcile()).To(Equal(NotDone(IntervalPoolTransition, string(ReasonReplacingWorker))))
+	g.Expect(f.calls.count("evict")).To(BeZero(), "no pod to evict")
+}
+
 // TestMachinePoolScopeRolloutPreCallGate checks the pre-call cluster-state gate of the replace: the cluster turns
 // scaled_down or unsupported during the drain, so the pre-call gate sends no ReplaceWorker and holds with the Node
 // cordoned; back to normal, exactly one call goes out. unavailable does not hold it (confirmed by the IKS API team).

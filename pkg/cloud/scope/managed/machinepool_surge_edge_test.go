@@ -236,8 +236,12 @@ func TestMachinePoolScopeSurgeEdgeCases(t *testing.T) {
 	t.Run("the extra round drains and waits for volume detach with its own time limits", testSurgeExtraRoundOwnDrainTimes)
 	t.Run("a removal cordons its victims' Nodes before the IBM call although they hold no pod", testSurgeGiveBackCordonsNodesWithoutPods)
 	t.Run("a victim's Node registered again without the cordon is cordoned again before the call, also beside a drain that ran out of time", testSurgeNodeRegisteredAgainCordonedAgain)
+	t.Run("a victim's Node registered again while the disruption token is taken again is cordoned before the call", testSurgeTokenRetakenCordonsBeforeTheCall)
 	t.Run("a victim of the cycle's own that IBM did not take is not sent again while the workload cluster is not connected", testSurgePartialRemovalOwnVictimWaitsForWorkload)
+	t.Run("the extra round after a worker the pool had is gone sends nothing while the workload cluster is not connected", testSurgeExtraRoundWaitsForWorkloadCluster)
 	t.Run("a cycle rebuilt after a move whose removal IBM took in part gives back only within the bound", testSurgeMovedAfterPartialRemoval)
+	t.Run("a cycle rebuilt after a move reads the zone its own removal left short as a lost worker, not as a growth",
+		testSurgeMovedAfterPartialRemovalRebalanceOff)
 	t.Run("an extra round the bound stops before its call goes back to the resize back, not to Surging", testSurgeExtraRoundBackToResizeBack)
 	t.Run("a victim left out that never joined emits no NodeUncordoned", testSurgePartialRemovalWithoutNode)
 	t.Run("a failing pool guard lets a taken cycle complete at its base", testSurgeGuardBlockedMidCycle)
@@ -248,6 +252,7 @@ func TestMachinePoolScopeSurgeEdgeCases(t *testing.T) {
 	t.Run("a MachinePool growth during the removal keeps the bound of the base", testSurgeGrowthDuringRemovalKeepsBound)
 	t.Run("a cycle record without a base fails with an error naming it", testSurgeRecordWithoutBase)
 	t.Run("the CA rotation counts a cycle's victims until IBM lists them deleted", testSurgeCARotationCount)
+	t.Run("a CA rotation waits while IBM keeps a never-joined worker it counts pending, and replaces it once IBM settles it", testSurgeCARotationWaitsForPendingWorker)
 	t.Run("a MachinePool that grew during the removal raises the base of the resize back", testSurgeResizeBackRaisesBase)
 	t.Run("a MachinePool that grew during the refill resizes to the new base", testSurgeRefillRaisesBase)
 	t.Run("a growth of the MachinePool is folded in, persisted before the resize", testSurgeFoldPersisted)
@@ -1321,6 +1326,93 @@ func testSurgeNodeRegisteredAgainCordonedAgain(t *testing.T) {
 	g.Expect(found).To(BeTrue())
 }
 
+// testSurgeTokenRetakenCordonsBeforeTheCall: the give-back of testSurgeGiveBackCordonsNodesWithoutPods waits for a volume
+// still attached to w4's Node when the Cluster's disruption token is lost (its Lease deleted, as by a person or a
+// restore) and w5's Node is registered again without CAPIBM's cordon, with no pod on it. The removal takes the token
+// again (the decision loop's StepAcquireToken) and observes the drain afresh, which cordons w5's Node and excludes it
+// from load balancers again before IBM is asked to remove the workers.
+func testSurgeTokenRetakenCordonsBeforeTheCall(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	f := newSurgeFixture(t)
+	calls := f.recordSurgeCalls()
+	f.grown(calls, poolTestNow)
+	g.Expect(f.workload.Create(ctx, attachedVolume("10.0.9.1"))).To(Succeed())
+	f.pool.Spec.Rollout.After = metav1.NewTime(poolTestNow.Add(24 * time.Hour))
+	f.stepUntil(20*time.Second, 30, func() bool {
+		return f.pool.Status.Disruption.Phase == infrav1.WorkerDisruptionPhaseWaitingForVolumeDetach
+	})
+	g.Expect(f.cordoned()).To(ContainElements("10.0.9.1", "10.0.9.2"))
+	lease := f.lease()
+	g.Expect(lease).NotTo(BeNil())
+	g.Expect(f.mgmt.Delete(ctx, lease)).To(Succeed())
+	registerNodeAgain(t, f.workload, "10.0.9.2", "w5")
+	g.Expect(f.cordoned()).NotTo(ContainElement("10.0.9.2"))
+	g.Expect(f.workload.Delete(ctx, attachedVolume("10.0.9.1"))).To(Succeed())
+	cordonedAtCall := map[string]bool{}
+	for range 30 {
+		f.step(20 * time.Second)
+		if len(calls.removes()) > 0 {
+			for _, name := range []string{"10.0.9.1", "10.0.9.2"} {
+				cordonedAtCall[name] = cordonedFor(t, f.workload, name, f.pool)
+			}
+			break
+		}
+	}
+	g.Expect(calls.removes()).To(Equal([]string{"w4", "w5"}), "the cycle gives its own new workers back")
+	g.Expect(cordonedAtCall).To(Equal(map[string]bool{"10.0.9.1": true, "10.0.9.2": true}),
+		"both Nodes are cordoned at the call, w5's again after it registered anew")
+	g.Expect(f.lease()).NotTo(BeNil(), "the removal holds the token it took again")
+}
+
+// testSurgeExtraRoundWaitsForWorkloadCluster: IBM took the cycle's removal only in part (w0 removed, w1 left out, so
+// us-south-2 holds w1, w3 and the cycle's own w5 above the base). Once IBM lists w0 deleted and w4 is healthy, the extra
+// round of settleZonesAboveBase chooses w5 and drains it. Then the workload cluster is no longer connected and w4, the
+// cycle's new worker in us-south-1, turns critical, while the drain and volume detach limits (60 seconds each) run out.
+// A worker the pool had is gone, so the round's removal of w5 must keep the availability bound, which cannot be read
+// without the Nodes (without them every worker reads as unavailable, and w5's removal as one that costs nothing): no
+// IBM call goes out, WaitingForWorkloadCluster names w5 and the bound, and the cycle keeps its choice. Removing w5
+// would leave 3 available workers of the 4 desired with maxUnavailable 0. Once w4 is healthy and the workload cluster
+// connected again, the round removes w5 by name.
+func testSurgeExtraRoundWaitsForWorkloadCluster(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	f.machinePool.Spec.Template.Spec.Deletion.NodeDrainTimeoutSeconds = ptr.To[int32](60)
+	f.machinePool.Spec.Template.Spec.Deletion.NodeVolumeDetachTimeoutSeconds = ptr.To[int32](60)
+	calls := f.recordSurgeCalls()
+	f.partlyTaken(calls)
+	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "critical" })
+	f.stepUntil(time.Minute, 2*int(DisruptionSettleDelay/time.Minute)+4, func() bool {
+		return !slices.Contains(f.pool.Status.Disruption.WorkerIDs, "w1")
+	})
+	f.workers = withState(f.workers, WorkerStateDeleted, "w0")
+	f.stepUntil(time.Minute, 20, func() bool { return f.upToDate().Reason == string(ReasonWorkersNotReady) })
+	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "normal" })
+	f.stepUntil(20*time.Second, 20, func() bool { return slices.Equal(f.pool.Status.Disruption.WorkerIDs, []string{"w5"}) })
+	g.Expect(f.pool.Status.Disruption.Surge.ExtraRemovalRounds).To(Equal(int32(1)))
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1"}), "the round has not called IBM yet")
+
+	connected := f.disconnect()
+	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "critical" })
+	for range 30 {
+		f.step(time.Minute)
+	}
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1"}),
+		"w5 is not removed while the bound cannot be read, although both time limits ran out")
+	g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWaitingForWorkloadCluster)))
+	g.Expect(f.upToDate().Message).To(ContainSubstring("CAPIBM cannot read whether removing worker w5, the cycle's own, " +
+		"keeps the available workers at or above the 4 desired minus maxUnavailable 0; the cycle keeps its choice and " +
+		"makes no IBM call until it is connected"))
+	g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w5"}), "the cycle keeps its choice")
+	g.Expect(f.lease()).NotTo(BeNil(), "and the token: no other pool can drain without the Nodes either")
+
+	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "normal" })
+	f.setClusterCache(connected)
+	f.stepUntil(20*time.Second, 20, func() bool { return len(calls.removes()) == 3 })
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1", "w5"}))
+	g.Expect(availableBesides(f, "w5")).To(BeNumerically(">=", 4), "the bound holds at the call")
+}
+
 // testSurgeMovedAfterPartialRemoval: the state of testSurgePartialRemovalBoundAcrossZones (IBM removed w0 but never took
 // w1's removal, w4 critical) moved by clusterctl, which drops status.disruption: the cycle is rebuilt from its
 // annotation, knows neither its victims nor what IBM took, and in time gives its new workers back (us-south-1 never
@@ -1351,6 +1443,35 @@ func testSurgeMovedAfterPartialRemoval(t *testing.T) {
 	f.stepUntil(time.Minute, 20, func() bool { return slices.Contains(calls.removes(), "w5") })
 	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1", "w5"}), "only the cycle's own surplus, never w1")
 	g.Expect(availableBesides(f, "w5")).To(BeNumerically(">=", 4))
+}
+
+// testSurgeMovedAfterPartialRemovalRebalanceOff: the state of testSurgeMovedAfterPartialRemoval with every worker healthy
+// and IBM's answer to removeWorker, which turns the victim zone's auto-rebalance off until the next resize. us-south-1
+// holds its new worker w4 but only 2 of the grown 3 workers: IBM owes no growth there, so the rebuilt cycle neither waits
+// for one until SurgeReadyDeadline nor asks for `ibmcloud ks worker-pool rebalance` (which would make IBM add a worker),
+// records no SurgeWorkerStuck hold, gives w5 back within minutes as the cycle before the move would, and resizes back.
+func testSurgeMovedAfterPartialRemovalRebalanceOff(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	calls := f.recordSurgeCalls()
+	f.partlyTaken(calls)
+	f.workers = withState(f.workers, WorkerStateDeleted, "w0")
+	for i := range f.ibmPool.Zones {
+		if f.ibmPool.Zones[i].ID == "us-south-1" {
+			f.ibmPool.Zones[i].AutobalanceEnabled = false
+		}
+	}
+	f.pool.Status.Disruption, f.pool.Status.Rollout = infrav1.WorkerDisruptionStatus{}, infrav1.PoolRolloutStatus{}
+
+	f.step(time.Minute)
+	g.Expect(f.upToDate().Reason).NotTo(Equal(string(ReasonAutoRebalanceDisabled)))
+	g.Expect(f.upToDate().Message).NotTo(ContainSubstring("worker-pool rebalance"))
+	f.stepUntil(time.Minute, 10, func() bool { return slices.Contains(calls.removes(), "w5") })
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1", "w5"}), "only the cycle's own surplus, never w1")
+	g.Expect(f.pool.Status.Rollout.SurgeHold.Reason).To(BeEmpty(), "no SurgeWorkerStuck hold for a zone IBM never failed to grow")
+	f.workers = withState(f.workers, WorkerStateDeleted, "w5")
+	f.stepUntil(time.Minute, 20, func() bool { return len(calls.resizes()) == 2 })
+	g.Expect(calls.resizes()).To(Equal([]int64{3, 2}))
 }
 
 // testSurgeExtraRoundBackToResizeBack: the extra round of testSurgePartialRemovalBoundAcrossZones starts once w4 is
@@ -1582,6 +1703,61 @@ func testSurgeGuardBlockedDrops(t *testing.T) {
 	f.step(3 * time.Minute)
 	f.ended(g)
 	g.Expect(calls.resizes()).To(Equal([]int64{3}))
+}
+
+// testSurgeCARotationWaitsForPendingWorker: the control plane's CA rotation counts w0 by its create-step listing; w0
+// never joined (no Node) and IBM keeps it provision_pending, as it does for a worker whose subnet has no free address
+// (IBM retries it about every 92 seconds and never fails it, observed on IBM Cloud 2026-11-29; RemoveWorkerTakesFailedWorkers).
+// Like every worker IBM is still changing, it holds every removal of the cluster (CheckDisruption rule 1), the
+// rotation's replacement of w0 itself included, under the default surge strategy and the in-place one alike: IBM retries
+// such a worker until it recovers (confirmed by the IKS API team, 2026-11-23), and replacing it would not help while its
+// zone cannot place a worker, because the replacement, or a surge cycle's new worker there, waits for an address too
+// and then holds rule 1 in turn. So nothing is sent, and after WorkerStuckAfter WorkersUpToDate names w0 as
+// WorkerOperationStuck, which is how the owner learns what the rotation waits for. Once IBM settles w0 (a person freed
+// an address, and IBM deployed it at its next attempt), the rotation's replacements start: the surge path grows the
+// pool, the in-place path replaces w0 first (it has no Node).
+func testSurgeCARotationWaitsForPendingWorker(t *testing.T) {
+	for _, strategy := range []string{"surge", "in-place"} {
+		t.Run(strategy, func(t *testing.T) {
+			g := NewWithT(t)
+			f := newSurgeFixture(t)
+			f.pool.Spec.Rollout.After = metav1.Time{}
+			f.pool.Spec.WorkerUpdates.Policy = infrav1.WorkerUpdatePolicyAutomatic
+			if strategy == "in-place" {
+				f.pool.Spec.Rollout.Strategy = strategyOf("0", "1")
+			}
+			withCACutoff(f.cp)
+			rotation := &f.cp.Status.CertificateAuthority.Rotation
+			rotation.Workers = controlplanev1.CertificateAuthorityRotationWorkers{
+				ListTime: metav1.NewTime(rotation.ReplaceWorkersCreatedBefore.Add(-time.Minute)),
+				Step:     CARotationStatusCreateInProgress, IDs: []string{"w0", "w1", "w2", "w3"}}
+			g.Expect(f.workload.Delete(context.Background(), &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: sdNodeName("w0")}})).
+				To(Succeed())
+			f.setWorker("w0", func(w *kubernetesservice.Worker) { w.ActualState = "provision_pending" })
+			f.transitionalSince = map[string]time.Time{"w0": poolTestNow}
+			calls := f.recordSurgeCalls()
+			var replaced []string
+			f.ibm.EXPECT().ReplaceWorker(gomock.Any(), poolTestClusterID, testResourceGroupID, gomock.Any(), true).DoAndReturn(
+				func(_ context.Context, _, _, id string, _ bool) error { replaced = append(replaced, id); return nil }).AnyTimes()
+			for range 6 * 60 {
+				f.step(time.Minute)
+			}
+			g.Expect(calls.calls).To(BeEmpty(), "no growth and no removal while IBM keeps w0 pending")
+			g.Expect(replaced).To(BeEmpty(), "no replace while IBM keeps w0 pending")
+			g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWaitingForSettledCluster)))
+			g.Expect(f.upToDate().Message).To(ContainSubstring("worker w0 is provision_pending; workers are removed only " +
+				"while no worker of the cluster is changing; WorkerOperationStuck: IBM has been changing worker w0 for more than 60 minutes"))
+			g.Expect(f.pool.Status.CARotation.WorkersToReplace).To(HaveValue(BeEquivalentTo(4)), "w0 still counts for the rotation")
+
+			f.setWorker("w0", func(w *kubernetesservice.Worker) { w.ActualState = WorkerStateDeployed })
+			f.stepUntil(time.Minute, 10, func() bool { return len(calls.calls)+len(replaced) > 0 })
+			if strategy == "surge" {
+				g.Expect(calls.resizes()).To(Equal([]int64{3}), "the cycle grows the pool for the rotation")
+				return
+			}
+			g.Expect(replaced).To(Equal([]string{"w0"}), "the worker without a Node is replaced first")
+		})
+	}
 }
 
 // testSurgeCARotationCount: while a CA rotation waits for the workers, the pool counts the cycle's victims IBM is

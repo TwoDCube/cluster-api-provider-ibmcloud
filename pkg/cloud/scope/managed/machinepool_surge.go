@@ -1171,6 +1171,11 @@ func (c *surgeCycle) ownOnlyInput() SurgeVictimsInput {
 // startRemoval takes the Cluster's disruption token, uncordons the marked workers the cycle does not remove, and starts
 // the removal of the victims (phase Draining); with no victim it goes to the resize back.
 //
+// The removal starts in phase Draining, not through DecideDisruptionStep's gated first step (the cycle has passed its
+// own gates). Its first drain check (removalRunner.checkDrain, DrainStep.Check) cordons every victim Node and excludes it
+// from load balancers before it reads the Node, so a victim with no pod to evict (a new worker of the cycle given back,
+// with only DaemonSet pods) reaches the IBM call cordoned too, as every removed worker does.
+//
 // A removal it starts is a new one, with its own drain and volume detach waits: status.disruption's drainStartTime,
 // volumeDetachStartTime and ibmRequestTime are cleared with the new victims. The extra round of settleZonesAboveBase
 // starts after the cycle's removal, whose times the record still carries (toResizeBack keeps them, and the resize back
@@ -1418,48 +1423,11 @@ func (c *surgeCycle) remove(ctx context.Context) Outcome {
 			return Transient(err)
 		}
 		o.Token = status.State
-		if o.Drain, err = c.drainProgress(ctx, runner, o); err != nil {
+		if o.Drain, err = runner.checkDrain(ctx, o); err != nil {
 			return Transient(err)
 		}
 	}
 	return Transient(errors.New("managed: the rolling update did not settle on a step (programming error)"))
-}
-
-// drainProgress is the drain of the cycle's removal as DecideDisruptionStep reads it (removalRunner.checkDrain), with
-// one rule of the surge path: while a victim's Node does not carry CAPIBM's cordon (the drain-owner marker of this
-// pool), the drain is neither done nor timed out, so the decision drains (StepDrain: cordon every victim Node, exclude
-// it from load balancers, then evict) before the removal goes on to the volume detach wait and the IBM call.
-//
-// A surge removal starts in phase Draining (startRemoval), not through DecideDisruptionStep's gated first step, which is
-// what cordons the Nodes of a replacement or a scale-down whatever they hold. checkDrain only observes, and reads a Node
-// without a pod to evict as drained, so without this rule a removal whose victims held no such pod (the cycle's new
-// workers given back, or the extra round's, with only DaemonSet pods) reached IBM without any cordon: the scheduler
-// could still place pods on the Node, and load balancers still sent it traffic, until IBM removed it. The book promises
-// a cordon of every Node before every IBM call that removes it, as Cluster API does before it deletes a Machine. The
-// rule holds in every phase before the call, and clears a timed-out drain too: a victim Node registered again without
-// the cordon (its Node object deleted and created again) during the volume detach wait is cordoned again, also while
-// another victim's drain has run out of time, which alone would read as a timed-out drain and let the call go.
-// Nothing changes while the drain is excluded (the exclude-node-draining annotation: no cordon, by design) and while
-// the workload cluster is not connected (the Nodes cannot be read, and checkDrain's time limits still run out). Before
-// the token is held and outside the phases before the IBM call, checkDrain reports the drain neither done nor timed out
-// anyway. A victim without a Node has nothing to cordon.
-//
-// Parameters:
-//   - ctx is the reconcile context.
-//   - runner is the removal's runner.
-//   - o is the observation so far (its phase and token).
-func (c *surgeCycle) drainProgress(ctx context.Context, runner *removalRunner, o DisruptionObservation) (DrainProgress, error) {
-	progress, err := runner.checkDrain(ctx, o)
-	if err != nil || progress.Excluded || runner.drain == nil {
-		return progress, err
-	}
-	for i := range runner.victimNodes {
-		if !hasDrainOwner(&runner.victimNodes[i], c.s.Pool) {
-			progress.Done, progress.TimedOut = false, false
-			break
-		}
-	}
-	return progress, nil
 }
 
 // observation is what DecideDisruptionStep reads for the cycle's removal.
@@ -1528,7 +1496,7 @@ func (c *surgeCycle) observation(ctx context.Context, runner *removalRunner, cho
 		PreCallGate: preCall,
 		IBM:         chosen.Progress,
 	}
-	o.Drain, err = c.drainProgress(ctx, runner, o)
+	o.Drain, err = runner.checkDrain(ctx, o)
 	return o, err
 }
 
