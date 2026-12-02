@@ -717,7 +717,9 @@ type SurgeVictims struct {
 	OwnSurplus []string
 	// Extras are the due workers removed beyond their zone's excess (maxUnavailable), sorted.
 	Extras []string
-	// Unchosen are marked workers that are not victims, sorted: the flow uncordons them.
+	// Unchosen are marked workers that are not victims, sorted, a worker IBM is removing included (a removal whose status
+	// was lost): the flow uncordons them, except such a worker, whose Node keeps its cordon until IBM deletes it
+	// (surgeCycle.uncordon).
 	Unchosen []string
 	// Blocked is true when removing every zone's excess would take the pool's available workers below the desired
 	// workers minus maxUnavailable (surgeAvailabilityFloor); Unavailable then names the workers that are not available,

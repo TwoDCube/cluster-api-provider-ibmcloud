@@ -248,6 +248,12 @@ func TestMachinePoolScopeSurgeEdgeCases(t *testing.T) {
 		testSurgeMovedDuringDrainBlockedUncordons)
 	t.Run("a cycle rebuilt after a move during its drain uncordons the drained Nodes before a hold goes on without the token",
 		testSurgeHoldUncordonsLeftoverCordons)
+	t.Run("a cycle rebuilt after a move while IBM still removes a victim keeps its cordon while the give-back waits without the token",
+		testSurgeMovedWhileIBMRemovesWaitKeepsItsCordon)
+	t.Run("a cycle rebuilt after a move while IBM still removes a victim keeps its cordon when the give-back starts",
+		testSurgeMovedWhileIBMRemovesGiveBackKeepsItsCordon)
+	t.Run("a cycle rebuilt after a move while IBM still removes a victim keeps its cordon when a hold goes on without the token",
+		testSurgeHoldKeepsCordonOfWorkerIBMRemoves)
 	t.Run("an extra round the bound stops before its call goes back to the resize back, not to Surging", testSurgeExtraRoundBackToResizeBack)
 	t.Run("a victim left out that never joined emits no NodeUncordoned", testSurgePartialRemovalWithoutNode)
 	t.Run("a failing pool guard lets a taken cycle complete at its base", testSurgeGuardBlockedMidCycle)
@@ -1454,8 +1460,7 @@ func testSurgeMovedAfterPartialRemoval(t *testing.T) {
 		"desired minus maxUnavailable 0 while worker w4 is not available"))
 	g.Expect(f.lease()).To(BeNil(), "the waiting give-back releases the Cluster's disruption token")
 	expectUncordoned(g, f, sdNodeName("w1"))
-	g.Expect(f.events()).To(ContainElement("Normal NodeUncordoned reverted CAPIBM's cordon of 1 Nodes of pool workers " +
-		"that the rolling update cycle does not remove"))
+	g.Expect(f.events()).To(ContainElement(lostRemovalUncordoned(1)))
 
 	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "normal" })
 	f.stepUntil(time.Minute, 20, func() bool { return slices.Contains(calls.removes(), "w5") })
@@ -1555,8 +1560,7 @@ func testSurgeMovedDuringDrainBlockedUncordons(t *testing.T) {
 	g.Expect(f.cordoned()).To(BeEmpty(), "the Nodes the lost removal drained are uncordoned before the release")
 	expectUncordoned(g, f, sdNodeName("w0"))
 	expectUncordoned(g, f, sdNodeName("w1"))
-	g.Expect(f.events()).To(ContainElement("Normal NodeUncordoned reverted CAPIBM's cordon of 2 Nodes of pool workers " +
-		"that the rolling update cycle does not remove"))
+	g.Expect(f.events()).To(ContainElement(lostRemovalUncordoned(2)))
 	g.Expect(calls.removes()).To(BeEmpty())
 
 	f.setWorker("w3", func(w *kubernetesservice.Worker) { w.HealthState = "normal" })
@@ -1602,8 +1606,167 @@ func testSurgeHoldUncordonsLeftoverCordons(t *testing.T) {
 	g.Expect(f.cordoned()).To(BeEmpty(), "the Nodes the lost removal drained are uncordoned before the release")
 	expectUncordoned(g, f, sdNodeName("w0"))
 	expectUncordoned(g, f, sdNodeName("w1"))
+	g.Expect(f.events()).To(ContainElement(lostRemovalUncordoned(2)))
 	g.Expect(calls.removes()).To(BeEmpty())
 	g.Expect(calls.resizes()).To(Equal([]int64{3}), "no IBM call while IBM's pool asks for more than the grown size")
+}
+
+// testSurgeMovedWhileIBMRemovesWaitKeepsItsCordon: the state of testSurgeMovedAfterPartialRemoval, but clusterctl move
+// drops the status while IBM still deletes w0 (deleting, which takes IBM minutes), with IBM's auto-rebalance off in
+// us-south-1 (IBM's answer to every removal by name) and w4 critical. The rebuilt cycle reads us-south-1 as depleted
+// and gives its new workers back at once, but the availability bound holds w5 (WorkersNotReady), so the give-back waits
+// without the token. Before the release it uncordons w1, whose removal IBM never took, and only w1: w0's Node keeps
+// CAPIBM's cordon, its drain-owner marker and its load-balancer exclusion until IBM deletes the worker, so it takes no
+// pod (which IBM's delete would stop without eviction or PodDisruptionBudgets) and no load-balancer traffic. The
+// NodeUncordoned event counts w1 alone and says what the cycle does next. Once IBM has deleted w0 and w4 is healthy, the
+// give-back removes w5 within the bound.
+func testSurgeMovedWhileIBMRemovesWaitKeepsItsCordon(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	calls := f.recordSurgeCalls()
+	f.partlyTaken(calls)
+	autobalanceOffIn(f, "us-south-1")
+	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "critical" })
+	g.Expect(f.cordoned()).To(ConsistOf(sdNodeName("w0"), sdNodeName("w1")))
+	f.events()
+	f.pool.Status.Disruption, f.pool.Status.Rollout = infrav1.WorkerDisruptionStatus{}, infrav1.PoolRolloutStatus{}
+
+	f.step(time.Minute)
+	g.Expect(f.pool.Status.Disruption.Operation).To(Equal(infrav1.WorkerDisruptionOperationSurge), "rebuilt from the annotation")
+	g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWorkersNotReady)), "the give-back waits for the bound")
+	g.Expect(f.lease()).To(BeNil(), "the waiting give-back releases the Cluster's disruption token")
+	expectCordonKept(g, f, sdNodeName("w0"))
+	expectUncordoned(g, f, sdNodeName("w1"))
+	g.Expect(nodeUncordonedEvents(f.events())).To(ConsistOf(lostRemovalUncordoned(1)), "w0's Node is not counted")
+
+	for range 10 {
+		f.step(time.Minute)
+	}
+	expectCordonKept(g, f, sdNodeName("w0"))
+	g.Expect(nodeUncordonedEvents(f.events())).To(BeEmpty())
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1"}))
+
+	f.workers = withState(f.workers, WorkerStateDeleted, "w0")
+	f.setWorker("w4", func(w *kubernetesservice.Worker) { w.HealthState = "normal" })
+	f.stepUntil(time.Minute, 20, func() bool { return slices.Contains(calls.removes(), "w5") })
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1", "w5"}), "only the cycle's own surplus, never w1")
+	g.Expect(availableBesides(f, "w5")).To(BeNumerically(">=", 4))
+}
+
+// testSurgeMovedWhileIBMRemovesGiveBackKeepsItsCordon: the state of testSurgeMovedWhileIBMRemovesWaitKeepsItsCordon
+// with every worker healthy, once while IBM lists w0 deleting and once with the pending operation "delete" IBM shows
+// from its acceptance of the removal until the worker is deleting (WorkerBeingRemoved). The rebuilt cycle's give-back
+// of w5 starts at once; startRemoval uncordons the marked workers it does not remove, w1 only: w0's Node keeps CAPIBM's
+// cordon, marker and load-balancer exclusion. The give-back's removeWorker waits while IBM changes w0
+// (WaitingForSettledCluster, CheckDisruption rule 1) and goes out once IBM lists w0 deleted.
+func testSurgeMovedWhileIBMRemovesGiveBackKeepsItsCordon(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		removing func(w *kubernetesservice.Worker)
+		activity string
+	}{
+		{name: "deleting", removing: func(w *kubernetesservice.Worker) { w.ActualState = WorkerStateDeleting },
+			activity: "worker w0 is deleting"},
+		{name: "with IBM's pending delete", removing: func(w *kubernetesservice.Worker) {
+			w.ActualState, w.PendingOperation = WorkerStateDeployed, "delete"
+		}, activity: "worker w0 is running an IBM operation"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			f := newSurgeFixture(t)
+			calls := f.recordSurgeCalls()
+			f.partlyTaken(calls)
+			f.setWorker("w0", tc.removing)
+			autobalanceOffIn(f, "us-south-1")
+			f.events()
+			f.pool.Status.Disruption, f.pool.Status.Rollout = infrav1.WorkerDisruptionStatus{}, infrav1.PoolRolloutStatus{}
+
+			f.step(time.Minute)
+			g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w5"}), "the give-back of w5 starts at once")
+			expectCordonKept(g, f, sdNodeName("w0"))
+			expectUncordoned(g, f, sdNodeName("w1"))
+			g.Expect(nodeUncordonedEvents(f.events())).To(ConsistOf("Normal NodeUncordoned reverted CAPIBM's cordon of 1 "+
+				"Nodes of pool workers that the rolling update cycle does not remove"), "w0's Node is not counted")
+
+			for range 8 {
+				f.step(time.Minute)
+			}
+			g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWaitingForSettledCluster)))
+			g.Expect(f.upToDate().Message).To(ContainSubstring(tc.activity))
+			g.Expect(calls.removes()).To(Equal([]string{"w0", "w1"}), "no removeWorker while IBM changes w0")
+			expectCordonKept(g, f, sdNodeName("w0"))
+			g.Expect(nodeUncordonedEvents(f.events())).To(BeEmpty())
+
+			f.workers = withState(f.workers, WorkerStateDeleted, "w0")
+			f.stepUntil(time.Minute, 10, func() bool { return slices.Contains(calls.removes(), "w5") })
+			g.Expect(calls.removes()).To(Equal([]string{"w0", "w1", "w5"}), "only w5, never w1")
+		})
+	}
+}
+
+// testSurgeHoldKeepsCordonOfWorkerIBMRemoves: the variant of testSurgeHoldUncordonsLeftoverCordons whose lost removal IBM
+// took in part: IBM still deletes w0 and never took w1's removal when clusterctl move drops the status. The rebuilt
+// cycle waits for IBM to refill us-south-1 (auto-rebalance on) with the token; then another actor resizes IBM's pool
+// beyond the grown size, and the hold (WaitingForPoolSize) goes on without the token. It uncordons w1 first, but w0's
+// Node keeps CAPIBM's cordon, marker and load-balancer exclusion while IBM deletes the worker, and the NodeUncordoned
+// event counts w1 alone.
+func testSurgeHoldKeepsCordonOfWorkerIBMRemoves(t *testing.T) {
+	g := NewWithT(t)
+	f := newSurgeFixture(t)
+	calls := f.recordSurgeCalls()
+	f.partlyTaken(calls)
+	f.events()
+	f.pool.Status.Disruption, f.pool.Status.Rollout = infrav1.WorkerDisruptionStatus{}, infrav1.PoolRolloutStatus{}
+
+	f.step(time.Minute)
+	g.Expect(f.upToDate().Reason).To(Equal(string(ReasonSurging)), "waiting for IBM to refill us-south-1")
+	g.Expect(f.lease()).NotTo(BeNil())
+	g.Expect(f.cordoned()).To(ConsistOf(sdNodeName("w0"), sdNodeName("w1")))
+
+	f.ibmPool = ibmPool("workers", 5, "us-south-1", "us-south-2")
+	f.step(time.Minute)
+	g.Expect(f.upToDate().Reason).To(Equal(string(ReasonWaitingForPoolSize)))
+	g.Expect(f.lease()).To(BeNil(), "the hold releases the token")
+	expectCordonKept(g, f, sdNodeName("w0"))
+	expectUncordoned(g, f, sdNodeName("w1"))
+	g.Expect(nodeUncordonedEvents(f.events())).To(ConsistOf(lostRemovalUncordoned(1)), "w0's Node is not counted")
+	g.Expect(calls.removes()).To(Equal([]string{"w0", "w1"}))
+	g.Expect(calls.resizes()).To(Equal([]int64{3}), "no IBM call while IBM's pool asks for more than the grown size")
+}
+
+// lostRemovalUncordoned is the NodeUncordoned event of a wait in phase Surging that goes on without the token after it
+// reverted the cordon of n Nodes that a removal whose status was lost left cordoned (releaseTokenUncordoned).
+func lostRemovalUncordoned(n int) string {
+	return fmt.Sprintf("Normal NodeUncordoned reverted CAPIBM's cordon of %d Nodes of pool workers that a removal whose "+
+		"status was lost left cordoned; the rolling update cycle waits without the Cluster's disruption token and cordons "+
+		"each Node again before it removes its worker", n)
+}
+
+// nodeUncordonedEvents returns the NodeUncordoned events among events, in order.
+func nodeUncordonedEvents(events []string) []string {
+	return slices.DeleteFunc(slices.Clone(events), func(e string) bool { return !strings.HasPrefix(e, "Normal NodeUncordoned ") })
+}
+
+// expectCordonKept checks that Node name of the fixture's workload cluster still carries the pool's whole cordon:
+// unschedulable, with the pool's drain-owner marker, and excluded from external load balancers.
+//
+// Parameters:
+//   - g is the test's Gomega.
+//   - f is the fixture.
+//   - name is the Node.
+func expectCordonKept(g Gomega, f *rolloutFixture, name string) {
+	f.t.Helper()
+	for _, node := range readNodes(f.t, f.workload) {
+		if node.Name != name {
+			continue
+		}
+		_, excluded := node.Labels[corev1.LabelNodeExcludeBalancers]
+		g.Expect(node.Spec.Unschedulable).To(BeTrue(), "Node %s stays unschedulable", name)
+		g.Expect(hasDrainOwner(&node, f.pool)).To(BeTrue(), "Node %s keeps the pool's drain-owner marker", name)
+		g.Expect(excluded).To(BeTrue(), "Node %s stays out of the load balancers' pools", name)
+		return
+	}
+	f.t.Fatalf("the workload cluster has no Node %s", name)
 }
 
 // autobalanceOffIn turns IBM's auto-rebalance of the fixture's IBM pool off in zone, as IBM does after a removal by name.
