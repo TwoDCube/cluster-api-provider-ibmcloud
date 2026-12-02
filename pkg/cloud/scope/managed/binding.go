@@ -192,7 +192,8 @@ type BindingInput struct {
 	// Deleting selects the delete mode, which the delete flow uses: rows 3 and 9 wait DeleteLookupGracePeriod, row 10
 	// means there is nothing to delete, a same-named cluster that an attempt of unknown outcome may have created is
 	// PossibleOwnClusterFound, and one that passes the candidate checks while spec.controlPlaneEndpoint is set but that
-	// CAPIBM cannot prove is OwnershipNotProven (rows 5b and 7b).
+	// CAPIBM cannot prove is OwnershipNotProven (rows 5b and 7b; row 5b applies in normal mode too, with the Secret present
+	// and the proof failed).
 	Deleting bool
 }
 
@@ -239,8 +240,8 @@ const (
 	BindingCreate BindingAction = "Create"
 	// BindingNothingToDelete means no IBM cluster of this control plane exists (row 10 in delete mode).
 	BindingNothingToDelete BindingAction = "NothingToDelete"
-	// BindingTerminal needs a human (rows 1b, 2b, 4, 7, 8): zero IBM mutations, no Secret write; the reason and the
-	// message say why.
+	// BindingTerminal needs a human (rows 1b, 2b, 4, 5b, 7, 7b, 8): zero IBM mutations, no Secret write; the reason and
+	// the message say why.
 	BindingTerminal BindingAction = "Terminal"
 )
 
@@ -256,7 +257,7 @@ type BindingDecision struct {
 	ClusterID string
 
 	// Cluster is the IBM cluster the decision is about: the bound cluster (BindingKnown) or the candidate a terminal
-	// decision or a wait for the proof refers to (rows 1b, 2b, 2w, 5w, 7). nil otherwise.
+	// decision or a wait for the proof refers to (rows 1b, 2b, 2w, 5b, 5w, 7, 7b). nil otherwise.
 	Cluster *kubernetesservice.Cluster
 
 	// Reason is the condition reason of a BindingTerminal or BindingWait decision: BindingMismatch,
@@ -531,7 +532,7 @@ func (in BindingInput) decideByName(adoptByEndpointMatch bool) BindingDecision {
 // decideFoundByName applies rows 5 to 7 to the same-named cluster the lookup by name found (in.Found is not nil).
 //
 // Parameters:
-//   - adoptByEndpointMatch: enables row 5 (see decideByName), and with it the delete-mode rows 5b and 7b.
+//   - adoptByEndpointMatch: enables row 5 (see decideByName), and with it row 5b (both modes) and the delete-mode row 7b.
 //   - endpointSet: whether spec.controlPlaneEndpoint is set.
 //   - unknown: whether the intent records an attempt of unknown outcome.
 //   - first, last: the bounds of those attempts.
