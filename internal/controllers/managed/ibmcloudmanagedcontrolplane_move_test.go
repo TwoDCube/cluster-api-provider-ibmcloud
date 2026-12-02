@@ -224,6 +224,34 @@ func TestControlPlaneMoveBinding(t *testing.T) {
 		g.Expect(f.kubeconfigSecret()).To(Equal(before))
 	})
 
+	// Binding row 7 in normal mode, the other side of row 5b: the manifests were copied instead of moved, so no kubeconfig
+	// Secret exists, and the same-named cluster serves the recorded endpoint. Without a Secret the proof has nothing to
+	// run on (OwnershipProofFailed, "there is no Secret"), and only BindingInput.SecretPresent tells this case from row 5b:
+	// there is no credential to fix, so the answer stays ClusterNameConflict, as the clusterctl move page says, and never
+	// OwnershipNotProven, whose advice would be to put a fresh admin kubeconfig into a Secret that does not exist.
+	t.Run("copied_manifests_without_a_kubeconfig_secret_whose_cluster_serves_the_endpoint_stay_cluster_name_conflict", func(t *testing.T) {
+		g := NewWithT(t)
+		f, prober := newKubeconfigFixture(t, func(objs *cpObjects) {
+			objs.cp.Status.ClusterID = ""
+			objs.cp.Spec.ControlPlaneEndpoint = cpTestEndpoint
+		})
+		g.Expect(f.kubeconfigSecret()).To(BeNil(), "no Secret was copied")
+		// The lookup by name only: no getCACert, no admin kubeconfig, no probe.
+		f.kube.EXPECT().GetCluster(gomock.Any(), cpTestName, testResourceGroupID).Return(cpCluster("normal"), nil)
+
+		_, err := f.reconcile()
+
+		g.Expect(err).NotTo(HaveOccurred())
+		cp := f.controlPlane()
+		g.Expect(cp.Status.ClusterID).To(BeEmpty())
+		condition := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition, metav1.ConditionFalse,
+			controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedClusterNameConflictReason)
+		g.Expect(condition.Message).To(HaveSuffix("matches spec.controlPlaneEndpoint, but the Secret's credential did not pass " +
+			"the cluster-admin access review on it (there is no Secret dev-kubeconfig))"))
+		g.Expect(prober.calls()).To(BeEmpty())
+		g.Expect(f.kubeconfigSecret()).To(BeNil(), "no Secret is written for a cluster CAPIBM cannot prove")
+	})
+
 	t.Run("a_moved_control_plane_that_is_deleted_deletes_its_cluster_once_proven", func(t *testing.T) {
 		g := NewWithT(t)
 		creds := newKubeconfigCredentials(t, time.Hour)
