@@ -744,6 +744,70 @@ func TestMachinePoolScopeScaleDownAborts(t *testing.T) {
 		g.Expect(f.pool.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
 		g.Expect(f.lease()).To(BeNil())
 	})
+	t.Run("replicas raised before the removal call while IBM removes one victim without a CAPIBM call: that Node "+
+		"keeps the cordon until IBM deletes the worker", testScaleDownAbortKeepsCordonOfWorkerIBMRemoves)
+}
+
+// testScaleDownAbortKeepsCordonOfWorkerIBMRemoves: the scale-down drains w0 and w1 before its IBM call; IBM starts
+// removing w0 without a CAPIBM call (a person's `ibmcloud ks worker rm`, deleting or with IBM's pending "delete"), and
+// spec.replicas then goes back up. Only part of the victims is being removed, so DecideDisruptionStep does not hold
+// the removal for IBM (decideRemovedOutOfBand) but gives it up (decideTriggerGone). The abort uncordons w1 only: w0's
+// Node keeps CAPIBM's cordon, its drain-owner marker and its load-balancer exclusion, so it takes no pod (which IBM's
+// delete would stop without eviction or PodDisruptionBudgets) and no load-balancer traffic, and the NodeUncordoned event
+// counts w1 alone and names w0. While IBM still removes w0, the removal resumes from w0's marker and holds without a
+// call, the cordon kept; once IBM lists w0 deleted it ends.
+func testScaleDownAbortKeepsCordonOfWorkerIBMRemoves(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		removing func([]kubernetesservice.Worker) []kubernetesservice.Worker
+	}{
+		{name: "deleting", removing: func(ws []kubernetesservice.Worker) []kubernetesservice.Worker {
+			return withState(ws, WorkerStateDeleting, "w0")
+		}},
+		{name: "with IBM's pending delete", removing: func(ws []kubernetesservice.Worker) []kubernetesservice.Worker {
+			return withPendingDelete(ws, "w0")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			f := newScaleDownFixture(t, nil)
+			f.inPhase(infrav1.WorkerDisruptionPhaseDraining)
+			f.cordonVictims(false)
+			f.workers = tc.removing(f.workers)
+			f.machinePool.Spec.Replicas = ptr.To[int32](4)
+			f.expect()
+			f.reconcile()
+			g.Expect(cordonedFor(t, f.workload, sdNodeName("w0"), f.pool)).To(BeTrue(),
+				"w0's Node, which IBM is removing, keeps CAPIBM's cordon, marker and load-balancer exclusion")
+			node := &corev1.Node{}
+			g.Expect(f.workload.Get(context.Background(), client.ObjectKey{Name: sdNodeName("w1")}, node)).To(Succeed())
+			g.Expect(node.Spec.Unschedulable).To(BeFalse(), "w1's Node is uncordoned")
+			g.Expect(hasDrainOwner(node, f.pool)).To(BeFalse())
+			g.Expect(node.Labels).NotTo(HaveKey(corev1.LabelNodeExcludeBalancers))
+			g.Expect(f.events()).To(ConsistOf("Normal NodeUncordoned reverted CAPIBM's cordon of 1 Nodes of pool workers: " +
+				"the reason for the removal went away before the IBM call; uncordoning what CAPIBM cordoned (IBM removes " +
+				"worker w0 without a CAPIBM call: a person's `ibmcloud ks worker rm` or `ibmcloud ks worker replace`, or " +
+				"IBM's autorecovery; its Node keeps CAPIBM's cordon until IBM deletes it)"))
+			g.Expect(f.lease()).To(BeNil())
+			g.Expect(f.pool.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}))
+
+			for range 3 {
+				f.clock.Step(time.Minute)
+				f.expect()
+				g.Expect(f.reconcile()).To(Equal(NotDone(IntervalGuarded, string(ReasonResizing))), "no IBM call")
+				g.Expect(f.pool.Status.Disruption.WorkerIDs).To(Equal([]string{"w0"}), "resumed from w0's marker")
+				g.Expect(cordonedFor(t, f.workload, sdNodeName("w0"), f.pool)).To(BeTrue())
+			}
+			g.Expect(f.events()).To(BeEmpty(), "nothing more is uncordoned while IBM removes w0")
+
+			f.workers = withState(f.workers, WorkerStateDeleted, "w0")
+			f.clock.Step(time.Minute)
+			f.expect()
+			g.Expect(f.reconcile().Kind).To(Equal(OutcomeNotDone))
+			g.Expect(f.pool.Status.Disruption).To(Equal(infrav1.WorkerDisruptionStatus{}), "ended once IBM deleted w0")
+			g.Expect(f.lease()).To(BeNil())
+		})
+	}
 }
 
 func TestMachinePoolScopeScaleDownResumes(t *testing.T) {

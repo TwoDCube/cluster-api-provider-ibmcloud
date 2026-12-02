@@ -330,6 +330,56 @@ func WorkerBeingRemoved(w kubernetesservice.Worker) bool {
 		(PendingOperationBlocks && w.PendingOperation != "")
 }
 
+// splitBeingRemoved splits the victims a removal gives up into the ones whose Nodes it uncordons (release) and the ones
+// IBM is removing and has not deleted yet (removing: WorkerBeingRemoved, but not deleted), each in the order of ids. A
+// removal gives its victims up only while IBM shows no removal that CAPIBM asked for (before its IBM call, or after a
+// call IBM refused or never took), so IBM removes such a victim without a CAPIBM call: a person's `ibmcloud ks worker
+// rm` or `ibmcloud ks worker replace`, or IBM's autorecovery. Its Node keeps CAPIBM's cordon, its drain-owner marker
+// and its load-balancer exclusion until IBM deletes the worker, and goes away with it. Uncordoned meanwhile, the Node
+// would take pods, which IBM's delete then stops without eviction or PodDisruptionBudgets, and load-balancer traffic,
+// until IBM deletes the machine. Keeping the cordon holds no removal longer than IBM's change of the worker does
+// anyway: CheckDisruption rule 1 holds every worker removal of the Cluster until IBM has deleted it.
+// DecideDisruptionStep keeps every cordon while IBM removes every victim (decideRemovedOutOfBand); this covers a
+// removal IBM takes over only in part, which is given up when the removal's reason goes away meanwhile
+// (decideTriggerGone).
+//
+// A victim IBM lists as deleted, or no longer lists, is released: its machine is gone, so its Node, should it outlast
+// the worker, can take no pod and no traffic, while its drain-owner marker would hold every other pool's removal of the
+// Cluster for as long as the Node exists (DisruptionToken.DrainingPools reads every marker, whatever IBM lists).
+//
+// Parameters:
+//   - ids: the victims the removal gives up.
+//   - workers: every worker of the cluster from this reconcile's ListWorkers call.
+func splitBeingRemoved(ids []string, workers []kubernetesservice.Worker) (release, removing []string) {
+	for _, id := range ids {
+		i := slices.IndexFunc(workers, func(w kubernetesservice.Worker) bool { return w.ID == id })
+		if i >= 0 && WorkerBeingRemoved(workers[i]) && workers[i].ActualState != WorkerStateDeleted {
+			removing = append(removing, id)
+			continue
+		}
+		release = append(release, id)
+	}
+	return release, removing
+}
+
+// beingRemovedNote is the clause that the NodeUncordoned event of a removal that gives its victims up adds for the
+// victims it leaves cordoned because IBM removes them (splitBeingRemoved), so that the event, which counts only the
+// Nodes CAPIBM uncordoned, says which Nodes keep the cordon and why; "" for none.
+//
+// Parameters:
+//   - removing: the victims IBM lists as being removed, sorted.
+func beingRemovedNote(removing []string) string {
+	if len(removing) == 0 {
+		return ""
+	}
+	keeps := "its Node keeps CAPIBM's cordon until IBM deletes it"
+	if len(removing) > 1 {
+		keeps = "their Nodes keep CAPIBM's cordon until IBM deletes them"
+	}
+	return fmt.Sprintf(" (IBM removes %s without a CAPIBM call: a person's `ibmcloud ks worker rm` or `ibmcloud ks worker "+
+		"replace`, or IBM's autorecovery; %s)", listWorkers(removing), keeps)
+}
+
 // listWorkers names sorted worker IDs in a message: "worker a", "workers a, b, c" or "workers a, b, c and 2 more", so
 // that a long list cannot grow a condition message without bound.
 //

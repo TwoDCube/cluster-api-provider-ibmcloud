@@ -1047,16 +1047,21 @@ func settleRefusalMessage(reason DisruptionReason) string {
 
 // abort carries out StepAbort: the reason for the scale-down went away before its IBM call (spec.replicas went back
 // up), or the victims came from Node markers that do not cover the zones evenly. It uncordons what CAPIBM cordoned,
-// emits NodeUncordoned and releases the token. ctx is the reconcile context; d is the decision.
+// emits NodeUncordoned and releases the token. A victim IBM is removing without a CAPIBM call (splitBeingRemoved: a
+// person removed one of the victims while the scale-down drained them, and spec.replicas then went back up) keeps
+// CAPIBM's cordon, its drain-owner marker and its load-balancer exclusion until IBM deletes it, and the event names it.
+// ctx is the reconcile context; d is the decision.
 func (sd *scaleDown) abort(ctx context.Context, d DisruptionDecision) Outcome {
-	reverted, outcome, held := sd.runner.uncordon(ctx, sd.account, sd.runner.victims, sd.s.Pool.Status.Disruption.Phase,
+	release, removing := splitBeingRemoved(sd.runner.victims, sd.workers)
+	reverted, outcome, held := sd.runner.uncordon(ctx, sd.account, release, sd.s.Pool.Status.Disruption.Phase,
 		sd.needsNoWorkloadCluster())
 	if held {
 		return outcome
 	}
 	if reverted > 0 {
 		sd.s.params.Recorder.Eventf(sd.s.Pool, corev1.EventTypeNormal, EventNodeUncordoned,
-			"reverted CAPIBM's cordon of %d Nodes of pool %s: %s", reverted, sd.s.Pool.Spec.PoolName, d.Message)
+			"reverted CAPIBM's cordon of %d Nodes of pool %s: %s%s", reverted, sd.s.Pool.Spec.PoolName, d.Message,
+			beingRemovedNote(removing))
 	}
 	return sd.finish(ctx, d.Message)
 }

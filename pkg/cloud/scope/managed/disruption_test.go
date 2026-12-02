@@ -451,6 +451,62 @@ func TestWorkerBeingRemoved(t *testing.T) {
 	}
 }
 
+// TestSplitBeingRemoved pins which victims a removal that gives up uncordons: every victim, except one IBM is removing
+// and has not deleted yet (deleting, or with IBM's pending "delete"), whose Node keeps CAPIBM's cordon until IBM
+// deletes the worker; a deleted victim and one IBM no longer lists are released.
+func TestSplitBeingRemoved(t *testing.T) {
+	pendingDelete := newDisruptionWorker("w-pending", "c1-aaaaaaa", "deployed", "normal")
+	pendingDelete.PendingOperation = "delete"
+	workers := []kubernetesservice.Worker{
+		newDisruptionWorker("w-deployed", "c1-aaaaaaa", "deployed", "normal"),
+		newDisruptionWorker("w-deleting", "c1-aaaaaaa", "deleting", "normal"),
+		newDisruptionWorker("w-deleted", "c1-aaaaaaa", "deleted", "normal"),
+		pendingDelete,
+		newDisruptionWorker("w-provisioning", "c1-aaaaaaa", "provisioning", "normal"),
+	}
+	testCases := []struct {
+		name     string
+		ids      []string
+		release  []string
+		removing []string
+	}{
+		{name: "no victim"},
+		{name: "a deployed victim is released", ids: []string{"w-deployed"}, release: []string{"w-deployed"}},
+		{name: "a victim IBM is deleting keeps its cordon", ids: []string{"w-deleting"}, removing: []string{"w-deleting"}},
+		{name: "a victim with IBM's pending delete keeps its cordon", ids: []string{"w-pending"},
+			removing: []string{"w-pending"}},
+		{name: "a victim IBM lists as deleted is released", ids: []string{"w-deleted"}, release: []string{"w-deleted"}},
+		{name: "a victim IBM no longer lists is released", ids: []string{"w-gone"}, release: []string{"w-gone"}},
+		{name: "a victim IBM is still creating is released", ids: []string{"w-provisioning"},
+			release: []string{"w-provisioning"}},
+		{name: "both lists keep the order of the victims",
+			ids:      []string{"w-pending", "w-deployed", "w-deleting", "w-gone", "w-deleted"},
+			release:  []string{"w-deployed", "w-gone", "w-deleted"},
+			removing: []string{"w-pending", "w-deleting"}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			release, removing := splitBeingRemoved(tc.ids, workers)
+			g.Expect(release).To(Equal(tc.release))
+			g.Expect(removing).To(Equal(tc.removing))
+		})
+	}
+}
+
+// TestBeingRemovedNote pins the clause a NodeUncordoned event adds for the victims it leaves cordoned because IBM
+// removes them: none, one, and several.
+func TestBeingRemovedNote(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect(beingRemovedNote(nil)).To(BeEmpty())
+	g.Expect(beingRemovedNote([]string{"w0"})).To(Equal(" (IBM removes worker w0 without a CAPIBM call: a person's " +
+		"`ibmcloud ks worker rm` or `ibmcloud ks worker replace`, or IBM's autorecovery; its Node keeps CAPIBM's cordon " +
+		"until IBM deletes it)"))
+	g.Expect(beingRemovedNote([]string{"w0", "w1"})).To(Equal(" (IBM removes workers w0, w1 without a CAPIBM call: a " +
+		"person's `ibmcloud ks worker rm` or `ibmcloud ks worker replace`, or IBM's autorecovery; their Nodes keep " +
+		"CAPIBM's cordon until IBM deletes them)"))
+}
+
 // passingGates returns gates that all pass.
 func passingGates() DisruptionGates {
 	return DisruptionGates{ClusterStateAllows: true, Disruption: DisruptionCheckResult{Allowed: true}, AutobalanceEnabled: true,
