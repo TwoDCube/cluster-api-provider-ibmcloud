@@ -149,6 +149,12 @@ type BindingInput struct {
 	// control plane URL when it changes; "" when unknown. EndpointMatches compares it as well.
 	SecretServer string
 
+	// SecretPresent is true when the <cluster>-kubeconfig Secret exists, CAPIBM-owned or user-provided. In normal mode a
+	// failed proof of row 5 is OwnershipNotProven (row 5b) only with a Secret, whose credential a fresh admin kubeconfig
+	// can replace; without one (manifests copied instead of moved) the cluster stays a same-named one CAPIBM cannot prove
+	// (row 7).
+	SecretPresent bool
+
 	// Intent is status.createIntent: the create attempts whose outcome is not known.
 	Intent controlplanev1.CreateIntent
 
@@ -296,8 +302,9 @@ type BindingDecision struct {
 //   - 5: no ID; the same-named cluster passes the candidate checks, spec.controlPlaneEndpoint is set and matches it
 //     (EndpointMatches, while AdoptByEndpointMatch is on), and the proof passes: Known.
 //   - 5w: as row 5, but the proof waits for the URL as in row 2w: Wait(OwnershipNotProven).
-//   - 5b: delete mode only: as row 5, but the proof fails or has not run: Terminal(OwnershipNotProven); nothing is
-//     deleted and the finalizer stays (endpointCandidateNotProven).
+//   - 5b: as row 5, but the proof fails or has not run (in normal mode: the proof ran and failed with the kubeconfig
+//     Secret present): Terminal(OwnershipNotProven); nothing is bound, changed or deleted, and in delete mode the
+//     finalizer stays (endpointCandidateNotProven).
 //   - 6: no ID; the same-named cluster passes the candidate checks, the endpoint is not set, IBM created it within the
 //     window of CAPIBM's create attempts of unknown outcome, and its vpcs contain the IBMCloudManagedCluster's VPC (the
 //     VPC every create request of this control plane names): Known (CAPIBM's own create whose response was lost).
@@ -561,7 +568,8 @@ func (in BindingInput) decideFoundByName(adoptByEndpointMatch, endpointSet, unkn
 	return decision
 }
 
-// decideEndpointMatch applies rows 5, 5w and 5b, and row 7 in normal mode, to a same-named cluster that passes the
+// decideEndpointMatch applies rows 5, 5w and 5b, and row 7 in normal mode when no kubeconfig Secret exists or the proof
+// has not run (a decision with ProofNeeded, after which the caller runs it), to a same-named cluster that passes the
 // candidate checks and serves the recorded spec.controlPlaneEndpoint (EndpointMatches): a user-provided Secret without
 // the cluster-id annotation, where the endpoint alone is never proof and the proof of possession decides.
 //
@@ -579,7 +587,7 @@ func (in BindingInput) decideEndpointMatch(unknown bool, first, last time.Time) 
 			"passes the candidate checks", in.Found.Name, in.Found.ID))
 	}
 	failing, needed := in.proofFailure()
-	if in.Deleting {
+	if in.Deleting || (in.SecretPresent && in.Proof == OwnershipProofFailed) {
 		return in.endpointCandidateNotProven("5b", ", whose masterURL matches spec.controlPlaneEndpoint,", failing, needed)
 	}
 	decision := in.nameConflict(unknown, first, last)
@@ -588,8 +596,9 @@ func (in BindingInput) decideEndpointMatch(unknown bool, first, last time.Time) 
 	return decision
 }
 
-// endpointCandidateNotProven returns the delete-mode rows 5b and 7b. The same-named cluster passes the candidate checks
-// (name, resource group, cluster type, provider) while spec.controlPlaneEndpoint is set, so an IBM cluster existed for
+// endpointCandidateNotProven returns the delete-mode rows 5b and 7b, and row 5b in normal mode (decideEndpointMatch).
+// The same-named cluster passes the candidate checks (name, resource group, cluster type, provider) while
+// spec.controlPlaneEndpoint is set, so an IBM cluster existed for
 // this control plane, but CAPIBM cannot prove that this is it: the endpoint matches the cluster and the proof of
 // possession failed or has not run (5b), or the endpoint matches none of the cluster's URLs, which IBM changes when it
 // moves the cluster's API server (7b). The same name, the same resource group and the recorded endpoint are the
@@ -616,6 +625,16 @@ func (in BindingInput) endpointCandidateNotProven(row, how, failing string, proo
 		"this control plane owns it", c.Name, c.ID, bindingCreatedDate(c), how)
 	if failing != "" {
 		message += ": " + failing
+	}
+	if !in.Deleting {
+		// Normal mode (row 5b only): a moved or restored control plane whose kubeconfig Secret carries no cluster-id
+		// annotation, as a user-provided Secret, which CAPIBM never annotates. Nothing was created for it, but the cluster
+		// serves its recorded endpoint, so the way out is the Secret's credential, never a new cluster name.
+		return BindingDecision{Action: BindingTerminal, Row: row, Cluster: c, ProofNeeded: proofNeeded,
+			Reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedOwnershipNotProvenReason,
+			Message: message + ". CAPIBM does not bind it and changes nothing in IBM Cloud. Put a fresh admin kubeconfig " +
+				"of that cluster (ibmcloud ks cluster config --admin) into the kubeconfig Secret, and CAPIBM binds this " +
+				"control plane to the cluster once the proof passes"}
 	}
 	message += fmt.Sprintf(". CAPIBM does not delete it and keeps the finalizer %s. ", finalizer)
 	if row == "5b" {

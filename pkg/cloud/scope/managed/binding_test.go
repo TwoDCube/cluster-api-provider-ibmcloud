@@ -818,6 +818,23 @@ func TestDecideBindingRow5(t *testing.T) {
 			reason:  controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedClusterNameConflictReason,
 			message: "did not pass the cluster-admin access review on it (TLS verification failed)",
 			mutate:  func(in *BindingInput) { in.Proof, in.ProofFailure = OwnershipProofFailed, "TLS verification failed" }},
+		// Normal mode with a kubeconfig Secret (a moved user-provided Secret without the cluster-id annotation): the proof ran
+		// and failed, so the way out is the Secret's credential (row 5b, OwnershipNotProven), never a new cluster name.
+		{name: "row5b_secret_present_failing_proof_is_ownership_not_proven", action: BindingTerminal, row: "5b",
+			reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedOwnershipNotProvenReason,
+			message: "IBM cluster example-test-cluster-probe-iks (ID iksclusterid00000001, created 2026-11-16T03:05:33+0000), whose masterURL " +
+				"matches spec.controlPlaneEndpoint, passes the candidate checks, but CAPIBM cannot prove that this control " +
+				"plane owns it: the Secret's credential did not pass the cluster-admin access review on it (TLS verification " +
+				"failed). CAPIBM does not bind it and changes nothing in IBM Cloud. Put a fresh admin kubeconfig of that cluster " +
+				"(ibmcloud ks cluster config --admin) into the kubeconfig Secret, and CAPIBM binds this control plane to the " +
+				"cluster once the proof passes",
+			mutate: func(in *BindingInput) {
+				in.SecretPresent, in.Proof, in.ProofFailure = true, OwnershipProofFailed, "TLS verification failed"
+			}},
+		{name: "row5_secret_present_proof_not_attempted_asks_for_it", action: BindingTerminal, row: "7", proofNeeded: true,
+			reason:  controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedClusterNameConflictReason,
+			message: "the cluster-admin access review with the Secret's credential has not run",
+			mutate:  func(in *BindingInput) { in.SecretPresent = true }},
 		// Row 5w: the proof could not run because IBM does not report the URL spec.endpoints.management selects; a
 		// wait, not a name conflict.
 		{name: "row5w_proof_waiting_for_the_selected_url_waits", action: BindingWait, row: "5w",
