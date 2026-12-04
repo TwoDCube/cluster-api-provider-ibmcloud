@@ -36,9 +36,12 @@ import (
 // 2); IBM's pool shows the size, although ..."); a growth whose answer was lost and whose request sent again IBM refused
 // before its pool showed the first has none, so the check requires SurgeCompleted for every cycle and reads
 // SurgeRequested only for the cycle numbers. A rollout of 2 workers per zone with maxSurge 1 takes two cycles; one that
-// took fewer replaced more workers at once than the strategy allows, and one that took more gave a cycle back. The kind
-// management cluster keeps events for an hour, so the lanes record the messages on every poll (SurgeCycles.Record) and
-// check the record at the end (SurgeCycles.Check).
+// took fewer replaced more workers at once than the strategy allows, and one that took more gave a cycle back. A listing
+// of the events can miss a cycle (the event recorder combines similar events, and the kind management cluster deletes an
+// event after an hour), so the lanes feed the messages from a watch of the events (EventRecord, in events.go) into the
+// record (SurgeCycles.Record) and check it at the end (SurgeCycles.Check). The watch's record has each message in the
+// form CAPIBM writes it: a combined event's message starts with the recorder's prefix, which the record removes, and
+// which Record would not read.
 
 var (
 	// surgeRequestedMessage is the message of a SurgeRequested event: the pool, the size asked for, the cycle's number,

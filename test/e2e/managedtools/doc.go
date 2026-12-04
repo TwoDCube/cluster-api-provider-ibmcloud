@@ -59,10 +59,16 @@ limitations under the License.
 //   - The pinned check (pins.go): the worker-by-worker proof of a drain. A drain step pins a probe pod to every worker
 //     it may remove; the pod of each removed worker must have been evicted through the Eviction API and the pod of
 //     each kept worker left alone, wherever the scheduler put the spread probe's pods.
-//   - The replace requests (replacements.go): the CA rotation lane's record of CAPIBM's WorkerReplaceRequested events,
-//     read on every poll of its waits because the management cluster keeps an event for one hour only, the check that
-//     no worker of the Manual pool was replaced before the owner's spec.rollout.after, and the check that each replace
-//     took IBM's update (update=true), the Manual pool's for RolloutRequested.
+//   - The event record (events.go): every message the Events of the lane's namespace held, from a watch started before
+//     a step's action. A listing misses messages: the event recorder writes the 10th and every later distinct message of
+//     one reason about one object (within 10 minutes of the one before) into one combined event, each overwriting the
+//     one before, and the management cluster deletes an event after an hour. The checks below read their messages from
+//     the record, without the prefix of a combined event. The record is tested against client-go's own recorder and a
+//     fake clientset.
+//   - The replace requests (replacements.go): the record of CAPIBM's WorkerReplaceRequested and WorkerRemoveRequested
+//     messages by worker, the check that no worker of the CA rotation lane's Manual pool was replaced before the
+//     owner's spec.rollout.after, and the check that each replacement took the path and the update the step expects
+//     (update=true in place, a removal by name in a surge cycle), the Manual pool's for RolloutRequested.
 //   - The timeout limit (timeouts.go): it lowers every wait's timeout to the time left until the lane's hard timeout,
 //     because the CAPI framework helpers the lanes call poll without a context.
 //   - The lease check (lease.go): in CI only the Boskos lease keeps a second managed run out of the account, so the
@@ -77,7 +83,7 @@ limitations under the License.
 //     that a step whose topology cannot drain fails with the zone's name instead of timing out in DrainBlocked.
 //   - The rollout checks (poolsize.go, surgecycles.go): the capacity guarantee of a rolling update, judged from
 //     samples of IBM's pool and the pool's Ready Nodes taken every 15 seconds while it runs, and the surge cycles it
-//     took, read from the numbered SurgeRequested and SurgeCompleted events on every poll (an event lasts an hour), so
+//     took, read from the numbered SurgeRequested and SurgeCompleted events in the event record, so
 //     that a recycle that removed a worker before its zone's new one was Ready, or that ran a cycle too many or too few,
 //     fails although every worker was replaced in the end.
 //

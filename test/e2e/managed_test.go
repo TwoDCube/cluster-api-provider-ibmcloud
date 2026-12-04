@@ -147,6 +147,10 @@ const (
 	moveHoldPoll = 20 * time.Second
 	// leasePoll is how often a step checks whether the run has lost its Boskos lease (managedtools.WatchLease).
 	leasePoll = 30 * time.Second
+	// eventWatchSyncTimeout is how long a step's watch of the namespace's events may take for its first listing
+	// (managedLane.watchEvents): the kind management cluster answers within seconds, so two minutes cover a slow API
+	// server and still fail a step whose management cluster does not answer long before its own waits would.
+	eventWatchSyncTimeout = 2 * time.Minute
 	// machinePoolRecheck is the timeout of the CAPI framework's own MachinePool wait at the end of the create step. The
 	// lanes wait for the MachinePools themselves just before it (managedControlPlaneWaiters), with an interval taken
 	// where that wait begins and ending machinePoolRecheck before the hard timeout, because the framework takes its
@@ -1621,23 +1625,21 @@ func (l *managedLane) rolloutSurge(specCtx SpecContext) {
 	surge := l.rolloutExpectation(ctx, c, rolloutPool.name, rolloutPool.replicas)
 	sizes := startPoolSizeSampler(ctx, l.ibm.service, workload, l.clusterID(ctx, c), l.ibm.resourceGroupID, rolloutPool.name)
 	probe := startDisruptionProbe(ctx, workload)
+	events := l.watchEvents(ctx)
 	after := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
 	Byf("Setting rollout.after of pool %s to %s with the default strategy", rolloutPool.name, after.Format(time.RFC3339))
 	l.setRollout(ctx, c, infrav1.PoolRolloutStrategy{}, after)
 
-	requests := managedtools.ReplaceRequests{}
-	cycles := managedtools.NewSurgeCycles(rolloutPool.name)
 	eventually(ctx, func(g Gomega) {
-		// Every poll records the events first: two cycles can take longer than the hour the management cluster keeps
-		// an event.
-		l.recordRolloutEvents(ctx, g, c, requests, workers, cycles)
 		l.expectRecycled(ctx, g, c, workload, before, after, minor)
 		l.expectRolloutCounts(ctx, g, c, rolloutPool.replicas, 2)
 	}, l.intervals("wait-worker-rollout")).Should(Succeed())
-	l.recordRolloutEvents(ctx, Default, c, requests, workers, cycles)
+	requests := managedtools.ReplaceRequests{}
+	cycles := managedtools.NewSurgeCycles(rolloutPool.name)
+	recordRolloutEvents(events, requests, workers, cycles)
 	Expect(requests.Check(workers, "by name for the rolling update (RolloutRequested)")).To(Succeed(),
-		"CAPIBM removed every old worker of pool %s by name, never in place", rolloutPool.name)
-	Expect(cycles.Check(2)).To(Succeed(), "the surge cycles of pool %s", rolloutPool.name)
+		"CAPIBM removed every old worker of pool %s by name, never in place (%s)", rolloutPool.name, events.WatchErrorsText())
+	Expect(cycles.Check(2)).To(Succeed(), "the surge cycles of pool %s (%s)", rolloutPool.name, events.WatchErrorsText())
 	sizes.stopAndExpect("surge recycle of the initial pool", surge)
 	probe.stopAndExpectDrained(ctx, workload, "surge recycle of the initial pool", pins, int(rolloutPool.replicas))
 	deletePinnedPods(ctx, workload, l.intervals("wait-probe")...)
@@ -1664,6 +1666,7 @@ func (l *managedLane) rolloutInPlace(specCtx SpecContext) {
 	inPlace.Surge, inPlace.MaxUnavailable = 0, 1
 	sizes := startPoolSizeSampler(ctx, l.ibm.service, workload, l.clusterID(ctx, c), l.ibm.resourceGroupID, rolloutPool.name)
 	probe := startDisruptionProbe(ctx, workload)
+	events := l.watchEvents(ctx)
 	after := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
 	Byf("Setting the in-place strategy (maxSurge 0, maxUnavailable 1) and rollout.after %s on pool %s",
 		after.Format(time.RFC3339), rolloutPool.name)
@@ -1671,11 +1674,7 @@ func (l *managedLane) rolloutInPlace(specCtx SpecContext) {
 	l.setRollout(ctx, c, infrav1.PoolRolloutStrategy{RollingUpdate: infrav1.PoolRolloutStrategyRollingUpdate{
 		MaxSurge: &zero, MaxUnavailable: &one}}, after)
 
-	requests := managedtools.ReplaceRequests{}
 	eventually(ctx, func(g Gomega) {
-		// Every poll records the events first: six replacements one at a time take longer than the hour the management
-		// cluster keeps an event.
-		l.recordReplaceRequests(ctx, g, c, requests, workers)
 		current, err := getPool(ctx, c, l.poolKey(rolloutPool.name))
 		g.Expect(err).NotTo(HaveOccurred())
 		// That the pool never grew is the samples' to prove (an Eventually poll that fails only retries).
@@ -1685,9 +1684,11 @@ func (l *managedLane) rolloutInPlace(specCtx SpecContext) {
 		// cycle.
 		l.expectRolloutCounts(ctx, g, c, 0, 0)
 	}, l.intervals("wait-worker-rollout")).Should(Succeed())
-	l.recordReplaceRequests(ctx, Default, c, requests, workers)
+	requests := managedtools.ReplaceRequests{}
+	recordReplaceRequests(events, requests, workers)
 	Expect(requests.Check(workers, "with update=true (RolloutRequested)")).To(Succeed(),
-		"CAPIBM replaced every worker of pool %s in place with IBM's update, one WorkerReplaceRequested event each", rolloutPool.name)
+		"CAPIBM replaced every worker of pool %s in place with IBM's update, one WorkerReplaceRequested event each (%s)",
+		rolloutPool.name, events.WatchErrorsText())
 	sizes.stopAndExpect("in-place recycle of the initial pool", inPlace)
 	probe.stopAndExpectDrained(ctx, workload, "in-place recycle of the initial pool", pins, int(rolloutPool.replicas))
 	deletePinnedPods(ctx, workload, l.intervals("wait-probe")...)
@@ -1722,6 +1723,12 @@ func (l *managedLane) rolloutInPlaceTwo(specCtx SpecContext) {
 	inPlace.Surge, inPlace.MaxUnavailable = 0, 2
 	sizes := startPoolSizeSampler(ctx, l.ibm.service, workload, clusterID, l.ibm.resourceGroupID, rolloutPool.name)
 	probe := startDisruptionProbe(ctx, workload)
+	// The in-place step just before this one replaced the pool's 6 workers minutes earlier, so this step's replaces are
+	// the 7th to 12th WorkerReplaceRequested messages about the pool, each less than 10 minutes after the one before:
+	// the event recorder writes the 10th to 12th into one combined event, each overwriting the one before, a batch's two
+	// replaces less than a second apart. A listing missed the 11th in the lane's runs on IBM Cloud of 2026-12-04; the
+	// watch records each (managedtools.EventRecord).
+	events := l.watchEvents(ctx)
 	after := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
 	Byf("Setting the in-place strategy (maxSurge 0, maxUnavailable 2) and rollout.after %s on pool %s",
 		after.Format(time.RFC3339), rolloutPool.name)
@@ -1729,12 +1736,9 @@ func (l *managedLane) rolloutInPlaceTwo(specCtx SpecContext) {
 	l.setRollout(ctx, c, infrav1.PoolRolloutStrategy{RollingUpdate: infrav1.PoolRolloutStrategyRollingUpdate{
 		MaxSurge: &zero, MaxUnavailable: &two}}, after)
 
-	requests := managedtools.ReplaceRequests{}
 	// batches are the zones of every in-place batch seen, by its workers (sorted, comma-separated).
 	batches := map[string][]string{}
 	eventually(ctx, func(g Gomega) {
-		// Every poll records the events first: three batches take long enough for the first events to age out.
-		l.recordReplaceRequests(ctx, g, c, requests, workers)
 		current, err := getPool(ctx, c, l.poolKey(rolloutPool.name))
 		g.Expect(err).NotTo(HaveOccurred())
 		if disruption := current.Status.Disruption; disruption.Operation == infrav1.WorkerDisruptionOperationReplace &&
@@ -1757,7 +1761,8 @@ func (l *managedLane) rolloutInPlaceTwo(specCtx SpecContext) {
 		// The rollout began after the previous one had ended, so it restarted the counts, and it counts no surge cycle.
 		l.expectRolloutCounts(ctx, g, c, 0, 0)
 	}, l.intervals("wait-worker-rollout")).Should(Succeed())
-	l.recordReplaceRequests(ctx, Default, c, requests, workers)
+	requests := managedtools.ReplaceRequests{}
+	recordReplaceRequests(events, requests, workers)
 	Byf("In-place batches of pool %s by their workers' zones: %v", rolloutPool.name, batches)
 	twoWorkers := 0
 	for ids, zones := range batches {
@@ -1771,7 +1776,8 @@ func (l *managedLane) rolloutInPlaceTwo(specCtx SpecContext) {
 	Expect(twoWorkers).To(BeNumerically(">=", 1), "status.disruption of pool %s named a batch of two workers at least once",
 		rolloutPool.name)
 	Expect(requests.Check(workers, "with update=true (RolloutRequested)")).To(Succeed(),
-		"CAPIBM replaced every worker of pool %s in place with IBM's update, one WorkerReplaceRequested event each", rolloutPool.name)
+		"CAPIBM replaced every worker of pool %s in place with IBM's update, one WorkerReplaceRequested event each (%s)",
+		rolloutPool.name, events.WatchErrorsText())
 	sizes.stopAndExpect("in-place recycle of the initial pool, two at a time", inPlace)
 	probe.stopAndExpectDrained(ctx, workload, "in-place recycle of the initial pool, two at a time", pins, int(rolloutPool.replicas))
 	deletePinnedPods(ctx, workload, l.intervals("wait-probe")...)
@@ -1800,32 +1806,51 @@ func (l *managedLane) workerZones(ctx context.Context, g Gomega, clusterID strin
 	return zones
 }
 
-// recordRolloutEvents records, from the namespace's events, the removals and replaces of workers (ReplaceRequests) and
-// the surge cycles of each pool given (SurgeCycles, each keeping only its own pool's events).
+// watchEvents starts recording the events of the lane's namespace on the management cluster that owns the cluster now
+// (managedtools.WatchEvents) and returns the record. A step starts it before the action whose events it checks: the
+// record then holds every message an event held from that point on, also one that the event recorder overwrote in a
+// combined event a moment later and one older than the hour the management cluster keeps an event, which listings of
+// the events miss. The watch ends with ctx, the step's context.
 //
 // Parameters:
-//   - ctx bounds the request.
-//   - g is the Gomega of the enclosing Eventually, or Default.
-//   - c is a management cluster client.
-//   - requests is the record of the removals and replaces the step checks at its end.
+//   - ctx bounds the watch (the step's context).
+func (l *managedLane) watchEvents(ctx context.Context) *managedtools.EventRecord {
+	events := managedtools.NewEventRecord()
+	stop, err := managedtools.WatchEvents(ctx, l.mgmt.GetClientSet(), l.namespace.Name, events, eventWatchSyncTimeout)
+	Expect(err).NotTo(HaveOccurred(), "watching the events of namespace %s", l.namespace.Name)
+	DeferCleanup(stop)
+	return events
+}
+
+// recordRolloutEvents records, from the step's event record, the removals and replaces of workers (ReplaceRequests)
+// and the surge cycles of each pool given (SurgeCycles, each keeping only its own pool's events).
+//
+// Parameters:
+//   - events is the step's event record (managedLane.watchEvents).
+//   - requests is the record of the removals and replaces the step checks.
 //   - workers are the IBM worker IDs the step expects to be replaced.
-//   - cycles are the records of the surge cycles the step checks at its end, one per pool.
-func (l *managedLane) recordRolloutEvents(ctx context.Context, g Gomega, c client.Client, requests managedtools.ReplaceRequests,
-	workers []string, cycles ...*managedtools.SurgeCycles) {
-	events := &corev1.EventList{}
-	g.Expect(c.List(ctx, events, client.InNamespace(l.namespace.Name))).To(Succeed())
-	var messages []string
-	for _, event := range events.Items {
-		switch event.Reason {
-		case managed.EventWorkerReplaceRequested, managed.EventWorkerRemoveRequested:
-			messages = append(messages, event.Message)
-		case managed.EventSurgeRequested, managed.EventSurgeCompleted:
+//   - cycles are the records of the surge cycles the step checks, one per pool.
+func recordRolloutEvents(events *managedtools.EventRecord, requests managedtools.ReplaceRequests, workers []string,
+	cycles ...*managedtools.SurgeCycles) {
+	recordReplaceRequests(events, requests, workers)
+	for _, entry := range events.Entries() {
+		if entry.Reason == managed.EventSurgeRequested || entry.Reason == managed.EventSurgeCompleted {
 			for _, pool := range cycles {
-				pool.Record(event.Reason, event.Message)
+				pool.Record(entry.Reason, entry.Message)
 			}
 		}
 	}
-	requests.Record(messages, workers)
+}
+
+// recordReplaceRequests records, from the step's event record, each WorkerReplaceRequested and WorkerRemoveRequested
+// message that names one of workers (managedtools ReplaceRequests.Record).
+//
+// Parameters:
+//   - events is the step's event record (managedLane.watchEvents).
+//   - requests is the record the step keeps.
+//   - workers are the IBM worker IDs the step expects to be replaced.
+func recordReplaceRequests(events *managedtools.EventRecord, requests managedtools.ReplaceRequests, workers []string) {
+	requests.Record(events.Messages(managed.EventWorkerReplaceRequested, managed.EventWorkerRemoveRequested), workers)
 }
 
 // rolloutExpectation returns what a rollout of the lane's pool poolName must keep (managedtools.CheckPoolSizeSamples):

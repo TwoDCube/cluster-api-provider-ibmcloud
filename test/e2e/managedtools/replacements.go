@@ -29,10 +29,15 @@ import (
 // CAPIBM records one WorkerReplaceRequested event per ReplaceWorker call of the in-place path ("asked IBM to replace
 // worker <id> of pool <pool> with update=<flag> (<reason>)") and one WorkerRemoveRequested event per removal by name of
 // the surge path, the default ("asked IBM to remove worker <id> of pool <pool> by name for the rolling update
-// (<reason>)"; the surge workers come on IBM's update), and the kind management cluster keeps events for kube-apiserver's default
-// --event-ttl of one hour, while the replacements of a rotation take up to an hour or more. So the lane records the
-// messages on every poll of its waits (ReplaceRequests.Record) instead of reading them once at the end, when the first
-// ones may have expired, and checks the record afterwards (ReplaceRequests.Check).
+// (<reason>)"; the surge workers come on IBM's update). A listing of the namespace's events misses some of them: from
+// the 10th distinct message of one reason about one pool on (while the one before is less than 10 minutes old), the
+// event recorder writes each message into one combined event, overwriting the one before, and the kind management
+// cluster deletes an event after an hour. So the lanes take the messages from a watch of the events started
+// before the step's action (EventRecord, WatchEvents in events.go), record those naming the step's workers
+// (ReplaceRequests.Record), and check the record afterwards (ReplaceRequests.Check).
+//
+// The same checks serve the IKS lane's rollout steps: the default surge (WorkerRemoveRequested for every old worker)
+// and the in-place strategies (WorkerReplaceRequested with update=true for every old worker).
 
 // WorkerIDOfProviderID returns the IBM worker ID that a CAPIBM provider ID ends with: CAPIBM writes
 // ibm://<account>///<cluster ID>/<worker ID> into spec.providerIDList. It returns an error naming the provider ID when
@@ -52,7 +57,8 @@ func WorkerIDOfProviderID(providerID string) (string, error) {
 // ReplaceRequests are the WorkerReplaceRequested and WorkerRemoveRequested event messages a lane has seen, by the
 // worker each names. A worker
 // whose replace was asked for more than once (a call sent again after a lost answer) has each distinct message once;
-// the event recorder folds identical messages into one event with a count.
+// the event recorder folds identical messages into one event with a count. The lanes take the messages from an
+// EventRecord, in the form CAPIBM writes them, without the prefix of a combined event.
 type ReplaceRequests map[string][]string
 
 // Record adds every message that names one of workers ("worker <id> of pool ") to the worker it names, once. Messages
