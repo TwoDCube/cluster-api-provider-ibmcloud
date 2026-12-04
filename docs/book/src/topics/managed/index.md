@@ -95,9 +95,10 @@ kubectl get ibmcmcp -n <namespace> -o wide     # adds the IBM cluster ID, the en
 * `IBMCloudManagedControlPlane` columns: `Distribution`, `Version` (IBM's control plane version, for example
   `1.36.5_1537` or `4.21.35_1537_openshift`), `Kubernetes` (the version the API server reports, for example
   `v1.36.5+IKS` or `v1.34.9`), `State` (IBM's cluster state) and `Available`; with `-o wide` also `ID`, `Endpoint`,
-  `Upgrades` (the newer minors IBM offers for the control plane, information only; see
-  [Upgrades](./upgrades.md#seeing-that-a-newer-minor-is-available)) and `Outbound` (the outbound traffic protection IBM
-  reports; see [Creating a cluster](./creating-a-cluster.md#outbound-traffic-protection)).
+  `Upgrades` (`status.controlPlaneVersion.available`, the minors IBM's upgrade path lists for the control plane: the
+  only minors `spec.version` can be raised to; see [Upgrades](./upgrades.md#seeing-that-a-newer-minor-is-available))
+  and `Outbound` (the outbound traffic protection IBM reports; see
+  [Creating a cluster](./creating-a-cluster.md#outbound-traffic-protection)).
 * `IBMCloudManagedMachinePool` columns: `Pool` (the IBM pool name), `Flavor`, `Replicas`, `Ready` and `Updates` (workers
   with a newer minor or fix pack available).
 
