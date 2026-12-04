@@ -336,10 +336,12 @@ func (s *caSurgeChecks) records() []*managedtools.SurgeCycles {
 }
 
 // expectCASurges waits, after the rotate request, until no rolling pool has a surge cycle in flight (their last cycles
-// resize back minutes after their old workers are gone, which is what lets CAPIBM request the rotate), then records the
-// surge cycles from the step's event record and judges the surges: each pool's samples keep its capacity guarantee
-// (poolSizeSampler.stopAndExpect), and each pool ran exactly as many surge cycles as it has workers, one per worker of
-// its one zone with maxSurge 1, the last leaving no due worker (managedtools.SurgeCycles).
+// resize back minutes after their old workers are gone, which is what lets CAPIBM request the rotate), then judges the
+// surges: each pool's samples keep its capacity guarantee (poolSizeSampler.stopAndExpect), and each pool ran exactly
+// as many surge cycles as it has workers, one per worker of its one zone with maxSurge 1, the last leaving no due worker
+// (managedtools.SurgeCycles), read from the step's event record until the check passes (expectRecordedEvents: the wait
+// ends on the status of the reconcile that also sends a pool's last SurgeCompleted, which can reach the API server a
+// moment later).
 //
 // Parameters:
 //   - ctx bounds the requests and the wait.
@@ -358,13 +360,16 @@ func (l *managedLane) expectCASurges(ctx context.Context, c client.Client, event
 			g.Expect(current.Status.Disruption.Operation).To(BeEmpty(), "pool %s: status.disruption.operation", pool.name)
 		}
 	}, l.intervals("wait-pool-change")).Should(Succeed())
-	recordRolloutEvents(events, requests, replaced, surges.records()...)
 	for _, pool := range caRollingPools {
 		surges.samplers[pool.name].stopAndExpect(fmt.Sprintf("CA rotation's surge of pool %s", pool.name),
 			surges.expectations[pool.name])
-		Expect(surges.cycles[pool.name].Check(int(pool.replicas))).To(Succeed(), "the surge cycles of pool %s (%s)", pool.name,
-			events.WatchErrorsText())
 	}
+	expectRecordedEvents(ctx, events, func(g Gomega) {
+		recordRolloutEvents(events, requests, replaced, surges.records()...)
+		for _, pool := range caRollingPools {
+			g.Expect(surges.cycles[pool.name].Check(int(pool.replicas))).To(Succeed(), "the surge cycles of pool %s", pool.name)
+		}
+	})
 }
 
 // expectManualPoolWaits checks, for manualHold once the rotation waits for the owner, that CAPIBM replaces no worker of

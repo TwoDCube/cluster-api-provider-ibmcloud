@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,10 +30,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	clienttesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/v1alpha1"
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/scope/managed"
@@ -40,6 +45,20 @@ import (
 // eventsNamespace is the namespace of the tests' events, the lane's in the e2e.
 const eventsNamespace = "managed-iks-ns"
 
+// trackerWatch answers a watch action from the object tracker of client, as the fake clientset's own watch reactor
+// does; a reactor that drives some watches itself hands the others to it.
+func trackerWatch(client *fake.Clientset, action clienttesting.Action) (bool, watch.Interface, error) {
+	var options metav1.ListOptions
+	if watchAction, ok := action.(clienttesting.WatchActionImpl); ok {
+		options = watchAction.ListOptions
+	}
+	w, err := client.Tracker().Watch(action.GetResource(), action.GetNamespace(), options)
+	if err != nil {
+		return false, nil, err
+	}
+	return true, w, nil
+}
+
 // watchedClientset returns a fake clientset and a channel that receives a value each time a watch of its Events starts.
 // A test creates its events only once the watch has started: unlike an API server, the fake does not replay to a
 // watch what happened between the informer's listing and the watch.
@@ -47,21 +66,132 @@ func watchedClientset() (*fake.Clientset, <-chan struct{}) {
 	client := fake.NewClientset()
 	watching := make(chan struct{}, 16)
 	client.PrependWatchReactor("events", func(action clienttesting.Action) (bool, watch.Interface, error) {
-		var options metav1.ListOptions
-		if watchAction, ok := action.(clienttesting.WatchActionImpl); ok {
-			options = watchAction.ListOptions
-		}
-		w, err := client.Tracker().Watch(action.GetResource(), action.GetNamespace(), options)
+		handled, w, err := trackerWatch(client, action)
 		if err != nil {
-			return false, nil, err
+			return handled, w, err
 		}
 		select {
 		case watching <- struct{}{}:
 		default:
 		}
-		return true, w, nil
+		return handled, w, nil
 	})
 	return client, watching
+}
+
+// handDrivenClientset returns a fake clientset whose first watch of the Events is first, a hand-driven fake watcher
+// that delivers only what the test sends it, while every later watch goes to the tracker, and lists, which counts the
+// clientset's List calls of the Events (1 is the informer's first listing; more are listings again). A test changes
+// events that first therefore never delivers, as if its connection were broken, and then ends first with an error
+// inside its stream, the way kube-apiserver ends a watch whose version to resume from was compacted.
+func handDrivenClientset() (client *fake.Clientset, first *watch.RaceFreeFakeWatcher, lists func() int) {
+	client = fake.NewClientset()
+	first = watch.NewRaceFreeFake()
+	var mu sync.Mutex
+	watches, listed := 0, 0
+	client.PrependReactor("list", "events", func(clienttesting.Action) (bool, runtime.Object, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		listed++
+		return false, nil, nil
+	})
+	client.PrependWatchReactor("events", func(action clienttesting.Action) (bool, watch.Interface, error) {
+		mu.Lock()
+		watches++
+		n := watches
+		mu.Unlock()
+		if n == 1 {
+			return true, first, nil
+		}
+		return trackerWatch(client, action)
+	})
+	return client, first, func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return listed
+	}
+}
+
+// streamingClientset is a fake clientset that streams its listings: client-go then lists with a watch that sends the
+// initial events (sendInitialEvents, its WatchListClient feature, on by default), as it does against kube-apiserver,
+// which streams the listings of Events too. The fake clientset itself says it does not.
+type streamingClientset struct {
+	*fake.Clientset
+}
+
+// IsWatchListSemanticsUnSupported tells client-go that the clientset streams its listings.
+func (streamingClientset) IsWatchListSemanticsUnSupported() bool { return false }
+
+// newStreamingClientset returns a streamingClientset that answers every watch of the Events with sendInitialEvents
+// with a hand-driven fake watcher: it sends the tracker's events as they are then, followed by the bookmark that ends
+// the initial events, and afterwards only what the test sends it. streams returns those watchers in the order of the
+// listings. A watch without sendInitialEvents goes to the tracker.
+func newStreamingClientset() (client streamingClientset, streams func() []*watch.RaceFreeFakeWatcher) {
+	client = streamingClientset{Clientset: fake.NewClientset()}
+	var mu sync.Mutex
+	var started []*watch.RaceFreeFakeWatcher
+	client.PrependWatchReactor("events", func(action clienttesting.Action) (bool, watch.Interface, error) {
+		watchAction, ok := action.(clienttesting.WatchActionImpl)
+		if !ok || watchAction.ListOptions.SendInitialEvents == nil || !*watchAction.ListOptions.SendInitialEvents {
+			return trackerWatch(client.Clientset, action)
+		}
+		// The tracker, not the clientset: the clientset holds its lock while a reactor runs.
+		listed, err := client.Tracker().List(corev1.SchemeGroupVersion.WithResource("events"),
+			corev1.SchemeGroupVersion.WithKind("Event"), action.GetNamespace())
+		if err != nil {
+			return true, nil, err
+		}
+		stream := watch.NewRaceFreeFake()
+		for i := range listed.(*corev1.EventList).Items {
+			stream.Add(&listed.(*corev1.EventList).Items[i])
+		}
+		stream.Action(watch.Bookmark, &corev1.Event{ObjectMeta: metav1.ObjectMeta{ResourceVersion: "1",
+			Annotations: map[string]string{metav1.InitialEventsAnnotationKey: "true"}}})
+		mu.Lock()
+		started = append(started, stream)
+		mu.Unlock()
+		return true, stream, nil
+	})
+	return client, func() []*watch.RaceFreeFakeWatcher {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(started)
+	}
+}
+
+// overwriteUnseen creates the combined event of the 10th similar message, about worker w10, and overwrites its message
+// with the 11th, about w11, as the event recorder does, while the test's watch delivers nothing: a watch that resumed
+// would deliver both, a listing has only the latest.
+func overwriteUnseen(g Gomega, client kubernetes.Interface) {
+	event := &corev1.Event{ObjectMeta: metav1.ObjectMeta{Namespace: eventsNamespace,
+		Name: "managed-cluster-capi-tst-iks-default.18a3c0d1e2f4a5b6"},
+		Reason:  managed.EventWorkerReplaceRequested,
+		Message: combinedPrefix + replaceMessage("w10", "true", "RolloutRequested")}
+	_, err := client.CoreV1().Events(eventsNamespace).Create(context.Background(), event, metav1.CreateOptions{})
+	g.Expect(err).NotTo(HaveOccurred())
+	event.Message = combinedPrefix + replaceMessage("w11", "true", "RolloutRequested")
+	_, err = client.CoreV1().Events(eventsNamespace).Update(context.Background(), event, metav1.UpdateOptions{})
+	g.Expect(err).NotTo(HaveOccurred())
+}
+
+// watchEndStatuses are the errors with which a watch's stream can end that make client-go list the events again
+// without calling the watch error handler: kube-apiserver's 410 Expired, which it sends inside the stream when the
+// version the watch resumes from was compacted, and an internal error inside the stream, which an informer does not
+// retry (its reflector's MaxInternalErrorRetryDuration is 0).
+var watchEndStatuses = []struct {
+	name   string
+	status metav1.Status
+}{
+	{name: "410 Expired, the version to resume from was compacted", status: metav1.Status{Status: metav1.StatusFailure,
+		Code: 410, Reason: metav1.StatusReasonExpired, Message: "The resourceVersion for the provided watch is too old."}},
+	{name: "500 inside the stream", status: metav1.Status{Status: metav1.StatusFailure, Code: 500,
+		Reason: metav1.StatusReasonInternalError, Message: "etcd watch channel closed"}},
+}
+
+// relistedInterruption matches the interruption that a listing after the first adds to the record, by how it listed.
+func relistedInterruption(how string) OmegaMatcher {
+	return MatchRegexp(`^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ: the watch could not resume and listed the events again \(` + how +
+		`\); a message that an event held only between the last change the watch delivered and this listing may be missing$`)
 }
 
 // poolRecorder returns client-go's event recorder with its default correlator, writing to client, as controller-runtime
@@ -285,8 +415,8 @@ func TestWatchEventsSurgeCyclesReadCombinedEvents(t *testing.T) {
 	g.Expect(err).To(MatchError(ContainSubstring("no SurgeCompleted event of pool default for cycle 10")))
 }
 
-// TestWatchEventsKeepsWatchErrors checks that an error of the watch is kept with its time and that the watch goes on
-// afterwards: it lists the events again and records the next ones.
+// TestWatchEventsKeepsWatchErrors checks that an error of a watch request is kept with its time and that the watch goes
+// on afterwards: it lists the events again, which the record names too, and records the next ones.
 func TestWatchEventsKeepsWatchErrors(t *testing.T) {
 	g := NewWithT(t)
 	client, watching := watchedClientset()
@@ -304,12 +434,140 @@ func TestWatchEventsKeepsWatchErrors(t *testing.T) {
 	stop, err := WatchEvents(context.Background(), client, eventsNamespace, events, 10*time.Second)
 	g.Expect(err).NotTo(HaveOccurred(), "the first listing worked")
 	t.Cleanup(stop)
-	g.Eventually(events.Interruptions, 10*time.Second).Should(ConsistOf(HaveSuffix(": the watch broke")))
 	g.Eventually(watching, 30*time.Second).Should(Receive(), "the watch started again")
+	g.Expect(events.Interruptions()).To(ConsistOf(HaveSuffix(": the watch broke"), relistedInterruption("a list request")),
+		"the failed watch request, then the listing that followed it")
 	recorder.Eventf(pool, corev1.EventTypeNormal, managed.EventWorkerReplaceRequested, "after the break")
 	g.Eventually(func() []string { return events.Messages(managed.EventWorkerReplaceRequested) }, 10*time.Second).
 		Should(Equal([]string{"after the break"}))
 	g.Expect(events.WatchErrorsText()).To(HavePrefix("watch errors: "))
+}
+
+// TestWatchEventsNamesListingsAgain reproduces the gap a watch of a quiet namespace meets in a long step on a real API
+// server: kube-apiserver compacts its history every 5 minutes by default, and a watch whose request timed out (after 5
+// to 10 minutes in client-go) resumes from the version of the last change it saw; when that version was compacted, the
+// API server ends the watch with 410 Expired inside its stream. client-go then lists the events again without calling
+// the watch error handler, and the listing shows each event as it is then: a message that an event held only while the
+// watch was broken, overwritten by the event recorder's next combined message, is lost. The record must name that
+// listing, so that a check that misses the message names it instead of blaming CAPIBM. The test covers both ways
+// client-go lists: with a list request (the fake clientset's way) and with a streamed listing (sendInitialEvents, its
+// way against kube-apiserver).
+func TestWatchEventsNamesListingsAgain(t *testing.T) {
+	for _, end := range watchEndStatuses {
+		t.Run("a list request after "+end.name, func(t *testing.T) {
+			g := NewWithT(t)
+			client, first, lists := handDrivenClientset()
+			events := NewEventRecord()
+			stop, err := WatchEvents(context.Background(), client, eventsNamespace, events, 10*time.Second)
+			g.Expect(err).NotTo(HaveOccurred())
+			t.Cleanup(stop)
+			g.Expect(lists()).To(Equal(1))
+			g.Expect(events.Interruptions()).To(BeEmpty(), "the first listing is no interruption")
+
+			overwriteUnseen(g, client)
+			status := end.status
+			first.Error(&status)
+			g.Eventually(func() []string { return events.Messages(managed.EventWorkerReplaceRequested) }, 10*time.Second).
+				Should(Equal([]string{replaceMessage("w11", "true", "RolloutRequested")}),
+					"the listing has only the latest message; w10's is lost")
+			g.Expect(lists()).To(Equal(2), "the informer listed the events again")
+			g.Expect(events.Interruptions()).To(ConsistOf(relistedInterruption("a list request")),
+				"the listing again, which no watch error handler saw")
+			g.Expect(events.WatchErrorsText()).To(HavePrefix("watch errors: "))
+		})
+		t.Run("a streamed listing after "+end.name, func(t *testing.T) {
+			g := NewWithT(t)
+			client, streams := newStreamingClientset()
+			events := NewEventRecord()
+			stop, err := WatchEvents(context.Background(), client, eventsNamespace, events, 10*time.Second)
+			g.Expect(err).NotTo(HaveOccurred())
+			t.Cleanup(stop)
+			g.Expect(streams()).To(HaveLen(1), "the first listing was a streamed one")
+			g.Expect(events.Interruptions()).To(BeEmpty(), "the first listing is no interruption")
+
+			overwriteUnseen(g, client)
+			status := end.status
+			streams()[0].Error(&status)
+			g.Eventually(func() []string { return events.Messages(managed.EventWorkerReplaceRequested) }, 10*time.Second).
+				Should(Equal([]string{replaceMessage("w11", "true", "RolloutRequested")}),
+					"the listing has only the latest message; w10's is lost")
+			g.Expect(streams()).To(HaveLen(2), "the informer streamed a listing again")
+			g.Expect(events.Interruptions()).To(ConsistOf(relistedInterruption("a streamed listing")),
+				"the listing again, which no watch error handler saw")
+		})
+	}
+}
+
+// TestEventsListWatchNamesOnlyListingsAgain checks which calls of the informer's list and watch the record names: a list
+// request or a streamed listing that succeeds once the first listing is done, and nothing else. A later page of a
+// listing is part of it, a watch that resumes lists nothing, a call that fails is followed by the listing that counts
+// (its error reaches the watch error handler), and the first listing is no gap.
+func TestEventsListWatchNamesOnlyListingsAgain(t *testing.T) {
+	list := func(continueToken string) func(*cache.ListWatch) error {
+		return func(lw *cache.ListWatch) error {
+			_, err := lw.ListWithContext(context.Background(), metav1.ListOptions{Continue: continueToken})
+			return err
+		}
+	}
+	watchWith := func(sendInitialEvents *bool) func(*cache.ListWatch) error {
+		return func(lw *cache.ListWatch) error {
+			w, err := lw.WatchWithContext(context.Background(), metav1.ListOptions{SendInitialEvents: sendInitialEvents})
+			if w != nil {
+				w.Stop()
+			}
+			return err
+		}
+	}
+	testCases := []struct {
+		name       string
+		listedOnce bool
+		fail       bool
+		call       func(*cache.ListWatch) error
+		want       []OmegaMatcher
+	}{
+		{name: "a list request after the first listing", listedOnce: true, call: list(""),
+			want: []OmegaMatcher{relistedInterruption("a list request")}},
+		{name: "a streamed listing after the first listing", listedOnce: true, call: watchWith(ptr.To(true)),
+			want: []OmegaMatcher{relistedInterruption("a streamed listing")}},
+		{name: "the first listing, a list request", call: list("")},
+		{name: "the first listing, a streamed one", call: watchWith(ptr.To(true))},
+		{name: "a later page of a listing", listedOnce: true, call: list("the-next-page")},
+		{name: "a watch that resumes", listedOnce: true, call: watchWith(nil)},
+		{name: "a watch that asks for no initial events", listedOnce: true, call: watchWith(ptr.To(false))},
+		{name: "a list request that fails", listedOnce: true, fail: true, call: list("")},
+		{name: "a streamed listing that fails", listedOnce: true, fail: true, call: watchWith(ptr.To(true))},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			client := fake.NewClientset()
+			if tc.fail {
+				client.PrependReactor("list", "events", func(clienttesting.Action) (bool, runtime.Object, error) {
+					return true, nil, errors.New("the API server is unavailable")
+				})
+				client.PrependWatchReactor("events", func(clienttesting.Action) (bool, watch.Interface, error) {
+					return true, nil, errors.New("the API server is unavailable")
+				})
+			}
+			events := NewEventRecord()
+			err := tc.call(eventsListWatch(client, eventsNamespace, events, func() bool { return tc.listedOnce }))
+			if tc.fail {
+				g.Expect(err).To(MatchError("the API server is unavailable"), "the call's error goes to the informer")
+			} else {
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+			if len(tc.want) == 0 {
+				g.Expect(events.Interruptions()).To(BeEmpty())
+			} else {
+				g.Expect(events.Interruptions()).To(ConsistOf(tc.want))
+			}
+			for _, action := range client.Actions() {
+				g.Expect(action.GetNamespace()).To(Equal(eventsNamespace), "the calls are about the namespace's Events only")
+				g.Expect(action.GetResource().Resource).To(Equal("events"))
+			}
+			g.Expect(client.Actions()).To(HaveLen(1), "one call to the clientset")
+		})
+	}
 }
 
 // TestWatchEventsStops checks the ends of a watch: a first listing that does not complete in time is an error that

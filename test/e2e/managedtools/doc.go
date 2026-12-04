@@ -63,8 +63,11 @@ limitations under the License.
 //     a step's action. A listing misses messages: the event recorder writes the 10th and every later distinct message of
 //     one reason about one object (within 10 minutes of the one before) into one combined event, each overwriting the
 //     one before, and the management cluster deletes an event after an hour. The checks below read their messages from
-//     the record, without the prefix of a combined event. The record is tested against client-go's own recorder and a
-//     fake clientset.
+//     the record, without the prefix of a combined event. The watch's one gap, a listing again when it cannot resume
+//     where it broke off (also after an error inside its stream, such as kube-apiserver's 410 Expired, which client-go's
+//     watch error handler never sees), is kept in the record with the watch's errors, and every check that misses a
+//     message names them. The record is tested against client-go's own recorder and fake clientsets, one of them
+//     streaming its listings as kube-apiserver does.
 //   - The replace requests (replacements.go): the record of CAPIBM's WorkerReplaceRequested and WorkerRemoveRequested
 //     messages by worker, the check that no worker of the CA rotation lane's Manual pool was replaced before the
 //     owner's spec.rollout.after, and the check that each replacement took the path and the update the step expects

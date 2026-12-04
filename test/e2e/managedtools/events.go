@@ -27,9 +27,12 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	coreinformers "k8s.io/client-go/informers/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/utils/ptr"
 )
 
 // This file holds the lanes' record of CAPIBM's events, which every check that reads what an event said takes its
@@ -42,16 +45,20 @@ import (
 //     minutes old, becomes an event of its own whose message reads "(combined from similar events): <message>", and
 //     every later distinct message overwrites that event's message (EventAggregator with defaultAggregateMaxEvents 10
 //     and defaultAggregateIntervalInSeconds 600, k8s.io/client-go v0.36 tools/record/events_cache.go). A rollout emits
-//     one WorkerReplaceRequested or WorkerRemoveRequested message per worker, minutes apart, so from its 10th worker on
-//     a message lives only until the next one. In the IKS lane's runs on IBM Cloud of 2026-12-04 an in-place batch of
-//     two sent its two replaces 0.6 seconds apart, the first one's message was overwritten before any listing saw it,
-//     and the lane's two-at-a-time step failed on a worker CAPIBM had replaced correctly.
+//     one WorkerReplaceRequested or WorkerRemoveRequested message per worker, minutes apart, and the count goes on
+//     across rollouts as long as each message comes less than 10 minutes after the one before: from the 10th such
+//     message about a pool on, a message lives only until the next one, so a rollout that directly follows another of
+//     6 workers is hit from its 4th worker on. In the IKS lane's runs on IBM Cloud of 2026-12-04 the second in-place
+//     rollout's batch of two sent its two replaces (the pool's 11th and 12th such messages) 0.6 seconds apart, the
+//     first one's message was overwritten before any listing saw it, and the lane's two-at-a-time step failed on a
+//     worker CAPIBM had replaced correctly.
 //   - kube-apiserver deletes an event after --event-ttl, one hour by default (also the kind management cluster's),
 //     while a rollout or a CA rotation can take longer.
 //
 // A watch delivers every write of an Event, so WatchEvents records each message an event held, also one overwritten
 // a moment later, and the record keeps it after the event expired. The record strips the combining prefix, so that the
-// checks read every message in the form CAPIBM writes it.
+// checks read every message in the form CAPIBM writes it. The one gap a watch has is a listing again, when it cannot
+// resume where it broke off (WatchEvents); the record names every such listing (Interruptions).
 
 // combinedPrefix is the text client-go's event aggregator puts before the message of an event that combines similar
 // events (EventAggregatorByReasonMessageFunc, k8s.io/client-go tools/record/events_cache.go). The tests pin it against
@@ -123,17 +130,21 @@ func (r *EventRecord) Messages(reasons ...string) []string {
 	return messages
 }
 
-// Interruptions returns the errors the watch reported, each with its time, in order. The watch resumes after an error,
-// but when it has to list the events again, a message that an event held only in between is not in the record; a check
-// that misses a message names them, so that such a gap is not taken for a defect of CAPIBM.
+// Interruptions returns, each with its time and in order, what may have left a gap in the record: every error of a
+// list or watch request of the watch, and every time the watch listed the events again after its first listing
+// because it could not resume where it broke off (WatchEvents). A listing shows each event as it is then, so a message
+// that an event held only between the last change the watch delivered and that listing is not in the record. A check
+// that misses a message names the interruptions (WatchErrorsText), so that such a gap is not taken for a defect of
+// CAPIBM.
 func (r *EventRecord) Interruptions() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.interruptions)
 }
 
-// WatchErrorsText returns Interruptions for a failure message: "no watch error", or "watch errors: " and each error
-// with its time.
+// WatchErrorsText returns Interruptions for a failure message: "no watch error", or "watch errors: " and each
+// interruption with its time. Every interruption follows an error of the watch: client-go lists the events again only
+// after one.
 func (r *EventRecord) WatchErrorsText() string {
 	interruptions := r.Interruptions()
 	if len(interruptions) == 0 {
@@ -142,11 +153,59 @@ func (r *EventRecord) WatchErrorsText() string {
 	return "watch errors: " + strings.Join(interruptions, "; ")
 }
 
-// interrupted keeps one error of the watch.
+// interrupted keeps one interruption of the watch: an error, or a listing again.
 func (r *EventRecord) interrupted(at time.Time, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.interruptions = append(r.interruptions, at.UTC().Format(time.RFC3339)+": "+err.Error())
+}
+
+// eventsListWatch returns the list and watch calls of the Events of namespace for the informer of WatchEvents: the
+// calls client-go's generated Event informer makes (k8s.io/client-go informers/core/v1 NewEventInformerWithOptions),
+// which in addition keep in record every listing that succeeds once listedOnce reports true, as an interruption.
+//
+// client-go's informer lists the events first and then watches them from the version of that listing; when a watch
+// request times out (after 5 to 10 minutes) or the connection breaks, it resumes from the version of the last change
+// it saw, and nothing is lost. It lists the events again only when it cannot resume: after a failed list or watch
+// request, which reaches the watch error handler, and also after a watch that ends with an error inside its stream,
+// which does not (k8s.io/client-go v0.36 tools/cache/reflector.go, Reflector.watch returns nil for it). kube-apiserver
+// ends a watch that way when the version to resume from was compacted (410 Expired; it compacts its history every 5
+// minutes by default, so a watch of a namespace that had no change for longer than that can meet it when its request
+// times out), and on an internal error, which an informer does not retry. Only the listing itself shows that the
+// record may have a gap, so these calls record each one: a list request without a continue token (the later pages of
+// a listing are part of it) and a watch that sends the initial events (sendInitialEvents, client-go's streamed
+// listing, its default against kube-apiserver). A watch that resumes is no listing. A call that fails is no listing
+// either: the listing that follows it is recorded, and its error reaches the watch error handler.
+//
+// Parameters:
+//   - client is the clientset of the management cluster.
+//   - namespace is the namespace of the events.
+//   - record receives the listings again, as interruptions.
+//   - listedOnce reports whether the informer's first listing is done; a listing until then is the first one, no gap.
+func eventsListWatch(client kubernetes.Interface, namespace string, record *EventRecord,
+	listedOnce func() bool) *cache.ListWatch {
+	listedAgain := func(how string) {
+		if listedOnce() {
+			record.interrupted(time.Now(), fmt.Errorf("the watch could not resume and listed the events again (%s); a message "+
+				"that an event held only between the last change the watch delivered and this listing may be missing", how))
+		}
+	}
+	return &cache.ListWatch{
+		ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
+			list, err := client.CoreV1().Events(namespace).List(ctx, options)
+			if err == nil && options.Continue == "" {
+				listedAgain("a list request")
+			}
+			return list, err
+		},
+		WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
+			w, err := client.CoreV1().Events(namespace).Watch(ctx, options)
+			if err == nil && ptr.Deref(options.SendInitialEvents, false) {
+				listedAgain("a streamed listing")
+			}
+			return w, err
+		},
+	}
 }
 
 // WatchEvents starts a watch of the Events of namespace that feeds record until ctx ends or stop is called, and
@@ -155,10 +214,13 @@ func (r *EventRecord) interrupted(at time.Time, err error) {
 // first listing does not complete within syncTimeout.
 //
 // The watch is client-go's informer of core/v1 Events, the kind CAPIBM records: it hands every creation and every
-// change of an Event to record (Observe), in order, and after a broken connection it resumes from the last version it
-// saw, so that nothing is lost. Only when it has to list the events again (the API server no longer holds the version
-// it would resume from) can a message that an event held only in between be missing; the watch's errors are kept in
-// record (Interruptions).
+// change of an Event to record (Observe), in order, and after a broken connection or a timed-out request it resumes
+// from the last version it saw, so that nothing is lost. Only when it cannot resume and lists the events again (for
+// example when the API server no longer holds the version it would resume from: 410 Expired, which kube-apiserver
+// sends inside the watch's stream) can a message that an event held only in between be missing. record keeps every
+// such listing and every error of a list or watch request (Interruptions; eventsListWatch says why the listings are
+// taken from the list and watch calls rather than from client-go's watch error handler, which never sees an error
+// inside a stream).
 //
 // Parameters:
 //   - ctx bounds the watch: it runs until ctx ends.
@@ -189,8 +251,16 @@ func WatchEvents(ctx context.Context, client kubernetes.Interface, namespace str
 		return nil, errors.New("watching events: " + strings.Join(problems, "; "))
 	}
 
-	// No resync: a resync hands the same versions to the handler again, which adds nothing to the record.
-	informer := coreinformers.NewFilteredEventInformer(client, namespace, 0, cache.Indexers{}, nil)
+	// The informer client-go's generated Event informer builds (NewEventInformerWithOptions), with list and watch calls
+	// that record every listing after the first (eventsListWatch). ToListWatcherWithWatchListSemantics asks the clientset
+	// whether it streams its listings, as the generated informer does. No resync (the zero options): a resync hands the
+	// same versions to the handler again, which adds nothing to the record. listedOnce reads informer, which is set
+	// before the informer runs and so before any list or watch call.
+	var informer cache.SharedIndexInformer
+	listedOnce := func() bool { return informer.HasSynced() }
+	informer = cache.NewSharedIndexInformerWithOptions(
+		cache.ToListWatcherWithWatchListSemantics(eventsListWatch(client, namespace, record, listedOnce), client),
+		&corev1.Event{}, cache.SharedIndexInformerOptions{})
 	observe := func(obj any) {
 		if event, ok := obj.(*corev1.Event); ok {
 			record.Observe(event)

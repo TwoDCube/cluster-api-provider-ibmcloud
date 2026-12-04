@@ -151,6 +151,16 @@ const (
 	// (managedLane.watchEvents): the kind management cluster answers within seconds, so two minutes cover a slow API
 	// server and still fail a step whose management cluster does not answer long before its own waits would.
 	eventWatchSyncTimeout = 2 * time.Minute
+	// eventRecordSettle is how long a step reads its event record again after its wait ended, until the step's checks of
+	// the events pass (expectRecordedEvents). CAPIBM sends a rollout's last SurgeCompleted in the reconcile whose status
+	// patch ends the wait (that reconcile clears status.disruption and status.rollout.surgeWorkers), but the event
+	// recorder writes the event from a goroutine of its own, so the API server can have the status first; and the
+	// recorder tries a failed write again, 12 times at most, the first time within 10 seconds and then every 10 seconds
+	// (k8s.io/client-go v0.36 tools/record, maxTriesPerEvent and defaultSleepDuration): its last try starts at most 110
+	// seconds after the first, so two minutes cover the recorder's retries.
+	eventRecordSettle = 2 * time.Minute
+	// eventRecordSettlePoll is the polling interval of that reading; a poll reads only the record in memory.
+	eventRecordSettlePoll = 2 * time.Second
 	// machinePoolRecheck is the timeout of the CAPI framework's own MachinePool wait at the end of the create step. The
 	// lanes wait for the MachinePools themselves just before it (managedControlPlaneWaiters), with an interval taken
 	// where that wait begins and ending machinePoolRecheck before the hard timeout, because the framework takes its
@@ -1636,10 +1646,13 @@ func (l *managedLane) rolloutSurge(specCtx SpecContext) {
 	}, l.intervals("wait-worker-rollout")).Should(Succeed())
 	requests := managedtools.ReplaceRequests{}
 	cycles := managedtools.NewSurgeCycles(rolloutPool.name)
-	recordRolloutEvents(events, requests, workers, cycles)
-	Expect(requests.Check(workers, "by name for the rolling update (RolloutRequested)")).To(Succeed(),
-		"CAPIBM removed every old worker of pool %s by name, never in place (%s)", rolloutPool.name, events.WatchErrorsText())
-	Expect(cycles.Check(2)).To(Succeed(), "the surge cycles of pool %s (%s)", rolloutPool.name, events.WatchErrorsText())
+	// The wait ended on the status of the reconcile that also sends the last cycle's SurgeCompleted.
+	expectRecordedEvents(ctx, events, func(g Gomega) {
+		recordRolloutEvents(events, requests, workers, cycles)
+		g.Expect(requests.Check(workers, "by name for the rolling update (RolloutRequested)")).To(Succeed(),
+			"CAPIBM removed every old worker of pool %s by name, never in place", rolloutPool.name)
+		g.Expect(cycles.Check(2)).To(Succeed(), "the surge cycles of pool %s", rolloutPool.name)
+	})
 	sizes.stopAndExpect("surge recycle of the initial pool", surge)
 	probe.stopAndExpectDrained(ctx, workload, "surge recycle of the initial pool", pins, int(rolloutPool.replicas))
 	deletePinnedPods(ctx, workload, l.intervals("wait-probe")...)
@@ -1822,8 +1835,25 @@ func (l *managedLane) watchEvents(ctx context.Context) *managedtools.EventRecord
 	return events
 }
 
+// expectRecordedEvents runs check, a step's checks of its event record, until they pass, for at most eventRecordSettle
+// (and never past the step's context), and fails the step with the record's watch errors otherwise. A step whose wait
+// ends on a status that CAPIBM writes in the same reconcile as an event it checks (a rollout's last SurgeCompleted)
+// reads the record this way, because the event can reach the API server, and so the watch, a moment after the status;
+// reading the record once right after the wait would fail a correct rollout then. check may record the messages again
+// on every call: the records it fills take each message once (ReplaceRequests.Record, SurgeCycles.Record).
+//
+// Parameters:
+//   - ctx bounds the reading (the step's context).
+//   - events is the step's event record (managedLane.watchEvents).
+//   - check records the messages it needs from events and checks them with g.
+func expectRecordedEvents(ctx context.Context, events *managedtools.EventRecord, check func(g Gomega)) {
+	Eventually(ctx, check).WithTimeout(eventRecordSettle).WithPolling(eventRecordSettlePoll).Should(Succeed(),
+		func() string { return "the step's checks of its events (" + events.WatchErrorsText() + ")" })
+}
+
 // recordRolloutEvents records, from the step's event record, the removals and replaces of workers (ReplaceRequests)
-// and the surge cycles of each pool given (SurgeCycles, each keeping only its own pool's events).
+// and the surge cycles of each pool given (SurgeCycles, each keeping only its own pool's events). Recording the same
+// messages again adds nothing, so a step may call it on every poll (expectRecordedEvents).
 //
 // Parameters:
 //   - events is the step's event record (managedLane.watchEvents).
