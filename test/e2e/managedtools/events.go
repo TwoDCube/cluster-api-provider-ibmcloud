@@ -130,12 +130,14 @@ func (r *EventRecord) Messages(reasons ...string) []string {
 	return messages
 }
 
-// Interruptions returns, each with its time and in order, what may have left a gap in the record: every error of a
-// list or watch request of the watch, and every time the watch listed the events again after its first listing
-// because it could not resume where it broke off (WatchEvents). A listing shows each event as it is then, so a message
-// that an event held only between the last change the watch delivered and that listing is not in the record. A check
-// that misses a message names the interruptions (WatchErrorsText), so that such a gap is not taken for a defect of
-// CAPIBM.
+// Interruptions returns, each with its time and in order, what may have left a gap in the record: every time the watch
+// listed the events again after its first listing because it could not resume where it broke off (WatchEvents), and
+// every error that client-go hands to the watch's error handler, but for an end of file (WatchEvents); the informer
+// lists again after each such error. A listing shows each event as it is then, so a message that an event held only
+// between the last change the watch delivered and that listing is not in the record. Not every failed request is
+// here: client-go handles some failed calls itself, without the handler (eventsListWatch says which), and after each
+// of them it either resumes the watch without a gap or lists again, and that listing is here. A check that misses a
+// message names the interruptions (WatchErrorsText), so that such a gap is not taken for a defect of CAPIBM.
 func (r *EventRecord) Interruptions() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -143,8 +145,10 @@ func (r *EventRecord) Interruptions() []string {
 }
 
 // WatchErrorsText returns Interruptions for a failure message: "no watch error", or "watch errors: " and each
-// interruption with its time. Every interruption follows an error of the watch: client-go lists the events again only
-// after one.
+// interruption with its time. Each interruption is an error of the watch or a listing again, which client-go makes only
+// after one. "no watch error" means that the watch did not list again and that no error reached its error handler, not
+// that every request of the watch succeeded: client-go retries a watch request refused at connect time or answered
+// 429 itself and resumes the watch without a gap (eventsListWatch).
 func (r *EventRecord) WatchErrorsText() string {
 	interruptions := r.Interruptions()
 	if len(interruptions) == 0 {
@@ -164,18 +168,31 @@ func (r *EventRecord) interrupted(at time.Time, err error) {
 // calls client-go's generated Event informer makes (k8s.io/client-go informers/core/v1 NewEventInformerWithOptions),
 // which in addition keep in record every listing that succeeds once listedOnce reports true, as an interruption.
 //
-// client-go's informer lists the events first and then watches them from the version of that listing; when a watch
-// request times out (after 5 to 10 minutes) or the connection breaks, it resumes from the version of the last change
-// it saw, and nothing is lost. It lists the events again only when it cannot resume: after a failed list or watch
-// request, which reaches the watch error handler, and also after a watch that ends with an error inside its stream,
-// which does not (k8s.io/client-go v0.36 tools/cache/reflector.go, Reflector.watch returns nil for it). kube-apiserver
-// ends a watch that way when the version to resume from was compacted (410 Expired; it compacts its history every 5
-// minutes by default, so a watch of a namespace that had no change for longer than that can meet it when its request
-// times out), and on an internal error, which an informer does not retry. Only the listing itself shows that the
-// record may have a gap, so these calls record each one: a list request without a continue token (the later pages of
-// a listing are part of it) and a watch that sends the initial events (sendInitialEvents, client-go's streamed
-// listing, its default against kube-apiserver). A watch that resumes is no listing. A call that fails is no listing
-// either: the listing that follows it is recorded, and its error reaches the watch error handler.
+// client-go's informer lists the events first and then watches them from the version of that listing. What it does
+// when a watch ends or a call fails (k8s.io/client-go v0.36 tools/cache/reflector.go: Reflector's
+// ListAndWatchWithContext, watch, list and watchList, and isWatchErrorRetriable):
+//   - A watch that ends when its request times out (after 5 to 10 minutes) or its connection breaks, a watch request
+//     refused at connect time or answered 429, and a watch that ends with a 429 inside its stream: it resumes from the
+//     version of the last change it saw (after a backoff for a refusal or a 429), and nothing is lost. None of these
+//     reaches the watch error handler.
+//   - Any other failed watch request: its error reaches the watch error handler, and the informer lists again.
+//   - A watch that ends with any other error inside its stream, or that closes within a second without delivering
+//     anything: the informer lists again, and the watch error handler sees nothing (Reflector.watch returns nil).
+//     kube-apiserver ends a watch with an error inside its stream when the version to resume from was compacted (410
+//     Expired; it compacts its history every 5 minutes by default, so a watch of a namespace that had no change for
+//     longer than that can meet it when its request times out), and on an internal error, which an informer does not
+//     retry. A watch that closes at once is how client-go's REST client answers a watch request whose connection ended
+//     or timed out before the response (k8s.io/client-go v0.36 rest/request.go, Request.Watch), not with an error.
+//   - A listing that fails: client-go repeats a list request answered 410 Expired or "too large resource version" once,
+//     from the latest version, and repeats a streamed listing that fails that way, is refused at connect time or is
+//     answered 429; it falls back from any other failed streamed listing to a list request. Only a list request that
+//     still fails hands its error to the watch error handler, and the informer then lists again.
+//
+// Only the listing itself shows that the record may have a gap, so these calls record each one that succeeds: a list
+// request without a continue token (the later pages of a listing are part of it) and a watch that sends the initial
+// events (sendInitialEvents, client-go's streamed listing, its default against kube-apiserver). A watch that resumes is
+// no listing. A call that fails is no listing either: after it client-go resumes or lists, and that listing is
+// recorded.
 //
 // Parameters:
 //   - client is the clientset of the management cluster.
@@ -218,9 +235,9 @@ func eventsListWatch(client kubernetes.Interface, namespace string, record *Even
 // from the last version it saw, so that nothing is lost. Only when it cannot resume and lists the events again (for
 // example when the API server no longer holds the version it would resume from: 410 Expired, which kube-apiserver
 // sends inside the watch's stream) can a message that an event held only in between be missing. record keeps every
-// such listing and every error of a list or watch request (Interruptions; eventsListWatch says why the listings are
-// taken from the list and watch calls rather than from client-go's watch error handler, which never sees an error
-// inside a stream).
+// such listing and every error that reaches client-go's watch error handler but for an end of file (Interruptions;
+// eventsListWatch says which failed calls client-go handles itself without the handler, and why the listings are taken
+// from the list and watch calls rather than from the handler, which never sees an error inside a stream).
 //
 // Parameters:
 //   - ctx bounds the watch: it runs until ctx ends.
@@ -275,7 +292,10 @@ func WatchEvents(ctx context.Context, client kubernetes.Interface, namespace str
 		return nil, fmt.Errorf("watching the Events of namespace %s: %w", namespace, err)
 	}
 	if err := informer.SetWatchErrorHandlerWithContext(func(ctx context.Context, r *cache.Reflector, err error) {
-		// io.EOF is a watch the API server closed normally; the informer resumes it without a gap.
+		// An end of file (io.EOF, bare or wrapped: a request whose connection closed) is not kept as an error, as
+		// client-go's DefaultWatchErrorHandler takes a bare one for a watch closed normally. The informer does not resume
+		// after it all the same: it lists again after every error that reaches this handler, and eventsListWatch records
+		// that listing, so a gap after an end of file is named too.
 		if !errors.Is(err, io.EOF) {
 			record.interrupted(time.Now(), err)
 		}

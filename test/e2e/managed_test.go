@@ -154,10 +154,13 @@ const (
 	// eventRecordSettle is how long a step reads its event record again after its wait ended, until the step's checks of
 	// the events pass (expectRecordedEvents). CAPIBM sends a rollout's last SurgeCompleted in the reconcile whose status
 	// patch ends the wait (that reconcile clears status.disruption and status.rollout.surgeWorkers), but the event
-	// recorder writes the event from a goroutine of its own, so the API server can have the status first; and the
-	// recorder tries a failed write again, 12 times at most, the first time within 10 seconds and then every 10 seconds
-	// (k8s.io/client-go v0.36 tools/record, maxTriesPerEvent and defaultSleepDuration): its last try starts at most 110
-	// seconds after the first, so two minutes cover the recorder's retries.
+	// recorder writes the event from a goroutine of its own, so the API server can have the status first. That goroutine,
+	// one for all of CAPIBM's controllers, writes one event at a time and tries a write at most 12 times (11 retries),
+	// sleeping up to 10 seconds before the first retry and 10 seconds before each later one (k8s.io/client-go v0.36
+	// tools/record, recordToSink with maxTriesPerEvent and defaultSleepDuration). Those sleeps add up to at most 110
+	// seconds, so two minutes cover the retries of a write that fails fast. A write whose tries hang (each until the API
+	// server's request timeout), or an event queued behind another event's retries, can take longer, and the step's
+	// check then fails.
 	eventRecordSettle = 2 * time.Minute
 	// eventRecordSettlePoll is the polling interval of that reading; a poll reads only the record in memory.
 	eventRecordSettlePoll = 2 * time.Second
