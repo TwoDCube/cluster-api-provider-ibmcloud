@@ -560,8 +560,10 @@ evictions, uncordons and IBM calls.
 Events: `DrainStarted`, `DrainCompleted`, `NodeUncordoned`, `WorkerReplaceRequested`, `OperatingSystemChangeRequested`,
 `SurgeRequested`, `WorkerRemoveRequested`, `SurgeCompleted` (Normal); `DrainBlocked`, `DrainTimeoutExceeded`,
 `UnexpectedScaleDownVictim`, `OperatingSystemChangeRefused`, `SurgeRefused`, `SurgeWorkerFailed`, `SurgeWorkerStuck`,
-`SurgeNotApplied`, `SurgeRefillIncomplete` (Warning). From the 10th worker or cycle of a rollout on, a listing of the
-events shows only the latest of these messages, because Kubernetes' event recorder combines similar events;
+`SurgeNotApplied`, `SurgeRefillIncomplete` (Warning). From the 10th distinct message of one of these reasons about a
+pool on, counted across rollouts as long as each comes less than 10 minutes after the one before (so a rollout that
+directly follows another is hit from an earlier worker), a listing of the events shows only the latest message of that
+reason, because Kubernetes' event recorder combines similar events;
 [Conditions, events and annotations](./reference.md#ibmcloudmanagedmachinepool) says how to follow every worker.
 
 ## Things to know

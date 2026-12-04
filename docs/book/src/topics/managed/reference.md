@@ -259,17 +259,19 @@ workers with IBM's state and message, their version and operating system, or the
 `SurgeRefillIncomplete` (a cycle, by its number, ended 60 minutes after its last change of IBM's pool with a zone not
 refilled or a worker of the cycle not available; it names them) (Warning).
 
-A listing of the events does not show every worker of a large rollout. Kubernetes' event recorder (client-go's, which
+A listing of the events does not always show every worker of a rollout. Kubernetes' event recorder (client-go's, which
 CAPIBM's controllers use) combines similar events: of the distinct messages of one reason about one pool object, it
 records the first 9 as events of their own; the 10th, and every later one while the one before is less than 10 minutes
 old, goes into one event whose message reads "(combined from similar events): \<message\>", each overwriting the
 message before it. A rollout sends one `WorkerReplaceRequested` or `WorkerRemoveRequested` per worker, and one
-`SurgeRequested` and `SurgeCompleted` per cycle, minutes apart, so from the 10th worker or cycle on a listing shows only
-the latest; the count starts again after 10 minutes without such an event. The API server also deletes every event after
-its `--event-ttl`, one hour by default. To follow every worker, watch the events while the rollout runs (a watch
-receives each message, also one the next overwrites), read `status.disruption.workerIDs` (the workers of the removal in
-flight) and `status.rollout`, or read the controller log at `--v=1` or higher, which has every event as CAPIBM recorded
-it, before any combining.
+`SurgeRequested` and `SurgeCompleted` per cycle, minutes apart, and the count of each reason goes on across rollouts:
+it starts again only after 10 minutes without such an event about the pool. So from the 10th such message about the
+pool on, a listing shows only the latest of that reason: in a single rollout from its 10th worker or cycle, and in a
+rollout that directly follows another from an earlier one (after a rollout of 6 workers, from the 4th worker). The API
+server also deletes every event after its `--event-ttl`, one hour by default. To follow every worker, watch the events
+while the rollout runs (a watch receives each message, also one the next overwrites), read `status.disruption.workerIDs`
+(the workers of the removal in flight) and `status.rollout`, or read the controller log at `--v=1` or higher, which has
+every event as CAPIBM recorded it, before any combining.
 
 ## Status fields worth knowing
 
