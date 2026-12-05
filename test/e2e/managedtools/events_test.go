@@ -515,10 +515,14 @@ func requestError(cause error) error {
 //     a list request, and a streamed listing answered 410 Expired is repeated: the record holds the listing that
 //     succeeds after the failure, not the failure (and the error that made the watch list, when the handler saw it);
 //   - a list request that ends with an end of file reaches the handler, which does not keep it, and the listing after
-//     it is recorded.
+//     it is recorded;
+//   - a streamed listing whose request opens and whose stream then fails before the bookmark that ends the initial
+//     events is recorded when its request opens, and the list request client-go falls back to is recorded too: two
+//     entries for one listing again.
 //
 // Each case waits until the watch runs again after the failure before it reads the record, so that whatever the
-// failure added to the record is in it by then.
+// failure added to the record is in it by then. TestWatchEventsOverAConnectionThatBreaks covers the ends of a watch
+// whose connection breaks, over a real HTTP/2 connection.
 func TestWatchEventsLeavesOutWhatClientGoHandles(t *testing.T) {
 	anyWatch := func(metav1.ListOptions) bool { return true }
 	streamed := func(options metav1.ListOptions) bool { return ptr.Deref(options.SendInitialEvents, false) }
@@ -586,12 +590,13 @@ func TestWatchEventsLeavesOutWhatClientGoHandles(t *testing.T) {
 		g.Expect(listActions(client)).To(HaveLen(3), "the first listing, the list request that ended and the next listing")
 	})
 
-	// startStreamedWatch starts WatchEvents on a streaming clientset whose nth streamed listing fails with err, ends the
-	// first listing's watch with a 410 Expired inside its stream, so that the informer lists again, and returns the
-	// record, the clientset's streams and a channel that receives a value each time a watch without the initial events
-	// starts.
-	startStreamedWatch := func(t *testing.T, g Gomega, err error) (*EventRecord, func() []*watch.RaceFreeFakeWatcher,
-		<-chan struct{}) {
+	// startStreamedWatch starts WatchEvents on a streaming clientset whose second streamed listing is answered with
+	// answer and err (err fails its request; answer is the stream of a request that opens), ends the first listing's
+	// watch with a 410 Expired inside its stream, so that the informer lists again, and returns the record, the
+	// clientset, the clientset's own streams and a channel that receives a value each time a watch without the initial
+	// events starts.
+	startStreamedWatch := func(t *testing.T, g Gomega, answer watch.Interface, err error) (*EventRecord,
+		streamingClientset, func() []*watch.RaceFreeFakeWatcher, <-chan struct{}) {
 		t.Helper()
 		client, streams := newStreamingClientset()
 		resumed := make(chan struct{}, 16)
@@ -605,7 +610,7 @@ func TestWatchEventsLeavesOutWhatClientGoHandles(t *testing.T) {
 			return false, nil, nil
 		})
 		// The second streamed listing is the first one after the first listing's watch ended.
-		client.PrependWatchReactor("events", answerNth(2, streamed, nil, err))
+		client.PrependWatchReactor("events", answerNth(2, streamed, answer, err))
 		events := NewEventRecord()
 		stop, watchErr := WatchEvents(context.Background(), client, eventsNamespace, events, 10*time.Second)
 		g.Expect(watchErr).NotTo(HaveOccurred())
@@ -613,22 +618,38 @@ func TestWatchEventsLeavesOutWhatClientGoHandles(t *testing.T) {
 		g.Expect(streams()).To(HaveLen(1), "the first listing was a streamed one")
 		status := watchEndStatuses[0].status
 		streams()[0].Error(&status)
-		return events, streams, resumed
+		return events, client, streams, resumed
 	}
 
 	t.Run("a streamed listing that fails", func(t *testing.T) {
 		g := NewWithT(t)
 		failed := apierrors.NewInternalError(errors.New("the streamed listing failed"))
-		events, streams, resumed := startStreamedWatch(t, g, failed)
+		events, _, streams, resumed := startStreamedWatch(t, g, nil, failed)
 		g.Eventually(resumed, 10*time.Second).Should(Receive(), "the watch after the list request client-go fell back to")
 		g.Expect(events.Interruptions()).To(ConsistOf(relistedInterruption("a list request")),
 			"only the list request after the failed streamed listing")
 		g.Expect(streams()).To(HaveLen(1), "no second stream: the streamed listing failed")
 	})
 
+	t.Run("a streamed listing whose stream fails before its bookmark", func(t *testing.T) {
+		g := NewWithT(t)
+		// The request opens; its stream's first event is a 500, before any initial event and the bookmark.
+		failing := watch.NewRaceFreeFake()
+		status := watchEndStatuses[1].status
+		failing.Error(&status)
+		events, client, streams, resumed := startStreamedWatch(t, g, failing, nil)
+		g.Eventually(resumed, 10*time.Second).Should(Receive(), "the watch after the list request client-go fell back to")
+		g.Expect(events.Interruptions()).To(HaveExactElements(relistedInterruption("a streamed listing"),
+			relistedInterruption("a list request")), "the streamed listing when its request opened, then the list "+
+			"request client-go fell back to when its stream failed: two entries for one listing again")
+		g.Expect(listActions(client.Clientset)).To(HaveLen(1), "one list request, the fallback (the first listing was "+
+			"a streamed one)")
+		g.Expect(streams()).To(HaveLen(1), "the failing stream is the test's own answer, no stream of the clientset's")
+	})
+
 	t.Run("a streamed listing answered 410 Expired", func(t *testing.T) {
 		g := NewWithT(t)
-		events, streams, _ := startStreamedWatch(t, g, expired)
+		events, _, streams, _ := startStreamedWatch(t, g, nil, expired)
 		g.Eventually(streams, 10*time.Second).Should(HaveLen(2), "client-go repeated the streamed listing")
 		// The informer watches on in the repeated listing's stream: what that stream delivers is recorded.
 		streams()[1].Add(&corev1.Event{ObjectMeta: metav1.ObjectMeta{Namespace: eventsNamespace,

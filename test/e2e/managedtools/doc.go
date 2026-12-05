@@ -61,7 +61,7 @@ limitations under the License.
 //     each kept worker left alone, wherever the scheduler put the spread probe's pods.
 //   - The event record (events.go): every message the Events of the lane's namespace held, from a watch started before
 //     a step's action. A listing misses messages: the event recorder writes the 10th and every later distinct message of
-//     one reason about one object (within 10 minutes of the one before) into one combined event, each overwriting the
+//     one reason about one object (within 10 minutes of the one before) into a combined event, each overwriting the
 //     one before, and the management cluster deletes an event after an hour. The checks below read their messages from
 //     the record, without the prefix of a combined event. The watch's one gap, a listing again when it cannot resume
 //     where it broke off (also after an error inside its stream, such as kube-apiserver's 410 Expired, which client-go's

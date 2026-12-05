@@ -154,13 +154,15 @@ const (
 	// eventRecordSettle is how long a step reads its event record again after its wait ended, until the step's checks of
 	// the events pass (expectRecordedEvents). CAPIBM sends a rollout's last SurgeCompleted in the reconcile whose status
 	// patch ends the wait (that reconcile clears status.disruption and status.rollout.surgeWorkers), but the event
-	// recorder writes the event from a goroutine of its own, so the API server can have the status first. That goroutine,
-	// one for all of CAPIBM's controllers, writes one event at a time and tries a write at most 12 times (11 retries),
-	// sleeping up to 10 seconds before the first retry and 10 seconds before each later one (k8s.io/client-go v0.36
-	// tools/record, recordToSink with maxTriesPerEvent and defaultSleepDuration). Those sleeps add up to at most 110
-	// seconds, so two minutes cover the retries of a write that fails fast. A write whose tries hang (each until the API
-	// server's request timeout), or an event queued behind another event's retries, can take longer, and the step's
-	// check then fails.
+	// recorder writes the event from a goroutine of its own, so the API server can have the status first. Each sink
+	// goroutine of the broadcaster cmd/main.go passes writes the events of all CAPIBM controllers one at a time (with
+	// --leader-elect, as deployed, there are two: controller-runtime v0.24's cluster and manager recorder providers each
+	// start a sink on that broadcaster, and whichever write lands first is recorded); a sink tries a write at most 12
+	// times (11 retries), sleeping up to 10 seconds before the first retry and 10 seconds before each later one
+	// (k8s.io/client-go v0.36 tools/record, recordToSink with maxTriesPerEvent and defaultSleepDuration). Those sleeps add
+	// up to at most 110 seconds, so two minutes cover the retries of a write that fails fast. A write whose tries hang
+	// (each until the API server's request timeout), or an event queued behind another event's retries, can take longer,
+	// and the step's check then fails.
 	eventRecordSettle = 2 * time.Minute
 	// eventRecordSettlePoll is the polling interval of that reading; a poll reads only the record in memory.
 	eventRecordSettlePoll = 2 * time.Second
@@ -1741,7 +1743,7 @@ func (l *managedLane) rolloutInPlaceTwo(specCtx SpecContext) {
 	probe := startDisruptionProbe(ctx, workload)
 	// The in-place step just before this one replaced the pool's 6 workers minutes earlier, so this step's replaces are
 	// the 7th to 12th WorkerReplaceRequested messages about the pool, each less than 10 minutes after the one before:
-	// the event recorder writes the 10th to 12th into one combined event, each overwriting the one before, a batch's two
+	// the event recorder writes the 10th to 12th into a combined event, each overwriting the one before, a batch's two
 	// replaces less than a second apart. A listing missed the 11th in the lane's runs on IBM Cloud of 2026-12-04; the
 	// watch records each (managedtools.EventRecord).
 	events := l.watchEvents(ctx)

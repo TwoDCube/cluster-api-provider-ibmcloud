@@ -31,7 +31,7 @@ import (
 // the surge path, the default ("asked IBM to remove worker <id> of pool <pool> by name for the rolling update
 // (<reason>)"; the surge workers come on IBM's update). A listing of the namespace's events misses some of them: from
 // the 10th distinct message of one reason about one pool on (while the one before is less than 10 minutes old), the
-// event recorder writes each message into one combined event, overwriting the one before, and the kind management
+// event recorder writes each message into a combined event, overwriting the one before, and the kind management
 // cluster deletes an event after an hour. So the lanes take the messages from a watch of the events started
 // before the step's action (EventRecord, WatchEvents in events.go), record those naming the step's workers
 // (ReplaceRequests.Record), and check the record afterwards (ReplaceRequests.Check).

@@ -44,14 +44,17 @@ import (
 //     messages as events of their own; the 10th distinct message, while the previous similar event is less than 10
 //     minutes old, becomes an event of its own whose message reads "(combined from similar events): <message>", and
 //     every later distinct message overwrites that event's message (EventAggregator with defaultAggregateMaxEvents 10
-//     and defaultAggregateIntervalInSeconds 600, k8s.io/client-go v0.36 tools/record/events_cache.go). A rollout emits
-//     one WorkerReplaceRequested or WorkerRemoveRequested message per worker, minutes apart, and the count goes on
-//     across rollouts as long as each message comes less than 10 minutes after the one before: from the 10th such
-//     message about a pool on, a message lives only until the next one, so a rollout that directly follows another of
-//     6 workers is hit from its 4th worker on. In the IKS lane's runs on IBM Cloud of 2026-12-04 the second in-place
-//     rollout's batch of two sent its two replaces (the pool's 11th and 12th such messages) 0.6 seconds apart, the
-//     first one's message was overwritten before any listing saw it, and the lane's two-at-a-time step failed on a
-//     worker CAPIBM had replaced correctly.
+//     and defaultAggregateIntervalInSeconds 600, k8s.io/client-go v0.36 tools/record/events_cache.go). CAPIBM's
+//     manager, deployed with --leader-elect, hands every event to two writers that each combine on their own
+//     (controller-runtime v0.24 starts a second one on the broadcaster that cmd/main.go passes once the leader election
+//     records its first event), so there are two such combined events, both with the latest message; the record keeps
+//     it once. A rollout emits one WorkerReplaceRequested or WorkerRemoveRequested message per worker, minutes apart,
+//     and the count goes on across rollouts as long as each message comes less than 10 minutes after the one before:
+//     from the 10th such message about a pool on, a message lives only until the next one, so a rollout that directly
+//     follows another of 6 workers is hit from its 4th worker on. In the IKS lane's runs on IBM Cloud of 2026-12-04 the
+//     second in-place rollout's batch of two sent its two replaces (the pool's 11th and 12th such messages) 0.6
+//     seconds apart, the first one's message was overwritten before any listing saw it, and the lane's two-at-a-time
+//     step failed on a worker CAPIBM had replaced correctly.
 //   - kube-apiserver deletes an event after --event-ttl, one hour by default (also the kind management cluster's),
 //     while a rollout or a CA rotation can take longer.
 //
@@ -133,11 +136,13 @@ func (r *EventRecord) Messages(reasons ...string) []string {
 // Interruptions returns, each with its time and in order, what may have left a gap in the record: every time the watch
 // listed the events again after its first listing because it could not resume where it broke off (WatchEvents), and
 // every error that client-go hands to the watch's error handler, but for an end of file (WatchEvents); the informer
-// lists again after each such error. A listing shows each event as it is then, so a message that an event held only
-// between the last change the watch delivered and that listing is not in the record. Not every failed request is
-// here: client-go handles some failed calls itself, without the handler (eventsListWatch says which), and after each
-// of them it either resumes the watch without a gap or lists again, and that listing is here. A check that misses a
-// message names the interruptions (WatchErrorsText), so that such a gap is not taken for a defect of CAPIBM.
+// lists again after each such error. A streamed listing is named as soon as its request opens, so one whose stream then
+// fails is named along with the listing that follows it (eventsListWatch). A listing shows each event as it is then,
+// so a message that an event held only between the last change the watch delivered and that listing is not in the
+// record. Not every failed request is here: client-go handles some failed calls itself, without the handler
+// (eventsListWatch says which), and after each of them it either resumes the watch without a gap or lists again, and
+// that listing is here. A check that misses a message names the interruptions (WatchErrorsText), so that such a gap is
+// not taken for a defect of CAPIBM.
 func (r *EventRecord) Interruptions() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -166,12 +171,13 @@ func (r *EventRecord) interrupted(at time.Time, err error) {
 
 // eventsListWatch returns the list and watch calls of the Events of namespace for the informer of WatchEvents: the
 // calls client-go's generated Event informer makes (k8s.io/client-go informers/core/v1 NewEventInformerWithOptions),
-// which in addition keep in record every listing that succeeds once listedOnce reports true, as an interruption.
+// which in addition keep in record every listing once listedOnce reports true, as an interruption.
 //
 // client-go's informer lists the events first and then watches them from the version of that listing. What it does
 // when a watch ends or a call fails (k8s.io/client-go v0.36 tools/cache/reflector.go: Reflector's
 // ListAndWatchWithContext, watch, list and watchList, and isWatchErrorRetriable):
-//   - A watch that ends when its request times out (after 5 to 10 minutes) or its connection breaks, a watch request
+//   - A watch that ends when its request times out (after 5 to 10 minutes) or its connection is closed or reset (an end
+//     of file, a reset, or the API server's GOAWAY: k8s.io/apimachinery util/net IsProbableEOF), a watch request
 //     refused at connect time or answered 429, and a watch that ends with a 429 inside its stream: it resumes from the
 //     version of the last change it saw (after a backoff for a refusal or a 429), and nothing is lost. None of these
 //     reaches the watch error handler.
@@ -181,18 +187,27 @@ func (r *EventRecord) interrupted(at time.Time, err error) {
 //     kube-apiserver ends a watch with an error inside its stream when the version to resume from was compacted (410
 //     Expired; it compacts its history every 5 minutes by default, so a watch of a namespace that had no change for
 //     longer than that can meet it when its request times out), and on an internal error, which an informer does not
-//     retry. A watch that closes at once is how client-go's REST client answers a watch request whose connection ended
-//     or timed out before the response (k8s.io/client-go v0.36 rest/request.go, Request.Watch), not with an error.
+//     retry. Over HTTP/2, which client-go speaks with kube-apiserver, a connection that stops answering (a network
+//     partition, a host that is gone) ends a watch the same way: client-go's HTTP/2 health check
+//     (k8s.io/apimachinery util/net with golang.org/x/net http2: a ping after 30 seconds without a frame, given up
+//     after 15 more) closes it with "http2: client connection lost", which is neither an end of file nor a timeout, so
+//     the watch's stream decoder (k8s.io/apimachinery watch StreamWatcher) passes it on as a 500 inside the stream; so
+//     does any other such stream error, for example an HTTP/2 stream reset. A watch that closes at once is how
+//     client-go's REST client answers a watch request whose connection ended or timed out before the response
+//     (k8s.io/client-go v0.36 rest/request.go, Request.Watch), not with an error.
 //   - A listing that fails: client-go repeats a list request answered 410 Expired or "too large resource version" once,
 //     from the latest version, and repeats a streamed listing that fails that way, is refused at connect time or is
 //     answered 429; it falls back from any other failed streamed listing to a list request. Only a list request that
 //     still fails hands its error to the watch error handler, and the informer then lists again.
 //
-// Only the listing itself shows that the record may have a gap, so these calls record each one that succeeds: a list
-// request without a continue token (the later pages of a listing are part of it) and a watch that sends the initial
-// events (sendInitialEvents, client-go's streamed listing, its default against kube-apiserver). A watch that resumes is
-// no listing. A call that fails is no listing either: after it client-go resumes or lists, and that listing is
-// recorded.
+// Only the listing itself shows that the record may have a gap, so these calls record each one: a list request that
+// succeeds without a continue token (the later pages of a listing are part of it), and a watch that sends the initial
+// events (sendInitialEvents, client-go's streamed listing, its default against kube-apiserver) as soon as its request
+// opens, before its stream has delivered the listing. If that stream fails before the bookmark that ends the initial
+// events, client-go repeats the streamed listing or falls back to a list request, and that listing is recorded too:
+// two entries for one listing again (accepted: both name the same gap, and the calls need not follow the stream). A
+// watch that resumes is no listing. A request that fails is no listing either: after it client-go resumes or lists,
+// and that listing is recorded.
 //
 // Parameters:
 //   - client is the clientset of the management cluster.
@@ -231,10 +246,11 @@ func eventsListWatch(client kubernetes.Interface, namespace string, record *Even
 // first listing does not complete within syncTimeout.
 //
 // The watch is client-go's informer of core/v1 Events, the kind CAPIBM records: it hands every creation and every
-// change of an Event to record (Observe), in order, and after a broken connection or a timed-out request it resumes
-// from the last version it saw, so that nothing is lost. Only when it cannot resume and lists the events again (for
-// example when the API server no longer holds the version it would resume from: 410 Expired, which kube-apiserver
-// sends inside the watch's stream) can a message that an event held only in between be missing. record keeps every
+// change of an Event to record (Observe), in order. After a timed-out request or a connection that was closed or reset
+// it resumes from the last version it saw, so that nothing is lost; after a connection that stopped answering it lists
+// the events again (eventsListWatch). Only when it cannot resume and lists the events again (after such a connection,
+// or when the API server no longer holds the version it would resume from: 410 Expired, which kube-apiserver sends
+// inside the watch's stream) can a message that an event held only in between be missing. record keeps every
 // such listing and every error that reaches client-go's watch error handler but for an end of file (Interruptions;
 // eventsListWatch says which failed calls client-go handles itself without the handler, and why the listings are taken
 // from the list and watch calls rather than from the handler, which never sees an error inside a stream).
