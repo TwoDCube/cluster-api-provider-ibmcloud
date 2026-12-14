@@ -146,7 +146,7 @@ variables:
   # page of the managed Kubernetes book), and, for the lane's own bucket listing, at least the Reader service access
   # role, which a platform role does not include (IBM: https://cloud.ibm.com/docs/cloud-object-storage?topic=cloud-object-storage-iam).
   COS_INSTANCE_CRN: "${COS_INSTANCE_CRN:-}"
-  # How the ROKS lane's control plane references that instance (spec.openShift.imageRegistry.cos.reference), so that
+  # How the ROKS lane's control plane references that instance (spec.imageRegistry.cos.reference), so that
   # one run exercises one of CAPIBM's lookups on IBM Cloud: "crn" (default) COS_INSTANCE_CRN itself, "id" its GUID
   # (taken from the CRN), "name" COS_INSTANCE_NAME, which must name that instance in IBMCLOUD_RESOURCE_GROUP_ID (CAPIBM
   # looks a name up there). The lane sets the template variables COS_INSTANCE and COS_INSTANCE_REFERENCE from them, and
@@ -171,7 +171,7 @@ variables:
   # The ROKS templates read it into the control plane's spec.deletion.registryBucket (default Retain). The ROKS lane
   # deletes its cluster with Delete, so that its DELETE asks IBM to delete the cluster's registry bucket and its service
   # key too, and checks that IBM did (COS_INSTANCE_CRN above); the lane stops before it creates anything when it is not
-  # Delete. The IKS templates do not read it: IKS clusters have no registry bucket.
+  # Delete. The IKS templates do not read it: IBM creates no registry bucket for an IKS cluster today.
   DELETION_REGISTRY_BUCKET: "Delete"
   # Image of the PodDisruptionBudget probe pods (test/e2e/data/managed); it needs a POSIX shell. The default is pulled
   # over public egress, which OUTBOUND_TRAFFIC_PROTECTION Disabled allows, so the workers' subnets need a public

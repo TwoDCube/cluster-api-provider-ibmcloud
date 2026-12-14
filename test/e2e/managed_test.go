@@ -804,9 +804,9 @@ func (l *managedLane) create(specCtx SpecContext) {
 		Expect(cp.Spec.Deletion.RegistryBucket).To(Equal(controlplanev1.RegistryBucketDelete),
 			"spec.deletion.registryBucket of the control plane: the lane's cluster must be deleted with Delete (%s)",
 			managedtools.RegistryBucketVariable)
-		Expect(cp.Spec.OpenShift.ImageRegistry.COS).To(Equal(controlplanev1.COSInstanceSource{
+		Expect(cp.Spec.ImageRegistry.COS).To(Equal(controlplanev1.COSInstanceSource{
 			Type: controlplanev1.SourceTypeReference, Reference: l.cosReference.Identifier()}),
-			"spec.openShift.imageRegistry.cos of the control plane: the flavor must render the reference %s chose (%s)",
+			"spec.imageRegistry.cos of the control plane: the flavor must render the reference %s chose (%s)",
 			managedtools.COSReferenceVariable, l.cosReference)
 		// The create carried the CRN of status.cosInstance; it must be the instance whose buckets the registry bucket
 		// check lists, whichever identifier the reference uses.

@@ -29,7 +29,7 @@ import (
 
 // This file is the registry bucket check of the ROKS lane.
 //
-// A ROKS cluster on VPC is created with a Cloud Object Storage instance (openShift.imageRegistry.cos, which the ROKS
+// A ROKS cluster on VPC is created with a Cloud Object Storage instance (spec.imageRegistry.cos, which the ROKS
 // lane points at COS_INSTANCE_CRN by CRN, GUID or name, cosreference.go), and IBM creates a bucket in that instance to
 // back the cluster's internal image registry. Deleting the cluster keeps the bucket and everything in it unless the
 // DELETE carries deleteOpenShiftRegistryCOSBucket=true, which asks IBM to delete the bucket and its service key. The
@@ -57,7 +57,7 @@ const COSInstanceCRNVariable = "COS_INSTANCE_CRN"
 const registryBucketPrefix = "roks-"
 
 // cosInstanceCRNPattern is the rule of the IBMCloudManagedControlPlane API for
-// spec.openShift.imageRegistry.cos.reference.crn (api/managed/controlplane/v1alpha1), so that the lane refuses a CRN
+// spec.imageRegistry.cos.reference.crn (api/managed/controlplane/v1alpha1), so that the lane refuses a CRN
 // before it creates anything that the API server would refuse later. It admits no white space, so a value with a
 // trailing newline is refused too.
 var cosInstanceCRNPattern = regexp.MustCompile(`^crn:v1:[^:\s]+:[^:\s]+:cloud-object-storage:[^:\s]+:a/[^:\s]+:[^:\s]+::$`)
@@ -87,7 +87,7 @@ type BucketLister interface {
 }
 
 // ValidateCOSInstanceCRN returns an error unless crn has the form of a Cloud Object Storage instance CRN: the form that
-// the IBMCloudManagedControlPlane API accepts for openShift.imageRegistry.cos.reference.crn,
+// the IBMCloudManagedControlPlane API accepts for spec.imageRegistry.cos.reference.crn,
 // crn:v1:<cname>:<ctype>:cloud-object-storage:<location>:a/<account ID>:<instance GUID>:: (cosInstanceCRNPattern), so
 // neither a bucket CRN nor one of another service.
 //

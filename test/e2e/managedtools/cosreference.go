@@ -25,7 +25,7 @@ import (
 
 // This file selects how the ROKS lane's control plane references its registry instance. The lane always knows the
 // instance by its CRN (COSInstanceCRNVariable), because the registry bucket check lists that instance's buckets; the
-// control plane may reference the same instance by CRN, by GUID or by name (spec.openShift.imageRegistry.cos.reference),
+// control plane may reference the same instance by CRN, by GUID or by name (spec.imageRegistry.cos.reference),
 // and CAPIBM resolves the reference through the Resource Controller. A run selects the field with COSReferenceVariable,
 // so that one lane exercises each path on IBM Cloud by a variable alone, and the lane then checks that the control
 // plane resolved the reference to COS_INSTANCE_CRN (status.cosInstance), which proves that a name or a GUID found the
@@ -33,14 +33,14 @@ import (
 
 const (
 	// COSReferenceVariable is the e2e configuration variable that selects the field of
-	// spec.openShift.imageRegistry.cos.reference the ROKS lane's control plane sets: crn (the default), id or name.
+	// spec.imageRegistry.cos.reference the ROKS lane's control plane sets: crn (the default), id or name.
 	COSReferenceVariable = "E2E_MANAGED_COS_REFERENCE"
 	// COSInstanceNameVariable is the e2e configuration variable with the name of the instance COS_INSTANCE_CRN, in the
 	// lane's resource group (IBMCLOUD_RESOURCE_GROUP_ID); only E2E_MANAGED_COS_REFERENCE=name reads it.
 	COSInstanceNameVariable = "COS_INSTANCE_NAME"
 
 	// templateCOSInstanceVariable and templateCOSReferenceVariable are the variables the ROKS flavor templates read into
-	// spec.openShift.imageRegistry.cos.reference: the value and the field it goes into.
+	// spec.imageRegistry.cos.reference: the value and the field it goes into.
 	templateCOSInstanceVariable  = "COS_INSTANCE"
 	templateCOSReferenceVariable = "COS_INSTANCE_REFERENCE"
 )
@@ -54,7 +54,7 @@ const (
 
 // COSReference is how the ROKS lane's control plane references the registry instance.
 type COSReference struct {
-	// Field is the field of spec.openShift.imageRegistry.cos.reference: COSReferenceCRN, COSReferenceID or
+	// Field is the field of spec.imageRegistry.cos.reference: COSReferenceCRN, COSReferenceID or
 	// COSReferenceName.
 	Field string
 	// Value is the value of that field.
@@ -99,7 +99,7 @@ func (r COSReference) ClusterctlVariables() map[string]string {
 	return map[string]string{templateCOSReferenceVariable: r.Field, templateCOSInstanceVariable: r.Value}
 }
 
-// Identifier returns spec.openShift.imageRegistry.cos.reference as the flavors render it from ClusterctlVariables, for
+// Identifier returns spec.imageRegistry.cos.reference as the flavors render it from ClusterctlVariables, for
 // the lane's check of the created control plane.
 func (r COSReference) Identifier() controlplanev1.COSInstanceIdentifier {
 	switch r.Field {

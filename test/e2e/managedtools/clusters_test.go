@@ -184,7 +184,8 @@ func TestClusterServiceDeleteCluster(t *testing.T) {
 		{name: "IKS, Retain asks IBM to keep the storage", options: iks(kubernetesservice.RetainPersistentStorage),
 			wantQuery: "deleteResources=false"},
 		// The janitor and the backstop ask IBM to delete the storage of every e2e cluster they delete, so that no run
-		// leaves billed volumes behind; an IKS cluster has no registry bucket, so its DELETE names none.
+		// leaves billed volumes behind; IBM creates no registry bucket for an IKS cluster today, so its DELETE names
+		// none.
 		{name: "IKS, Delete asks IBM to delete the storage", options: iks(kubernetesservice.DeletePersistentStorage),
 			wantQuery: "deleteResources=true"},
 		// For a ROKS cluster they also ask IBM to delete its registry bucket, which the ROKS lane then checks.
