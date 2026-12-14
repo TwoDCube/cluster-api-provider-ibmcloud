@@ -90,16 +90,23 @@ None of these makes an IBM call. Once the IBM cluster exists the marker is ignor
 
 The message names the field and the fix: an invalid cluster name, pod or service ranges outside IBM's rules, an initial
 pool whose replicas are not a multiple of its zones or below the create minimum (at least 1 worker per zone, and 2
-workers in total on ROKS), a zone that is not in the `IBMCloudManagedCluster`, `entitlement` on IKS, or an IBM 400 or
-422 answer such as `P4102` (subnet not found) or `E7278` (IBM cannot use the Cloud Object Storage instance CAPIBM sent,
-which the message names from `status.cosInstance`; check that it is a standard-plan instance). For any other
+workers in total on ROKS), a zone that is not in the `IBMCloudManagedCluster`, or an IBM 400 or 422 answer such as
+`P4102` (subnet not found) or `E7278` (IBM requires a Cloud Object Storage instance for the cluster's registry, as it
+does for an OpenShift cluster on VPC today: `spec.imageRegistry` cannot be added after creation, so delete the
+`Cluster` and create it again with `spec.imageRegistry.cos` set on its control plane, as the ROKS templates do; IBM's
+refusal created nothing. Or IBM cannot use the instance CAPIBM sent, which the message names from
+`status.cosInstance`; check that it is a standard-plan instance). For any other
 IBM 400 or 422 answer the message names IBM's code and the `IBMCreateRefused` event carries IBM's description, and it
-names the settings IBM checks only at create that the request carried, such as the initial pool's `spec.operatingSystem`
-(an operating system IBM does not offer for the version is refused this way). A request with
-`spec.openShift.networkPlugin: OVNKubernetes` is refused by IBM when the initial pool's workers are not RHCOS: omit the
-initial pool's `spec.operatingSystem` or set it to `RHCOS`; with that plugin CAPIBM itself refuses a zone subnet in
-100.64.0.0/16, 100.88.0.0/16 or 169.254.64.0/18, which OVN-Kubernetes uses on IBM Cloud
-([Container network plugin](./creating-a-cluster.md#container-network-plugin-openshift)). Security groups IBM cannot
+names the settings IBM checks only at create that the request carried: the initial pool's `spec.operatingSystem` (an
+operating system IBM does not offer for the version is refused this way) and `spec.entitlement`, and
+`spec.networkPlugin`. CAPIBM does not check these against IBM's offer for the distribution or the version; IBM's
+answer decides. IBM documents `spec.networkPlugin: OVNKubernetes` today only for OpenShift 4.20 and later with RHCOS
+workers; whether IBM refuses it elsewhere or ignores it is not verified (a value IBM ignored shows in
+`status.networkPlugin`). On ROKS with that plugin, omit the initial pool's `spec.operatingSystem` or set it to
+`RHCOS`; a different plugin needs a new `Cluster`, because `spec.networkPlugin` cannot change. With that plugin CAPIBM itself refuses a
+zone subnet in 100.64.0.0/16, 100.88.0.0/16 or 169.254.64.0/18, which OVN-Kubernetes uses on IBM Cloud, whatever the
+distribution; neither that subnet nor the plugin can change, so the fix is a new `Cluster`
+([Container network plugin](./creating-a-cluster.md#container-network-plugin)). Security groups IBM cannot
 apply are refused the same way; the message then names the groups of the `IBMCloudManagedCluster`.
 CAPIBM checks again every 15 minutes, and at once when you change the `IBMCloudManagedControlPlane`, an
 `IBMCloudManagedMachinePool` of the Cluster or the spec of one of its `MachinePool`s (for example `spec.replicas` of the
@@ -117,9 +124,10 @@ creation), so delete the `Cluster` and create it again with `spec.ibmCloudCluste
 
 ### COSInstanceNotFound, COSInstanceNameAmbiguous, COSInstanceWrongService or COSInstanceNotActive
 
-On OpenShift the control plane looks up `spec.openShift.imageRegistry.cos` through the Resource Controller before it
-sends the create, and sends none while the reference does not name one active Cloud Object Storage instance
-([The registry instance](./creating-a-cluster.md#the-registry-instance-openshift)). Compare the reference with what IBM
+When `spec.imageRegistry` is set, whatever the distribution, the control plane looks up `spec.imageRegistry.cos`
+through the Resource Controller before it sends the create, and sends none while the reference does not name one
+active Cloud Object Storage instance
+([The registry instance](./creating-a-cluster.md#the-registry-instance)). Compare the reference with what IBM
 lists:
 
 ```console

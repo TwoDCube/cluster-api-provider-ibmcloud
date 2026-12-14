@@ -56,13 +56,12 @@ Rules checked before any IBM call (each a `WorkerPoolReady=False` reason, see th
   is not verified yet, and the same spec must mean the same on create and on update.
 * Every zone must be a zone of the `IBMCloudManagedCluster` (`UnknownZone`, or `WaitingForInfrastructure` while it is
   being resolved).
-* `entitlement` is OpenShift only (`InvalidForDistribution`).
-* On an OpenShift cluster with OVN-Kubernetes, no subnet of the pool's zones may overlap 100.64.0.0/16, 100.88.0.0/16
-  or 169.254.64.0/18 (`SubnetOverlapsNetworkPlugin`; unlike the rules above, checked only when CAPIBM is about to
-  create the pool, after it listed the IBM pools, so an existing pool is not affected): OVN-Kubernetes uses these
-  ranges on IBM Cloud, and pod networking to and from workers there would fail. The control plane checked the zones the
-  `IBMCloudManagedCluster` had at create; this check covers a zone added later
-  ([Container network plugin](./creating-a-cluster.md#container-network-plugin-openshift)).
+* On a cluster with OVN-Kubernetes, whatever the distribution, no subnet of the pool's zones may overlap
+  100.64.0.0/16, 100.88.0.0/16 or 169.254.64.0/18 (`SubnetOverlapsNetworkPlugin`; unlike the rules above, checked only
+  when CAPIBM is about to create the pool, after it listed the IBM pools, so an existing pool is not affected):
+  OVN-Kubernetes uses these ranges on IBM Cloud, and pod networking to and from workers there would fail. The control
+  plane checked the zones the `IBMCloudManagedCluster` had at create; this check covers a zone added later
+  ([Container network plugin](./creating-a-cluster.md#container-network-plugin)).
 * No other `IBMCloudManagedMachinePool` of the Cluster may use the same `poolName` (`PoolNameConflict` on **every**
   object that claims it; none of them creates, sizes or publishes the IBM pool while more than one claims it).
   `poolName` is immutable, so a claimant cannot be renamed: delete all but one of them
@@ -77,6 +76,12 @@ Rules checked before any IBM call (each a `WorkerPoolReady=False` reason, see th
   grow, shrink, replace, a change of the operating system and pool removal; on `unsupported`: "upgrade the control plane
   first"), every other state allows them, `unavailable` and IBM's update states included, as the IKS API team
   confirmed; the reason is `WaitingForClusterState`. Deleting the whole Cluster is not affected.
+
+No rule checks `entitlement` against the cluster's distribution: which clusters accept it is IBM's offer (OpenShift
+pools today). CAPIBM sends it whenever it is set, and IBM's refusal of the pool's create is reported like any other:
+`WorkerPoolReady` with `IBMAPIError`, whose message names `spec.entitlement` among the fields to check, or, for the
+initial pool, `IBMClusterProvisioned` of the control plane with `InvalidConfiguration`, whose message names it among
+the settings IBM checks only at create.
 
 The flavor and the zones cannot change. To change them, add a new pool and then remove the old one (in GitOps, in two
 commits; see [GitOps](./gitops.md#changing-a-pool-flavor)). The operating system can change in place

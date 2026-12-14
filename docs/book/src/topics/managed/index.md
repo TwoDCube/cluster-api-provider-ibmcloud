@@ -132,6 +132,6 @@ control plane's `spec.version`, the minor you asked for (`1.36`), not the versio
 * [GitOps](./gitops.md): what to keep in Git, prune protection for pools, unsafe sync settings.
 * [clusterctl move](./clusterctl-move.md): moving managed clusters and the binding proof.
 * [Deleting a cluster](./deleting.md): deletion order, what CAPIBM asks IBM to delete with the cluster (its persistent
-  storage and, for ROKS, its registry bucket, as `spec.deletion` says) and what stays in your VPC.
+  storage and, when the control plane names one, its registry bucket, as `spec.deletion` says) and what stays in your VPC.
 * [Troubleshooting](./troubleshooting.md): symptoms, causes and fixes.
 * [Conditions, events and annotations](./reference.md): every reason, event and annotation.

@@ -146,12 +146,14 @@ type templateRendering struct {
 	// outboundTrafficProtection is the control plane's spec.outboundTrafficProtection: Enabled, IBM's default, unless the
 	// rendering asks for Disabled.
 	outboundTrafficProtection controlplanev1.OutboundTrafficProtectionPolicy
-	// cosReference is spec.openShift.imageRegistry.cos.reference of the ROKS flavors: the name COS_INSTANCE gives unless the
-	// rendering sets COS_INSTANCE_REFERENCE; unused by the IKS flavors.
+	// cosReference is spec.imageRegistry.cos.reference of the ROKS flavors: the name COS_INSTANCE gives unless the
+	// rendering sets COS_INSTANCE_REFERENCE; unused by the IKS flavors, which set no spec.imageRegistry because IBM
+	// requires registry storage only for OpenShift clusters today.
 	cosReference controlplanev1.COSInstanceIdentifier
 	// registryBucket is the control plane's spec.deletion.registryBucket: Retain in the ROKS flavors unless the rendering
 	// asks for Delete, so that a cluster from an unmodified template never loses its registry's images, and never set in
-	// the IKS flavors, whose clusters have no registry bucket (the API refuses the field there).
+	// the IKS flavors, whose clusters IBM creates without a registry bucket today (the API accepts the field there too,
+	// and CAPIBM would send it).
 	registryBucket controlplanev1.RegistryBucketPolicy
 }
 
@@ -304,7 +306,7 @@ func TestManagedTemplatesCOSReference(t *testing.T) {
 
 				objects := renderManagedTemplate(g, raw, want.variables)
 				rendered := decodeManagedTemplate(g, objects)
-				g.Expect(rendered.controlPlane.Spec.OpenShift.ImageRegistry.COS).To(Equal(controlplanev1.COSInstanceSource{
+				g.Expect(rendered.controlPlane.Spec.ImageRegistry.COS).To(Equal(controlplanev1.COSInstanceSource{
 					Type: controlplanev1.SourceTypeReference, Reference: tc.reference}))
 				expectManagedTemplateTopology(g, flavor, want, rendered)
 				expectManagedTemplateAdmitted(t, want, objects)
@@ -326,7 +328,7 @@ func TestManagedTemplatesCOSReference(t *testing.T) {
 					refused = err
 				}
 			}
-			g.Expect(refused).To(MatchError(ContainSubstring(`unknown field "spec.openShift.imageRegistry.cos.reference.guid"`)))
+			g.Expect(refused).To(MatchError(ContainSubstring(`unknown field "spec.imageRegistry.cos.reference.guid"`)))
 		})
 	}
 }
@@ -785,9 +787,9 @@ func expectManagedTemplateTopology(g *WithT, flavor managedTemplateFlavor, want 
 		OutboundTrafficProtection: want.outboundTrafficProtection,
 	}
 	if flavor.distribution == controlplanev1.DistributionOpenShift {
-		wantControlPlane.OpenShift = controlplanev1.OpenShiftSpec{ImageRegistry: controlplanev1.ImageRegistrySpec{
+		wantControlPlane.ImageRegistry = controlplanev1.ImageRegistrySpec{
 			COS: controlplanev1.COSInstanceSource{Type: controlplanev1.SourceTypeReference, Reference: want.cosReference},
-		}}
+		}
 	}
 	g.Expect(r.controlPlane.Name).To(Equal(controlPlaneNameFor(name)))
 	g.Expect(r.controlPlane.Spec).To(Equal(wantControlPlane), "%s must render this control plane; no template sets "+

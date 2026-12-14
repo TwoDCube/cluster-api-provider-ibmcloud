@@ -13,8 +13,8 @@ Cluster API deletes the `MachinePool`s first, then the control plane, then the `
 2. **Control plane** (`Deleting=True` with these reasons): CAPIBM checks once more that the IBM cluster is the one this
    control plane created or proved (the same binding checks as always), records the time and sends **one** `DELETE`
    (`DeletionRequested`), which asks IBM to keep or delete the cluster's persistent storage as
-   [`spec.deletion.persistentStorage`](#persistent-storage) says and, for ROKS, its registry bucket as
-   [`spec.deletion.registryBucket`](#registry-bucket) says, then waits while IBM deletes it
+   [`spec.deletion.persistentStorage`](#persistent-storage) says and, when the control plane names one, its registry
+   bucket as [`spec.deletion.registryBucket`](#registry-bucket) says, then waits while IBM deletes it
    (`WaitingForIBMDeletion`). IBM answers `204` at once and stops listing the cluster about 5 minutes later on both
    distributions. If IBM still does not show the cluster as deleting 10 minutes after the request, CAPIBM sends the
    `DELETE` again. When the cluster is gone, CAPIBM emits the Warning event `LeftoverResources` (below) and removes the
@@ -117,7 +117,7 @@ and leaves the share ([IBM: Managing file shares](https://cloud.ibm.com/docs/vpc
 
 On VPC, `Delete` asks for nothing else: IBM removes subnets with a cluster only on classic infrastructure
 ([IBM: Removing clusters](https://cloud.ibm.com/docs/containers?topic=containers-remove)), and CAPIBM never deletes VPC
-resources. Neither value decides about the ROKS registry bucket:
+resources. Neither value decides about the registry bucket:
 [`spec.deletion.registryBucket`](#registry-bucket) does.
 
 The field is mutable; the templates set it from `DELETION_PERSISTENT_STORAGE` (default `Retain`). CAPIBM reads it each
@@ -137,7 +137,7 @@ change the event still names what the `DELETE` asked for, not the new value.
 ## Registry bucket
 
 For ROKS, IBM creates a bucket for the cluster's internal image registry in the Cloud Object Storage instance of
-`spec.openShift.imageRegistry.cos`, together with a service key that gives the cluster access to it. IBM names the
+`spec.imageRegistry.cos`, together with a service key that gives the cluster access to it. IBM names the
 bucket `roks-<clusterID>-<suffix>` (observed on IBM Cloud, for example `roks-dc3n7nkf024gfd3v55f0-c451`).
 `spec.deletion.registryBucket` of the `IBMCloudManagedControlPlane` says what CAPIBM asks IBM to do with them when
 CAPIBM deletes the IBM cluster:
@@ -158,9 +158,13 @@ delete the cluster"
 CAPIBM sends `Retain` as no parameter, the form observed to keep the bucket (below); the CLI asks for the same default
 with an explicit `deleteOpenShiftRegistryCOSBucket=false`.
 
-The field is for OpenShift only: an IKS cluster has no registry bucket, and the API refuses the field on a control
-plane with `distribution: Kubernetes`. It is independent of `persistentStorage`, so either one can be `Retain` while
-the other is `Delete`. IBM deletes the bucket and the service key itself; CAPIBM never calls Cloud Object Storage.
+Which clusters have a registry bucket is IBM's business, and CAPIBM does not tie the field to a distribution: it
+sends the choice whenever the field is set, for either distribution. IBM creates no registry bucket for an IKS cluster
+today, so the IKS templates do not set the field. What IBM answers to `Delete` for a cluster without a registry bucket
+is **not verified** yet: should IBM refuse that `DELETE`, the `Deleting` condition names IBM's HTTP status and code
+while CAPIBM sends the `DELETE` again every 10 minutes, and says that the `DELETE` asked IBM to delete the registry
+bucket; setting the field to `Retain`, or removing it, lets the next `DELETE` through. The field is independent of `persistentStorage`, so either one can be `Retain` while the other
+is `Delete`. IBM deletes the bucket and the service key itself; CAPIBM never calls Cloud Object Storage.
 IBM documents one Cloud Object Storage role for the registry, the **Administrator** platform role on the instance,
 which the [IAM permissions](./prerequisites.md#iam-permissions) ask for; it documents no role of its own for deleting
 the bucket and the service key.
@@ -204,7 +208,8 @@ kubectl delete cluster my-roks -n default
 
 CAPIBM only **references** your VPC, so some resources remain after the IBM cluster is deleted. The
 `LeftoverResources` event lists them by name and says what CAPIBM's `DELETE` asked IBM to do with the cluster's
-storage and, for ROKS, with its registry bucket.
+storage and, when the control plane names a registry bucket (`spec.imageRegistry` or
+`spec.deletion.registryBucket`, whatever the distribution), with that bucket.
 
 **Kept on purpose:**
 
@@ -212,10 +217,13 @@ storage and, for ROKS, with its registry bucket.
   VPC Block volumes, VPC File shares and VPC Block snapshots. With `Delete`, the storage that IBM does not delete:
   statically provisioned storage and, as observed, that of storage classes with `reclaimPolicy: Retain` and VPC Block
   snapshots ([above](#what-ibm-deletes)).
-* For ROKS with `spec.deletion.registryBucket: Retain` (the default), the internal registry bucket
-  `roks-<clusterID>-*` in your Cloud Object Storage instance, with its images and its service key: CAPIBM's `DELETE`
-  does not ask IBM to delete them, and keeping them is IBM's default. Delete them yourself when you no longer need the
-  registry's images, or set `Delete` before you delete the Cluster ([above](#registry-bucket)).
+* For a control plane whose `spec.imageRegistry` names the Cloud Object Storage instance (the ROKS templates set it),
+  with `spec.deletion.registryBucket: Retain` (the default), the internal registry bucket `roks-<clusterID>-*` in that
+  instance, with its images and its service key: CAPIBM's `DELETE` does not ask IBM to delete them, and keeping them
+  is IBM's default. Delete them yourself when you no longer need the registry's images, or set `Delete` before you
+  delete the Cluster ([above](#registry-bucket)). A control plane that sets only `spec.deletion.registryBucket` names
+  no instance, so the event names only the choice the `DELETE` carried and claims no bucket: IBM creates none for an
+  IKS cluster today; for a ROKS cluster, look for `roks-<clusterID>-*` in the instance the cluster was created with.
 
 The event names only what CAPIBM asked for, never what IBM did with the storage or the registry bucket; it names what
 the last `DELETE` carried as `status.deletionRequest` recorded it, also when `spec.deletion` was changed afterwards.
@@ -224,7 +232,8 @@ tell a `DELETE` that IBM accepted from one that IBM refused (for example with `4
 elsewhere. So when CAPIBM sent a `DELETE`, the event adds that whoever deleted the cluster decided what happened to its
 storage (and registry bucket) if that `DELETE` failed or the cluster was deleted elsewhere. If the IBM cluster was
 deleted outside CAPIBM before CAPIBM sent any `DELETE`, for example in the IBM Cloud console, the event says that
-whoever deleted the cluster decided what happened to its storage and, for ROKS, to its registry bucket, which it names.
+whoever deleted the cluster decided what happened to its storage and, when the control plane names one, to its registry
+bucket, which it names by its pattern when `spec.imageRegistry` names the instance.
 
 **Removed by IKS within about 10 minutes** of the cluster's disappearance (measured on IKS: all were gone at the first
 sample 10 minutes after the 404, while nothing else in the VPC changed for 3 hours; on ROKS 4.22 the load balancers

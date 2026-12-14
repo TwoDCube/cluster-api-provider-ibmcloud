@@ -28,7 +28,7 @@ any IBM call.
 
 For ROKS use `--flavor managed-roks`, `ROKS_VERSION` (for example `4.21`) and `COS_INSTANCE=<name-of-your-cos-instance>`
 in the resource group, or `COS_INSTANCE_REFERENCE=crn` with its CRN, or `COS_INSTANCE_REFERENCE=id` with its GUID
-([The registry instance](#the-registry-instance-openshift)).
+([The registry instance](#the-registry-instance)).
 
 > **Working from the main branch?** Replace `--flavor managed-iks` with
 > `--from ./templates/cluster-template-managed-iks.yaml` (see [Troubleshooting](../../user/troubleshooting.md)).
@@ -56,10 +56,10 @@ with a shorter name.
    VPC and lies in that zone) and the security groups of `spec.securityGroups`, if any, before anything is billed, and
    sets `NetworkReady=True`. Nothing is created in your VPC.
 2. The control plane finds the cluster's initial worker pool (the one pool with `spec.creation: WithCluster`, below),
-   on OpenShift looks up the registry instance of `spec.openShift.imageRegistry.cos` and records it in
-   `status.cosInstance` ([The registry instance](#the-registry-instance-openshift)), checks that IBM offers
+   looks up the registry instance of `spec.imageRegistry.cos`, when it is set, and records it in
+   `status.cosInstance` ([The registry instance](#the-registry-instance)), checks that IBM offers
    `spec.version`, records the create attempt in its status and sends one `createCluster` request, which carries the
-   initial pool and the create-only settings: outbound traffic protection, security groups and, on OpenShift, the
+   initial pool and the create-only settings: outbound traffic protection, security groups and, when they are set, the
    registry instance's CRN and the network plugin (below). Event `SuccessfulCreateIBMCluster`.
 3. IBM provisions the control plane. The endpoint and the kubeconfig become available 16 to 25 minutes after the
    request; the control plane then sets `spec.controlPlaneEndpoint`, writes the `<cluster>-kubeconfig` Secret after
@@ -268,37 +268,56 @@ cluster keeps the groups IBM applied at create and the list cannot change. CAPIB
 security group.
 Security groups for single pools are not supported.
 
-## Container network plugin (OpenShift)
+## Container network plugin
 
-A Red Hat OpenShift on IBM Cloud cluster runs Calico by default. From OpenShift 4.20 on, IBM offers OVN-Kubernetes for
-VPC clusters with RHCOS workers (IBM's default operating system on ROKS). `spec.openShift.networkPlugin` chooses it:
+`spec.networkPlugin` asks IBM for a container network plugin by IBM's name for it. Which plugins IBM offers, and for
+which distribution, version and workers, is IBM's to decide, and CAPIBM does not check it: it sends the value whenever
+it is set, for either distribution, and IBM's answer to the create decides. Today IBM runs Calico by default, and
+documents OVN-Kubernetes (`OVNKubernetes`) for Red Hat OpenShift on IBM Cloud clusters on VPC from OpenShift 4.20 on,
+with RHCOS workers (IBM's default operating system on ROKS):
 
 ```yaml
 spec:
-  openShift:
-    networkPlugin: OVNKubernetes   # Calico or OVNKubernetes; omitted means IBM's default (Calico)
+  networkPlugin: OVNKubernetes   # IBM's name: Calico or OVNKubernetes today; omitted means IBM's default (Calico today)
 ```
 
-IBM sets the plugin only when it creates the cluster, so the field is immutable, and it cannot be added or removed
-after creation; omitted is not the same as `Calico`, because IBM chooses then. The API server rejects
-`OVNKubernetes` for a `version` below 4.20. With OVN-Kubernetes, no subnet of the VPC may overlap 100.64.0.0/16,
-100.88.0.0/16 or 169.254.64.0/18, which OVN-Kubernetes uses on IBM Cloud, or pod networking fails; CAPIBM refuses to
-create the cluster when a zone subnet of the `IBMCloudManagedCluster` overlaps them (`InvalidConfiguration`), and it
-refuses to create a worker pool in a zone added later whose subnet overlaps them (`WorkerPoolReady` `False` with
-`SubnetOverlapsNetworkPlugin`), so choose the subnet of every zone you add with that in mind. IBM
-refuses OVN-Kubernetes for workers that are not RHCOS: `IBMClusterProvisioned` is `False` with `InvalidConfiguration`
-and IBM's code, its message names the initial pool's `spec.operatingSystem` as the field to omit or set to `RHCOS`, and
-the `IBMCreateRefused` event carries IBM's description. So with OVN-Kubernetes, omit `spec.operatingSystem` of the
-initial pool (IBM's default on ROKS is RHCOS) or set it to `RHCOS`. `status.networkPlugin` shows the plugin IBM
-reports. See IBM's
+The API server checks only the form of the value, the form of IBM's names: a letter, then letters and digits, at
+most 32 characters (so `OVN-Kubernetes`, the spelling with a dash, is refused). A plugin IBM adds later needs no change
+of CAPIBM. IBM sets the plugin only when it creates the cluster, so the field is immutable, and it cannot be added or
+removed after creation; omitted is not the same as `Calico`, because IBM chooses then.
+
+What IBM does with a plugin it does not document for the cluster, for example OVN-Kubernetes on an IKS cluster,
+before OpenShift 4.20 or with workers that are not RHCOS, is **not verified**: IBM may refuse the create or ignore the
+value. A refusal shows on `IBMClusterProvisioned`, `False` with `InvalidConfiguration` and IBM's code; its message
+names `spec.networkPlugin` among the settings IBM checks only at create (for `OVNKubernetes` with what IBM documents
+for it and the initial pool's `spec.operatingSystem` as the field that chooses the workers' operating system), and the
+`IBMCreateRefused` event carries IBM's description. A value IBM ignored shows in `status.networkPlugin`, which reports
+the plugin IBM runs; CAPIBM does not compare it with `spec.networkPlugin`, so check it after the create. On ROKS with
+OVN-Kubernetes, omit `spec.operatingSystem` of the initial pool (IBM's default on ROKS is RHCOS) or set it to
+`RHCOS`. The plugin cannot change after the create, so a cluster that needs another one is a new Cluster.
+
+With OVN-Kubernetes, whatever the distribution, no subnet of the VPC may overlap 100.64.0.0/16, 100.88.0.0/16 or
+169.254.64.0/18, which OVN-Kubernetes uses on IBM Cloud, or pod networking fails. This is the one check CAPIBM makes,
+because it is about your subnets, not about IBM's offer: CAPIBM refuses to create the cluster when a zone subnet of the
+`IBMCloudManagedCluster` overlaps them (`InvalidConfiguration`; neither the subnet of a zone nor `spec.networkPlugin`
+can change, so the fix is a new Cluster with other subnets or another plugin), and it refuses to create a worker pool
+in a zone added later whose subnet overlaps them (`WorkerPoolReady` `False` with `SubnetOverlapsNetworkPlugin`), so
+choose the subnet of every zone you add with that in mind. The check takes `OVNKubernetes` in any case (for example
+`ovnkubernetes`), because the API server admits such a spelling and whether IBM accepts it is not verified. `status.networkPlugin` shows the plugin IBM reports. See IBM's
 [Selecting a container network interface](https://cloud.ibm.com/docs/openshift?topic=openshift-cni).
 
-## The registry instance (OpenShift)
+## The registry instance
 
-IBM keeps the internal image registry of an OpenShift cluster on VPC in a bucket of a standard Cloud Object Storage
-instance, and refuses a ROKS create without one (`E7278`). `spec.openShift.imageRegistry.cos` references an existing
-instance; CAPIBM never creates, changes or deletes it. Like the VPC of the `IBMCloudManagedCluster`, the reference has a
-`type`, today only `Reference`, and names the instance by exactly one of:
+`spec.imageRegistry.cos` names a standard Cloud Object Storage instance for the cluster's internal image registry,
+in which IBM creates the registry's bucket. Which distribution needs, accepts or ignores it is IBM's to decide, and
+CAPIBM does not check it: it resolves the reference and sends the instance's CRN whenever the field is set, for either
+distribution. Today IBM keeps the internal image registry of an OpenShift cluster on VPC in such a bucket, and refuses
+a ROKS create without an instance (`IBMClusterProvisioned` `False` with `InvalidConfiguration`, IBM code `E7278`), so
+the ROKS templates always set it; the IKS templates do not. `spec.imageRegistry` cannot be added after the control
+plane is created, so after that refusal, which creates nothing, the message asks for a new Cluster whose control plane
+sets `spec.imageRegistry.cos`.
+CAPIBM never creates, changes or deletes the instance. Like the VPC of the `IBMCloudManagedCluster`, the reference has
+a `type`, today only `Reference`, and names the instance by exactly one of:
 
 * `name`: the instance's name in the IBM cluster's resource group (`spec.resourceGroup` of the
   `IBMCloudManagedCluster`). IBM keeps instance names unique neither in an account nor in a resource group, so a name
@@ -313,7 +332,7 @@ An instance of another resource group is referenced by `crn` or `id`. The templa
 `COS_INSTANCE` and `COS_INSTANCE_REFERENCE` (`name` when omitted):
 
 ```yaml
-openShift:
+spec:
   imageRegistry:
     cos:
       type: Reference
@@ -336,7 +355,8 @@ is `False`, `status.cosInstance` is cleared, and nothing is created:
 | `COSInstanceNotActive` | the instance is `provisioning` or `pre_provisioning` (waited for; IBM lists a new instance as `pre_provisioning` for seconds, observed on IBM Cloud), or in another state than `active`, for example `inactive`, `pending_reclamation` (a deleted instance, which `ibmcloud resource reclamation-restore` restores during IBM's reclamation period) or `removed` (a deleted instance IBM reclaimed, which nothing restores: reference another one) | every minute while it provisions, else every 15 minutes |
 | `PermissionDenied` | IBM answered 403: the credentials need the Viewer role on the instance (`status.cosInstance` is kept) | every 15 minutes |
 
-`imageRegistry` is immutable, because IBM attaches the instance only when it creates the cluster: fix the instance in
+`imageRegistry` is immutable, and it cannot be added or removed after creation, because IBM attaches the instance only
+when it creates the cluster: fix the instance in
 IBM Cloud (create, rename or restore it, or grant the role), or delete the control plane and its Cluster, which is safe
 while no create was sent, and create them with another reference. Once the cluster exists CAPIBM never looks the
 reference up again, so renaming the instance later changes nothing in CAPIBM; IBM's registry needs the instance for the
@@ -377,19 +397,19 @@ management cluster's network, which certificate it serves, and what is verified.
 
 ## ROKS specifics
 
-* `spec.openShift.imageRegistry.cos` is required and immutable (IBM rejects a ROKS cluster on VPC without it, `E7278`):
-  a reference by name, CRN or GUID ([The registry instance](#the-registry-instance-openshift)). The CAPIBM service ID
-  needs the Cloud Object Storage Administrator platform role on the instance, the role IBM documents for the registry
+* `spec.imageRegistry.cos` is immutable, and IBM refuses a ROKS cluster on VPC without it today (`E7278`): a reference
+  by name, CRN or GUID ([The registry instance](#the-registry-instance)). The CAPIBM service ID needs the Cloud
+  Object Storage Administrator platform role on the instance, the role IBM documents for the registry
   ([IAM permissions](./prerequisites.md#iam-permissions)).
 * Worker flavors need at least 4 vCPU and 16 GB memory (for example `bx2.4x16`; some regions offer only newer flavor
   families, Montreal for example `bxf.4x16`).
 * `entitlement: OCPEntitled` on a pool marks it as covered by an existing OpenShift entitlement (Cloud Pak); it is
-  OpenShift only and immutable.
+  immutable. IBM offers it for OpenShift pools today; CAPIBM sends it whenever it is set and leaves the decision to IBM.
 * OperatorHub and public registries need public egress: a public gateway on the subnets and
   `spec.outboundTrafficProtection: Disabled` ([Outbound traffic protection](#outbound-traffic-protection)). Without a
   public gateway, IBM reports the ingress as `critical`, which CAPIBM ignores.
-* The container network plugin is Calico unless `spec.openShift.networkPlugin` asks for OVN-Kubernetes (OpenShift 4.20
-  and later; [Container network plugin](#container-network-plugin-openshift)).
+* The container network plugin is Calico unless `spec.networkPlugin` asks IBM for another one, such as OVN-Kubernetes,
+  which IBM offers today from OpenShift 4.20 on ([Container network plugin](#container-network-plugin)).
 * A pool without `spec.operatingSystem` gets IBM's default worker operating system (RHCOS on ROKS 4.21, Ubuntu 24 on IKS
   1.36); [Worker pools](./worker-pools.md#the-worker-operating-system) explains how to choose or change it, and why RHEL
   is not the way forward on OpenShift.
