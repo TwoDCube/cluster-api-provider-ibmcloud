@@ -472,7 +472,8 @@ type CreateWorkerPoolRequest struct {
 	// Zones lists the zones and the subnet of each; they are created with the pool in the same call. Required, at least
 	// one, no zone twice.
 	Zones []ZoneSubnet
-	// Entitlement is "" or "ocp_entitled" (ROKS with an OpenShift entitlement).
+	// Entitlement is "" or "ocp_entitled" (a pool covered by an existing OpenShift licence; IBM offers it for OpenShift
+	// pools today, and IBM decides).
 	Entitlement string
 	// OperatingSystem is IBM's operating system for the pool's workers, for example "UBUNTU_24_64" or "RHCOS"
 	// (IBMCloudManagedMachinePool spec.operatingSystem). "" sends none, and IBM applies its default for the cluster
@@ -674,7 +675,6 @@ var operatingSystemForm = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
 // maxOperatingSystemLength is the MaxLength of IBMCloudManagedMachinePool spec.operatingSystem.
 const maxOperatingSystemLength = 32
 
-// operatingSystemProblem returns what is wrong with an operating system name, with the accepted form, or "" when it is
 // networkPluginProblem returns what is wrong with the network plugin name of a create request, with the accepted form,
 // or "" when it is fine. "" is fine: it sends none, and IBM picks its default. Only the form is checked: which plugins
 // IBM offers, and for which distribution, version and workers, changes with IBM's releases, and IBM decides what happens
@@ -691,6 +691,7 @@ func networkPluginProblem(value string) string {
 		NetworkPluginOVNKubernetes)
 }
 
+// operatingSystemProblem returns what is wrong with an operating system name, with the accepted form, or "" when it is
 // fine. Only the form is checked: IBM's list of operating systems changes with its releases, and IBM refuses a name it
 // does not offer.
 //
