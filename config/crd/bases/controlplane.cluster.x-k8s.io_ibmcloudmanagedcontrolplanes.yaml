@@ -185,8 +185,7 @@ spec:
                       deleted in an unhealthy state may remain. So after a deletion with Delete, check for remaining volumes, file
                       shares and snapshots, and delete those you no longer need: they are billed. On VPC, Delete asks for nothing else:
                       IBM deletes subnets with a cluster only on classic infrastructure, and CAPIBM never deletes VPC resources.
-                      Neither value deletes the OpenShift registry bucket in the Cloud Object Storage instance: registryBucket decides
-                      about that.
+                      Neither value deletes the registry bucket in the Cloud Object Storage instance: registryBucket decides about that.
                       CAPIBM reads this field each time it sends IBM's DELETE, so set it before the Cluster is deleted: a change made
                       after CAPIBM sent its DELETE takes effect only if CAPIBM sends the DELETE again, which it does when IBM does not
                       show the cluster as deleting 10 minutes later. status.deletionRequest records what the last DELETE carried.
@@ -197,10 +196,15 @@ spec:
                   registryBucket:
                     description: |-
                       registryBucket is Retain (also when omitted) or Delete: what CAPIBM asks IBM to do with the bucket of the
-                      cluster's internal image registry when it deletes the IBM cluster. IBM creates that bucket, named
-                      roks-<cluster ID>-<suffix>, in the Cloud Object Storage instance of openShift.imageRegistry.cos, together with a
-                      service key for it. OpenShift only: an IKS cluster has no registry bucket, and the field is refused with
-                      distribution Kubernetes.
+                      cluster's internal image registry when it deletes the IBM cluster. IBM creates that bucket, together with a
+                      service key for it, in the Cloud Object Storage instance of spec.imageRegistry.cos (for an OpenShift cluster IBM
+                      was observed to name it roks-<cluster ID>-<suffix>). Which clusters have a registry bucket is IBM's business, and
+                      CAPIBM does not check it: it sends the choice whenever this field is set, for either distribution, and for a
+                      control plane with spec.imageRegistry also when it is omitted (as Retain). Today IBM creates a registry bucket for
+                      an OpenShift cluster, which needs the instance, and none for an IKS cluster. Not yet verified against IBM Cloud:
+                      what IBM answers to Delete for a cluster without a registry bucket; should IBM refuse that DELETE, the Deleting
+                      condition names IBM's HTTP status and code while CAPIBM sends the DELETE again every 10 minutes, and setting this
+                      field to Retain, or removing it, lets the next DELETE through without the parameter.
                       Retain asks IBM to keep the bucket: CAPIBM sends IBM's DELETE without deleteOpenShiftRegistryCOSBucket, which is
                       IBM's default: without it IBM keeps the bucket and its service key. IBM's API has the same default as the IBM
                       Cloud CLI (confirmed by the IKS API team, 2026-11-28), whose `cluster rm -f` (without prompts) keeps them unless
@@ -303,112 +307,114 @@ spec:
                   rule: self.matches('^[a-zA-Z][a-zA-Z0-9._-]*$')
                 - message: ibmCloudClusterName is immutable
                   rule: self == oldSelf
-              openShift:
-                description: openShift holds ROKS-only settings. Required for, and
-                  only valid with, distribution OpenShift.
+              imageRegistry:
+                description: |-
+                  imageRegistry configures the storage of the cluster's internal image registry: the Cloud Object Storage instance
+                  that CAPIBM names to IBM when it creates the cluster, and in which IBM creates the registry bucket. Whether a
+                  distribution needs, accepts or ignores registry storage is IBM's offer, and CAPIBM does not check it: CAPIBM
+                  resolves the reference and sends the instance's CRN whenever this field is set, for either distribution, and
+                  IBM's answer decides. Today IBM requires such an instance for an OpenShift (ROKS) cluster on VPC and refuses the
+                  create without it (HTTP 400, E7278), which IBMClusterProvisioned reports as InvalidConfiguration, so set it on
+                  every OpenShift control plane whose IBM cluster CAPIBM is to create (the ROKS templates do). Immutable, and it
+                  cannot be added or removed after creation: IBM attaches the instance only when it creates the cluster, so after
+                  such a refusal, which creates nothing, the fix is a new Cluster whose control plane sets it.
                 properties:
-                  imageRegistry:
+                  cos:
                     description: |-
-                      imageRegistry configures the storage of the OpenShift internal image registry. Required: IBM rejects a ROKS
-                      create on VPC without a Cloud Object Storage instance (HTTP 400, E7278). Immutable: IBM attaches it only at
-                      creation.
+                      cos is the existing standard Cloud Object Storage instance in which IBM creates the registry bucket, referenced by
+                      exactly one of its CRN, its GUID or its name. CAPIBM looks the reference up when it creates the cluster, checks
+                      that it names one active Cloud Object Storage instance, records it in status.cosInstance and sends its CRN to IBM.
+                      When the cluster is deleted, IBM keeps or deletes the bucket as spec.deletion.registryBucket says (kept when
+                      omitted).
                     properties:
-                      cos:
-                        description: |-
-                          cos is the existing standard Cloud Object Storage instance in which IBM creates the registry bucket, referenced by
-                          exactly one of its CRN, its GUID or its name. CAPIBM looks the reference up when it creates the cluster, checks
-                          that it names one active Cloud Object Storage instance, records it in status.cosInstance and sends its CRN to IBM.
-                          When the cluster is deleted, IBM keeps or deletes the bucket as spec.deletion.registryBucket says (kept when
-                          omitted).
+                      reference:
+                        description: reference identifies the existing instance by
+                          exactly one of crn, id or name.
+                        minProperties: 1
                         properties:
-                          reference:
-                            description: reference identifies the existing instance
-                              by exactly one of crn, id or name.
-                            minProperties: 1
-                            properties:
-                              crn:
-                                description: |-
-                                  crn is the CRN of the instance, for example
-                                  crn:v1:bluemix:public:cloud-object-storage:global:a/<account ID>:<instance GUID>:: (ibmcloud resource
-                                  service-instance <name> shows it as ID). A bucket CRN, which ends in :bucket:<bucket name>, is refused.
-                                maxLength: 512
-                                minLength: 1
-                                type: string
-                                x-kubernetes-validations:
-                                - message: 'crn must be the CRN of a Cloud Object
-                                    Storage instance, crn:v1:<cname>:<ctype>:cloud-object-storage:<location>:a/<account
-                                    ID>:<instance GUID>:: (a bucket CRN or the CRN
-                                    of another service is refused)'
-                                  rule: self.matches('^crn:v1:[^:]+:[^:]+:cloud-object-storage:[^:]+:a/[^:]+:[^:]+::$')
-                              id:
-                                description: |-
-                                  id is the GUID of the instance, 36 lower-case characters, for example 1a2b3c4d-0000-4000-8000-0123456789ab
-                                  (ibmcloud resource service-instance <name> shows it as GUID; what it shows as ID is the CRN, which goes in crn).
-                                maxLength: 36
-                                minLength: 36
-                                type: string
-                                x-kubernetes-validations:
-                                - message: id must be the GUID of a Cloud Object Storage
-                                    instance, 36 lower-case characters such as 1a2b3c4d-0000-4000-8000-0123456789ab;
-                                    a CRN goes in crn
-                                  rule: self.matches('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
-                              name:
-                                description: |-
-                                  name is the name of the instance in the IBM cluster's resource group. 256 characters at most, a bound of this API,
-                                  not IBM's rule.
-                                maxLength: 256
-                                minLength: 1
-                                type: string
-                            type: object
-                            x-kubernetes-validations:
-                            - message: exactly one of crn, id or name must be specified
-                              rule: '(has(self.crn) ? 1 : 0) + (has(self.id) ? 1 :
-                                0) + (has(self.name) ? 1 : 0) == 1'
-                          type:
+                          crn:
                             description: |-
-                              type is Reference: an existing standard Cloud Object Storage instance, which CAPIBM never creates, changes or
-                              deletes.
-                            enum:
-                            - Reference
+                              crn is the CRN of the instance, for example
+                              crn:v1:bluemix:public:cloud-object-storage:global:a/<account ID>:<instance GUID>:: (ibmcloud resource
+                              service-instance <name> shows it as ID). A bucket CRN, which ends in :bucket:<bucket name>, is refused.
+                            maxLength: 512
+                            minLength: 1
                             type: string
-                        required:
-                        - type
+                            x-kubernetes-validations:
+                            - message: 'crn must be the CRN of a Cloud Object Storage
+                                instance, crn:v1:<cname>:<ctype>:cloud-object-storage:<location>:a/<account
+                                ID>:<instance GUID>:: (a bucket CRN or the CRN of
+                                another service is refused)'
+                              rule: self.matches('^crn:v1:[^:]+:[^:]+:cloud-object-storage:[^:]+:a/[^:]+:[^:]+::$')
+                          id:
+                            description: |-
+                              id is the GUID of the instance, 36 lower-case characters, for example 1a2b3c4d-0000-4000-8000-0123456789ab
+                              (ibmcloud resource service-instance <name> shows it as GUID; what it shows as ID is the CRN, which goes in crn).
+                            maxLength: 36
+                            minLength: 36
+                            type: string
+                            x-kubernetes-validations:
+                            - message: id must be the GUID of a Cloud Object Storage
+                                instance, 36 lower-case characters such as 1a2b3c4d-0000-4000-8000-0123456789ab;
+                                a CRN goes in crn
+                              rule: self.matches('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+                          name:
+                            description: |-
+                              name is the name of the instance in the IBM cluster's resource group. 256 characters at most, a bound of this API,
+                              not IBM's rule.
+                            maxLength: 256
+                            minLength: 1
+                            type: string
                         type: object
                         x-kubernetes-validations:
-                        - message: reference is required when type is Reference, and
-                            forbidden otherwise
-                          rule: 'self.type == ''Reference'' ? has(self.reference)
-                            : !has(self.reference)'
+                        - message: exactly one of crn, id or name must be specified
+                          rule: '(has(self.crn) ? 1 : 0) + (has(self.id) ? 1 : 0)
+                            + (has(self.name) ? 1 : 0) == 1'
+                      type:
+                        description: |-
+                          type is Reference: an existing standard Cloud Object Storage instance, which CAPIBM never creates, changes or
+                          deletes.
+                        enum:
+                        - Reference
+                        type: string
                     required:
-                    - cos
+                    - type
                     type: object
                     x-kubernetes-validations:
-                    - message: 'imageRegistry is immutable: IBM attaches registry
-                        storage only at creation'
-                      rule: self == oldSelf
-                  networkPlugin:
-                    description: |-
-                      networkPlugin is the container network plugin (CNI) of the cluster: Calico or OVNKubernetes. Omitted means IBM's
-                      default, Calico today, and CAPIBM sends no value, so IBM chooses. OVNKubernetes needs version 4.20 or later and
-                      RHCOS workers (IBM's default operating system on ROKS); IBM refuses it with other workers when it creates the
-                      cluster, and the IBMClusterProvisioned condition reports that refusal as InvalidConfiguration. With OVNKubernetes,
-                      no subnet of the VPC may overlap the ranges OVN-Kubernetes uses on IBM Cloud (100.64.0.0/16, 100.88.0.0/16 and
-                      169.254.64.0/18), or pod networking fails; CAPIBM checks the zone subnets of the IBMCloudManagedCluster before it
-                      creates the cluster. Immutable, and it cannot be added or removed after creation: IBM sets the plugin only when it
-                      creates the cluster. status.networkPlugin reports the plugin IBM runs.
-                    enum:
-                    - Calico
-                    - OVNKubernetes
-                    type: string
+                    - message: reference is required when type is Reference, and forbidden
+                        otherwise
+                      rule: 'self.type == ''Reference'' ? has(self.reference) : !has(self.reference)'
                 required:
-                - imageRegistry
+                - cos
                 type: object
                 x-kubernetes-validations:
-                - message: 'openShift.networkPlugin is immutable and cannot be added
-                    or removed after creation: IBM sets the network plugin only when
-                    it creates the cluster'
-                  rule: has(self.networkPlugin) == has(oldSelf.networkPlugin) && (!has(self.networkPlugin)
-                    || self.networkPlugin == oldSelf.networkPlugin)
+                - message: 'imageRegistry is immutable: IBM attaches registry storage
+                    only at creation'
+                  rule: self == oldSelf
+              networkPlugin:
+                description: |-
+                  networkPlugin is the container network plugin (CNI) that CAPIBM asks IBM for when it creates the cluster, in IBM's
+                  own name for it, for example Calico or OVNKubernetes (the values IBM's CLI documents for --cni). The values are
+                  IBM's and are not listed here, because IBM's list changes with its releases: the API checks only the form, and IBM
+                  validates the value. The form is IBM's way of writing its plugin names, a letter and then letters and digits, so
+                  that a value with a space or a separator (for example "OVN-Kubernetes") is refused before it reaches IBM; should
+                  IBM ever name a plugin otherwise, relaxing the pattern is a compatible change. At most 32 characters, the bound of
+                  status.networkPlugin. Which plugin IBM offers for which distribution, version and worker operating system is IBM's
+                  offer, and CAPIBM does not check it: CAPIBM sends the value whenever it is set, for either distribution, and IBM
+                  decides. Today IBM documents OVNKubernetes for OpenShift 4.20 and later with RHCOS workers (IBM's default
+                  operating system on ROKS). Whether IBM refuses or ignores a plugin it does not offer for the cluster is not
+                  verified: a refusal of the create is reported on IBMClusterProvisioned (InvalidConfiguration, with the
+                  IBMCreateRefused event carrying IBM's description), and status.networkPlugin reports the plugin IBM runs, so it
+                  shows a value IBM ignored. Omitted means IBM's default (Calico today): CAPIBM sends no value, so IBM chooses. With
+                  OVNKubernetes, no subnet of the VPC may overlap the ranges OVN-Kubernetes uses on IBM Cloud (100.64.0.0/16,
+                  100.88.0.0/16 and 169.254.64.0/18), or pod networking fails, and IBM does not refuse such a create: CAPIBM checks
+                  the zone subnets of the IBMCloudManagedCluster before it creates the cluster, and those of a pool before it creates
+                  the pool, whatever the distribution. Immutable, and it cannot be added or removed after creation: IBM sets the
+                  plugin only when it creates the cluster, so another plugin needs a new Cluster.
+                maxLength: 32
+                minLength: 1
+                pattern: ^[A-Za-z][A-Za-z0-9]*$
+                type: string
               outboundTrafficProtection:
                 description: |-
                   outboundTrafficProtection is Enabled or Disabled: whether IBM blocks the public outbound traffic of the cluster's
@@ -462,11 +468,10 @@ spec:
             - version
             type: object
             x-kubernetes-validations:
-            - message: distribution Kubernetes needs a 1.x version and no openShift;
-                distribution OpenShift needs an OpenShift version (not a 1.x Kubernetes
-                version) and openShift.imageRegistry.cos
-              rule: 'self.distribution == ''Kubernetes'' ? (self.version.startsWith(''1.'')
-                && !has(self.openShift)) : (!self.version.startsWith(''1.'') && has(self.openShift))'
+            - message: distribution Kubernetes needs a 1.x version; distribution OpenShift
+                needs an OpenShift version (not a 1.x Kubernetes version)
+              rule: 'self.distribution == ''Kubernetes'' ? self.version.startsWith(''1.'')
+                : !self.version.startsWith(''1.'')'
             - message: ibmCloudClusterName cannot be added or removed after creation
               rule: has(self.ibmCloudClusterName) == has(oldSelf.ibmCloudClusterName)
             - message: 'endpoints.publicServiceEndpoint is immutable: CAPIBM does
@@ -486,16 +491,14 @@ spec:
             - message: 'controlPlaneEndpoint cannot be removed once set: it marks
                 the IBM cluster as existing'
               rule: '!has(oldSelf.controlPlaneEndpoint) || has(self.controlPlaneEndpoint)'
-            - message: 'openShift.networkPlugin OVNKubernetes needs OpenShift 4.20
-                or later in version: IBM offers OVN-Kubernetes from 4.20 on, with
-                RHCOS workers only'
-              rule: '!has(self.openShift) || !has(self.openShift.networkPlugin) ||
-                self.openShift.networkPlugin != ''OVNKubernetes'' || self.version.matches(''^4[.]([2-9][0-9]|[1-9][0-9]{2,})$'')
-                || self.version.matches(''^([5-9]|[1-9][0-9]+)[.]'')'
-            - message: 'deletion.registryBucket is only valid with distribution OpenShift:
-                IKS clusters have no registry bucket'
-              rule: '!has(self.deletion) || !has(self.deletion.registryBucket) ||
-                self.distribution == ''OpenShift'''
+            - message: 'networkPlugin is immutable and cannot be added or removed
+                after creation: IBM sets the network plugin only when it creates the
+                cluster'
+              rule: has(self.networkPlugin) == has(oldSelf.networkPlugin) && (!has(self.networkPlugin)
+                || self.networkPlugin == oldSelf.networkPlugin)
+            - message: 'imageRegistry cannot be added or removed after creation: IBM
+                attaches registry storage only when it creates the cluster'
+              rule: has(self.imageRegistry) == has(oldSelf.imageRegistry)
           status:
             description: status is the observed state.
             minProperties: 1
@@ -770,11 +773,11 @@ spec:
                 type: object
               cosInstance:
                 description: |-
-                  cosInstance is the Cloud Object Storage instance that spec.openShift.imageRegistry.cos resolved to the last time
-                  CAPIBM prepared to create the IBM cluster; CAPIBM sends its CRN to IBM with the create request, and writes it
-                  before that request. It is cleared when the reference no longer resolves (IBMClusterProvisioned says why) and kept
-                  when CAPIBM could not ask. CAPIBM resolves the reference only to create a cluster, because IBM attaches the
-                  instance only then: the field stays empty for distribution Kubernetes, for a control plane that bound an IBM
+                  cosInstance is the Cloud Object Storage instance that spec.imageRegistry.cos resolved to the last time CAPIBM
+                  prepared to create the IBM cluster; CAPIBM sends its CRN to IBM with the create request, and writes it before that
+                  request. It is cleared when the reference no longer resolves (IBMClusterProvisioned says why) and kept when CAPIBM
+                  could not ask. CAPIBM resolves the reference only to create a cluster, because IBM attaches the instance only then:
+                  the field stays empty for a control plane without spec.imageRegistry, for a control plane that bound an IBM
                   cluster that already existed, and after clusterctl move, whose status starts empty.
                 properties:
                   crn:
@@ -846,8 +849,9 @@ spec:
                     type: string
                   registryBucket:
                     description: |-
-                      registryBucket is what the DELETE asked IBM to do with the registry bucket of an OpenShift cluster: Retain or
-                      Delete, as spec.deletion.registryBucket describes. Omitted for an IKS cluster, which has no registry bucket.
+                      registryBucket is what the DELETE asked IBM to do with the cluster's registry bucket: Retain or Delete, as
+                      spec.deletion.registryBucket describes. Omitted when the control plane set neither spec.imageRegistry nor
+                      spec.deletion.registryBucket: such a DELETE carried no choice about a registry bucket.
                     enum:
                     - Retain
                     - Delete
@@ -882,7 +886,7 @@ spec:
               networkPlugin:
                 description: |-
                   networkPlugin is the container network plugin of the cluster as IBM reports it, for example Calico or
-                  OVNKubernetes (informational; spec.openShift.networkPlugin chooses it for an OpenShift cluster at creation).
+                  OVNKubernetes (informational; spec.networkPlugin asks IBM for one at creation).
                 maxLength: 32
                 minLength: 1
                 type: string

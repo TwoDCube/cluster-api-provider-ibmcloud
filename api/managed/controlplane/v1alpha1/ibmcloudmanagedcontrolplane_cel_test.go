@@ -38,17 +38,17 @@ const testCOSInstanceCRN = "crn:v1:bluemix:public:cloud-object-storage:global:a/
 
 // Messages of the CEL rules under test, kept in one place so a reworded rule fails loudly in every case.
 const (
-	distributionRuleMessage    = "distribution Kubernetes needs a 1.x version and no openShift"
+	distributionRuleMessage    = "distribution Kubernetes needs a 1.x version; distribution OpenShift needs an OpenShift version"
 	versionMessage             = "version must be MAJOR.MINOR"
 	clusterNamePresenceMessage = "ibmCloudClusterName cannot be added or removed after creation"
 	clusterNameRuleMessage     = "ibmCloudClusterName must start with a letter (a-z or A-Z) and contain only letters, digits, '-', '_' and '.'"
 	publicEndpointMessage      = "endpoints.publicServiceEndpoint is immutable: CAPIBM does not switch it after creation"
 	managementEndpointMessage  = "endpoints.management is immutable"
 	endpointRemovalMessage     = "controlPlaneEndpoint cannot be removed once set"
-	registryBucketIKSMessage   = "deletion.registryBucket is only valid with distribution OpenShift: IKS clusters have no registry bucket"
 	endpointHostPortMessage    = "controlPlaneEndpoint needs both host and port"
-	ovnVersionMessage          = "openShift.networkPlugin OVNKubernetes needs OpenShift 4.20 or later in version"
-	networkPluginMessage       = "openShift.networkPlugin is immutable and cannot be added or removed after creation"
+	networkPluginMessage       = "networkPlugin is immutable and cannot be added or removed after creation"
+	imageRegistryMessage       = "imageRegistry is immutable"
+	imageRegistryPresence      = "imageRegistry cannot be added or removed after creation"
 	cosCRNMessage              = "crn must be the CRN of a Cloud Object Storage instance"
 	cosIDMessage               = "id must be the GUID of a Cloud Object Storage instance"
 	cosExactlyOneMessage       = "exactly one of crn, id or name must be specified"
@@ -56,12 +56,22 @@ const (
 )
 
 // roksWithNetworkPlugin returns a constructor of a valid ROKS control plane in namespace at version with
-// spec.openShift.networkPlugin plugin, for the rows of the network plugin rules.
+// spec.networkPlugin plugin, for the rows of the network plugin rules.
 func roksWithNetworkPlugin(namespace, version string, plugin controlplanev1.NetworkPlugin) func() *controlplanev1.IBMCloudManagedControlPlane {
 	return func() *controlplanev1.IBMCloudManagedControlPlane {
 		cp := newROKSControlPlane(namespace)
 		cp.Spec.Version = version
-		cp.Spec.OpenShift.NetworkPlugin = plugin
+		cp.Spec.NetworkPlugin = plugin
+		return cp
+	}
+}
+
+// iksWithNetworkPlugin returns a constructor of a valid IKS control plane in namespace with spec.networkPlugin plugin,
+// for the rows that prove no rule ties a network plugin to a distribution.
+func iksWithNetworkPlugin(namespace string, plugin controlplanev1.NetworkPlugin) func() *controlplanev1.IBMCloudManagedControlPlane {
+	return func() *controlplanev1.IBMCloudManagedControlPlane {
+		cp := newIKSControlPlane(namespace)
+		cp.Spec.NetworkPlugin = plugin
 		return cp
 	}
 }
@@ -77,13 +87,13 @@ func newIKSControlPlane(namespace string) *controlplanev1.IBMCloudManagedControl
 	}
 }
 
-// newROKSControlPlane returns a valid ROKS IBMCloudManagedControlPlane (distribution OpenShift 4.21 with the required
-// registry COS instance) in namespace.
+// newROKSControlPlane returns a valid ROKS IBMCloudManagedControlPlane (distribution OpenShift 4.21 with the registry
+// COS instance IBM requires for ROKS on VPC today) in namespace.
 func newROKSControlPlane(namespace string) *controlplanev1.IBMCloudManagedControlPlane {
 	cp := newIKSControlPlane(namespace)
 	cp.Spec.Distribution = controlplanev1.DistributionOpenShift
 	cp.Spec.Version = "4.21"
-	cp.Spec.OpenShift = openShiftWithCOS(testCOSInstanceCRN)
+	cp.Spec.ImageRegistry = imageRegistryWithCOS(testCOSInstanceCRN)
 	return cp
 }
 
@@ -97,27 +107,25 @@ func withIBMCloudClusterName(namespace, name string) func() *controlplanev1.IBMC
 	}
 }
 
-// openShiftWithCOS returns the ROKS settings with the registry stored in the COS instance referenced by crn.
-func openShiftWithCOS(crn string) controlplanev1.OpenShiftSpec {
-	return openShiftWithCOSReference(controlplanev1.COSInstanceIdentifier{CRN: crn})
+// imageRegistryWithCOS returns spec.imageRegistry with the registry stored in the COS instance referenced by crn.
+func imageRegistryWithCOS(crn string) controlplanev1.ImageRegistrySpec {
+	return imageRegistryWithCOSReference(controlplanev1.COSInstanceIdentifier{CRN: crn})
 }
 
-// openShiftWithCOSReference returns the ROKS settings with the registry stored in the COS instance that reference
+// imageRegistryWithCOSReference returns spec.imageRegistry with the registry stored in the COS instance that reference
 // identifies (type Reference).
-func openShiftWithCOSReference(reference controlplanev1.COSInstanceIdentifier) controlplanev1.OpenShiftSpec {
-	return controlplanev1.OpenShiftSpec{
-		ImageRegistry: controlplanev1.ImageRegistrySpec{
-			COS: controlplanev1.COSInstanceSource{Type: controlplanev1.SourceTypeReference, Reference: reference},
-		},
+func imageRegistryWithCOSReference(reference controlplanev1.COSInstanceIdentifier) controlplanev1.ImageRegistrySpec {
+	return controlplanev1.ImageRegistrySpec{
+		COS: controlplanev1.COSInstanceSource{Type: controlplanev1.SourceTypeReference, Reference: reference},
 	}
 }
 
 // TestIBMCloudManagedControlPlaneCreateValidation covers the create-time CEL and OpenAPI rules: the distribution and
-// version pairing with openShift presence, the MAJOR.MINOR grammar, the required COS instance for
-// OpenShift, the IBM name rules, the controlPlaneEndpoint shape (allowed at create for move), the enums of
-// endpoints.management, deletion.persistentStorage and deletion.registryBucket, that deletion.registryBucket is
-// OpenShift only, the enum of outboundTrafficProtection, and the networkPlugin enum with its OpenShift 4.20 floor for
-// OVNKubernetes.
+// version pairing, the MAJOR.MINOR grammar, the IBM name rules, the controlPlaneEndpoint shape (allowed at create for
+// move), the enums of endpoints.management, deletion.persistentStorage and deletion.registryBucket, the enum of
+// outboundTrafficProtection and the form of networkPlugin. It also proves that no rule ties networkPlugin,
+// imageRegistry or deletion.registryBucket to a distribution or a version: which of them IBM offers where is IBM's to
+// decide, and CAPIBM does not check it.
 func TestIBMCloudManagedControlPlaneCreateValidation(t *testing.T) {
 	namespace := newTestNamespace(t, "ibmcmcp-create")
 
@@ -218,19 +226,17 @@ func TestIBMCloudManagedControlPlaneCreateValidation(t *testing.T) {
 			},
 		},
 		{
-			// An IKS cluster has no registry bucket: the field is refused rather than ignored, so that nobody relies
-			// on it there.
-			name: "iks_registry_bucket_delete_rejected",
+			// Which clusters have a registry bucket is IBM's business: IBM creates none for an IKS cluster today, but the
+			// schema does not tie the field to a distribution, and CAPIBM sends the choice whenever it is set.
+			name: "iks_registry_bucket_delete_accepted",
 			object: func() *controlplanev1.IBMCloudManagedControlPlane {
 				cp := newIKSControlPlane(namespace)
 				cp.Spec.Deletion.RegistryBucket = controlplanev1.RegistryBucketDelete
 				return cp
 			},
-			wantErr: registryBucketIKSMessage,
 		},
 		{
-			// Retain is refused on IKS too: the rule is about the field's presence, not its value.
-			name: "iks_registry_bucket_retain_rejected",
+			name: "iks_registry_bucket_retain_accepted",
 			object: func() *controlplanev1.IBMCloudManagedControlPlane {
 				cp := newIKSControlPlane(namespace)
 				cp.Spec.Deletion = controlplanev1.DeletionSpec{
@@ -239,7 +245,6 @@ func TestIBMCloudManagedControlPlaneCreateValidation(t *testing.T) {
 				}
 				return cp
 			},
-			wantErr: registryBucketIKSMessage,
 		},
 		{
 			// IBM's own word for the parameter is a boolean; only the two enum values are accepted.
@@ -270,13 +275,13 @@ func TestIBMCloudManagedControlPlaneCreateValidation(t *testing.T) {
 			wantErr: distributionRuleMessage,
 		},
 		{
-			name: "kubernetes_with_openshift_settings_rejected",
+			// Which distribution accepts registry storage is IBM's offer: the schema does not tie it to OpenShift.
+			name: "kubernetes_with_image_registry_accepted",
 			object: func() *controlplanev1.IBMCloudManagedControlPlane {
 				cp := newIKSControlPlane(namespace)
-				cp.Spec.OpenShift = openShiftWithCOS(testCOSInstanceCRN)
+				cp.Spec.ImageRegistry = imageRegistryWithCOS(testCOSInstanceCRN)
 				return cp
 			},
-			wantErr: distributionRuleMessage,
 		},
 		{
 			name: "kubernetes_major_ten_is_not_major_one_rejected",
@@ -324,30 +329,31 @@ func TestIBMCloudManagedControlPlaneCreateValidation(t *testing.T) {
 			},
 		},
 		{
-			// The OVN-Kubernetes rule admits every OpenShift major after 4.
+			// No rule ties a network plugin to a version: OVN-Kubernetes is accepted on every OpenShift major.
 			name: "openshift_major_five_with_ovn_kubernetes_accepted",
 			object: func() *controlplanev1.IBMCloudManagedControlPlane {
 				cp := newROKSControlPlane(namespace)
 				cp.Spec.Version = "5.0"
-				cp.Spec.OpenShift.NetworkPlugin = controlplanev1.NetworkPluginOVNKubernetes
+				cp.Spec.NetworkPlugin = controlplanev1.NetworkPluginOVNKubernetes
 				return cp
 			},
 		},
 		{
-			// IBM rejects a ROKS create on VPC without a COS instance (HTTP 400, E7278), so the schema rejects it first.
-			name: "openshift_without_cos_rejected",
+			// IBM refuses a ROKS create on VPC without a COS instance today (HTTP 400, E7278), but which distribution
+			// needs registry storage is IBM's to decide: the schema accepts it, and IBM's refusal is reported on
+			// IBMClusterProvisioned.
+			name: "openshift_without_image_registry_accepted",
 			object: func() *controlplanev1.IBMCloudManagedControlPlane {
 				cp := newROKSControlPlane(namespace)
-				cp.Spec.OpenShift = controlplanev1.OpenShiftSpec{}
+				cp.Spec.ImageRegistry = controlplanev1.ImageRegistrySpec{}
 				return cp
 			},
-			wantErr: distributionRuleMessage,
 		},
 		{
 			name: "cos_crn_of_another_service_rejected",
 			object: func() *controlplanev1.IBMCloudManagedControlPlane {
 				cp := newROKSControlPlane(namespace)
-				cp.Spec.OpenShift = openShiftWithCOS(strings.Replace(testCOSInstanceCRN, "cloud-object-storage", "kms", 1))
+				cp.Spec.ImageRegistry = imageRegistryWithCOS(strings.Replace(testCOSInstanceCRN, "cloud-object-storage", "kms", 1))
 				return cp
 			},
 			wantErr: cosCRNMessage,
@@ -356,7 +362,7 @@ func TestIBMCloudManagedControlPlaneCreateValidation(t *testing.T) {
 			name: "cos_crn_without_crn_prefix_rejected",
 			object: func() *controlplanev1.IBMCloudManagedControlPlane {
 				cp := newROKSControlPlane(namespace)
-				cp.Spec.OpenShift = openShiftWithCOS("my-cos-instance:cloud-object-storage:")
+				cp.Spec.ImageRegistry = imageRegistryWithCOS("my-cos-instance:cloud-object-storage:")
 				return cp
 			},
 			wantErr: cosCRNMessage,
@@ -544,6 +550,9 @@ func TestIBMCloudManagedControlPlaneCreateValidation(t *testing.T) {
 			},
 			wantErr: "spec.outboundTrafficProtection: Unsupported value",
 		},
+		// spec.networkPlugin is IBM's name, passed through: only its form is checked (a letter, then letters and
+		// digits, at most 32 characters). Which plugin IBM offers for which distribution, version and workers is IBM's
+		// to decide, so no row below is refused for its distribution, its version or a value IBM does not document.
 		{
 			name:   "network_plugin_calico_valid_before_4_20",
 			object: roksWithNetworkPlugin(namespace, "4.19", controlplanev1.NetworkPluginCalico),
@@ -561,20 +570,64 @@ func TestIBMCloudManagedControlPlaneCreateValidation(t *testing.T) {
 			object: roksWithNetworkPlugin(namespace, "4.100", controlplanev1.NetworkPluginOVNKubernetes),
 		},
 		{
-			name:    "network_plugin_ovn_before_4_20_rejected",
-			object:  roksWithNetworkPlugin(namespace, "4.19", controlplanev1.NetworkPluginOVNKubernetes),
-			wantErr: ovnVersionMessage,
+			// IBM documents OVN-Kubernetes from OpenShift 4.20 on today; what IBM does with it before is IBM's to decide
+			// (whether IBM refuses or ignores it is not verified), not the schema's.
+			name:   "network_plugin_ovn_before_4_20_accepted",
+			object: roksWithNetworkPlugin(namespace, "4.19", controlplanev1.NetworkPluginOVNKubernetes),
 		},
 		{
-			// 4.2 is two minors older than 4.20 and must not pass for "starts with 4.2".
-			name:    "network_plugin_ovn_at_4_2_rejected",
-			object:  roksWithNetworkPlugin(namespace, "4.2", controlplanev1.NetworkPluginOVNKubernetes),
-			wantErr: ovnVersionMessage,
+			name:   "network_plugin_ovn_at_4_2_accepted",
+			object: roksWithNetworkPlugin(namespace, "4.2", controlplanev1.NetworkPluginOVNKubernetes),
 		},
 		{
-			name:    "network_plugin_unknown_value_rejected",
-			object:  roksWithNetworkPlugin(namespace, "4.21", "OVN"),
-			wantErr: "spec.openShift.networkPlugin: Unsupported value",
+			name:   "network_plugin_calico_on_kubernetes_accepted",
+			object: iksWithNetworkPlugin(namespace, controlplanev1.NetworkPluginCalico),
+		},
+		{
+			name:   "network_plugin_ovn_on_kubernetes_accepted",
+			object: iksWithNetworkPlugin(namespace, controlplanev1.NetworkPluginOVNKubernetes),
+		},
+		{
+			// A name IBM does not document today is IBM's to accept or refuse, on either distribution.
+			name:   "network_plugin_undocumented_name_accepted",
+			object: iksWithNetworkPlugin(namespace, "Cilium"),
+		},
+		{
+			name:   "network_plugin_short_name_accepted",
+			object: roksWithNetworkPlugin(namespace, "4.21", "OVN"),
+		},
+		{
+			// The form admits a spelling of IBM's name in another case. Whether IBM accepts it is IBM's to decide;
+			// CAPIBM's subnet checks treat it as OVN-Kubernetes all the same (isOVNKubernetes in the scope package).
+			name:   "network_plugin_ovn_in_lower_case_accepted",
+			object: iksWithNetworkPlugin(namespace, "ovnkubernetes"),
+		},
+		{
+			name:   "network_plugin_of_32_characters_accepted",
+			object: iksWithNetworkPlugin(namespace, controlplanev1.NetworkPlugin("C"+strings.Repeat("a", 31))),
+		},
+		{
+			// IBM's names carry no separators: the product name OVN-Kubernetes, with a dash, is not IBM's API name
+			// (OVNKubernetes).
+			name:    "network_plugin_with_a_dash_rejected",
+			object:  roksWithNetworkPlugin(namespace, "4.21", "OVN-Kubernetes"),
+			wantErr: "spec.networkPlugin: Invalid value",
+		},
+		{
+			name:    "network_plugin_with_a_space_rejected",
+			object:  iksWithNetworkPlugin(namespace, "OVN Kubernetes"),
+			wantErr: "spec.networkPlugin: Invalid value",
+		},
+		{
+			name:    "network_plugin_starting_with_a_digit_rejected",
+			object:  iksWithNetworkPlugin(namespace, "1Calico"),
+			wantErr: "spec.networkPlugin: Invalid value",
+		},
+		{
+			// Longer than MaxLength, so the OpenAPI length check may answer before the pattern: match the field path.
+			name:    "network_plugin_of_33_characters_rejected",
+			object:  iksWithNetworkPlugin(namespace, controlplanev1.NetworkPlugin("C"+strings.Repeat("a", 32))),
+			wantErr: "spec.networkPlugin",
 		},
 	}
 
@@ -622,11 +675,11 @@ func TestIBMCloudManagedControlPlaneEmptyCertificateAuthorityRejected(t *testing
 	expectAPIResult(g, testEnv.Create(ctx, cp), "spec.certificateAuthority.rotateAfter")
 }
 
-// testCOSInstanceGUID is the GUID of testCOSInstanceCRN, the form spec.openShift.imageRegistry.cos.reference.id takes.
+// testCOSInstanceGUID is the GUID of testCOSInstanceCRN, the form spec.imageRegistry.cos.reference.id takes.
 const testCOSInstanceGUID = "00000000-0000-0000-0000-000000000000"
 
 // TestIBMCloudManagedControlPlaneCOSInstanceSource covers the rules of the source union of
-// spec.openShift.imageRegistry.cos: type Reference only (the tripwire for a later Provision), a reference that names
+// spec.imageRegistry.cos: type Reference only (the tripwire for a later Provision), a reference that names
 // exactly one of crn, id or name, the CRN form of an instance (never a bucket or another service), the GUID form of id
 // (never a CRN, never upper case), and the length bounds of name. Each object is sent unstructured, as kubectl apply of
 // a manifest would send it, so that the empty and the misspelled shapes a Go client cannot send are covered too.
@@ -637,7 +690,7 @@ func TestIBMCloudManagedControlPlaneCOSInstanceSource(t *testing.T) {
 	}
 	testCases := []struct {
 		name string
-		// cos is spec.openShift.imageRegistry.cos as the manifest carries it.
+		// cos is spec.imageRegistry.cos as the manifest carries it.
 		cos     map[string]any
 		wantErr string
 	}{
@@ -649,12 +702,12 @@ func TestIBMCloudManagedControlPlaneCOSInstanceSource(t *testing.T) {
 		{name: "crn_of_staging_accepted", cos: reference(map[string]any{
 			"crn": strings.Replace(testCOSInstanceCRN, ":bluemix:", ":staging:", 1)})},
 		{name: "type_missing_rejected", cos: map[string]any{"reference": map[string]any{"name": "registry-cos"}},
-			wantErr: "spec.openShift.imageRegistry.cos.type: Required value"},
+			wantErr: "spec.imageRegistry.cos.type: Required value"},
 		{name: "type_provision_rejected", cos: map[string]any{"type": "Provision"},
-			wantErr: `spec.openShift.imageRegistry.cos.type: Unsupported value: "Provision"`},
+			wantErr: `spec.imageRegistry.cos.type: Unsupported value: "Provision"`},
 		{name: "reference_missing_rejected", cos: map[string]any{"type": "Reference"}, wantErr: cosReferenceMessage},
 		{name: "reference_empty_rejected", cos: reference(map[string]any{}),
-			wantErr: "spec.openShift.imageRegistry.cos.reference: Invalid value"},
+			wantErr: "spec.imageRegistry.cos.reference: Invalid value"},
 		{name: "crn_and_name_rejected", cos: reference(map[string]any{"crn": testCOSInstanceCRN, "name": "registry-cos"}),
 			wantErr: cosExactlyOneMessage},
 		{name: "id_and_name_rejected", cos: reference(map[string]any{"id": testCOSInstanceGUID, "name": "registry-cos"}),
@@ -670,29 +723,59 @@ func TestIBMCloudManagedControlPlaneCOSInstanceSource(t *testing.T) {
 		{name: "crn_without_an_instance_rejected", cos: reference(map[string]any{
 			"crn": "crn:v1:bluemix:public:cloud-object-storage:global:a/00000000000000000000000000000000:::"}), wantErr: cosCRNMessage},
 		{name: "crn_empty_rejected", cos: reference(map[string]any{"crn": ""}),
-			wantErr: "spec.openShift.imageRegistry.cos.reference.crn: Invalid value"},
+			wantErr: "spec.imageRegistry.cos.reference.crn: Invalid value"},
 		{name: "id_upper_case_rejected", cos: reference(map[string]any{"id": strings.ToUpper("abcdef00-0000-0000-0000-000000000000")}),
 			wantErr: cosIDMessage},
 		{name: "id_without_dashes_rejected", cos: reference(map[string]any{"id": "000000000000000000000000000000000000"}),
 			wantErr: cosIDMessage},
 		{name: "id_holding_a_crn_rejected", cos: reference(map[string]any{"id": testCOSInstanceCRN}),
-			wantErr: "spec.openShift.imageRegistry.cos.reference.id: Too long"},
+			wantErr: "spec.imageRegistry.cos.reference.id: Too long"},
 		{name: "name_empty_rejected", cos: reference(map[string]any{"name": ""}),
-			wantErr: "spec.openShift.imageRegistry.cos.reference.name: Invalid value"},
+			wantErr: "spec.imageRegistry.cos.reference.name: Invalid value"},
 		{name: "name_of_257_characters_rejected", cos: reference(map[string]any{"name": strings.Repeat("n", 257)}),
-			wantErr: "spec.openShift.imageRegistry.cos.reference.name: Too long"},
+			wantErr: "spec.imageRegistry.cos.reference.name: Too long"},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
 			cp := newROKSControlPlane(namespace)
-			cp.Spec.OpenShift = controlplanev1.OpenShiftSpec{}
+			cp.Spec.ImageRegistry = controlplanev1.ImageRegistrySpec{}
 			content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(cp)
 			g.Expect(err).NotTo(HaveOccurred())
 			object := &unstructured.Unstructured{Object: content}
 			object.SetAPIVersion(controlplanev1.GroupVersion.String())
 			object.SetKind("IBMCloudManagedControlPlane")
-			g.Expect(unstructured.SetNestedMap(object.Object, tc.cos, "spec", "openShift", "imageRegistry", "cos")).To(Succeed())
+			g.Expect(unstructured.SetNestedMap(object.Object, tc.cos, "spec", "imageRegistry", "cos")).To(Succeed())
+
+			expectAPIResult(g, testEnv.Create(ctx, object), tc.wantErr)
+		})
+	}
+}
+
+// TestIBMCloudManagedControlPlaneEmptySettingsRejected checks the shapes of spec.networkPlugin and spec.imageRegistry
+// that a Go client never sends (omitempty, omitzero) but a manifest can: an empty network plugin names none and is
+// refused rather than taken for IBM's default, and "imageRegistry: {}" names no instance (cos is required). Each object
+// is sent unstructured, as kubectl apply of a manifest would send it, on an IKS control plane, so that a refusal can
+// only come from the shape, never from the distribution.
+func TestIBMCloudManagedControlPlaneEmptySettingsRejected(t *testing.T) {
+	namespace := newTestNamespace(t, "ibmcmcp-empty")
+	for _, tc := range []struct {
+		name    string
+		field   string
+		value   any
+		wantErr string
+	}{
+		{name: "network_plugin_empty_rejected", field: "networkPlugin", value: "", wantErr: "spec.networkPlugin"},
+		{name: "image_registry_empty_rejected", field: "imageRegistry", value: map[string]any{}, wantErr: "spec.imageRegistry.cos: Required value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(newIKSControlPlane(namespace))
+			g.Expect(err).NotTo(HaveOccurred())
+			object := &unstructured.Unstructured{Object: content}
+			object.SetAPIVersion(controlplanev1.GroupVersion.String())
+			object.SetKind("IBMCloudManagedControlPlane")
+			g.Expect(unstructured.SetNestedField(object.Object, tc.value, "spec", tc.field)).To(Succeed())
 
 			expectAPIResult(g, testEnv.Create(ctx, object), tc.wantErr)
 		})
@@ -736,10 +819,10 @@ func TestIBMCloudManagedControlPlaneVersionGrammar(t *testing.T) {
 // ibmCloudClusterName and imageRegistry; presence symmetry of ibmCloudClusterName; effective-value immutability of
 // endpoints.publicServiceEndpoint and endpoints.management; that controlPlaneEndpoint cannot be removed once set but
 // can change (IBM can change a control plane URL and the controller follows it); that deletion.persistentStorage and
-// deletion.registryBucket stay mutable within their enums; and that an IKS control plane cannot gain
-// deletion.registryBucket. The minor step rule (+1 only, never down) needs the old and new values together with the
-// gate and is the validating webhook's job, so here a raise and a lowering both pass CEL. outboundTrafficProtection is
-// mutable in every direction; openShift.networkPlugin can be neither changed, added nor removed.
+// deletion.registryBucket stay mutable within their enums, on either distribution. The minor step rule (+1 only, never
+// down) needs the old and new values together with the gate and is the validating webhook's job, so here a raise and a
+// lowering both pass CEL. outboundTrafficProtection is mutable in every direction; networkPlugin can be neither
+// changed, added nor removed, and imageRegistry neither changed, added nor removed, whatever the distribution.
 func TestIBMCloudManagedControlPlaneUpdateValidation(t *testing.T) {
 	namespace := newTestNamespace(t, "ibmcmcp-update")
 	endpoint := controlplanev1.APIEndpoint{Host: "c111.us-south.containers.cloud.ibm.com", Port: 30101}
@@ -756,7 +839,6 @@ func TestIBMCloudManagedControlPlaneUpdateValidation(t *testing.T) {
 			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
 				cp.Spec.Distribution = controlplanev1.DistributionOpenShift
 				cp.Spec.Version = "4.21"
-				cp.Spec.OpenShift = openShiftWithCOS(testCOSInstanceCRN)
 			},
 			wantErr: "distribution is immutable",
 		},
@@ -860,13 +942,13 @@ func TestIBMCloudManagedControlPlaneUpdateValidation(t *testing.T) {
 			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Deletion = controlplanev1.DeletionSpec{} },
 		},
 		{
-			// The rule also holds on update: an IKS control plane never gains the field.
-			name:    "registry_bucket_added_to_iks_rejected",
+			// No rule ties the field to a distribution on update either: IBM decides what the choice means for a
+			// cluster without a registry bucket, and CAPIBM sends it whenever it is set.
+			name:    "registry_bucket_added_to_iks_allowed",
 			initial: func() *controlplanev1.IBMCloudManagedControlPlane { return newIKSControlPlane(namespace) },
 			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
 				cp.Spec.Deletion.RegistryBucket = controlplanev1.RegistryBucketDelete
 			},
-			wantErr: registryBucketIKSMessage,
 		},
 		{
 			name:    "registry_bucket_not_in_enum_on_update_rejected",
@@ -916,9 +998,9 @@ func TestIBMCloudManagedControlPlaneUpdateValidation(t *testing.T) {
 			name:    "image_registry_immutable",
 			initial: func() *controlplanev1.IBMCloudManagedControlPlane { return newROKSControlPlane(namespace) },
 			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
-				cp.Spec.OpenShift = openShiftWithCOS(strings.Replace(testCOSInstanceCRN, "::", ":other::", 1))
+				cp.Spec.ImageRegistry = imageRegistryWithCOS(strings.Replace(testCOSInstanceCRN, "::", ":other::", 1))
 			},
-			wantErr: "imageRegistry is immutable",
+			wantErr: imageRegistryMessage,
 		},
 		{
 			// The same instance by another identifier is still a change: IBM attached the instance at create, and CAPIBM
@@ -926,38 +1008,82 @@ func TestIBMCloudManagedControlPlaneUpdateValidation(t *testing.T) {
 			name:    "image_registry_reference_switched_from_crn_to_id_rejected",
 			initial: func() *controlplanev1.IBMCloudManagedControlPlane { return newROKSControlPlane(namespace) },
 			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
-				cp.Spec.OpenShift = openShiftWithCOSReference(controlplanev1.COSInstanceIdentifier{ID: testCOSInstanceGUID})
+				cp.Spec.ImageRegistry = imageRegistryWithCOSReference(controlplanev1.COSInstanceIdentifier{ID: testCOSInstanceGUID})
 			},
-			wantErr: "imageRegistry is immutable",
+			wantErr: imageRegistryMessage,
 		},
 		{
 			name: "image_registry_name_changed_rejected",
 			initial: func() *controlplanev1.IBMCloudManagedControlPlane {
 				cp := newROKSControlPlane(namespace)
-				cp.Spec.OpenShift = openShiftWithCOSReference(controlplanev1.COSInstanceIdentifier{Name: "registry-cos"})
+				cp.Spec.ImageRegistry = imageRegistryWithCOSReference(controlplanev1.COSInstanceIdentifier{Name: "registry-cos"})
 				return cp
 			},
 			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
-				cp.Spec.OpenShift = openShiftWithCOSReference(controlplanev1.COSInstanceIdentifier{Name: "other-cos"})
+				cp.Spec.ImageRegistry = imageRegistryWithCOSReference(controlplanev1.COSInstanceIdentifier{Name: "other-cos"})
 			},
-			wantErr: "imageRegistry is immutable",
+			wantErr: imageRegistryMessage,
 		},
 		{
 			name: "image_registry_unchanged_name_allowed",
 			initial: func() *controlplanev1.IBMCloudManagedControlPlane {
 				cp := newROKSControlPlane(namespace)
-				cp.Spec.OpenShift = openShiftWithCOSReference(controlplanev1.COSInstanceIdentifier{Name: "registry-cos"})
+				cp.Spec.ImageRegistry = imageRegistryWithCOSReference(controlplanev1.COSInstanceIdentifier{Name: "registry-cos"})
 				return cp
 			},
 			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "4.22" },
 		},
+		// spec.imageRegistry is create-only at IBM: IBM attaches registry storage only when it creates the cluster, so
+		// the field can be neither added nor removed later, whatever the distribution (the field-level rule above covers
+		// a change; a transition rule does not run when the field is added or removed, so a spec-level rule does).
 		{
-			name:    "openshift_settings_removed_rejected",
+			name:    "image_registry_removed_rejected",
 			initial: func() *controlplanev1.IBMCloudManagedControlPlane { return newROKSControlPlane(namespace) },
 			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
-				cp.Spec.OpenShift = controlplanev1.OpenShiftSpec{}
+				cp.Spec.ImageRegistry = controlplanev1.ImageRegistrySpec{}
 			},
-			wantErr: distributionRuleMessage,
+			wantErr: imageRegistryPresence,
+		},
+		{
+			name: "image_registry_added_to_openshift_rejected",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newROKSControlPlane(namespace)
+				cp.Spec.ImageRegistry = controlplanev1.ImageRegistrySpec{}
+				return cp
+			},
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.ImageRegistry = imageRegistryWithCOS(testCOSInstanceCRN)
+			},
+			wantErr: imageRegistryPresence,
+		},
+		{
+			name:    "image_registry_added_to_kubernetes_rejected",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane { return newIKSControlPlane(namespace) },
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.ImageRegistry = imageRegistryWithCOS(testCOSInstanceCRN)
+			},
+			wantErr: imageRegistryPresence,
+		},
+		{
+			name: "image_registry_removed_from_kubernetes_rejected",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newIKSControlPlane(namespace)
+				cp.Spec.ImageRegistry = imageRegistryWithCOS(testCOSInstanceCRN)
+				return cp
+			},
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.ImageRegistry = controlplanev1.ImageRegistrySpec{}
+			},
+			wantErr: imageRegistryPresence,
+		},
+		{
+			name: "image_registry_unchanged_on_kubernetes_allowed",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane {
+				cp := newIKSControlPlane(namespace)
+				cp.Spec.ImageRegistry = imageRegistryWithCOS(testCOSInstanceCRN)
+				return cp
+			},
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "1.37" },
 		},
 		{
 			// Omitted means Enabled, so writing the effective value explicitly is not a change.
@@ -1143,7 +1269,7 @@ func TestIBMCloudManagedControlPlaneUpdateValidation(t *testing.T) {
 			},
 			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.OutboundTrafficProtection = "" },
 		},
-		// spec.openShift.networkPlugin is create-only at IBM: no change, no addition, no removal.
+		// spec.networkPlugin is create-only at IBM: no change, no addition, no removal, whatever the distribution.
 		{
 			name:    "network_plugin_unchanged_allowed",
 			initial: roksWithNetworkPlugin(namespace, "4.21", controlplanev1.NetworkPluginOVNKubernetes),
@@ -1153,7 +1279,7 @@ func TestIBMCloudManagedControlPlaneUpdateValidation(t *testing.T) {
 			name:    "network_plugin_changed_rejected",
 			initial: roksWithNetworkPlugin(namespace, "4.21", controlplanev1.NetworkPluginCalico),
 			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
-				cp.Spec.OpenShift.NetworkPlugin = controlplanev1.NetworkPluginOVNKubernetes
+				cp.Spec.NetworkPlugin = controlplanev1.NetworkPluginOVNKubernetes
 			},
 			wantErr: networkPluginMessage,
 		},
@@ -1162,15 +1288,34 @@ func TestIBMCloudManagedControlPlaneUpdateValidation(t *testing.T) {
 			name:    "network_plugin_added_rejected",
 			initial: func() *controlplanev1.IBMCloudManagedControlPlane { return newROKSControlPlane(namespace) },
 			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
-				cp.Spec.OpenShift.NetworkPlugin = controlplanev1.NetworkPluginCalico
+				cp.Spec.NetworkPlugin = controlplanev1.NetworkPluginCalico
 			},
 			wantErr: networkPluginMessage,
 		},
 		{
 			name:    "network_plugin_removed_rejected",
 			initial: roksWithNetworkPlugin(namespace, "4.21", controlplanev1.NetworkPluginCalico),
-			update:  func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.OpenShift.NetworkPlugin = "" },
+			update:  func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.NetworkPlugin = "" },
 			wantErr: networkPluginMessage,
+		},
+		{
+			name:    "network_plugin_added_to_kubernetes_rejected",
+			initial: func() *controlplanev1.IBMCloudManagedControlPlane { return newIKSControlPlane(namespace) },
+			update: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
+				cp.Spec.NetworkPlugin = controlplanev1.NetworkPluginCalico
+			},
+			wantErr: networkPluginMessage,
+		},
+		{
+			name:    "network_plugin_changed_on_kubernetes_rejected",
+			initial: iksWithNetworkPlugin(namespace, controlplanev1.NetworkPluginCalico),
+			update:  func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.NetworkPlugin = "Cilium" },
+			wantErr: networkPluginMessage,
+		},
+		{
+			name:    "network_plugin_unchanged_on_kubernetes_allowed",
+			initial: iksWithNetworkPlugin(namespace, controlplanev1.NetworkPluginCalico),
+			update:  func(cp *controlplanev1.IBMCloudManagedControlPlane) { cp.Spec.Version = "1.37" },
 		},
 	}
 

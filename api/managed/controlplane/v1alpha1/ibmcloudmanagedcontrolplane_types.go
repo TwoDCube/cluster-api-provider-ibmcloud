@@ -20,9 +20,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// This file is the control plane of a managed cluster. Rules that need other objects (the initial pool's size,
-// entitlement only for OpenShift, a spec.version IBM offers) are controller guards, not schema rules, because
-// CEL sees only this object.
+// This file is the control plane of a managed cluster. Rules that need other objects (the initial pool's size, a
+// spec.version IBM offers) are controller guards, not schema rules, because CEL sees only this object. Nothing in the
+// spec is specific to one distribution: which distribution, version or worker operating system accepts a setting of
+// the control plane (a network plugin, registry storage) is IBM's current offer, and IBM, not CAPIBM, decides what
+// happens to a setting it does not offer for the cluster, so the API validates only the form of such a setting and an
+// IBM offer that changes needs no API change. The entitlement of an IBMCloudManagedMachinePool is handled the same way,
+// except that its API lists the one entitlement CAPIBM knows.
 
 func init() {
 	objectTypes = append(objectTypes, &IBMCloudManagedControlPlane{}, &IBMCloudManagedControlPlaneList{})
@@ -135,20 +139,27 @@ const (
 	OutboundTrafficProtectionDisabled OutboundTrafficProtectionPolicy = "Disabled"
 )
 
-// NetworkPlugin selects the container network plugin (CNI) of a Red Hat OpenShift on IBM Cloud cluster.
-// +kubebuilder:validation:Enum=Calico;OVNKubernetes
+// NetworkPlugin is the container network plugin (CNI) of a cluster in IBM's own name for it, which IBM's cluster create
+// takes verbatim (createCluster's networkPlugin; the values IBM's CLI documents for --cni). It is not an enum: the
+// values are IBM's, and which plugin IBM offers for which distribution, version and worker operating system is IBM's
+// current offer: IBM, not CAPIBM, decides what happens to a plugin it does not offer for the cluster. The constants are
+// the values IBM documents today.
 type NetworkPlugin string
 
 const (
-	// NetworkPluginCalico is Calico, IBM's default.
+	// NetworkPluginCalico is Calico, IBM's default today.
 	NetworkPluginCalico NetworkPlugin = "Calico"
-	// NetworkPluginOVNKubernetes is OVN-Kubernetes. IBM offers it for OpenShift 4.20 and later, on RHCOS workers only.
+	// NetworkPluginOVNKubernetes is OVN-Kubernetes. IBM documents it today for OpenShift 4.20 and later with RHCOS
+	// workers (IBM docs openshift cni.md, last updated 2026-11-10); IBM decides where it offers it, and CAPIBM does not
+	// check that. CAPIBM knows the value because OVN-Kubernetes uses address ranges that no zone subnet may overlap,
+	// which CAPIBM checks before it creates the cluster or a pool (spec.networkPlugin), also for a spelling of the value
+	// that differs only in case.
 	NetworkPluginOVNKubernetes NetworkPlugin = "OVNKubernetes"
 )
 
-// RegistryBucketPolicy selects what CAPIBM asks IBM to do with the bucket of an OpenShift cluster's internal image
-// registry, which IBM created in the Cloud Object Storage instance of openShift.imageRegistry.cos, when CAPIBM deletes
-// the IBM cluster. It decides the deleteOpenShiftRegistryCOSBucket parameter of IBM's cluster DELETE.
+// RegistryBucketPolicy selects what CAPIBM asks IBM to do with the bucket of the cluster's internal image registry,
+// which IBM created in the Cloud Object Storage instance of spec.imageRegistry.cos, when CAPIBM deletes the IBM cluster.
+// It decides the deleteOpenShiftRegistryCOSBucket parameter of IBM's cluster DELETE (IBM's own name for it).
 // +kubebuilder:validation:Enum=Retain;Delete
 type RegistryBucketPolicy string
 
@@ -168,27 +179,29 @@ const (
 // spec.version, filled with the IBM product minor rather than a Kubernetes semantic version: IBM selects the patch, so
 // the only version a user controls is the minor ("1.36", "4.21"), and for OpenShift that minor is an OpenShift one.
 //
-// The first five rules below are spec-level on purpose: a field-level transition rule does not run when the field is
-// added or removed after creation, which is exactly what the presence and effective-value rules must catch. The
+// The distribution rule is spec-level because it compares two fields. It tells the two products apart by version only
+// (Kubernetes is 1.x, OpenShift any other major): it does not name OpenShift's majors, because IBM's versions fork
+// after OpenShift 4.22 into 4.23 and 5.0, and IBM's upgrade path of each cluster, not the API, says which version comes
+// next (Confirmed by the IKS API team, 2026-11-23); which versions a new cluster can be created with is IBM's list of
+// offered versions, which the controller checks before it creates. It ties no other field to the distribution: which
+// distribution accepts networkPlugin, imageRegistry or deletion.registryBucket is IBM's offer, not a rule of this API.
+//
+// The other rules below are spec-level on purpose: a field-level transition rule does not run when the field is added
+// or removed after creation, which is exactly what the presence and effective-value rules must catch. The
 // controlPlaneEndpoint rule is a transition rule and does not run on create, so a user CAN set controlPlaneEndpoint at
 // create (clusterctl move and restores must). Its presence is only a never-recreate marker: it never proves ownership.
 // The rule forbids removing it but allows changing it, because IBM can change a cluster's control plane URL (confirmed
 // by the IKS API team, 2026-11-23: for example from a NodePort to port 443 when an OpenShift control plane goes from
-// 4.21 to 4.22 in some regions), and the controller keeps the field equal to it. The deletion.registryBucket rule is
-// spec-level because it compares the field with distribution; distribution is immutable, so the rule needs no
-// transition form. The openShift.networkPlugin OVNKubernetes rule is spec-level because it compares the field with
-// version. The distribution rule tells the two products apart by version only (Kubernetes is 1.x, OpenShift any other
-// major): it does not name OpenShift's majors, because IBM's versions fork after OpenShift 4.22 into 4.23 and 5.0, and
-// IBM's upgrade path of each cluster, not the API, says which version comes next (Confirmed by the IKS API team,
-// 2026-11-23); which versions a new cluster can be created with is IBM's list of offered versions, which the controller
-// checks before it creates.
-// +kubebuilder:validation:XValidation:rule="self.distribution == 'Kubernetes' ? (self.version.startsWith('1.') && !has(self.openShift)) : (!self.version.startsWith('1.') && has(self.openShift))",message="distribution Kubernetes needs a 1.x version and no openShift; distribution OpenShift needs an OpenShift version (not a 1.x Kubernetes version) and openShift.imageRegistry.cos"
+// 4.21 to 4.22 in some regions), and the controller keeps the field equal to it. The networkPlugin rule compares
+// effective values, and the imageRegistry rule presence (its field-level rule catches a change), because IBM applies
+// both only when it creates the cluster.
+// +kubebuilder:validation:XValidation:rule="self.distribution == 'Kubernetes' ? self.version.startsWith('1.') : !self.version.startsWith('1.')",message="distribution Kubernetes needs a 1.x version; distribution OpenShift needs an OpenShift version (not a 1.x Kubernetes version)"
 // +kubebuilder:validation:XValidation:rule="has(self.ibmCloudClusterName) == has(oldSelf.ibmCloudClusterName)",message="ibmCloudClusterName cannot be added or removed after creation"
 // +kubebuilder:validation:XValidation:rule="(has(self.endpoints) && has(self.endpoints.publicServiceEndpoint) ? self.endpoints.publicServiceEndpoint : 'Enabled') == (has(oldSelf.endpoints) && has(oldSelf.endpoints.publicServiceEndpoint) ? oldSelf.endpoints.publicServiceEndpoint : 'Enabled')",message="endpoints.publicServiceEndpoint is immutable: CAPIBM does not switch it after creation; IBM switches it only with a refresh of the control plane that moves IBM's masterURL, which Cluster API copied into the Cluster once"
 // +kubebuilder:validation:XValidation:rule="(has(self.endpoints) && has(self.endpoints.management) ? self.endpoints.management : 'Default') == (has(oldSelf.endpoints) && has(oldSelf.endpoints.management) ? oldSelf.endpoints.management : 'Default')",message="endpoints.management is immutable: Cluster API copies spec.controlPlaneEndpoint into the Cluster only once, so the endpoint CAPIBM manages the cluster through is chosen at creation"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.controlPlaneEndpoint) || has(self.controlPlaneEndpoint)",message="controlPlaneEndpoint cannot be removed once set: it marks the IBM cluster as existing"
-// +kubebuilder:validation:XValidation:rule="!has(self.openShift) || !has(self.openShift.networkPlugin) || self.openShift.networkPlugin != 'OVNKubernetes' || self.version.matches('^4[.]([2-9][0-9]|[1-9][0-9]{2,})$') || self.version.matches('^([5-9]|[1-9][0-9]+)[.]')",message="openShift.networkPlugin OVNKubernetes needs OpenShift 4.20 or later in version: IBM offers OVN-Kubernetes from 4.20 on, with RHCOS workers only"
-// +kubebuilder:validation:XValidation:rule="!has(self.deletion) || !has(self.deletion.registryBucket) || self.distribution == 'OpenShift'",message="deletion.registryBucket is only valid with distribution OpenShift: IKS clusters have no registry bucket"
+// +kubebuilder:validation:XValidation:rule="has(self.networkPlugin) == has(oldSelf.networkPlugin) && (!has(self.networkPlugin) || self.networkPlugin == oldSelf.networkPlugin)",message="networkPlugin is immutable and cannot be added or removed after creation: IBM sets the network plugin only when it creates the cluster"
+// +kubebuilder:validation:XValidation:rule="has(self.imageRegistry) == has(oldSelf.imageRegistry)",message="imageRegistry cannot be added or removed after creation: IBM attaches registry storage only when it creates the cluster"
 type IBMCloudManagedControlPlaneSpec struct {
 	// distribution selects IKS (Kubernetes) or ROKS (OpenShift). Immutable.
 	// +required
@@ -218,9 +231,42 @@ type IBMCloudManagedControlPlaneSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self.matches('^[1-9][0-9]*[.](0|[1-9][0-9]*)$')",message="version must be MAJOR.MINOR without a v prefix, for example 1.36 or 4.21: IBM always applies the newest patch, so patch versions, a v prefix, _openshift and build suffixes are not accepted"
 	Version string `json:"version,omitempty"`
 
-	// openShift holds ROKS-only settings. Required for, and only valid with, distribution OpenShift.
+	// networkPlugin is the container network plugin (CNI) that CAPIBM asks IBM for when it creates the cluster, in IBM's
+	// own name for it, for example Calico or OVNKubernetes (the values IBM's CLI documents for --cni). The values are
+	// IBM's and are not listed here, because IBM's list changes with its releases: the API checks only the form, and IBM
+	// validates the value. The form is IBM's way of writing its plugin names, a letter and then letters and digits, so
+	// that a value with a space or a separator (for example "OVN-Kubernetes") is refused before it reaches IBM; should
+	// IBM ever name a plugin otherwise, relaxing the pattern is a compatible change. At most 32 characters, the bound of
+	// status.networkPlugin. Which plugin IBM offers for which distribution, version and worker operating system is IBM's
+	// offer, and CAPIBM does not check it: CAPIBM sends the value whenever it is set, for either distribution, and IBM
+	// decides. Today IBM documents OVNKubernetes for OpenShift 4.20 and later with RHCOS workers (IBM's default
+	// operating system on ROKS). Whether IBM refuses or ignores a plugin it does not offer for the cluster is not
+	// verified: a refusal of the create is reported on IBMClusterProvisioned (InvalidConfiguration, with the
+	// IBMCreateRefused event carrying IBM's description), and status.networkPlugin reports the plugin IBM runs, so it
+	// shows a value IBM ignored. Omitted means IBM's default (Calico today): CAPIBM sends no value, so IBM chooses. With
+	// OVNKubernetes, no subnet of the VPC may overlap the ranges OVN-Kubernetes uses on IBM Cloud (100.64.0.0/16,
+	// 100.88.0.0/16 and 169.254.64.0/18), or pod networking fails, and IBM does not refuse such a create: CAPIBM checks
+	// the zone subnets of the IBMCloudManagedCluster before it creates the cluster, and those of a pool before it creates
+	// the pool, whatever the distribution. Immutable, and it cannot be added or removed after creation: IBM sets the
+	// plugin only when it creates the cluster, so another plugin needs a new Cluster.
 	// +optional
-	OpenShift OpenShiftSpec `json:"openShift,omitempty,omitzero"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32
+	// +kubebuilder:validation:Pattern=`^[A-Za-z][A-Za-z0-9]*$`
+	NetworkPlugin NetworkPlugin `json:"networkPlugin,omitempty"`
+
+	// imageRegistry configures the storage of the cluster's internal image registry: the Cloud Object Storage instance
+	// that CAPIBM names to IBM when it creates the cluster, and in which IBM creates the registry bucket. Whether a
+	// distribution needs, accepts or ignores registry storage is IBM's offer, and CAPIBM does not check it: CAPIBM
+	// resolves the reference and sends the instance's CRN whenever this field is set, for either distribution, and
+	// IBM's answer decides. Today IBM requires such an instance for an OpenShift (ROKS) cluster on VPC and refuses the
+	// create without it (HTTP 400, E7278), which IBMClusterProvisioned reports as InvalidConfiguration, so set it on
+	// every OpenShift control plane whose IBM cluster CAPIBM is to create (the ROKS templates do). Immutable, and it
+	// cannot be added or removed after creation: IBM attaches the instance only when it creates the cluster, so after
+	// such a refusal, which creates nothing, the fix is a new Cluster whose control plane sets it.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="imageRegistry is immutable: IBM attaches registry storage only at creation"
+	ImageRegistry ImageRegistrySpec `json:"imageRegistry,omitempty,omitzero"`
 
 	// ibmCloudClusterName is the IBM Cloud cluster name. Omitted means the owning CAPI Cluster's metadata.name; that
 	// derivation never changes in this API version. IBM's rule, which its API enforces when the cluster is created:
@@ -284,32 +330,9 @@ type IBMCloudManagedControlPlaneSpec struct {
 	ControlPlaneEndpoint APIEndpoint `json:"controlPlaneEndpoint,omitempty,omitzero"`
 }
 
-// OpenShiftSpec holds ROKS-only settings. The networkPlugin rule compares effective values on the struct, because a
-// field-level transition rule does not run when the field is added or removed.
-// +kubebuilder:validation:XValidation:rule="has(self.networkPlugin) == has(oldSelf.networkPlugin) && (!has(self.networkPlugin) || self.networkPlugin == oldSelf.networkPlugin)",message="openShift.networkPlugin is immutable and cannot be added or removed after creation: IBM sets the network plugin only when it creates the cluster"
-type OpenShiftSpec struct {
-	// imageRegistry configures the storage of the OpenShift internal image registry. Required: IBM rejects a ROKS
-	// create on VPC without a Cloud Object Storage instance (HTTP 400, E7278). Immutable: IBM attaches it only at
-	// creation.
-	// +required
-	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="imageRegistry is immutable: IBM attaches registry storage only at creation"
-	ImageRegistry ImageRegistrySpec `json:"imageRegistry,omitempty,omitzero"`
-
-	// networkPlugin is the container network plugin (CNI) of the cluster: Calico or OVNKubernetes. Omitted means IBM's
-	// default, Calico today, and CAPIBM sends no value, so IBM chooses. OVNKubernetes needs version 4.20 or later and
-	// RHCOS workers (IBM's default operating system on ROKS); IBM refuses it with other workers when it creates the
-	// cluster, and the IBMClusterProvisioned condition reports that refusal as InvalidConfiguration. With OVNKubernetes,
-	// no subnet of the VPC may overlap the ranges OVN-Kubernetes uses on IBM Cloud (100.64.0.0/16, 100.88.0.0/16 and
-	// 169.254.64.0/18), or pod networking fails; CAPIBM checks the zone subnets of the IBMCloudManagedCluster before it
-	// creates the cluster. Immutable, and it cannot be added or removed after creation: IBM sets the plugin only when it
-	// creates the cluster. status.networkPlugin reports the plugin IBM runs.
-	// +optional
-	NetworkPlugin NetworkPlugin `json:"networkPlugin,omitempty"`
-}
-
-// ImageRegistrySpec configures the internal registry. A struct (not a bare instance) so that later registry options are
-// additive. Deleting the bucket with the cluster is the deletion option spec.deletion.registryBucket, which stays
-// mutable, while imageRegistry is immutable.
+// ImageRegistrySpec configures the storage of the cluster's internal image registry. A struct (not a bare instance) so
+// that later registry options are additive. Deleting the bucket with the cluster is the deletion option
+// spec.deletion.registryBucket, which stays mutable, while imageRegistry is immutable.
 type ImageRegistrySpec struct {
 	// cos is the existing standard Cloud Object Storage instance in which IBM creates the registry bucket, referenced by
 	// exactly one of its CRN, its GUID or its name. CAPIBM looks the reference up when it creates the cluster, checks
@@ -423,9 +446,9 @@ type EndpointsSpec struct {
 }
 
 // DeletionSpec configures the deletion of the IBM cluster: what CAPIBM asks IBM to delete with it, its persistent
-// storage and, for OpenShift, the bucket of its internal image registry. Each option is a field of its own, so that
-// later options are additive, and the struct is mutable, unlike imageRegistry, so that each choice can be changed until
-// CAPIBM sends IBM's DELETE.
+// storage and the bucket of its internal image registry. Each option is a field of its own, so that later options are
+// additive, and the struct is mutable, unlike imageRegistry, so that each choice can be changed until CAPIBM sends
+// IBM's DELETE.
 // +kubebuilder:validation:MinProperties=1
 type DeletionSpec struct {
 	// persistentStorage is Retain (also when omitted) or Delete: what CAPIBM asks IBM to do with the cluster's
@@ -443,8 +466,7 @@ type DeletionSpec struct {
 	// deleted in an unhealthy state may remain. So after a deletion with Delete, check for remaining volumes, file
 	// shares and snapshots, and delete those you no longer need: they are billed. On VPC, Delete asks for nothing else:
 	// IBM deletes subnets with a cluster only on classic infrastructure, and CAPIBM never deletes VPC resources.
-	// Neither value deletes the OpenShift registry bucket in the Cloud Object Storage instance: registryBucket decides
-	// about that.
+	// Neither value deletes the registry bucket in the Cloud Object Storage instance: registryBucket decides about that.
 	// CAPIBM reads this field each time it sends IBM's DELETE, so set it before the Cluster is deleted: a change made
 	// after CAPIBM sent its DELETE takes effect only if CAPIBM sends the DELETE again, which it does when IBM does not
 	// show the cluster as deleting 10 minutes later. status.deletionRequest records what the last DELETE carried.
@@ -452,10 +474,15 @@ type DeletionSpec struct {
 	PersistentStorage PersistentStoragePolicy `json:"persistentStorage,omitempty"`
 
 	// registryBucket is Retain (also when omitted) or Delete: what CAPIBM asks IBM to do with the bucket of the
-	// cluster's internal image registry when it deletes the IBM cluster. IBM creates that bucket, named
-	// roks-<cluster ID>-<suffix>, in the Cloud Object Storage instance of openShift.imageRegistry.cos, together with a
-	// service key for it. OpenShift only: an IKS cluster has no registry bucket, and the field is refused with
-	// distribution Kubernetes.
+	// cluster's internal image registry when it deletes the IBM cluster. IBM creates that bucket, together with a
+	// service key for it, in the Cloud Object Storage instance of spec.imageRegistry.cos (for an OpenShift cluster IBM
+	// was observed to name it roks-<cluster ID>-<suffix>). Which clusters have a registry bucket is IBM's business, and
+	// CAPIBM does not check it: it sends the choice whenever this field is set, for either distribution, and for a
+	// control plane with spec.imageRegistry also when it is omitted (as Retain). Today IBM creates a registry bucket for
+	// an OpenShift cluster, which needs the instance, and none for an IKS cluster. Not yet verified against IBM Cloud:
+	// what IBM answers to Delete for a cluster without a registry bucket; should IBM refuse that DELETE, the Deleting
+	// condition names IBM's HTTP status and code while CAPIBM sends the DELETE again every 10 minutes, and setting this
+	// field to Retain, or removing it, lets the next DELETE through without the parameter.
 	// Retain asks IBM to keep the bucket: CAPIBM sends IBM's DELETE without deleteOpenShiftRegistryCOSBucket, which is
 	// IBM's default: without it IBM keeps the bucket and its service key. IBM's API has the same default as the IBM
 	// Cloud CLI (confirmed by the IKS API team, 2026-11-28), whose `cluster rm -f` (without prompts) keeps them unless
@@ -657,24 +684,24 @@ type IBMCloudManagedControlPlaneStatus struct {
 	OutboundTrafficProtectionChange OutboundTrafficProtectionChange `json:"outboundTrafficProtectionChange,omitempty,omitzero"`
 
 	// networkPlugin is the container network plugin of the cluster as IBM reports it, for example Calico or
-	// OVNKubernetes (informational; spec.openShift.networkPlugin chooses it for an OpenShift cluster at creation).
+	// OVNKubernetes (informational; spec.networkPlugin asks IBM for one at creation).
 	// +optional
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=32
 	NetworkPlugin string `json:"networkPlugin,omitempty"`
 
-	// cosInstance is the Cloud Object Storage instance that spec.openShift.imageRegistry.cos resolved to the last time
-	// CAPIBM prepared to create the IBM cluster; CAPIBM sends its CRN to IBM with the create request, and writes it
-	// before that request. It is cleared when the reference no longer resolves (IBMClusterProvisioned says why) and kept
-	// when CAPIBM could not ask. CAPIBM resolves the reference only to create a cluster, because IBM attaches the
-	// instance only then: the field stays empty for distribution Kubernetes, for a control plane that bound an IBM
+	// cosInstance is the Cloud Object Storage instance that spec.imageRegistry.cos resolved to the last time CAPIBM
+	// prepared to create the IBM cluster; CAPIBM sends its CRN to IBM with the create request, and writes it before that
+	// request. It is cleared when the reference no longer resolves (IBMClusterProvisioned says why) and kept when CAPIBM
+	// could not ask. CAPIBM resolves the reference only to create a cluster, because IBM attaches the instance only then:
+	// the field stays empty for a control plane without spec.imageRegistry, for a control plane that bound an IBM
 	// cluster that already existed, and after clusterctl move, whose status starts empty.
 	// +optional
 	COSInstance ResolvedCOSInstance `json:"cosInstance,omitempty,omitzero"`
 }
 
-// ResolvedCOSInstance is the Cloud Object Storage instance that spec.openShift.imageRegistry.cos names, as the IBM
-// Cloud Resource Controller reports it.
+// ResolvedCOSInstance is the Cloud Object Storage instance that spec.imageRegistry.cos names, as the IBM Cloud Resource
+// Controller reports it.
 type ResolvedCOSInstance struct {
 	// crn is the CRN of the instance, which CAPIBM sends as createCluster's cosInstanceCRN.
 	// +required
@@ -775,8 +802,9 @@ type DeletionRequest struct {
 	// +required
 	PersistentStorage PersistentStoragePolicy `json:"persistentStorage,omitempty"`
 
-	// registryBucket is what the DELETE asked IBM to do with the registry bucket of an OpenShift cluster: Retain or
-	// Delete, as spec.deletion.registryBucket describes. Omitted for an IKS cluster, which has no registry bucket.
+	// registryBucket is what the DELETE asked IBM to do with the cluster's registry bucket: Retain or Delete, as
+	// spec.deletion.registryBucket describes. Omitted when the control plane set neither spec.imageRegistry nor
+	// spec.deletion.registryBucket: such a DELETE carried no choice about a registry bucket.
 	// +optional
 	RegistryBucket RegistryBucketPolicy `json:"registryBucket,omitempty"`
 }
