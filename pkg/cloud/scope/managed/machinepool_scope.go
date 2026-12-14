@@ -1285,3 +1285,14 @@ func (s *MachinePoolScope) checkedSpecFields(op kubernetesservice.Operation) str
 	}
 	return joinWords(fields)
 }
+
+// joinWords joins words as a sentence lists them: "a", "a and b", "a, b and c".
+//
+// Parameters:
+//   - words are the words, in order; at least one.
+func joinWords(words []string) string {
+	if len(words) < 2 {
+		return strings.Join(words, "")
+	}
+	return strings.Join(words[:len(words)-1], ", ") + " and " + words[len(words)-1]
+}

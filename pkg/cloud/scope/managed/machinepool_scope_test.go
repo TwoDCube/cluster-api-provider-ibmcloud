@@ -1689,6 +1689,24 @@ func TestMachinePoolScopeCheckedSpecFields(t *testing.T) {
 	}
 }
 
+func TestJoinWords(t *testing.T) {
+	testCases := []struct {
+		name  string
+		words []string
+		want  string
+	}{
+		{name: "one word stands alone", words: []string{"spec.flavor"}, want: "spec.flavor"},
+		{name: "two words take only and", words: []string{"spec.flavor", "spec.zones"}, want: "spec.flavor and spec.zones"},
+		{name: "three words take a comma, then and", words: []string{"a", "b", "c"}, want: "a, b and c"},
+		{name: "more words keep the order", words: []string{"d", "a", "c", "b"}, want: "d, a, c and b"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			NewWithT(t).Expect(joinWords(tc.words)).To(Equal(tc.want))
+		})
+	}
+}
+
 func TestObservedZonesAndNotes(t *testing.T) {
 	g := NewWithT(t)
 	g.Expect(observedZones([]kubernetesservice.WorkerPoolZone{{ID: "b", WorkerCount: 1}, {ID: ""}, {ID: "a", WorkerCount: 3}})).
