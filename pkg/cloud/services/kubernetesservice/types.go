@@ -361,19 +361,20 @@ func (p PersistentStorage) deleteResources() (string, bool) {
 	}
 }
 
-// RegistryBucket is what DeleteCluster asks IBM to do with the bucket of a ROKS cluster's internal image registry,
-// which IBM created in the Cloud Object Storage instance named at create, together with a service key for it. It is
-// IBM's deleteOpenShiftRegistryCOSBucket query parameter as a named choice of three: no parameter, false and true.
-// Unlike PersistentStorage its zero value is valid: NoRegistryBucket sends no parameter, as the SDK's own RemoveCluster
-// request does, which is the only choice for an IKS cluster (it has no registry bucket) and the form in which the
-// control plane asks IBM to keep the bucket of a ROKS cluster (managed.RegistryBucketOnDelete), because keeping the
-// bucket is IBM's default without the parameter, as it is the IBM Cloud CLI's `cluster rm -f` without
-// --delete-openshift-registry-cos-bucket (which sends false).
+// RegistryBucket is what DeleteCluster asks IBM to do with the bucket of a cluster's internal image registry, which
+// IBM created in the Cloud Object Storage instance named at create, together with a service key for it (today for a
+// ROKS cluster; IBM creates none for an IKS cluster). It is IBM's deleteOpenShiftRegistryCOSBucket query parameter as a
+// named choice of three: no parameter, false and true. Unlike PersistentStorage its zero value is valid:
+// NoRegistryBucket sends no parameter, as the SDK's own RemoveCluster request does, which is the choice for a cluster
+// whose control plane names no registry bucket and the form in which the control plane asks IBM to keep the bucket
+// (managed.RegistryBucketOnDelete), because keeping the bucket is IBM's default without the parameter, as it is the IBM
+// Cloud CLI's `cluster rm -f` without --delete-openshift-registry-cos-bucket (which sends false). DeleteCluster sends
+// whichever choice it is given, whatever the distribution: which clusters have a registry bucket is IBM's business.
 type RegistryBucket string
 
 const (
-	// NoRegistryBucket sends no deleteOpenShiftRegistryCOSBucket: the choice for a cluster without a registry bucket
-	// (IKS), and for a ROKS cluster whose bucket is to be kept, since IBM's default without the parameter keeps the
+	// NoRegistryBucket sends no deleteOpenShiftRegistryCOSBucket: the choice for a cluster whose control plane names no
+	// registry bucket, and for a cluster whose bucket is to be kept, since IBM's default without the parameter keeps the
 	// bucket and its service key (the IKS API team's answer of 2026-11-28 and IBM's CLI reference, cited at
 	// managed.RegistryBucketOnDelete). Observed on IBM Cloud 2026-11-26 (ROKS 4.22, eu-de): without the parameter IBM
 	// kept the registry bucket, with deleteResources=false and true alike.
@@ -412,8 +413,8 @@ type DeleteClusterOptions struct {
 	// Delete, never the zero value.
 	PersistentStorage PersistentStorage
 	// RegistryBucket is the choice for the registry bucket, sent as deleteOpenShiftRegistryCOSBucket: NoRegistryBucket
-	// (the zero value, no parameter, IBM's default) for an IKS cluster and for a ROKS cluster whose bucket is to be
-	// kept, Delete for a ROKS cluster whose bucket is to be deleted; RetainRegistryBucket sends an explicit false.
+	// (the zero value, no parameter, IBM's default) for a cluster whose control plane names no registry bucket and for
+	// a bucket to keep, DeleteRegistryBucket for a bucket to delete; RetainRegistryBucket sends an explicit false.
 	RegistryBucket RegistryBucket
 }
 
@@ -428,7 +429,7 @@ func (o DeleteClusterOptions) validate() error {
 	}
 	if _, _, ok := o.RegistryBucket.deleteOpenShiftRegistryCOSBucket(); !ok {
 		problems = append(problems, fmt.Sprintf("the registry bucket choice %q is none of %q (sends no "+
-			"deleteOpenShiftRegistryCOSBucket: an IKS cluster, or a ROKS cluster whose bucket is to be kept), %q (sends "+
+			"deleteOpenShiftRegistryCOSBucket: no registry bucket named, or a bucket to keep), %q (sends "+
 			"false) and %q (sends true); derive it from the IBMCloudManagedControlPlane's spec.deletion.registryBucket",
 			o.RegistryBucket, NoRegistryBucket, RetainRegistryBucket, DeleteRegistryBucket))
 	}
@@ -674,7 +675,6 @@ var operatingSystemForm = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
 const maxOperatingSystemLength = 32
 
 // operatingSystemProblem returns what is wrong with an operating system name, with the accepted form, or "" when it is
-// fine. Only the form is checked: IBM's list of operating systems changes with its releases, and IBM refuses a name it
 // networkPluginProblem returns what is wrong with the network plugin name of a create request, with the accepted form,
 // or "" when it is fine. "" is fine: it sends none, and IBM picks its default. Only the form is checked: which plugins
 // IBM offers, and for which distribution, version and workers, changes with IBM's releases, and IBM decides what happens
@@ -691,6 +691,7 @@ func networkPluginProblem(value string) string {
 		NetworkPluginOVNKubernetes)
 }
 
+// fine. Only the form is checked: IBM's list of operating systems changes with its releases, and IBM refuses a name it
 // does not offer.
 //
 // Parameters:

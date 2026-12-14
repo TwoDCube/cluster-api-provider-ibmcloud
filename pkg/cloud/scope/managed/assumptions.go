@@ -452,7 +452,10 @@ func ClearIntentStatusCodes() []int {
 const DeleteReissueAfter = 10 * time.Minute
 
 // RegistryBucketNamePattern returns the name pattern of the registry bucket of a ROKS cluster, roks-<clusterID>-*, as
-// the LeftoverResources event names it, so that a user can find the bucket in the Cloud Object Storage instance.
+// the LeftoverResources event names it, so that a user can find the bucket in the Cloud Object Storage instance. The
+// event names it as the cluster's bucket only for a control plane whose spec.imageRegistry names the instance
+// (LeftoverRegistryBucketInInstance); for one that names only a registry bucket choice it names the pattern as the name
+// IBM gives the bucket of a ROKS cluster, and claims no bucket (IBM creates none for an IKS cluster today).
 // Observed on IBM Cloud 2026-11-26 (night-nlr, eu-de, ROKS 4.22): IBM created the buckets roks-dc3n7nkf024gfd3v55f0-c451
 // and roks-dc3n7o0f0nil4atfug70-c46c for the clusters dc3n7nkf024gfd3v55f0 and dc3n7o0f0nil4atfug70, before
 // createCluster answered, in the instance named at create. IBM documents the form only for a registry bucket created
@@ -464,12 +467,13 @@ func RegistryBucketNamePattern(clusterID string) string {
 	return "roks-" + clusterID + "-*"
 }
 
-// RegistryBucketOnDelete maps spec.deletion.registryBucket to the registry bucket choice of IBM's DELETE: for an
-// OpenShift cluster an explicit Delete asks IBM to delete the bucket (deleteOpenShiftRegistryCOSBucket=true), and an
-// omitted value, Retain and a value the schema would refuse send no such parameter, which is IBM's default: IBM then
-// keeps the bucket and its service key, so that deleted images, which cannot be recovered, are never deleted on a
-// guess. A Kubernetes (IKS) cluster has no registry bucket, so its DELETE carries no such parameter either. Without the
-// parameter the request is the SDK's own RemoveCluster request (kubernetesservice.Service.DeleteCluster).
+// RegistryBucketOnDelete maps spec.deletion.registryBucket to the registry bucket choice of IBM's DELETE: an explicit
+// Delete asks IBM to delete the bucket (deleteOpenShiftRegistryCOSBucket=true), and an omitted value, Retain and a value
+// the schema would refuse send no such parameter, which is IBM's default: IBM then keeps the bucket and its service key,
+// so that deleted images, which cannot be recovered, are never deleted on a guess. It does not look at the
+// distribution: which clusters have a registry bucket is IBM's business (today IBM creates one for an OpenShift
+// cluster and none for an IKS cluster), so Delete is sent whenever the user set it. Without the parameter the request
+// is the SDK's own RemoveCluster request (kubernetesservice.Service.DeleteCluster).
 //
 // What each choice does:
 //   - Confirmed by the IKS API team (2026-11-28): the API's default for deleteOpenShiftRegistryCOSBucket is the IBM
@@ -503,14 +507,16 @@ func RegistryBucketNamePattern(clusterID string) string {
 //     Fallback: the ROKS e2e lane waits for it, bounded, within its existing window after the 404 and fails naming
 //     the bucket if it remains, so a slower IBM shows there; the LeftoverResources event therefore names only what
 //     CAPIBM asked for, never that the bucket is gone.
+//   - Not yet verified against IBM Cloud: what IBM answers to deleteOpenShiftRegistryCOSBucket=true for a cluster that
+//     has no registry bucket (an IKS cluster today). Default: send it whenever spec.deletion.registryBucket is Delete,
+//     as for any other cluster, and let IBM decide. Fallback: if IBM refuses that DELETE (HTTP 400), the delete flow
+//     keeps waiting and sends the DELETE again (deleteCallFailed), the Deleting condition names IBM's status and code
+//     and that the user lets the DELETE through by setting the field to Retain or removing it (registryBucketRefusalNote;
+//     the next DELETE then carries no parameter).
 //
 // Parameters:
-//   - d is spec.distribution.
 //   - policy is spec.deletion.registryBucket, or the registryBucket of status.deletionRequest.
-func RegistryBucketOnDelete(d controlplanev1.Distribution, policy controlplanev1.RegistryBucketPolicy) kubernetesservice.RegistryBucket {
-	if d != controlplanev1.DistributionOpenShift {
-		return kubernetesservice.NoRegistryBucket
-	}
+func RegistryBucketOnDelete(policy controlplanev1.RegistryBucketPolicy) kubernetesservice.RegistryBucket {
 	if policy == controlplanev1.RegistryBucketDelete {
 		return kubernetesservice.DeleteRegistryBucket
 	}

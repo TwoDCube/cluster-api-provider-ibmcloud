@@ -336,8 +336,9 @@ func (s *Service) CreateCluster(ctx context.Context, req CreateClusterRequest) (
 // RemoveClusterWithContext builds it (the idOrName path parameter, the SDK headers of RemoveCluster,
 // X-Auth-Resource-Group, deleteResources), plus deleteOpenShiftRegistryCOSBucket when options carry a registry bucket
 // choice, through the SDK client's BaseService.Request, which keeps the URL, the authenticator, the User-Agent, the
-// limited transport, the SDK's retries (off) and the error model. Without a registry bucket choice (IKS, and a ROKS
-// cluster whose bucket is kept) the request is the SDK's own, header for header (TestDeleteClusterMatchesTheSDKRequest). Delete when RemoveClusterOptions carries
+// limited transport, the SDK's retries (off) and the error model. Without a registry bucket choice (a control plane
+// that names no registry bucket, or a bucket to keep, which is sent as IBM's default, no parameter) the request is the
+// SDK's own, header for header (TestDeleteClusterMatchesTheSDKRequest). Delete when RemoveClusterOptions carries
 // DeleteOpenShiftRegistryCOSBucket: RemoveClusterWithContext then sends it; callers do not change.
 //
 // The request carries the cluster's resource group as X-Auth-Resource-Group, and an empty resourceGroupID is refused

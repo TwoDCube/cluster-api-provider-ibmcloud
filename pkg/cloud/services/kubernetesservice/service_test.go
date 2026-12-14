@@ -1023,8 +1023,8 @@ func TestDeleteCluster(t *testing.T) {
 				DeleteClusterOptions{PersistentStorage: DeletePersistentStorage, RegistryBucket: bucket})
 			g.Expect(err).To(MatchError(ErrInvalidRequest))
 			g.Expect(err.Error()).To(ContainSubstring(`DeleteCluster: the registry bucket choice "` + string(bucket) +
-				`" is none of "" (sends no deleteOpenShiftRegistryCOSBucket: an IKS cluster, or a ROKS cluster whose bucket ` +
-				`is to be kept), "Retain" (sends false) and "Delete" (sends true); derive it from the ` +
+				`" is none of "" (sends no deleteOpenShiftRegistryCOSBucket: no registry bucket named, or a bucket to keep), ` +
+				`"Retain" (sends false) and "Delete" (sends true); derive it from the ` +
 				`IBMCloudManagedControlPlane's spec.deletion.registryBucket`))
 			g.Expect(Classify(OpDeleteCluster, err)).To(Equal(ClassBadRequest))
 			g.Expect(fake.received()).To(BeEmpty())

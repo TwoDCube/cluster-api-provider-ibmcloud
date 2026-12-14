@@ -52,10 +52,10 @@ type KubernetesService interface {
 	CreateCluster(ctx context.Context, req CreateClusterRequest) (*CreateClusterResult, error)
 	// DeleteCluster deletes a cluster by ID. options are the caller's explicit choices: PersistentStorage for the
 	// cluster's persistent storage, sent as deleteResources (RetainPersistentStorage false, DeletePersistentStorage
-	// true), and RegistryBucket for a ROKS cluster's registry bucket, sent as deleteOpenShiftRegistryCOSBucket
-	// (NoRegistryBucket sends nothing, IBM's default, for IKS and for a ROKS bucket to keep; DeleteRegistryBucket true;
-	// RetainRegistryBucket false, the IBM Cloud CLI's form of keeping the bucket); any other value is refused without a
-	// request. On VPC, deleteResources=true asks IBM to delete only the persistent storage
+	// true), and RegistryBucket for the cluster's registry bucket, sent as deleteOpenShiftRegistryCOSBucket
+	// (NoRegistryBucket sends nothing, IBM's default, when no bucket is named and for a bucket to keep;
+	// DeleteRegistryBucket true; RetainRegistryBucket false, the IBM Cloud CLI's form of keeping the bucket); any other
+	// value is refused without a request. On VPC, deleteResources=true asks IBM to delete only the persistent storage
 	// (which of it IBM deletes, see DeletePersistentStorage): IBM removes subnets with a cluster only on classic
 	// infrastructure, so the user's VPC resources stay either way. IBM answers 204 and was observed to report 404 about
 	// 5 minutes later. resourceGroupID is required and sent as X-Auth-Resource-Group. DELETE /v1/clusters/{idOrName}:
