@@ -43,7 +43,7 @@ type createRequestObjects struct {
 	infra   *infrav1.IBMCloudManagedCluster
 	pool    *infrav1.IBMCloudManagedMachinePool
 	mp      *clusterv1.MachinePool
-	// cosInstanceCRN is the CRN the scope resolved spec.openShift.imageRegistry.cos to; "" for Kubernetes.
+	// cosInstanceCRN is the CRN the scope resolved spec.imageRegistry.cos to; "" when spec.imageRegistry is not set.
 	cosInstanceCRN string
 }
 
@@ -99,9 +99,9 @@ func createRequestROKS() createRequestObjects {
 		Distribution:        controlplanev1.DistributionOpenShift,
 		Version:             "4.21",
 		IBMCloudClusterName: "team-a-dev-roks",
-		OpenShift: controlplanev1.OpenShiftSpec{ImageRegistry: controlplanev1.ImageRegistrySpec{COS: controlplanev1.COSInstanceSource{
+		ImageRegistry: controlplanev1.ImageRegistrySpec{COS: controlplanev1.COSInstanceSource{
 			Type: controlplanev1.SourceTypeReference, Reference: controlplanev1.COSInstanceIdentifier{Name: "team-a-registry"},
-		}}},
+		}},
 		Endpoints: controlplanev1.EndpointsSpec{PublicServiceEndpoint: controlplanev1.PublicServiceEndpointDisabled},
 	}
 	o.cluster.Spec.ClusterNetwork = clusterv1.ClusterNetwork{
@@ -158,7 +158,7 @@ func TestBuildCreateClusterRequestGolden(t *testing.T) {
 	t.Run("ROKS with outbound traffic protection disabled, two security groups and OVN-Kubernetes", func(t *testing.T) {
 		o := createRequestROKS()
 		o.cp.Spec.OutboundTrafficProtection = controlplanev1.OutboundTrafficProtectionDisabled
-		o.cp.Spec.OpenShift.NetworkPlugin = controlplanev1.NetworkPluginOVNKubernetes
+		o.cp.Spec.NetworkPlugin = controlplanev1.NetworkPluginOVNKubernetes
 		o.infra.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{Name: "allow-registry"}, {ID: "r010-00000000-0000-0000-0000-0000000000a2"}}
 		o.infra.Status.SecurityGroups = []infrav1.ResolvedResource{
 			{ID: "r010-00000000-0000-0000-0000-0000000000a1", Name: "allow-registry"},
@@ -186,7 +186,7 @@ func TestBuildCreateClusterRequestGolden(t *testing.T) {
 		req, err := o.build()
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(req.NetworkPlugin).To(BeEmpty(), "an omitted plugin is IBM's choice")
-		o.cp.Spec.OpenShift.NetworkPlugin = controlplanev1.NetworkPluginCalico
+		o.cp.Spec.NetworkPlugin = controlplanev1.NetworkPluginCalico
 		req, err = o.build()
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(req.NetworkPlugin).To(Equal(kubernetesservice.NetworkPluginCalico))
@@ -275,18 +275,9 @@ func TestBuildCreateClusterRequestGuards(t *testing.T) {
 		{name: "pool without zones", objs: createRequestIKS,
 			mutate: func(o createRequestObjects) { o.pool.Spec.Zones = nil },
 			want:   []string{"IBMCloudManagedMachinePool dev-iks-default lists no zones"}},
-		{name: "entitlement on Kubernetes", objs: createRequestIKS,
-			mutate: func(o createRequestObjects) { o.pool.Spec.Entitlement = infrav1.EntitlementOCPEntitled },
-			want:   []string{"sets spec.entitlement OCPEntitled, which only distribution OpenShift accepts"}},
 		{name: "unknown entitlement", objs: createRequestROKS,
 			mutate: func(o createRequestObjects) { o.pool.Spec.Entitlement = "Other" },
 			want:   []string{`has spec.entitlement "Other"`}},
-		{name: "OpenShift without COS", objs: createRequestROKS,
-			mutate: func(o createRequestObjects) { o.cp.Spec.OpenShift = controlplanev1.OpenShiftSpec{} },
-			want:   []string{"has no spec.openShift.imageRegistry.cos.reference", "E7278", "set its crn, id or name"}},
-		{name: "Kubernetes with COS", objs: createRequestIKS,
-			mutate: func(o createRequestObjects) { o.cp.Spec.OpenShift = createRequestROKS().cp.Spec.OpenShift },
-			want:   []string{"sets spec.openShift, which only distribution OpenShift accepts"}},
 		{name: "invalid default name", objs: createRequestIKS,
 			mutate: func(o createRequestObjects) { o.cluster.Name = "1-dev" },
 			want:   []string{`IBMCloudManagedControlPlane dev-iks: the IBM cluster name "1-dev"`}},
@@ -320,39 +311,52 @@ func TestBuildCreateClusterRequestGuards(t *testing.T) {
 			mutate: func(o createRequestObjects) {
 				o.cluster.Spec.ClusterNetwork.Services.CIDRBlocks = []string{"192.168.255.0/24"}
 			}},
-		{name: "OVN-Kubernetes before OpenShift 4.20", objs: createRequestROKS,
-			mutate: func(o createRequestObjects) {
-				o.cp.Spec.Version = "4.19"
-				o.cp.Spec.OpenShift.NetworkPlugin = controlplanev1.NetworkPluginOVNKubernetes
-			},
-			want: []string{"sets spec.openShift.networkPlugin OVNKubernetes, which IBM offers from OpenShift 4.20 on; spec.version is 4.19"}},
 		{name: "OVN-Kubernetes with a worker subnet in its join range", objs: createRequestROKS,
 			mutate: func(o createRequestObjects) {
-				o.cp.Spec.OpenShift.NetworkPlugin = controlplanev1.NetworkPluginOVNKubernetes
+				o.cp.Spec.NetworkPlugin = controlplanev1.NetworkPluginOVNKubernetes
 				o.infra.Status.Zones[1].IPv4CIDRBlock = "100.64.8.0/24"
 				o.infra.Status.Zones[2].IPv4CIDRBlock = "100.88.0.0/24"
 			},
 			want: []string{"subnet 100.64.8.0/24 (zone eu-de-2 of IBMCloudManagedCluster dev-iks) overlaps 100.64.0.0/16, which " +
 				"OVN-Kubernetes uses on IBM Cloud, so pod networking would fail", "subnet 100.88.0.0/24 (zone eu-de-3",
-				"or spec.openShift.networkPlugin Calico"}, count: 2},
+				// Neither field can change in place, so the problem asks for a new Cluster.
+				"; neither the subnet of a zone of the IBMCloudManagedCluster nor spec.networkPlugin can change, so delete " +
+					"this Cluster and create it again with zone subnets outside 100.64.0.0/16, 100.88.0.0/16 and " +
+					"169.254.64.0/18, or with another spec.networkPlugin, such as Calico"}, count: 2},
+		// The form rule admits other spellings of IBM's name, and whether IBM takes plugin names regardless of case is
+		// not verified: a spelling that differs only in case is checked like OVNKubernetes, on either distribution.
+		{name: "OVN-Kubernetes spelled in lower case is checked too", objs: createRequestROKS,
+			mutate: func(o createRequestObjects) {
+				o.cp.Spec.NetworkPlugin = "ovnkubernetes"
+				o.infra.Status.Zones[1].IPv4CIDRBlock = "100.64.8.0/24"
+			},
+			want: []string{"subnet 100.64.8.0/24 (zone eu-de-2 of IBMCloudManagedCluster dev-iks) overlaps 100.64.0.0/16"}},
+		{name: "OVN-Kubernetes in mixed case on Kubernetes is checked too", objs: createRequestIKS,
+			mutate: func(o createRequestObjects) {
+				o.cp.Spec.NetworkPlugin = "OvnKubernetes"
+				o.infra.Status.Zones[0].IPv4CIDRBlock = "100.88.4.0/24"
+			},
+			want: []string{"subnet 100.88.4.0/24 (zone eu-de-1 of IBMCloudManagedCluster dev-iks) overlaps 100.88.0.0/16"}},
+		// The subnet check is about the ranges OVN-Kubernetes uses, not about IBM's offer: it runs whatever the
+		// distribution, so a Kubernetes cluster with OVNKubernetes is checked like an OpenShift one.
+		{name: "OVN-Kubernetes on Kubernetes with a worker subnet in its masquerade range", objs: createRequestIKS,
+			mutate: func(o createRequestObjects) {
+				o.cp.Spec.NetworkPlugin = controlplanev1.NetworkPluginOVNKubernetes
+				o.infra.Status.Zones[0].IPv4CIDRBlock = "169.254.64.0/24"
+			},
+			want: []string{"subnet 169.254.64.0/24 (zone eu-de-1 of IBMCloudManagedCluster dev-iks) overlaps 169.254.64.0/18"}},
 		{name: "Calico with a worker subnet in the OVN join range is fine", objs: createRequestROKS,
 			mutate: func(o createRequestObjects) {
-				o.cp.Spec.OpenShift.NetworkPlugin = controlplanev1.NetworkPluginCalico
+				o.cp.Spec.NetworkPlugin = controlplanev1.NetworkPluginCalico
 				o.infra.Status.Zones[1].IPv4CIDRBlock = "100.64.8.0/24"
 			}},
-		{name: "network plugin on Kubernetes", objs: createRequestIKS,
-			mutate: func(o createRequestObjects) { o.cp.Spec.OpenShift.NetworkPlugin = controlplanev1.NetworkPluginCalico },
-			want:   []string{"sets spec.openShift.networkPlugin, which only distribution OpenShift accepts"}},
-		{name: "unknown network plugin", objs: createRequestROKS,
-			mutate: func(o createRequestObjects) { o.cp.Spec.OpenShift.NetworkPlugin = "Flannel" },
-			want:   []string{`has spec.openShift.networkPlugin "Flannel"; set Calico or OVNKubernetes, or omit it`}},
 		{name: "every problem is listed", objs: createRequestROKS,
 			mutate: func(o createRequestObjects) {
 				o.mp.Spec.Replicas = ptr.To[int32](5)
-				o.cp.Spec.OpenShift = controlplanev1.OpenShiftSpec{}
+				o.pool.Spec.Entitlement = "Other"
 				o.cluster.Spec.ClusterNetwork.Services.CIDRBlocks = []string{"10.0.0.0/16"}
 			},
-			want: []string{"spec.replicas=5", "cos.reference", "services.cidrBlocks[0] \"10.0.0.0/16\" is outside the ranges"}, count: 3},
+			want: []string{"spec.replicas=5", `has spec.entitlement "Other"`, "services.cidrBlocks[0] \"10.0.0.0/16\" is outside the ranges"}, count: 3},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -372,6 +376,81 @@ func TestBuildCreateClusterRequestGuards(t *testing.T) {
 				g.Expect(err.Error()).To(ContainSubstring(part))
 			}
 			g.Expect(req).To(Equal(kubernetesservice.CreateClusterRequest{}))
+		})
+	}
+}
+
+// TestBuildCreateClusterRequestSendsWhatIBMDecides proves that no guard checks the network plugin, the registry
+// storage or the entitlement against the distribution or the version: which of them IBM offers where is IBM's to
+// decide, so each is sent whenever it is set, for either distribution, and IBM's answer to the create is the first word
+// on it (createRefusedMessage).
+func TestBuildCreateClusterRequestSendsWhatIBMDecides(t *testing.T) {
+	testCases := []struct {
+		name   string
+		objs   func() createRequestObjects
+		mutate func(o *createRequestObjects)
+		check  func(g Gomega, req kubernetesservice.CreateClusterRequest)
+	}{
+		{name: "an entitled initial pool on Kubernetes sends ocp_entitled", objs: createRequestIKS,
+			mutate: func(o *createRequestObjects) { o.pool.Spec.Entitlement = infrav1.EntitlementOCPEntitled },
+			check: func(g Gomega, req kubernetesservice.CreateClusterRequest) {
+				g.Expect(req.DefaultWorkerPoolEntitlement).To(Equal("ocp_entitled"))
+			}},
+		{name: "Calico on Kubernetes is sent", objs: createRequestIKS,
+			mutate: func(o *createRequestObjects) { o.cp.Spec.NetworkPlugin = controlplanev1.NetworkPluginCalico },
+			check: func(g Gomega, req kubernetesservice.CreateClusterRequest) {
+				g.Expect(req.NetworkPlugin).To(Equal(kubernetesservice.NetworkPluginCalico))
+			}},
+		{name: "OVN-Kubernetes on Kubernetes with subnets outside its ranges is sent", objs: createRequestIKS,
+			mutate: func(o *createRequestObjects) { o.cp.Spec.NetworkPlugin = controlplanev1.NetworkPluginOVNKubernetes },
+			check: func(g Gomega, req kubernetesservice.CreateClusterRequest) {
+				g.Expect(req.NetworkPlugin).To(Equal(kubernetesservice.NetworkPluginOVNKubernetes))
+			}},
+		{name: "OVN-Kubernetes on OpenShift 4.19 is sent", objs: createRequestROKS,
+			mutate: func(o *createRequestObjects) {
+				o.cp.Spec.Version = "4.19"
+				o.cp.Spec.NetworkPlugin = controlplanev1.NetworkPluginOVNKubernetes
+			},
+			check: func(g Gomega, req kubernetesservice.CreateClusterRequest) {
+				g.Expect(req.KubeVersion).To(Equal("4.19_openshift"))
+				g.Expect(req.NetworkPlugin).To(Equal(kubernetesservice.NetworkPluginOVNKubernetes))
+			}},
+		// The subnet check ignores the case of the name, the request does not: IBM gets the value as the user wrote it.
+		{name: "OVN-Kubernetes in lower case with subnets outside its ranges is sent as it is", objs: createRequestROKS,
+			mutate: func(o *createRequestObjects) { o.cp.Spec.NetworkPlugin = "ovnkubernetes" },
+			check: func(g Gomega, req kubernetesservice.CreateClusterRequest) {
+				g.Expect(req.NetworkPlugin).To(Equal("ovnkubernetes"))
+			}},
+		{name: "a plugin IBM does not document today is sent as it is", objs: createRequestROKS,
+			mutate: func(o *createRequestObjects) { o.cp.Spec.NetworkPlugin = "Flannel" },
+			check: func(g Gomega, req kubernetesservice.CreateClusterRequest) {
+				g.Expect(req.NetworkPlugin).To(Equal("Flannel"))
+			}},
+		{name: "registry storage on Kubernetes sends the resolved CRN", objs: createRequestIKS,
+			mutate: func(o *createRequestObjects) {
+				o.cp.Spec.ImageRegistry = createRequestROKS().cp.Spec.ImageRegistry
+				o.cosInstanceCRN = createRequestROKSCOSCRN
+			},
+			check: func(g Gomega, req kubernetesservice.CreateClusterRequest) {
+				g.Expect(req.COSInstanceCRN).To(Equal(createRequestROKSCOSCRN))
+			}},
+		{name: "OpenShift without registry storage sends no CRN and leaves the requirement to IBM", objs: createRequestROKS,
+			mutate: func(o *createRequestObjects) {
+				o.cp.Spec.ImageRegistry = controlplanev1.ImageRegistrySpec{}
+				o.cosInstanceCRN = ""
+			},
+			check: func(g Gomega, req kubernetesservice.CreateClusterRequest) {
+				g.Expect(req.COSInstanceCRN).To(BeEmpty())
+			}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			o := tc.objs()
+			tc.mutate(&o)
+			req, err := o.build()
+			g.Expect(err).NotTo(HaveOccurred())
+			tc.check(g, req)
 		})
 	}
 }
@@ -408,14 +487,15 @@ func TestBuildCreateClusterRequestInputs(t *testing.T) {
 			o.infra.Spec.SecurityGroups = []infrav1.ResourceIdentifier{{Name: "allow-registry"}}
 			o.infra.Status.SecurityGroups = []infrav1.ResolvedResource{{Name: "allow-registry"}}
 		}, want: "has no ID for status.securityGroups[0] yet"},
-		// The scope resolves the registry instance before it builds the request (resolveCOSInstance) and passes its CRN; a
-		// CRN that does not fit the distribution is the caller's bug, never sent.
-		{name: "OpenShift without a resolved COS instance", mutate: func(o *createRequestObjects) {
+		// The scope resolves the registry instance before it builds the request (resolveCOSInstance) exactly when
+		// spec.imageRegistry is set, whatever the distribution, and passes its CRN; a CRN that does not fit the spec is the
+		// caller's bug, never sent.
+		{name: "spec.imageRegistry without a resolved COS instance", mutate: func(o *createRequestObjects) {
 			*o = createRequestROKS()
 			o.cosInstanceCRN = ""
-		}, want: "needs the CRN that spec.openShift.imageRegistry.cos of IBMCloudManagedControlPlane dev-iks resolved to; got none"},
-		{name: "a resolved COS instance for Kubernetes", mutate: func(o *createRequestObjects) { o.cosInstanceCRN = createRequestROKSCOSCRN },
-			want: "got the COS instance CRN " + createRequestROKSCOSCRN + " for IBMCloudManagedControlPlane dev-iks of distribution \"Kubernetes\""},
+		}, want: "needs the CRN that spec.imageRegistry.cos of IBMCloudManagedControlPlane dev-iks resolved to; got none"},
+		{name: "a resolved COS instance without spec.imageRegistry", mutate: func(o *createRequestObjects) { o.cosInstanceCRN = createRequestROKSCOSCRN },
+			want: "got the COS instance CRN " + createRequestROKSCOSCRN + " for IBMCloudManagedControlPlane dev-iks, which sets no spec.imageRegistry"},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -479,6 +559,28 @@ func TestWithClusterPools(t *testing.T) {
 	})
 }
 
+// TestIsOVNKubernetes locks how the subnet checks recognise OVN-Kubernetes: IBM's name in any case, because the form
+// rule of spec.networkPlugin admits other spellings and a spelling IBM accepted must not skip the checks; nothing else.
+func TestIsOVNKubernetes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{name: "OVNKubernetes", want: true},
+		{name: "ovnkubernetes", want: true},
+		{name: "OVNKUBERNETES", want: true},
+		{name: "OvnKubernetes", want: true},
+		{name: "Calico"},
+		{name: ""},
+		{name: "OVN-Kubernetes"},
+		{name: "OVNKubernetes2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			NewWithT(t).Expect(isOVNKubernetes(tc.name)).To(Equal(tc.want))
+		})
+	}
+}
+
 func TestConfigurationError(t *testing.T) {
 	g := NewWithT(t)
 	err := &ConfigurationError{Problems: []string{"first", "second"}}
@@ -487,14 +589,13 @@ func TestConfigurationError(t *testing.T) {
 }
 
 // TestCreateOnlySettingsAssumptions pins the IBM facts the create request's new keys rest on: the protection is
-// disabled at create only for Disabled, OVN-Kubernetes starts at OpenShift 4.20, and four security groups fit next to
-// IBM's own kube-<clusterID> group.
+// disabled at create only for Disabled, and four security groups fit next to IBM's own kube-<clusterID> group. Which
+// distribution and version accept a network plugin is IBM's offer, so no minimum version is pinned for one.
 func TestCreateOnlySettingsAssumptions(t *testing.T) {
 	g := NewWithT(t)
 	g.Expect(DisableOutboundTrafficProtectionAtCreate("")).To(BeFalse(), "omitted keeps IBM's default, protection on")
 	g.Expect(DisableOutboundTrafficProtectionAtCreate(controlplanev1.OutboundTrafficProtectionEnabled)).To(BeFalse())
 	g.Expect(DisableOutboundTrafficProtectionAtCreate(controlplanev1.OutboundTrafficProtectionDisabled)).To(BeTrue())
-	g.Expect(OVNKubernetesMinimumMinor().String()).To(Equal("4.20"))
 	g.Expect(ClusterSecurityGroupLimit).To(Equal(4))
 	g.Expect(ClusterSecurityGroupLimit).To(Equal(kubernetesservice.MaxClusterSecurityGroups))
 }

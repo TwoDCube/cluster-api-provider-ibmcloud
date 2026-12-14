@@ -55,25 +55,31 @@ func (e *ConfigurationError) Error() string {
 // BuildCreateClusterRequest builds the createCluster request of a control plane: the effective name; provider vpc-gen2
 // (kubernetesservice adds it); kubeVersion CreateVersion(distribution, version), which IBM resolves to the
 // newest patch (observed on IBM Cloud); the InfraCluster's resource group; the public service endpoint switch; the pod
-// and service subnets of Cluster.spec.clusterNetwork (ValidateClusterNetwork); for OpenShift the CRN of the Cloud Object
-// Storage instance that spec.openShift.imageRegistry.cos resolved to (cosInstanceCRN), which IBM requires for a ROKS
-// cluster on VPC, and ocp_entitled when the initial pool is entitled; and the initial
-// worker pool, named by the pool's own spec.poolName (IBM honours a custom pool name, observed on IBM Cloud), with its
-// flavor, the VPC, the workers per zone (replicas / zones: IBM's workerCount is per zone) and each zone's subnet from
-// the InfraCluster status; disableOutboundTrafficProtection from spec.outboundTrafficProtection, always sent (true only
-// for Disabled); the IDs of the security groups the InfraCluster resolved (status.securityGroups), only when
-// spec.securityGroups names some; spec.openShift.networkPlugin, only when set; and the initial pool's
-// spec.operatingSystem, only when set (omitted, IBM picks its default; OmittedWorkerOperatingSystem). Taints and labels
-// are never sent.
+// and service subnets of Cluster.spec.clusterNetwork (ValidateClusterNetwork); the CRN of the Cloud Object Storage
+// instance that spec.imageRegistry.cos resolved to (cosInstanceCRN), when spec.imageRegistry is set; ocp_entitled when
+// the initial pool is entitled; and the initial worker pool, named by the pool's own spec.poolName (IBM honours a
+// custom pool name, observed on IBM Cloud), with its flavor, the VPC, the workers per zone (replicas / zones: IBM's
+// workerCount is per zone) and each zone's subnet from the InfraCluster status; disableOutboundTrafficProtection from
+// spec.outboundTrafficProtection, always sent (true only for Disabled); the IDs of the security groups the
+// InfraCluster resolved (status.securityGroups), only when spec.securityGroups names some; spec.networkPlugin, only
+// when set; and the initial pool's spec.operatingSystem, only when set (omitted, IBM picks its default;
+// OmittedWorkerOperatingSystem). Taints and labels are never sent.
+//
+// Which distribution, version or worker operating system accepts the network plugin, the registry storage or the
+// entitlement is IBM's current offer, and no guard here checks it: each is sent whenever it is set, for either
+// distribution, and IBM's refusal is reported like any other refused create (createRefusedMessage names the settings).
+// Today IBM requires a Cloud Object Storage instance for a ROKS cluster on VPC (E7278 without one, observed on IBM
+// Cloud), and documents OVNKubernetes for OpenShift 4.20 and later with RHCOS workers and the entitlement for OpenShift
+// pools; whether IBM refuses or ignores the plugin where it does not offer it is not verified (createRequestNetworkPlugin).
 //
 // Guards: the pool has a name; the replicas must divide by the zones; each zone gets at least MinWorkersPerZoneAtCreate
 // workers, and the pool at least MinWorkersAtCreate in total (2 on OpenShift, in total and not per zone, as the IKS API
-// team confirmed); the pool's zones must be InfraCluster zones; an entitlement only for OpenShift;
-// a COS reference and its resolved CRN exactly for OpenShift; a network plugin only for OpenShift, OVNKubernetes from 4.20 on and with no zone
-// subnet in the ranges OVN-Kubernetes uses (createRequestNetworkPlugin). Which pool is the initial one is the caller's
-// choice (withClusterPools: the pool marked spec.creation WithCluster); as a programming-error guard, a pool without
-// spec.creation WithCluster is refused (createRequestInputs), so that no caller can send a pool the user did not mark
-// as the cluster's initial pool.
+// team confirmed); the pool's zones must be InfraCluster zones; an entitlement the API knows; a resolved COS CRN exactly
+// when spec.imageRegistry is set (a programming-error guard, createRequestCOS); with network plugin OVNKubernetes, on
+// either distribution, no zone subnet in the ranges OVN-Kubernetes uses, a check of the user's subnets and not of
+// IBM's offer (createRequestNetworkPlugin). Which pool is the initial one is the caller's choice (withClusterPools: the
+// pool marked spec.creation WithCluster); as a programming-error guard, a pool without spec.creation WithCluster is
+// refused (createRequestInputs), so that no caller can send a pool the user did not mark as the cluster's initial pool.
 //
 // Parameters:
 //   - cp: the IBMCloudManagedControlPlane.
@@ -82,9 +88,9 @@ func (e *ConfigurationError) Error() string {
 //   - pool: the IBMCloudManagedMachinePool of the Cluster that is created together with the IBM cluster (the one pool
 //     with spec.creation WithCluster).
 //   - mp: the MachinePool that owns pool; its spec.replicas is the pool's total size.
-//   - cosInstanceCRN: for OpenShift, the CRN that the control plane scope resolved spec.openShift.imageRegistry.cos to
-//     in this reconcile (resolveCOSInstance); "" for Kubernetes. It is an argument, not read from status.cosInstance, so
-//     that the request never carries a CRN of an earlier resolution.
+//   - cosInstanceCRN: the CRN that the control plane scope resolved spec.imageRegistry.cos to in this reconcile
+//     (resolveCOSInstance); "" when spec.imageRegistry is not set. It is an argument, not read from status.cosInstance,
+//     so that the request never carries a CRN of an earlier resolution.
 //
 // It returns a *ConfigurationError listing every problem the user must fix, or another error when an input is missing
 // or the InfraCluster has not resolved the VPC, a zone of the pool or its security groups yet.
@@ -106,12 +112,11 @@ func BuildCreateClusterRequest(cp *controlplanev1.IBMCloudManagedControlPlane, c
 	d := cp.Spec.Distribution
 	kubeVersion, versionProblems := createRequestKubeVersion(cp)
 	problems = append(problems, versionProblems...)
-	cos, cosProblems, err := createRequestCOS(cp, cosInstanceCRN)
+	cos, err := createRequestCOS(cp, cosInstanceCRN)
 	if err != nil {
 		return kubernetesservice.CreateClusterRequest{}, err
 	}
-	problems = append(problems, cosProblems...)
-	entitlement, entitlementProblems := createRequestEntitlement(d, pool)
+	entitlement, entitlementProblems := createRequestEntitlement(pool)
 	problems = append(problems, entitlementProblems...)
 	networkPlugin, pluginProblems := createRequestNetworkPlugin(cp, infra)
 	problems = append(problems, pluginProblems...)
@@ -285,61 +290,55 @@ func createRequestKubeVersion(cp *controlplanev1.IBMCloudManagedControlPlane) (s
 	return CreateVersion(d, minor), nil
 }
 
-// createRequestCOS returns the COS instance CRN of the request: required for OpenShift, because IBM refuses a ROKS
-// create on VPC without it (HTTP 400 E7278, observed on IBM Cloud), and never sent for Kubernetes. CEL enforces the
-// reference for both; the guard keeps a request IBM would refuse from being sent. A spec without a reference, or a
-// Kubernetes spec with one, is the user's to fix (a problem); a resolved CRN that does not fit the spec is the caller's
-// error.
+// createRequestCOS returns the COS instance CRN of the request: the CRN the caller resolved spec.imageRegistry.cos to
+// when the control plane sets spec.imageRegistry, and "" when it does not. Whether a distribution needs, accepts or
+// ignores registry storage is IBM's offer, which CAPIBM does not check: IBM refuses a ROKS create on VPC without an
+// instance today (HTTP 400 E7278, observed on IBM Cloud), and createRefusedMessage then names spec.imageRegistry. A
+// resolved CRN that does not fit the spec (none with spec.imageRegistry, or one without it) is the caller's error,
+// never the user's: resolveCOSInstance resolves exactly when spec.imageRegistry is set.
 //
 // Parameters:
 //   - cp: the control plane.
-//   - cosInstanceCRN: the CRN the caller resolved spec.openShift.imageRegistry.cos to; "" for Kubernetes.
-func createRequestCOS(cp *controlplanev1.IBMCloudManagedControlPlane, cosInstanceCRN string) (string, []string, error) {
-	openShift := cp.Spec.Distribution == controlplanev1.DistributionOpenShift
-	referenced := hasCOSReference(cp.Spec.OpenShift.ImageRegistry.COS)
+//   - cosInstanceCRN: the CRN the caller resolved spec.imageRegistry.cos to; "" when spec.imageRegistry is not set.
+func createRequestCOS(cp *controlplanev1.IBMCloudManagedControlPlane, cosInstanceCRN string) (string, error) {
+	requested := hasImageRegistry(cp)
 	switch {
-	case openShift && !referenced:
-		return "", []string{fmt.Sprintf("IBMCloudManagedControlPlane %s has no spec.openShift.imageRegistry.cos.reference; "+
-			"IBM needs a standard Cloud Object Storage instance for the OpenShift registry (E7278): set its crn, id or name", cp.Name)}, nil
-	case !openShift && referenced:
-		return "", []string{fmt.Sprintf("IBMCloudManagedControlPlane %s sets spec.openShift, which only distribution %s "+
-			"accepts", cp.Name, controlplanev1.DistributionOpenShift)}, nil
-	case openShift && cosInstanceCRN == "":
-		return "", nil, fmt.Errorf("BuildCreateClusterRequest needs the CRN that spec.openShift.imageRegistry.cos of "+
+	case requested && cosInstanceCRN == "":
+		return "", fmt.Errorf("BuildCreateClusterRequest needs the CRN that spec.imageRegistry.cos of "+
 			"IBMCloudManagedControlPlane %s resolved to; got none (programming error)", cp.Name)
-	case !openShift && cosInstanceCRN != "":
-		return "", nil, fmt.Errorf("BuildCreateClusterRequest got the COS instance CRN %s for IBMCloudManagedControlPlane %s of "+
-			"distribution %q, which has no registry instance (programming error)", cosInstanceCRN, cp.Name, cp.Spec.Distribution)
+	case !requested && cosInstanceCRN != "":
+		return "", fmt.Errorf("BuildCreateClusterRequest got the COS instance CRN %s for IBMCloudManagedControlPlane %s, "+
+			"which sets no spec.imageRegistry (programming error)", cosInstanceCRN, cp.Name)
 	default:
-		return cosInstanceCRN, nil, nil
+		return cosInstanceCRN, nil
 	}
 }
 
-// hasCOSReference reports whether a COS source names an instance by any of its identifiers.
+// hasImageRegistry reports whether the control plane asks for registry storage: spec.imageRegistry names a Cloud
+// Object Storage source. The CRD requires cos inside a set imageRegistry, so the source of a set imageRegistry is never
+// empty. The whole source is compared, not only its reference, so that a source the API server did not validate (a
+// type without a reference) still reaches the lookup, which reports it as InvalidConfiguration (lookUpCOSInstance),
+// instead of being dropped from the request without a word.
 //
 // Parameters:
-//   - source: spec.openShift.imageRegistry.cos of the control plane.
-func hasCOSReference(source controlplanev1.COSInstanceSource) bool {
-	reference := source.Reference
-	return reference.CRN != "" || reference.ID != "" || reference.Name != ""
+//   - cp: the control plane.
+func hasImageRegistry(cp *controlplanev1.IBMCloudManagedControlPlane) bool {
+	return cp.Spec.ImageRegistry.COS != (controlplanev1.COSInstanceSource{})
 }
 
-// createRequestEntitlement returns the defaultWorkerPoolEntitlement of the request: ocp_entitled for an entitled
-// OpenShift pool, "" otherwise; an entitlement is valid for OpenShift only.
+// createRequestEntitlement returns the defaultWorkerPoolEntitlement of the request: ocp_entitled for a pool with
+// spec.entitlement OCPEntitled, "" for none. Which clusters accept an entitlement is IBM's offer (OpenShift pools
+// today), which CAPIBM does not check: it is sent for either distribution, and IBM's refusal is reported like any
+// other refused create. A value outside the CRD's enum can only come from an object the API server did not validate,
+// and is the user's to fix (a problem) rather than something to send.
 //
 // Parameters:
-//   - d: the distribution.
 //   - pool: the initial pool.
-func createRequestEntitlement(d controlplanev1.Distribution, pool *infrav1.IBMCloudManagedMachinePool) (string, []string) {
+func createRequestEntitlement(pool *infrav1.IBMCloudManagedMachinePool) (string, []string) {
 	switch pool.Spec.Entitlement {
 	case "":
 		return "", nil
 	case infrav1.EntitlementOCPEntitled:
-		if d != controlplanev1.DistributionOpenShift {
-			return "", []string{fmt.Sprintf("IBMCloudManagedMachinePool %s sets spec.entitlement %s, which only "+
-				"distribution %s accepts; create the pool without it", pool.Name, pool.Spec.Entitlement,
-				controlplanev1.DistributionOpenShift)}
-		}
 		return createRequestOCPEntitled, nil
 	default:
 		return "", []string{fmt.Sprintf("IBMCloudManagedMachinePool %s has spec.entitlement %q; the only entitlement is %s",
@@ -360,47 +359,59 @@ func ovnReservedRanges() []netip.Prefix {
 	}
 }
 
-// createRequestNetworkPlugin returns the networkPlugin of the request: spec.openShift.networkPlugin, "" when it is
-// omitted (IBM picks its default, Calico). CEL allows it for OpenShift only and OVNKubernetes from 4.20 on; the guards
-// below keep a request IBM would refuse from being sent. For OVNKubernetes, no zone subnet of the InfraCluster may
-// overlap the ranges OVN-Kubernetes uses on IBM Cloud (ovnReservedRanges): IBM does not refuse such a create, but pod
-// to pod networking then fails, which no later spec change can repair (the plugin is set only at creation).
+// createRequestNetworkPlugin returns the networkPlugin of the request: spec.networkPlugin as IBM names it, "" when it is
+// omitted (IBM picks its default, Calico today). Which plugin IBM offers for which distribution, version and worker
+// operating system is IBM's offer, which CAPIBM does not check: the value goes to IBM whenever it is set. IBM documents
+// OVNKubernetes for OpenShift 4.20 and later with RHCOS workers (IBM docs openshift cni.md, last updated 2026-11-10;
+// terraform-provider-ibm: "Requires OpenShift >= 4.20"). Not yet verified against IBM Cloud: that createCluster accepts
+// networkPlugin in the form IBM's CLI documents for --cni ("Calico", "OVNKubernetes"; the published spec lists the key
+// without values, and bluemix-go passes the value through), and what IBM does with a plugin it does not offer for the
+// cluster (OVNKubernetes on IKS, before OpenShift 4.20 or with other workers than RHCOS): refuse the create or ignore
+// the value. Default: send the value whenever it is set, for either distribution. Fallback: a refusal (HTTP 400 or 422)
+// is InvalidConfiguration with IBM's code and a note naming the plugin (createRefusedMessage), and IBM's description
+// goes to the IBMCreateRefused event; a value IBM ignored shows in status.networkPlugin, which reports the plugin IBM
+// runs; CAPIBM does not compare the two, because IBM, not CAPIBM, decides what a cluster accepts.
+//
+// The one check is of the user's subnets, not of IBM's offer: with OVN-Kubernetes (isOVNKubernetes, whatever the case of
+// the name), on either distribution, no zone subnet of the InfraCluster may overlap the ranges OVN-Kubernetes uses on
+// IBM Cloud (ovnReservedRanges). IBM does not refuse such a create, but pod to pod networking then fails, which no
+// later spec change can repair (the plugin is set only at creation). Neither the plugin nor the subnet of an existing
+// zone can change, so the problem asks for a new Cluster.
 //
 // Parameters:
 //   - cp: the control plane.
 //   - infra: the IBMCloudManagedCluster, whose status.zones give the worker subnets.
 func createRequestNetworkPlugin(cp *controlplanev1.IBMCloudManagedControlPlane, infra *infrav1.IBMCloudManagedCluster) (string, []string) {
-	plugin := cp.Spec.OpenShift.NetworkPlugin
-	switch plugin {
-	case "":
-		return "", nil
-	case controlplanev1.NetworkPluginCalico, controlplanev1.NetworkPluginOVNKubernetes:
-	default:
-		return "", []string{fmt.Sprintf("IBMCloudManagedControlPlane %s has spec.openShift.networkPlugin %q; set %s or %s, or "+
-			"omit it", cp.Name, plugin, controlplanev1.NetworkPluginCalico, controlplanev1.NetworkPluginOVNKubernetes)}
-	}
-	if cp.Spec.Distribution != controlplanev1.DistributionOpenShift {
-		return "", []string{fmt.Sprintf("IBMCloudManagedControlPlane %s sets spec.openShift.networkPlugin, which only "+
-			"distribution %s accepts", cp.Name, controlplanev1.DistributionOpenShift)}
-	}
-	if plugin != controlplanev1.NetworkPluginOVNKubernetes {
+	plugin := cp.Spec.NetworkPlugin
+	if !isOVNKubernetes(string(plugin)) {
 		return string(plugin), nil
 	}
 	var problems []string
-	if minor, err := ibmversion.ParseMinor(cp.Spec.Version); err == nil && minor.Compare(OVNKubernetesMinimumMinor()) < 0 {
-		problems = append(problems, fmt.Sprintf("IBMCloudManagedControlPlane %s sets spec.openShift.networkPlugin %s, which IBM "+
-			"offers from OpenShift %s on; spec.version is %s", cp.Name, plugin, OVNKubernetesMinimumMinor(), cp.Spec.Version))
-	}
 	for _, zone := range infra.Status.Zones {
 		for _, overlap := range ovnSubnetOverlaps(zone, infra.Name) {
-			problems = append(problems, overlap+"; use subnets outside 100.64.0.0/16, 100.88.0.0/16 and 169.254.64.0/18, or "+
-				"spec.openShift.networkPlugin "+string(controlplanev1.NetworkPluginCalico))
+			problems = append(problems, overlap+"; neither the subnet of a zone of the IBMCloudManagedCluster nor "+
+				"spec.networkPlugin can change, so delete this Cluster and create it again with zone subnets outside "+
+				"100.64.0.0/16, 100.88.0.0/16 and 169.254.64.0/18, or with another spec.networkPlugin, such as "+
+				string(controlplanev1.NetworkPluginCalico))
 		}
 	}
 	if len(problems) > 0 {
 		return "", problems
 	}
 	return string(plugin), nil
+}
+
+// isOVNKubernetes reports whether a network plugin name, as spec.networkPlugin or IBM's networkPlugin carries it, names
+// OVN-Kubernetes: IBM's name OVNKubernetes in any case. spec.networkPlugin is IBM's value passed through, checked only
+// for its form, which admits other spellings such as "ovnkubernetes", and whether IBM takes plugin names regardless of
+// their case is not verified. A spelling that IBM accepts must not skip the subnet checks (createRequestNetworkPlugin,
+// MachinePoolScope.ovnSubnetProblem), which exist because IBM does not refuse a create whose subnets break OVN-Kubernetes;
+// so the comparison ignores case. A spelling IBM refuses costs a check that was not needed, never a broken cluster.
+//
+// Parameters:
+//   - name is the plugin name; "" is not OVN-Kubernetes.
+func isOVNKubernetes(name string) bool {
+	return strings.EqualFold(name, kubernetesservice.NetworkPluginOVNKubernetes)
 }
 
 // ovnSubnetOverlaps describes every range of ovnReservedRanges that the subnet of a resolved zone overlaps, one entry

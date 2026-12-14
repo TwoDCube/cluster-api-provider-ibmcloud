@@ -2099,7 +2099,7 @@ func TestControlPlaneCreate(t *testing.T) {
 		},
 		{
 			name:        "a request CAPIBM refused to send is InvalidConfiguration without an event",
-			err:         fmt.Errorf("%w: CreateCluster: NetworkPlugin \"Cilium\" is not supported", kubernetesservice.ErrInvalidRequest),
+			err:         fmt.Errorf("%w: CreateCluster: NetworkPlugin \"OVN-Kubernetes\" is not an IBM network plugin name", kubernetesservice.ErrInvalidRequest),
 			wantReason:  controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedInvalidConfigurationReason,
 			wantRequeue: 15 * time.Minute,
 		},
@@ -2107,8 +2107,10 @@ func TestControlPlaneCreate(t *testing.T) {
 			name: "a 400 E7278 clears the intent", err: ibmError(kubernetesservice.OpCreateCluster, http.StatusBadRequest, "E7278"),
 			wantReason:  controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedInvalidConfigurationReason,
 			wantRequeue: 15 * time.Minute,
-			wantMessage: "IBM Cloud refused to create cluster dev because an OpenShift cluster on VPC needs a standard Cloud Object " +
-				"Storage instance for its registry (IBM code E7278); set spec.openShift.imageRegistry.cos",
+			wantMessage: "IBM Cloud refused to create cluster dev because IBM requires a standard Cloud Object Storage instance " +
+				"for the cluster's registry, as it does for an OpenShift cluster on VPC (IBM code E7278); spec.imageRegistry cannot " +
+				"be added after creation, so delete this Cluster and create it again with spec.imageRegistry.cos set on its control " +
+				"plane (IBM created nothing for the refused request)",
 			wantEvent: "Warning IBMCreateRefused IBM Cloud refused to create cluster dev with HTTP 400 (IBM code E7278): IBM sent no " +
 				"description",
 		},
@@ -3444,10 +3446,10 @@ func TestControlPlaneEnvtestMachinePoolScaleWakesTheControlPlane(t *testing.T) {
 			Distribution:        controlplanev1.DistributionOpenShift,
 			Version:             "4.21",
 			IBMCloudClusterName: "dev",
-			OpenShift: controlplanev1.OpenShiftSpec{ImageRegistry: controlplanev1.ImageRegistrySpec{
+			ImageRegistry: controlplanev1.ImageRegistrySpec{
 				COS: controlplanev1.COSInstanceSource{Type: controlplanev1.SourceTypeReference,
 					Reference: controlplanev1.COSInstanceIdentifier{Name: cpTestCOSName}},
-			}},
+			},
 		},
 	}
 	g.Expect(testEnv.Create(ctx, cp)).To(Succeed())

@@ -36,13 +36,14 @@ import (
 	"sigs.k8s.io/cluster-api-provider-ibmcloud/pkg/cloud/services/resourcecontroller"
 )
 
-// This file resolves spec.openShift.imageRegistry.cos, the Cloud Object Storage instance in which IBM keeps the internal
-// image registry of an OpenShift cluster, to the CRN that createCluster carries (IBM refuses a ROKS create on VPC
-// without one, E7278). The reference names the instance by exactly one of its CRN, its GUID or its name; CAPIBM looks it
-// up through the IBM Cloud Resource Controller with the Cluster's identity, checks that it is one active instance of
-// the Cloud Object Storage service, and records it in status.cosInstance. It reads only: GetResourceInstance by GUID
-// and ListResourceInstances by name. It runs only when CAPIBM is about to create the IBM cluster, because IBM attaches
-// the instance only then, and only for distribution OpenShift; a cluster that exists is never looked up again.
+// This file resolves spec.imageRegistry.cos, the Cloud Object Storage instance in which IBM keeps the cluster's internal
+// image registry, to the CRN that createCluster carries (IBM refuses a ROKS create on VPC without one today, E7278). The
+// reference names the instance by exactly one of its CRN, its GUID or its name; CAPIBM looks it up through the IBM Cloud
+// Resource Controller with the Cluster's identity, checks that it is one active instance of the Cloud Object Storage
+// service, and records it in status.cosInstance. It reads only: GetResourceInstance by GUID and ListResourceInstances by
+// name. It runs only when CAPIBM is about to create the IBM cluster, because IBM attaches the instance only then, and
+// whenever spec.imageRegistry is set, whatever the distribution: which distribution needs, accepts or ignores registry
+// storage is IBM's offer, which CAPIBM does not check. A cluster that exists is never looked up again.
 
 const (
 	// cosListPageLimit is the page size of the name lookup.
@@ -71,27 +72,28 @@ const (
 	cosCRNResourceTypeSlot = 8
 )
 
-// The fields of spec.openShift.imageRegistry.cos.reference, as the messages name them.
+// The fields of spec.imageRegistry.cos.reference, as the messages name them.
 const (
-	cosFieldCRN  = "spec.openShift.imageRegistry.cos.reference.crn"
-	cosFieldID   = "spec.openShift.imageRegistry.cos.reference.id"
-	cosFieldName = "spec.openShift.imageRegistry.cos.reference.name"
+	cosFieldCRN  = "spec.imageRegistry.cos.reference.crn"
+	cosFieldID   = "spec.imageRegistry.cos.reference.id"
+	cosFieldName = "spec.imageRegistry.cos.reference.name"
 )
 
-// resolveCOSInstance resolves spec.openShift.imageRegistry.cos for a create of the IBM cluster. For distribution
-// Kubernetes it returns "" and ok without any call: an IKS cluster has no registry instance. For OpenShift it builds the
-// Resource Controller client of the Cluster's identity, looks the reference up (lookUpCOSInstance) and returns the CRN
-// of the instance found, after writing the instance into status.cosInstance; the caller persists it with the create
-// intent. When the lookup fails, ok is false and the outcome says what happens next: the failure is in
-// IBMClusterProvisioned (report), status.cosInstance is cleared when the reference does not resolve and kept when CAPIBM
-// could not ask, and no create is sent.
+// resolveCOSInstance resolves spec.imageRegistry.cos for a create of the IBM cluster. Without spec.imageRegistry it
+// returns "" and ok without any call: the control plane asks for no registry storage, and the request carries none
+// (IBM refuses that for a ROKS cluster on VPC today, E7278, which createRefusedMessage explains). With it, for either
+// distribution, it builds the Resource Controller client of the Cluster's identity, looks the reference up
+// (lookUpCOSInstance) and returns the CRN of the instance found, after writing the instance into status.cosInstance;
+// the caller persists it with the create intent. When the lookup fails, ok is false and the outcome says what happens
+// next: the failure is in IBMClusterProvisioned (report), status.cosInstance is cleared when the reference does not
+// resolve and kept when CAPIBM could not ask, and no create is sent.
 //
 // Parameters:
 //   - ctx is the reconcile context; it carries the logger.
 //   - clients are this reconcile's IBM clients; their identity is the one the lookup acts as.
 func (s *ControlPlaneScope) resolveCOSInstance(ctx context.Context, clients *controlPlaneClients) (string, Outcome, bool) {
 	cp := s.ControlPlane
-	if cp.Spec.Distribution != controlplanev1.DistributionOpenShift {
+	if !hasImageRegistry(cp) {
 		return "", Outcome{}, true
 	}
 	rc, err := s.params.ClientBuilder.ResourceController(ctx, clients.identity)
@@ -101,7 +103,7 @@ func (s *ControlPlaneScope) resolveCOSInstance(ctx context.Context, clients *con
 		return "", s.report(ctx, cpProblem{
 			reason: controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedIBMAPIErrorReason,
 			message: fmt.Sprintf("CAPIBM cannot build the Resource Controller client of %s, with which it looks up the Cloud "+
-				"Object Storage instance of spec.openShift.imageRegistry.cos; the controller log names the cause", clients.identity.Description),
+				"Object Storage instance of spec.imageRegistry.cos; the controller log names the cause", clients.identity.Description),
 			outcome: Transient(fmt.Errorf("building the Resource Controller client of %s: %w", clients.identity.Description, err)),
 		}), false
 	}
@@ -129,7 +131,7 @@ func cosReferenceUnresolved(reason string) bool {
 	}, reason)
 }
 
-// lookUpCOSInstance finds the instance that spec.openShift.imageRegistry.cos names and checks that IBM can store the
+// lookUpCOSInstance finds the instance that spec.imageRegistry.cos names and checks that IBM can store the
 // registry in it (checkCOSInstance). It returns the instance as status.cosInstance records it, or the problem to report.
 //
 // Parameters:
@@ -138,12 +140,12 @@ func cosReferenceUnresolved(reason string) bool {
 //   - identity is the Cluster's identity; messages name it by its Description.
 func (s *ControlPlaneScope) lookUpCOSInstance(ctx context.Context, rc resourcecontroller.ResourceController,
 	identity credentials.Identity) (controlplanev1.ResolvedCOSInstance, *cpProblem) {
-	source := s.ControlPlane.Spec.OpenShift.ImageRegistry.COS
+	source := s.ControlPlane.Spec.ImageRegistry.COS
 	reference := source.Reference
 	// The CRD admits only type Reference with exactly one identifier (CEL), so the two checks below are reached only by
 	// an object the API server did not validate, for example in a unit test.
 	if source.Type != controlplanev1.SourceTypeReference {
-		return controlplanev1.ResolvedCOSInstance{}, s.cosConfigProblem(fmt.Sprintf("spec.openShift.imageRegistry.cos.type of %s "+
+		return controlplanev1.ResolvedCOSInstance{}, s.cosConfigProblem(fmt.Sprintf("spec.imageRegistry.cos.type of %s "+
 			"is %q; the only type is %s (an existing Cloud Object Storage instance)", s.objectName(), source.Type,
 			controlplanev1.SourceTypeReference))
 	}
@@ -154,7 +156,7 @@ func (s *ControlPlaneScope) lookUpCOSInstance(ctx context.Context, rc resourceco
 		}
 	}
 	if set != 1 {
-		return controlplanev1.ResolvedCOSInstance{}, s.cosConfigProblem(fmt.Sprintf("spec.openShift.imageRegistry.cos.reference of %s "+
+		return controlplanev1.ResolvedCOSInstance{}, s.cosConfigProblem(fmt.Sprintf("spec.imageRegistry.cos.reference of %s "+
 			"sets %d of crn, id and name; set exactly one of them (IBM needs a standard Cloud Object Storage instance for the "+
 			"registry, E7278)", s.objectName(), set))
 	}
@@ -199,7 +201,7 @@ func (s *ControlPlaneScope) lookUpCOSInstance(ctx context.Context, rc resourceco
 //   - ctx carries the reconcile's logger.
 //   - rc is the Resource Controller client.
 //   - identity is the Cluster's identity.
-//   - crn is spec.openShift.imageRegistry.cos.reference.crn.
+//   - crn is spec.imageRegistry.cos.reference.crn.
 //   - label names the reference in messages.
 func (s *ControlPlaneScope) cosInstanceByCRN(ctx context.Context, rc resourcecontroller.ResourceController, identity credentials.Identity,
 	crn, label string) (*resourcecontrollerv2.ResourceInstance, *cpProblem) {
@@ -263,7 +265,7 @@ func (s *ControlPlaneScope) cosInstanceByGUID(ctx context.Context, rc resourceco
 //   - ctx carries the reconcile's logger.
 //   - rc is the Resource Controller client.
 //   - identity is the Cluster's identity.
-//   - name is spec.openShift.imageRegistry.cos.reference.name.
+//   - name is spec.imageRegistry.cos.reference.name.
 func (s *ControlPlaneScope) cosInstanceByName(ctx context.Context, rc resourcecontroller.ResourceController, identity credentials.Identity,
 	name string) (*resourcecontrollerv2.ResourceInstance, *cpProblem) {
 	resourceGroupID := s.InfraCluster.Spec.ResourceGroup.ID
@@ -492,7 +494,7 @@ func (s *ControlPlaneScope) cosCallProblem(ctx context.Context, identity credent
 }
 
 // cosInstanceGUIDFromCRN returns the GUID of the instance an instance CRN names: its service-instance segment. It
-// refuses what the CRD's rule for spec.openShift.imageRegistry.cos.reference.crn refuses, so that an object the API
+// refuses what the CRD's rule for spec.imageRegistry.cos.reference.crn refuses, so that an object the API
 // server did not validate cannot send another resource's GUID: anything but ten segments starting with crn, a service
 // other than cloud-object-storage, an empty instance, and a resource type or resource (a bucket CRN).
 //

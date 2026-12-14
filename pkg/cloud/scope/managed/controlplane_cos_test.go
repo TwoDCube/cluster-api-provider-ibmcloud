@@ -46,7 +46,7 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-// The tests of this file cover the resolution of spec.openShift.imageRegistry.cos (controlplane_cos.go) against a fake
+// The tests of this file cover the resolution of spec.imageRegistry.cos (controlplane_cos.go) against a fake
 // Resource Controller: which calls each identifier makes, what the answer must hold for the reference to resolve, and
 // the condition, outcome and status.cosInstance of every failure. The create flow around it is tested through the
 // controller (internal/controllers/managed).
@@ -159,8 +159,8 @@ func newCOSTestScope(t *testing.T, builder ClientBuilder, reference controlplane
 		Spec: controlplanev1.IBMCloudManagedControlPlaneSpec{
 			Distribution: controlplanev1.DistributionOpenShift,
 			Version:      "4.21",
-			OpenShift: controlplanev1.OpenShiftSpec{ImageRegistry: controlplanev1.ImageRegistrySpec{COS: controlplanev1.COSInstanceSource{
-				Type: controlplanev1.SourceTypeReference, Reference: reference}}},
+			ImageRegistry: controlplanev1.ImageRegistrySpec{COS: controlplanev1.COSInstanceSource{
+				Type: controlplanev1.SourceTypeReference, Reference: reference}},
 		},
 	}
 	scope, err := NewControlPlaneScope(newCPScopeParams(builder), &clusterv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "dev"}}, cp, cpNoPersist)
@@ -248,13 +248,13 @@ func TestControlPlaneResolveCOSInstance(t *testing.T) {
 			pages: []cosAnswer{cosPage("")}, wantReason: notFound, wantKind: OutcomeTerminal, wantLists: 1,
 			wantMessage: []string{"no active or provisioning Cloud Object Storage instance named team-a-registry exists in resource " +
 				"group " + cosTestResourceGroupID + ", the resource group of the IBM cluster, or the CAPIBM controller identity cannot see one " +
-				"(spec.openShift.imageRegistry.cos.reference.name of IBMCloudManagedControlPlane/dev)",
+				"(spec.imageRegistry.cos.reference.name of IBMCloudManagedControlPlane/dev)",
 				"reference an instance of another resource group by crn or id in a new control plane (imageRegistry is immutable)"}},
 		{name: "a name two instances have is ambiguous", reference: controlplanev1.COSInstanceIdentifier{Name: cosTestName},
 			pages:      []cosAnswer{cosPage("", found, cosTestInstance(other, cosTestName))},
 			wantReason: ambiguous, wantKind: OutcomeTerminal, wantLists: 1,
 			wantMessage: []string{"2 Cloud Object Storage instances of resource group " + cosTestResourceGroupID + " are named team-a-registry " +
-				"(spec.openShift.imageRegistry.cos.reference.name of IBMCloudManagedControlPlane/dev): " + cosTestCRN(other) + ", " +
+				"(spec.imageRegistry.cos.reference.name of IBMCloudManagedControlPlane/dev): " + cosTestCRN(other) + ", " +
 				cosTestCRN(cosTestGUID) + "; IBM does not keep instance names unique, so CAPIBM picks none"}},
 		{name: "an ambiguous name lists three CRNs and counts the rest", reference: controlplanev1.COSInstanceIdentifier{Name: cosTestName},
 			pages: []cosAnswer{cosPage("", cosTestInstance("00000000-0000-4000-8000-000000000001", cosTestName),
@@ -265,10 +265,10 @@ func TestControlPlaneResolveCOSInstance(t *testing.T) {
 		{name: "an unknown GUID is not found", reference: controlplanev1.COSInstanceIdentifier{ID: cosTestGUID},
 			wantReason: notFound, wantKind: OutcomeTerminal, wantGets: []string{cosTestGUID},
 			wantMessage: []string{"no Cloud Object Storage instance with the GUID " + cosTestGUID + " exists, or the CAPIBM controller " +
-				"identity cannot see it (spec.openShift.imageRegistry.cos.reference.id of IBMCloudManagedControlPlane/dev)"}},
+				"identity cannot see it (spec.imageRegistry.cos.reference.id of IBMCloudManagedControlPlane/dev)"}},
 		{name: "an unknown CRN is not found", reference: controlplanev1.COSInstanceIdentifier{CRN: cosTestCRN(cosTestGUID)},
 			wantReason: notFound, wantKind: OutcomeTerminal, wantGets: []string{cosTestGUID},
-			wantMessage: []string{"(spec.openShift.imageRegistry.cos.reference.crn of IBMCloudManagedControlPlane/dev)"}},
+			wantMessage: []string{"(spec.imageRegistry.cos.reference.crn of IBMCloudManagedControlPlane/dev)"}},
 		{name: "a CRN whose GUID belongs to an instance with another CRN is not found",
 			reference:  controlplanev1.COSInstanceIdentifier{CRN: strings.Replace(cosTestCRN(cosTestGUID), cosTestAccount, "ffffffffffffffffffffffffffffffff", 1)},
 			get:        map[string]cosAnswer{cosTestGUID: {instance: &found, status: http.StatusOK}},
@@ -277,7 +277,7 @@ func TestControlPlaneResolveCOSInstance(t *testing.T) {
 		{name: "an instance of another service is refused", reference: controlplanev1.COSInstanceIdentifier{ID: cosTestGUID},
 			get:        map[string]cosAnswer{cosTestGUID: {instance: &kms, status: http.StatusOK}},
 			wantReason: wrong, wantKind: OutcomeTerminal, wantGets: []string{cosTestGUID},
-			wantMessage: []string{"Cloud Object Storage instance " + cosTestGUID + " (spec.openShift.imageRegistry.cos.reference.id) of " +
+			wantMessage: []string{"Cloud Object Storage instance " + cosTestGUID + " (spec.imageRegistry.cos.reference.id) of " +
 				"IBMCloudManagedControlPlane/dev is an instance of service kms, not of Cloud Object Storage"}},
 		{name: "a provisioning instance is waited for", reference: controlplanev1.COSInstanceIdentifier{ID: cosTestGUID},
 			get:        map[string]cosAnswer{cosTestGUID: {instance: withState("provisioning"), status: http.StatusOK}},
@@ -317,12 +317,12 @@ func TestControlPlaneResolveCOSInstance(t *testing.T) {
 			get:        map[string]cosAnswer{cosTestGUID: {instance: &withoutCRN, status: http.StatusOK}},
 			wantReason: apiError, wantKind: OutcomeTransient, wantGets: []string{cosTestGUID},
 			wantMessage: []string{"IBM Cloud reported Cloud Object Storage instance " + cosTestCRN(cosTestGUID) +
-				" (spec.openShift.imageRegistry.cos.reference.crn) without its CRN, which the create request needs; CAPIBM retries"}},
+				" (spec.imageRegistry.cos.reference.crn) without its CRN, which the create request needs; CAPIBM retries"}},
 		{name: "an answer without a CRN is retried on the name path", reference: controlplanev1.COSInstanceIdentifier{Name: cosTestName},
 			pages:      []cosAnswer{cosPage("", withoutCRN)},
 			wantReason: apiError, wantKind: OutcomeTransient, wantLists: 1,
 			wantMessage: []string{"IBM Cloud reported Cloud Object Storage instance (none) named team-a-registry " +
-				"(spec.openShift.imageRegistry.cos.reference.name) without its CRN, which the create request needs; CAPIBM retries"}},
+				"(spec.imageRegistry.cos.reference.name) without its CRN, which the create request needs; CAPIBM retries"}},
 		{name: "a read answered without a result is retried", reference: controlplanev1.COSInstanceIdentifier{ID: cosTestGUID},
 			get:        map[string]cosAnswer{cosTestGUID: {status: http.StatusOK}},
 			wantReason: apiError, wantKind: OutcomeTransient, wantGets: []string{cosTestGUID},
@@ -347,7 +347,7 @@ func TestControlPlaneResolveCOSInstance(t *testing.T) {
 		{name: "a 403 is PermissionDenied and names the role", reference: controlplanev1.COSInstanceIdentifier{ID: cosTestGUID},
 			get:        map[string]cosAnswer{cosTestGUID: {status: http.StatusForbidden, err: errors.New("Forbidden")}},
 			wantReason: denied, wantKind: OutcomeTerminal, wantGets: []string{cosTestGUID},
-			wantMessage: []string{"IBM Cloud refused getting Cloud Object Storage instance " + cosTestGUID + " (spec.openShift.imageRegistry.cos.reference.id) " +
+			wantMessage: []string{"IBM Cloud refused getting Cloud Object Storage instance " + cosTestGUID + " (spec.imageRegistry.cos.reference.id) " +
 				"with HTTP 403: the credentials of the CAPIBM controller identity need the Viewer platform role (or higher) on the Cloud " +
 				"Object Storage instance, which the Administrator platform role that IBM documents for its registry includes"}},
 		{name: "a 401 rebuilds the authenticator", reference: controlplanev1.COSInstanceIdentifier{ID: cosTestGUID},
@@ -383,16 +383,16 @@ func TestControlPlaneResolveCOSInstance(t *testing.T) {
 		{name: "two identifiers are refused before any call",
 			reference:  controlplanev1.COSInstanceIdentifier{ID: cosTestGUID, Name: cosTestName},
 			wantReason: invalid, wantKind: OutcomeTerminal,
-			wantMessage: []string{"spec.openShift.imageRegistry.cos.reference of IBMCloudManagedControlPlane/dev sets 2 of crn, id and " +
+			wantMessage: []string{"spec.imageRegistry.cos.reference of IBMCloudManagedControlPlane/dev sets 2 of crn, id and " +
 				"name; set exactly one of them"}},
 		{name: "no identifier is refused before any call", reference: controlplanev1.COSInstanceIdentifier{},
 			wantReason: invalid, wantKind: OutcomeTerminal, wantMessage: []string{"sets 0 of crn, id and name"}},
 		{name: "a type other than Reference is refused before any call", reference: controlplanev1.COSInstanceIdentifier{ID: cosTestGUID},
 			mutate: func(cp *controlplanev1.IBMCloudManagedControlPlane) {
-				cp.Spec.OpenShift.ImageRegistry.COS.Type = "Provision"
+				cp.Spec.ImageRegistry.COS.Type = "Provision"
 			},
 			wantReason: invalid, wantKind: OutcomeTerminal,
-			wantMessage: []string{`spec.openShift.imageRegistry.cos.type of IBMCloudManagedControlPlane/dev is "Provision"`}},
+			wantMessage: []string{`spec.imageRegistry.cos.type of IBMCloudManagedControlPlane/dev is "Provision"`}},
 		{name: "a bucket CRN is refused before any call",
 			reference:  controlplanev1.COSInstanceIdentifier{CRN: strings.TrimSuffix(cosTestCRN(cosTestGUID), "::") + ":bucket:registry"},
 			wantReason: invalid, wantKind: OutcomeTerminal, wantMessage: []string{"is not the CRN of a Cloud Object Storage instance"}},
@@ -466,21 +466,47 @@ func TestControlPlaneResolveCOSInstance(t *testing.T) {
 	}
 }
 
-// TestControlPlaneResolveCOSInstanceKubernetes proves that an IKS control plane resolves nothing and builds no Resource
-// Controller client: an IKS cluster has no registry instance.
+// TestControlPlaneResolveCOSInstanceWithoutImageRegistry proves that a control plane without spec.imageRegistry
+// resolves nothing and builds no Resource Controller client, whatever its distribution: whether a cluster needs a
+// registry instance is IBM's to decide, and the create request then simply carries none.
+func TestControlPlaneResolveCOSInstanceWithoutImageRegistry(t *testing.T) {
+	for _, distribution := range []controlplanev1.Distribution{controlplanev1.DistributionKubernetes, controlplanev1.DistributionOpenShift} {
+		t.Run(string(distribution), func(t *testing.T) {
+			g := NewWithT(t)
+			scope := newCOSTestScope(t, &cpScopeBuilder{}, controlplanev1.COSInstanceIdentifier{})
+			scope.ControlPlane.Spec.Distribution = distribution
+			scope.ControlPlane.Spec.ImageRegistry = controlplanev1.ImageRegistrySpec{}
+
+			crn, outcome, ok := scope.resolveCOSInstance(context.Background(), cosTestClients())
+
+			g.Expect(ok).To(BeTrue())
+			g.Expect(crn).To(BeEmpty())
+			g.Expect(outcome).To(Equal(Outcome{}))
+			g.Expect(scope.ControlPlane.Status.COSInstance).To(BeZero())
+			g.Expect(scope.ControlPlane.Status.Conditions).To(BeEmpty())
+		})
+	}
+}
+
+// TestControlPlaneResolveCOSInstanceKubernetes proves that a Kubernetes (IKS) control plane with spec.imageRegistry
+// resolves its reference like an OpenShift one: CAPIBM does not decide which distribution accepts registry storage, so
+// it resolves the instance and the create request carries its CRN, and IBM's answer decides.
 func TestControlPlaneResolveCOSInstanceKubernetes(t *testing.T) {
 	g := NewWithT(t)
-	scope := newCOSTestScope(t, &cpScopeBuilder{}, controlplanev1.COSInstanceIdentifier{})
+	found := cosTestInstance(cosTestGUID, cosTestName)
+	rc := &fakeResourceController{t: t, get: map[string]cosAnswer{cosTestGUID: {instance: &found, status: http.StatusOK}}}
+	scope := newCOSTestScope(t, &cpScopeBuilder{resourceController: rc}, controlplanev1.COSInstanceIdentifier{ID: cosTestGUID})
 	scope.ControlPlane.Spec.Distribution = controlplanev1.DistributionKubernetes
-	scope.ControlPlane.Spec.OpenShift = controlplanev1.OpenShiftSpec{}
+	scope.ControlPlane.Spec.Version = "1.36"
 
 	crn, outcome, ok := scope.resolveCOSInstance(context.Background(), cosTestClients())
 
 	g.Expect(ok).To(BeTrue())
-	g.Expect(crn).To(BeEmpty())
+	g.Expect(crn).To(Equal(cosTestCRN(cosTestGUID)))
 	g.Expect(outcome).To(Equal(Outcome{}))
-	g.Expect(scope.ControlPlane.Status.COSInstance).To(BeZero())
-	g.Expect(scope.ControlPlane.Status.Conditions).To(BeEmpty())
+	g.Expect(rc.gets).To(Equal([]string{cosTestGUID}))
+	g.Expect(scope.ControlPlane.Status.COSInstance).To(Equal(controlplanev1.ResolvedCOSInstance{
+		CRN: cosTestCRN(cosTestGUID), ID: cosTestGUID, Name: cosTestName}))
 }
 
 // TestControlPlaneResolveCOSInstanceMessagesAreStable proves that a failure that repeats writes the same condition: the

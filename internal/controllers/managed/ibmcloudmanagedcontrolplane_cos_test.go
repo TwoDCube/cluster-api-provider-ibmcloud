@@ -39,8 +39,8 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-// The tests of this file cover the registry instance of an OpenShift create through the control plane controller: the
-// reference of spec.openShift.imageRegistry.cos resolves through the Resource Controller before the create request is
+// The tests of this file cover the registry instance of a create through the control plane controller: the
+// reference of spec.imageRegistry.cos resolves through the Resource Controller before the create request is
 // built, status.cosInstance is on record before the POST, and the request carries the resolved CRN; a reference that
 // does not resolve sends no create and asks IBM nothing else. The resolver's own table is in the scope package
 // (controlplane_cos_test.go).
@@ -56,12 +56,12 @@ const (
 //
 // Parameters:
 //   - objs are the test objects.
-//   - reference is spec.openShift.imageRegistry.cos.reference.
+//   - reference is spec.imageRegistry.cos.reference.
 func withRegistry(objs *cpObjects, reference controlplanev1.COSInstanceIdentifier) {
 	objs.cp.Spec.Distribution = controlplanev1.DistributionOpenShift
 	objs.cp.Spec.Version = "4.21"
-	objs.cp.Spec.OpenShift = controlplanev1.OpenShiftSpec{ImageRegistry: controlplanev1.ImageRegistrySpec{
-		COS: controlplanev1.COSInstanceSource{Type: controlplanev1.SourceTypeReference, Reference: reference}}}
+	objs.cp.Spec.ImageRegistry = controlplanev1.ImageRegistrySpec{
+		COS: controlplanev1.COSInstanceSource{Type: controlplanev1.SourceTypeReference, Reference: reference}}
 }
 
 // cpTestCOSInstance returns the registry instance cpTestCOSCRN of the test resource group as the Resource Controller
@@ -311,9 +311,46 @@ func TestControlPlaneCreateRefusedForTheRegistryInstance(t *testing.T) {
 	cp := f.controlPlane()
 	condition := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition, metav1.ConditionFalse,
 		controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedInvalidConfigurationReason)
-	g.Expect(condition.Message).To(Equal("IBM Cloud refused to create cluster dev because an OpenShift cluster on VPC needs a standard " +
-		"Cloud Object Storage instance for its registry (IBM code E7278); CAPIBM sent the instance " + cpTestCOSCRN +
-		" (status.cosInstance, resolved from spec.openShift.imageRegistry.cos): check that it is a standard-plan instance that IBM " +
-		"can use, or reference another one in a new control plane (imageRegistry is immutable)"))
+	g.Expect(condition.Message).To(Equal("IBM Cloud refused to create cluster dev because IBM requires a standard Cloud Object " +
+		"Storage instance for the cluster's registry, as it does for an OpenShift cluster on VPC (IBM code E7278); CAPIBM sent " +
+		"the instance " + cpTestCOSCRN + " (status.cosInstance, resolved from spec.imageRegistry.cos): check that it is a " +
+		"standard-plan instance that IBM can use, or reference another one in a new control plane (imageRegistry is immutable)"))
 	g.Expect(cp.Status.COSInstance).To(Equal(cpTestCOSResolved))
+}
+
+// TestControlPlaneCreateRefusedWithoutARegistryInstance drives an OpenShift control plane without spec.imageRegistry
+// through the create. CAPIBM does not tie registry storage to a distribution, so it asks the Resource Controller
+// nothing, sends the create without a Cloud Object Storage CRN and leaves the requirement to IBM. IBM's E7278 then gets
+// a message that asks for a new Cluster, because spec.imageRegistry cannot be added to this control plane (the CRD's
+// presence rule), and status.cosInstance stays empty.
+func TestControlPlaneCreateRefusedWithoutARegistryInstance(t *testing.T) {
+	g := NewWithT(t)
+	objs := newCPObjects()
+	withInitialPool(objs)
+	objs.cp.Spec.Distribution, objs.cp.Spec.Version = controlplanev1.DistributionOpenShift, "4.21"
+	f := newCPFixture(t, objs)
+	f.withResourceController() // no expectation: gomock fails the test on any Resource Controller call
+	var sent kubernetesservice.CreateClusterRequest
+	gomock.InOrder(
+		f.expectLookupByName(nil),
+		f.kube.EXPECT().ListVersions(gomock.Any()).Return(cpOfferedVersions(), nil),
+		f.expectCreate(nil, ibmError(kubernetesservice.OpCreateCluster, http.StatusBadRequest, "E7278")).Do(
+			func(_ context.Context, req kubernetesservice.CreateClusterRequest) { sent = req }),
+	)
+
+	_, err := f.reconcile()
+
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(sent.KubeVersion).To(Equal("4.21_openshift"))
+	g.Expect(sent.COSInstanceCRN).To(BeEmpty(), "no spec.imageRegistry, no instance in the request")
+	cp := f.controlPlane()
+	condition := expectCondition(g, cp, controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedCondition, metav1.ConditionFalse,
+		controlplanev1.IBMCloudManagedControlPlaneIBMClusterProvisionedInvalidConfigurationReason)
+	g.Expect(condition.Message).To(Equal("IBM Cloud refused to create cluster dev because IBM requires a standard Cloud Object " +
+		"Storage instance for the cluster's registry, as it does for an OpenShift cluster on VPC (IBM code E7278); " +
+		"spec.imageRegistry cannot be added after creation, so delete this Cluster and create it again with " +
+		"spec.imageRegistry.cos set on its control plane (IBM created nothing for the refused request)"))
+	g.Expect(condition.Message).NotTo(ContainSubstring("; set spec.imageRegistry"), "the API refuses adding the field")
+	g.Expect(cp.Status.COSInstance).To(BeZero())
+	g.Expect(cp.Status.CreateIntent).To(BeZero(), "IBM's 400 proves that the refused create created nothing")
 }

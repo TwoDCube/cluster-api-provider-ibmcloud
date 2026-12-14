@@ -1007,8 +1007,8 @@ const (
 )
 
 // createCluster creates the IBM cluster of the control plane. A create hold that still holds (createHeld) stops it
-// first, before anything is read or written. The configuration is checked next (the initial pool, for OpenShift the
-// Cloud Object Storage instance of the registry, which the Resource Controller resolves (resolveCOSInstance),
+// first, before anything is read or written. The configuration is checked next (the initial pool, the Cloud Object
+// Storage instance of spec.imageRegistry when it is set, which the Resource Controller resolves (resolveCOSInstance),
 // BuildCreateClusterRequest, the offered versions), so a configuration IBM would refuse records nothing but its
 // condition (and status.cosInstance) and sends no create. Then the attempt is persisted in status.createIntent, together
 // with status.cosInstance, and only after that write succeeded is the request sent: a lost response can then be told
@@ -1336,15 +1336,21 @@ func (s *ControlPlaneScope) createRefusedMessage(name string, initial *infrav1.I
 		return fmt.Sprintf("IBM Cloud refused to create cluster %s because a subnet of the request does not exist%s; check the "+
 			"subnets of IBMCloudManagedCluster %s (status.zones)", name, reference, s.InfraCluster.Name)
 	case cpCodeCOSInstanceRequired:
-		needs := fmt.Sprintf("IBM Cloud refused to create cluster %s because an OpenShift cluster on VPC needs a standard Cloud "+
-			"Object Storage instance for its registry%s", name, reference)
+		// IBM, not CAPIBM, decides which distribution needs registry storage (spec.imageRegistry); E7278 is IBM's answer
+		// for a ROKS cluster on VPC without it (observed on IBM Cloud), so the text names IBM's requirement as IBM's.
+		needs := fmt.Sprintf("IBM Cloud refused to create cluster %s because IBM requires a standard Cloud Object Storage "+
+			"instance for the cluster's registry, as it does for an OpenShift cluster on VPC%s", name, reference)
 		sent := s.ControlPlane.Status.COSInstance.CRN
 		if sent == "" {
-			return needs + "; set spec.openShift.imageRegistry.cos"
+			// The control plane sets no spec.imageRegistry, and the field cannot be added after creation (the spec-level
+			// presence rule of the CRD), so "set it" is no remedy for this object: IBM's refusal created nothing
+			// (ClearIntentStatusCodes), and the fix is a new Cluster whose control plane sets it.
+			return needs + "; spec.imageRegistry cannot be added after creation, so delete this Cluster and create it again " +
+				"with spec.imageRegistry.cos set on its control plane (IBM created nothing for the refused request)"
 		}
 		// CAPIBM sends only an instance that resolved to an active Cloud Object Storage instance (resolveCOSInstance), so
 		// IBM refusing it most likely means an instance IBM cannot use, for example one that is not of the standard plan.
-		return fmt.Sprintf("%s; CAPIBM sent the instance %s (status.cosInstance, resolved from spec.openShift.imageRegistry.cos): "+
+		return fmt.Sprintf("%s; CAPIBM sent the instance %s (status.cosInstance, resolved from spec.imageRegistry.cos): "+
 			"check that it is a standard-plan instance that IBM can use, or reference another one in a new control plane "+
 			"(imageRegistry is immutable)", needs, sent)
 	default:
@@ -1355,30 +1361,51 @@ func (s *ControlPlaneScope) createRefusedMessage(name string, initial *infrav1.I
 }
 
 // createOnlySettingsNote names, for the message of a create IBM refused as invalid, the settings of this create that IBM
-// checks only when it creates the cluster, so that the user knows where to look: the initial pool's
-// spec.operatingSystem, when it is set (IBM checks the value against the operating systems it offers for the version);
-// OVN-Kubernetes, which IBM accepts only with RHCOS workers on OpenShift 4.20 and later (IBM docs openshift cni.md), so
-// its note names the initial pool's spec.operatingSystem as the field that chooses them; and the security groups, which
-// must be groups of the cluster's VPC that IBM can apply next to its own. It is "" when the request carried none of
-// them.
+// checks only when it creates the cluster, so that the user knows where to look. CAPIBM checks none of them against
+// IBM's offer, so IBM's refusal is the first word on them:
+//   - the initial pool's spec.operatingSystem, when it is set (IBM checks the value against the operating systems it
+//     offers for the version);
+//   - spec.networkPlugin, when it is set (which plugins IBM offers for which distribution, version and workers is IBM's
+//     to decide, and whether IBM refuses or ignores one it does not offer is not verified, createRequestNetworkPlugin);
+//     for OVN-Kubernetes (isOVNKubernetes), which IBM documents today only for OpenShift 4.20 and later with RHCOS
+//     workers (IBM docs openshift cni.md), the note states that and names the initial pool's spec.operatingSystem as the
+//     field that chooses the workers' operating system. It states IBM's documentation as a fact and gives no
+//     instruction, because the note is the same for either distribution and the remedy depends on what IBM refused;
+//     the IBMCreateRefused event carries IBM's description;
+//   - the initial pool's spec.entitlement, when it is set (IBM offers it for OpenShift pools today);
+//   - the security groups, which must be groups of the cluster's VPC that IBM can apply next to its own.
+//
+// spec.imageRegistry is not named: IBM requires it for an OpenShift cluster on VPC today, so every OpenShift refusal
+// would name it whatever IBM refused, and IBM's own answer about the instance (E7278) has a message of its own. It is ""
+// when the request carried none of them.
 //
 // Parameters:
 //   - initial is the IBMCloudManagedMachinePool the request created the cluster with; nil names it as "the initial
-//     pool" and adds no operating system.
+//     pool" and adds neither its operating system nor its entitlement.
 func (s *ControlPlaneScope) createOnlySettingsNote(initial *infrav1.IBMCloudManagedMachinePool) string {
-	pool, operatingSystem := "the initial pool", ""
+	pool, operatingSystem, entitlement := "the initial pool", "", infrav1.Entitlement("")
 	if initial != nil {
 		pool = fmt.Sprintf("IBMCloudManagedMachinePool %s (the initial pool)", initial.Name)
-		operatingSystem = initial.Spec.OperatingSystem
+		operatingSystem, entitlement = initial.Spec.OperatingSystem, initial.Spec.Entitlement
 	}
 	var settings []string
 	if operatingSystem != "" {
 		settings = append(settings, fmt.Sprintf("spec.operatingSystem %s of %s, which IBM checks against the operating systems "+
 			"it offers for the cluster's version", operatingSystem, pool))
 	}
-	if s.ControlPlane != nil && s.ControlPlane.Spec.OpenShift.NetworkPlugin == controlplanev1.NetworkPluginOVNKubernetes {
-		settings = append(settings, fmt.Sprintf("spec.openShift.networkPlugin OVNKubernetes, which IBM accepts only with RHCOS "+
-			"workers (omit spec.operatingSystem of %s, or set it to RHCOS)", pool))
+	if s.ControlPlane != nil && s.ControlPlane.Spec.NetworkPlugin != "" {
+		plugin := s.ControlPlane.Spec.NetworkPlugin
+		note := fmt.Sprintf("spec.networkPlugin %s, which CAPIBM does not check against the network plugins IBM offers "+
+			"for the cluster's distribution, version and workers", plugin)
+		if isOVNKubernetes(string(plugin)) {
+			note += fmt.Sprintf(" (IBM documents OVNKubernetes today only for OpenShift 4.20 and later with RHCOS workers, "+
+				"whose operating system spec.operatingSystem of %s chooses)", pool)
+		}
+		settings = append(settings, note)
+	}
+	if entitlement != "" {
+		settings = append(settings, fmt.Sprintf("spec.entitlement %s of %s, which IBM accepts where it offers it (for "+
+			"OpenShift pools today)", entitlement, pool))
 	}
 	if s.InfraCluster != nil && len(s.InfraCluster.Spec.SecurityGroups) > 0 {
 		settings = append(settings, fmt.Sprintf("the security groups of IBMCloudManagedCluster %s (status.securityGroups)",

@@ -750,9 +750,11 @@ func TestControlPlaneCreateRefusedEvent(t *testing.T) {
 }
 
 // TestControlPlaneCreateRefusedNamesCreateOnlySettings checks that the message of a create IBM refused as invalid names
-// the settings IBM checks only at create, when the request carried them: the initial pool's spec.operatingSystem, named
-// with the pool, OVN-Kubernetes (IBM accepts it only with RHCOS workers, so its note names the field that chooses them)
-// and the security groups of the InfraCluster. IBM's description stays out of the message.
+// the settings IBM checks only at create, when the request carried them: the initial pool's spec.operatingSystem and
+// spec.entitlement, named with the pool, any spec.networkPlugin (IBM decides which plugins it offers where; for
+// OVN-Kubernetes, in any case, the note states what IBM documents today and names the field that chooses the workers'
+// operating system, without an instruction, on either distribution) and the security groups of the InfraCluster.
+// IBM's description stays out of the message.
 func TestControlPlaneCreateRefusedNamesCreateOnlySettings(t *testing.T) {
 	refusal := &kubernetesservice.APIError{Operation: kubernetesservice.OpCreateCluster, StatusCode: http.StatusBadRequest,
 		Code: "E0000", Description: "synthesized: IBM free text"}
@@ -760,41 +762,82 @@ func TestControlPlaneCreateRefusedNamesCreateOnlySettings(t *testing.T) {
 		return &infrav1.IBMCloudManagedMachinePool{ObjectMeta: metav1.ObjectMeta{Name: "dev-initial"},
 			Spec: infrav1.IBMCloudManagedMachinePoolSpec{OperatingSystem: operatingSystem}}
 	}
+	entitled := initial("")
+	entitled.Spec.Entitlement = infrav1.EntitlementOCPEntitled
 	for _, tc := range []struct {
 		name           string
+		distribution   controlplanev1.Distribution
 		plugin         controlplanev1.NetworkPlugin
 		securityGroups []infrav1.ResourceIdentifier
 		initial        *infrav1.IBMCloudManagedMachinePool
 		want           []string
-		wantNone       bool
+		// wantNot must not appear in the message.
+		wantNot []string
+		// wantMessage is the whole message; "" skips the check.
+		wantMessage string
+		wantNone    bool
 	}{
-		{name: "neither", plugin: controlplanev1.NetworkPluginCalico, initial: initial(""), wantNone: true},
+		{name: "none", initial: initial(""), wantNone: true},
 		{name: "OVN-Kubernetes names the initial pool's operating system field", plugin: controlplanev1.NetworkPluginOVNKubernetes,
 			initial: initial(""),
-			want: []string{"the request also carried settings IBM checks only at create: spec.openShift.networkPlugin " +
-				"OVNKubernetes, which IBM accepts only with RHCOS workers (omit spec.operatingSystem of IBMCloudManagedMachinePool " +
-				"dev-initial (the initial pool), or set it to RHCOS)"}},
+			want: []string{"the request also carried settings IBM checks only at create: spec.networkPlugin OVNKubernetes, " +
+				"which CAPIBM does not check against the network plugins IBM offers for the cluster's distribution, version and " +
+				"workers (IBM documents OVNKubernetes today only for OpenShift 4.20 and later with RHCOS workers, whose operating " +
+				"system spec.operatingSystem of IBMCloudManagedMachinePool dev-initial (the initial pool) chooses)"}},
 		{name: "OVN-Kubernetes without the pool names it generically", plugin: controlplanev1.NetworkPluginOVNKubernetes,
-			want: []string{"OVNKubernetes, which IBM accepts only with RHCOS workers (omit spec.operatingSystem of the initial " +
-				"pool, or set it to RHCOS)"}},
-		{name: "an explicit operating system of the initial pool", plugin: controlplanev1.NetworkPluginCalico,
+			want: []string{"(IBM documents OVNKubernetes today only for OpenShift 4.20 and later with RHCOS workers, whose " +
+				"operating system spec.operatingSystem of the initial pool chooses)"}},
+		// The note states IBM's documentation and gives no instruction, so it is the same on either distribution: what
+		// to change depends on what IBM refused, which IBM's description in the IBMCreateRefused event says.
+		{name: "OVN-Kubernetes on a Kubernetes cluster gets the same note, which states IBM's documentation without an instruction",
+			distribution: controlplanev1.DistributionKubernetes, plugin: controlplanev1.NetworkPluginOVNKubernetes, initial: initial(""),
+			want: []string{"; the request also carried settings IBM checks only at create: spec.networkPlugin OVNKubernetes, " +
+				"which CAPIBM does not check against the network plugins IBM offers for the cluster's distribution, version and " +
+				"workers (IBM documents OVNKubernetes today only for OpenShift 4.20 and later with RHCOS workers, whose operating " +
+				"system spec.operatingSystem of IBMCloudManagedMachinePool dev-initial (the initial pool) chooses)"},
+			wantMessage: "IBM Cloud refused to create cluster dev with HTTP 400 (IBM code E0000); the IBMCreateRefused event and " +
+				"the controller log have IBM's description of the configuration to fix; the request also carried settings IBM " +
+				"checks only at create: spec.networkPlugin OVNKubernetes, which CAPIBM does not check against the network plugins " +
+				"IBM offers for the cluster's distribution, version and workers (IBM documents OVNKubernetes today only for " +
+				"OpenShift 4.20 and later with RHCOS workers, whose operating system spec.operatingSystem of " +
+				"IBMCloudManagedMachinePool dev-initial (the initial pool) chooses)",
+			wantNot: []string{"omit", "set it to", "IBM accepts only", "refuses"}},
+		{name: "OVN-Kubernetes spelled in lower case gets the same note", plugin: "ovnkubernetes", initial: initial(""),
+			want: []string{"spec.networkPlugin ovnkubernetes, which CAPIBM does not check", "(IBM documents OVNKubernetes today only"}},
+		{name: "any plugin is named, because IBM decides which plugins it offers where", plugin: controlplanev1.NetworkPluginCalico,
+			initial: initial(""),
+			want: []string{"the request also carried settings IBM checks only at create: spec.networkPlugin Calico, which CAPIBM " +
+				"does not check against the network plugins IBM offers for the cluster's distribution, version and workers"},
+			wantNot: []string{"IBM documents OVNKubernetes"}},
+		{name: "a plugin IBM does not document today", distribution: controlplanev1.DistributionKubernetes, plugin: "Cilium",
+			initial: initial(""), want: []string{"spec.networkPlugin Cilium, which CAPIBM does not check against the network plugins IBM offers"}},
+		{name: "an explicit operating system of the initial pool",
 			initial: initial("RHEL_9_64"),
 			want: []string{"the request also carried settings IBM checks only at create: spec.operatingSystem RHEL_9_64 of " +
 				"IBMCloudManagedMachinePool dev-initial (the initial pool), which IBM checks against the operating systems it " +
 				"offers for the cluster's version"}},
+		{name: "the initial pool's entitlement, on either distribution", distribution: controlplanev1.DistributionKubernetes,
+			initial: entitled,
+			want: []string{"the request also carried settings IBM checks only at create: spec.entitlement OCPEntitled of " +
+				"IBMCloudManagedMachinePool dev-initial (the initial pool), which IBM accepts where it offers it (for OpenShift " +
+				"pools today)"}},
 		{name: "security groups", securityGroups: []infrav1.ResourceIdentifier{{Name: "allow-registry"}}, initial: initial(""),
 			want: []string{"settings IBM checks only at create: the security groups of IBMCloudManagedCluster dev (status.securityGroups)"}},
 		{name: "all three", plugin: controlplanev1.NetworkPluginOVNKubernetes, securityGroups: []infrav1.ResourceIdentifier{{ID: "sg-1"}},
 			initial: initial("UBUNTU_24_64"),
 			want: []string{"checks only at create: spec.operatingSystem UBUNTU_24_64 of IBMCloudManagedMachinePool dev-initial",
-				" and spec.openShift.networkPlugin OVNKubernetes, which IBM accepts only with RHCOS workers",
+				" and spec.networkPlugin OVNKubernetes, which CAPIBM does not check against the network plugins IBM offers",
 				" and the security groups of IBMCloudManagedCluster dev"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
+			distribution := tc.distribution
+			if distribution == "" {
+				distribution = controlplanev1.DistributionOpenShift
+			}
 			scope := &ControlPlaneScope{
 				ControlPlane: &controlplanev1.IBMCloudManagedControlPlane{Spec: controlplanev1.IBMCloudManagedControlPlaneSpec{
-					OpenShift: controlplanev1.OpenShiftSpec{NetworkPlugin: tc.plugin}}},
+					Distribution: distribution, NetworkPlugin: tc.plugin}},
 				InfraCluster: &infrav1.IBMCloudManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "dev"},
 					Spec: infrav1.IBMCloudManagedClusterSpec{SecurityGroups: tc.securityGroups}},
 			}
@@ -806,6 +849,12 @@ func TestControlPlaneCreateRefusedNamesCreateOnlySettings(t *testing.T) {
 			}
 			for _, part := range tc.want {
 				g.Expect(message).To(ContainSubstring(part))
+			}
+			for _, part := range tc.wantNot {
+				g.Expect(message).NotTo(ContainSubstring(part))
+			}
+			if tc.wantMessage != "" {
+				g.Expect(message).To(Equal(tc.wantMessage))
 			}
 		})
 	}

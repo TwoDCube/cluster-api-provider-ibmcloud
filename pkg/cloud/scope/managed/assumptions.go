@@ -284,18 +284,6 @@ func DisableOutboundTrafficProtectionAtCreate(policy controlplanev1.OutboundTraf
 // description goes to the IBMCreateRefused event.
 const ClusterSecurityGroupLimit = kubernetesservice.MaxClusterSecurityGroups
 
-// OVNKubernetesMinimumMinor returns the first OpenShift minor for which IBM offers the OVN-Kubernetes network plugin:
-// 4.20 (IBM docs openshift cni.md, last updated 2026-11-10: from 4.20 on, "VPC clusters that use RHCOS worker nodes
-// have the option of selecting Open Virtual Network (OVN)"; terraform-provider-ibm: "Requires OpenShift >= 4.20").
-// Not yet verified against IBM Cloud: that createCluster accepts networkPlugin "OVNKubernetes" and "Calico" (the values
-// of IBM's CLI option --cni; the published spec lists the key without values, and bluemix-go passes the value through)
-// and refuses OVNKubernetes before 4.20 and with RHEL workers; default: send the CLI's value; fallback: IBM's refusal
-// (HTTP 400) is InvalidConfiguration with IBM's code and a note naming the plugin, and IBM's description goes to the
-// IBMCreateRefused event.
-func OVNKubernetesMinimumMinor() ibmversion.Minor {
-	return ibmversion.Minor{Major: 4, Minor: 20}
-}
-
 // MinWorkersPerZoneAtCreate returns the smallest number of workers per zone CAPIBM accepts for the initial worker pool
 // of createCluster: 1 for either distribution, because IBM's workerCount is per zone (observed on IBM Cloud) and every
 // zone of the pool gets at least one worker. Confirmed by the IKS API team (2026-11-23): the OpenShift minimum of 2
@@ -311,7 +299,7 @@ func MinWorkersPerZoneAtCreate(d controlplanev1.Distribution) int64 {
 }
 
 // COSServiceID is the Resource Controller resource_id (the global catalog ID) of the Cloud Object Storage service, which
-// every Cloud Object Storage instance carries. CAPIBM looks a spec.openShift.imageRegistry.cos.reference.name up among
+// every Cloud Object Storage instance carries. CAPIBM looks a spec.imageRegistry.cos.reference.name up among
 // the instances of this service only, and refuses a crn or id whose instance carries another one
 // (COSInstanceWrongService). Observed on IBM Cloud 2026-11-25 (night-nlr, eu-de, ROKS 4.22; instance created 23:47 UTC)
 // and 2026-11-27 (day-race, eu-de; instance created 19:17 UTC): the Resource Controller answered resource_id
@@ -354,7 +342,7 @@ func COSInstanceTransitionalStates() []string {
 	return []string{"provisioning", "pre_provisioning"}
 }
 
-// registryCOSRole is the IAM role on the Cloud Object Storage instance of spec.openShift.imageRegistry.cos that IBM
+// registryCOSRole is the IAM role on the Cloud Object Storage instance of spec.imageRegistry.cos that IBM
 // documents for the internal registry of a ROKS cluster, as CAPIBM's messages name it (cosInstanceRole) and the IAM page
 // of the book asks for it: the Administrator platform role. IBM's documentation names no other role for the registry:
 //   - IBM's IAM roles page (https://cloud.ibm.com/docs/openshift?topic=openshift-iam-platform-access-roles#cluster-create-permissions,
