@@ -26,7 +26,6 @@ import (
 
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 
-	controlplanev1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/controlplane/v1alpha1"
 	infrav1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/v1alpha1"
 )
 
@@ -93,9 +92,6 @@ type PoolGuardInput struct {
 	// use. Required.
 	InfraCluster *infrav1.IBMCloudManagedCluster
 
-	// Distribution is the control plane's spec.distribution. Required.
-	Distribution controlplanev1.Distribution
-
 	// ClusterPools are every IBMCloudManagedMachinePool of the Cluster (by the cluster-name label), deleting ones
 	// included; Pool itself may be among them. They decide PoolNameConflict.
 	ClusterPools []infrav1.IBMCloudManagedMachinePool
@@ -160,7 +156,9 @@ const FailureDomainsIgnoredMessage = "MachinePool spec.failureDomains is ignored
 //  4. ZeroReplicasNotSupported: replicas is 0 while AllowZeroReplicaPools is false (whether IBM accepts a pool
 //     resized to 0 workers is not yet verified against IBM Cloud).
 //  5. ReplicasNotDivisibleByZones: replicas is not a multiple of the zone count (DesiredSizePerZone).
-//  6. InvalidForDistribution: spec.entitlement on a Kubernetes (IKS) cluster.
+//
+// No guard checks a setting against the cluster's distribution: which distribution accepts spec.entitlement is IBM's
+// offer, and IBM's refusal of the pool's create is reported like any other (IBMAPIError).
 //
 // The two non-blocking messages are computed whatever the guards decide.
 //
@@ -208,13 +206,6 @@ func PoolGuards(in PoolGuardInput) (PoolGuardResult, error) {
 		result.Message = message
 		return result, nil
 	}
-	if in.Pool.Spec.Entitlement != "" && in.Distribution != controlplanev1.DistributionOpenShift {
-		result.Reason = infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyInvalidForDistributionReason
-		result.Message = fmt.Sprintf("spec.entitlement is %s, which only OpenShift (ROKS) pools accept, but the cluster's "+
-			"distribution is %s; entitlement cannot be removed, so recreate this IBMCloudManagedMachinePool without it",
-			in.Pool.Spec.Entitlement, in.Distribution)
-		return result, nil
-	}
 	desired, err := DesiredSizePerZone(replicas, len(zones))
 	if err != nil {
 		// validate and the replica guards above rule out every error of DesiredSizePerZone; an error here is a
@@ -235,9 +226,6 @@ func (in PoolGuardInput) validate() error {
 		return errors.New("PoolGuardInput.MachinePool is nil; pass the MachinePool that owns the IBMCloudManagedMachinePool")
 	case in.InfraCluster == nil:
 		return errors.New("PoolGuardInput.InfraCluster is nil; pass the Cluster's IBMCloudManagedCluster")
-	case in.Distribution != controlplanev1.DistributionKubernetes && in.Distribution != controlplanev1.DistributionOpenShift:
-		return fmt.Errorf("PoolGuardInput.Distribution is %q; want %q or %q", in.Distribution,
-			controlplanev1.DistributionKubernetes, controlplanev1.DistributionOpenShift)
 	case in.Pool.Spec.PoolName == "":
 		return fmt.Errorf("IBMCloudManagedMachinePool %s has no spec.poolName; the API requires one", in.Pool.Name)
 	case len(in.Pool.Spec.Zones) == 0:

@@ -765,22 +765,26 @@ func TestMachinePoolScopeFindsThePool(t *testing.T) {
 }
 
 func TestMachinePoolScopeCreatesThePool(t *testing.T) {
-	t.Run("one request with the subnet of every zone", func(t *testing.T) {
-		g := NewWithT(t)
-		f := newPoolFixture(t)
-		f.cp.Spec.Distribution = controlplanev1.DistributionOpenShift
-		f.pool.Spec.Entitlement = infrav1.EntitlementOCPEntitled
-		f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, nil)
-		f.ibm.EXPECT().CreateWorkerPool(gomock.Any(), kubernetesservice.CreateWorkerPoolRequest{
-			ClusterID: poolTestClusterID, ResourceGroupID: testResourceGroupID, Name: "workers", Flavor: poolTestFlavor, VPCID: testVPCID, WorkerCountPerZone: 2,
-			Zones:       []kubernetesservice.ZoneSubnet{{Zone: "us-south-1", SubnetID: "sn-1"}, {Zone: "us-south-2", SubnetID: "sn-2"}},
-			Entitlement: "ocp_entitled",
-		}).Return(poolTestPoolID, nil)
-		outcome := f.scope().ReconcileNormal(context.Background())
-		g.Expect(outcome).To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCreatingReason)))
-		g.Expect(f.pool.Status.PoolID).To(Equal(poolTestPoolID))
-		g.Expect(f.pool.Status.Ready).To(BeNil(), "ready only once the pool is observed")
-	})
+	// Which clusters accept an entitlement is IBM's offer: the pool create sends it for either distribution, and IBM's
+	// refusal of the create is reported like any other (IBMAPIError).
+	for _, distribution := range []controlplanev1.Distribution{controlplanev1.DistributionOpenShift, controlplanev1.DistributionKubernetes} {
+		t.Run("one request with the subnet of every zone and the entitlement, distribution "+string(distribution), func(t *testing.T) {
+			g := NewWithT(t)
+			f := newPoolFixture(t)
+			f.cp.Spec.Distribution = distribution
+			f.pool.Spec.Entitlement = infrav1.EntitlementOCPEntitled
+			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, nil)
+			f.ibm.EXPECT().CreateWorkerPool(gomock.Any(), kubernetesservice.CreateWorkerPoolRequest{
+				ClusterID: poolTestClusterID, ResourceGroupID: testResourceGroupID, Name: "workers", Flavor: poolTestFlavor, VPCID: testVPCID, WorkerCountPerZone: 2,
+				Zones:       []kubernetesservice.ZoneSubnet{{Zone: "us-south-1", SubnetID: "sn-1"}, {Zone: "us-south-2", SubnetID: "sn-2"}},
+				Entitlement: "ocp_entitled",
+			}).Return(poolTestPoolID, nil)
+			outcome := f.scope().ReconcileNormal(context.Background())
+			g.Expect(outcome).To(Equal(NotDone(IntervalPoolTransition, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCreatingReason)))
+			g.Expect(f.pool.Status.PoolID).To(Equal(poolTestPoolID))
+			g.Expect(f.pool.Status.Ready).To(BeNil(), "ready only once the pool is observed")
+		})
+	}
 	for _, tc := range []struct {
 		name string
 		err  error
@@ -821,6 +825,37 @@ func TestMachinePoolScopeCreatesThePool(t *testing.T) {
 		g.Expect(condition(f.pool, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCondition).Message).
 			To(ContainSubstring("check spec.flavor, spec.zones and spec.operatingSystem of IBMCloudManagedMachinePool/workers"))
 	})
+	// CAPIBM does not check which clusters accept an entitlement, so IBM's refusal of an entitled pool's create names
+	// spec.entitlement among the fields to check, on either distribution; it follows spec.operatingSystem when both
+	// are set.
+	for _, tc := range []struct {
+		name            string
+		distribution    controlplanev1.Distribution
+		operatingSystem string
+		want            string
+	}{
+		{name: "an entitled pool on a Kubernetes cluster", distribution: controlplanev1.DistributionKubernetes,
+			want: "check spec.flavor, spec.zones and spec.entitlement of IBMCloudManagedMachinePool/workers"},
+		{name: "an entitled pool on an OpenShift cluster", distribution: controlplanev1.DistributionOpenShift,
+			want: "check spec.flavor, spec.zones and spec.entitlement of IBMCloudManagedMachinePool/workers"},
+		{name: "an entitled pool with spec.operatingSystem", distribution: controlplanev1.DistributionKubernetes,
+			operatingSystem: "UBUNTU_24_64",
+			want:            "check spec.flavor, spec.zones, spec.operatingSystem and spec.entitlement of IBMCloudManagedMachinePool/workers"},
+	} {
+		t.Run("a refused create of "+tc.name+" asks to check spec.entitlement", func(t *testing.T) {
+			g := NewWithT(t)
+			f := newPoolFixture(t)
+			f.cp.Spec.Distribution = tc.distribution
+			f.pool.Spec.Entitlement = infrav1.EntitlementOCPEntitled
+			f.pool.Spec.OperatingSystem = tc.operatingSystem
+			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, nil)
+			f.ibm.EXPECT().CreateWorkerPool(gomock.Any(), gomock.Any()).Return("", apiError(kubernetesservice.OpCreateWorkerPool, http.StatusBadRequest, "E0001"))
+			g.Expect(f.scope().ReconcileNormal(context.Background()).Kind).To(Equal(OutcomeTerminal))
+			message := condition(f.pool, infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyCondition).Message
+			g.Expect(message).To(ContainSubstring("(HTTP 400, code E0001) while creating worker pool workers in IBM cluster " + poolTestClusterID))
+			g.Expect(message).To(ContainSubstring(tc.want))
+		})
+	}
 	t.Run("a refused request needs a human", func(t *testing.T) {
 		g := NewWithT(t)
 		f := newPoolFixture(t)
@@ -889,7 +924,10 @@ func TestMachinePoolScopeCreatesThePool(t *testing.T) {
 	// OVN-Kubernetes: the create guard of the control plane checked the zones of the InfraCluster at create; a zone added
 	// later is first used by a pool, which must not put workers on a subnet that overlaps OVN's ranges.
 	for _, tc := range []struct {
-		name         string
+		name string
+		// distribution is the control plane's; "" means OpenShift. The check is about the ranges OVN-Kubernetes
+		// uses, so it runs whatever the distribution.
+		distribution controlplanev1.Distribution
 		specPlugin   controlplanev1.NetworkPlugin
 		statusPlugin string
 		cidr         string
@@ -905,12 +943,23 @@ func TestMachinePoolScopeCreatesThePool(t *testing.T) {
 			cidr: "169.254.64.0/24", wantMessage: "overlaps 169.254.64.0/18, which OVN-Kubernetes uses on IBM Cloud"},
 		{name: "the spec is enough before IBM reports the plugin", specPlugin: controlplanev1.NetworkPluginOVNKubernetes,
 			cidr: "100.88.0.0/20", wantMessage: "overlaps 100.88.0.0/16"},
+		{name: "a Kubernetes cluster with OVN-Kubernetes is checked the same way", distribution: controlplanev1.DistributionKubernetes,
+			specPlugin: controlplanev1.NetworkPluginOVNKubernetes, cidr: "100.64.8.0/24", wantMessage: "overlaps 100.64.0.0/16"},
+		// The form rule admits other spellings, and whether IBM takes plugin names regardless of case is not verified:
+		// a spelling that differs only in case, in the spec or in IBM's answer, is checked like IBM's own.
+		{name: "a spec spelling in lower case is checked too", distribution: controlplanev1.DistributionKubernetes,
+			specPlugin: "ovnkubernetes", cidr: "100.64.8.0/24", wantMessage: "overlaps 100.64.0.0/16"},
+		{name: "IBM reporting the plugin in another case is checked too", statusPlugin: "OVNkubernetes",
+			cidr: "100.88.0.0/20", wantMessage: "overlaps 100.88.0.0/16"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
 			f := newPoolFixture(t)
 			f.cp.Spec.Distribution, f.cp.Spec.Version = controlplanev1.DistributionOpenShift, "4.21"
-			f.cp.Spec.OpenShift.NetworkPlugin, f.cp.Status.NetworkPlugin = tc.specPlugin, tc.statusPlugin
+			if tc.distribution == controlplanev1.DistributionKubernetes {
+				f.cp.Spec.Distribution, f.cp.Spec.Version = controlplanev1.DistributionKubernetes, "1.36"
+			}
+			f.cp.Spec.NetworkPlugin, f.cp.Status.NetworkPlugin = tc.specPlugin, tc.statusPlugin
 			f.infra.Status.Zones[0].IPv4CIDRBlock, f.infra.Status.Zones[1].IPv4CIDRBlock = "10.240.0.0/24", tc.cidr
 			f.ibm.EXPECT().ListWorkerPools(gomock.Any(), poolTestClusterID, testResourceGroupID).Return(nil, nil)
 			// No CreateWorkerPool: gomock fails the test on a call.
@@ -1604,6 +1653,38 @@ func TestMachinePoolScopeIBMProblemOn(t *testing.T) {
 			} else {
 				g.Expect(f.builder.invalidated).To(BeEmpty())
 			}
+		})
+	}
+}
+
+// TestMachinePoolScopeCheckedSpecFields locks the fields a 400 answer asks to check: spec.flavor and spec.zones always,
+// spec.operatingSystem whenever it is set, and spec.entitlement when it is set and IBM refused the pool's create, the
+// only request that carries it (which clusters accept it is IBM's offer, which CAPIBM does not check).
+func TestMachinePoolScopeCheckedSpecFields(t *testing.T) {
+	testCases := []struct {
+		name            string
+		op              kubernetesservice.Operation
+		operatingSystem string
+		entitlement     infrav1.Entitlement
+		want            string
+	}{
+		{name: "neither", op: kubernetesservice.OpCreateWorkerPool, want: "spec.flavor and spec.zones"},
+		{name: "the operating system", op: kubernetesservice.OpCreateWorkerPool, operatingSystem: "UBUNTU_24_64",
+			want: "spec.flavor, spec.zones and spec.operatingSystem"},
+		{name: "the entitlement of a create", op: kubernetesservice.OpCreateWorkerPool, entitlement: infrav1.EntitlementOCPEntitled,
+			want: "spec.flavor, spec.zones and spec.entitlement"},
+		{name: "both, for a create", op: kubernetesservice.OpCreateWorkerPool, operatingSystem: "RHCOS",
+			entitlement: infrav1.EntitlementOCPEntitled, want: "spec.flavor, spec.zones, spec.operatingSystem and spec.entitlement"},
+		{name: "the entitlement is not named for a resize, which does not carry it", op: kubernetesservice.OpResizeWorkerPool,
+			entitlement: infrav1.EntitlementOCPEntitled, want: "spec.flavor and spec.zones"},
+		{name: "nor for a worker replace", op: kubernetesservice.OpReplaceWorker, operatingSystem: "RHCOS",
+			entitlement: infrav1.EntitlementOCPEntitled, want: "spec.flavor, spec.zones and spec.operatingSystem"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			scope := &MachinePoolScope{Pool: &infrav1.IBMCloudManagedMachinePool{Spec: infrav1.IBMCloudManagedMachinePoolSpec{
+				OperatingSystem: tc.operatingSystem, Entitlement: tc.entitlement}}}
+			NewWithT(t).Expect(scope.checkedSpecFields(tc.op)).To(Equal(tc.want))
 		})
 	}
 }

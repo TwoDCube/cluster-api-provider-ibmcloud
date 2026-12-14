@@ -26,7 +26,6 @@ import (
 
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 
-	controlplanev1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/controlplane/v1alpha1"
 	infrav1 "sigs.k8s.io/cluster-api-provider-ibmcloud/api/managed/v1alpha1"
 )
 
@@ -90,7 +89,6 @@ func guardInput() PoolGuardInput {
 		Pool:         &pool,
 		MachinePool:  mp,
 		InfraCluster: infra,
-		Distribution: controlplanev1.DistributionKubernetes,
 		ClusterPools: []infrav1.IBMCloudManagedMachinePool{pool, guardPool("pool-b", "workers", "eu-de-1")},
 	}
 }
@@ -228,18 +226,10 @@ func TestPoolGuards(t *testing.T) {
 			wantMessage: []string{"replicas=4 is not a multiple of 3 zones; use 3 or 6"},
 		},
 		{
-			name:       "entitlement on a Kubernetes cluster is InvalidForDistribution",
-			modify:     func(in *PoolGuardInput) { in.Pool.Spec.Entitlement = infrav1.EntitlementOCPEntitled },
-			wantReason: infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyInvalidForDistributionReason,
-			wantMessage: []string{"spec.entitlement is OCPEntitled, which only OpenShift (ROKS) pools accept", "distribution is " +
-				"Kubernetes", "recreate this IBMCloudManagedMachinePool without it"},
-		},
-		{
-			name: "entitlement on an OpenShift cluster passes",
-			modify: func(in *PoolGuardInput) {
-				in.Pool.Spec.Entitlement = infrav1.EntitlementOCPEntitled
-				in.Distribution = controlplanev1.DistributionOpenShift
-			},
+			// Which distribution accepts an entitlement is IBM's offer: no guard checks it (the guards do not even know
+			// the distribution), so an entitled pool passes and IBM's answer to its create decides.
+			name:        "an entitled pool passes whatever the distribution",
+			modify:      func(in *PoolGuardInput) { in.Pool.Spec.Entitlement = infrav1.EntitlementOCPEntitled },
 			wantDesired: 2,
 		},
 		{
@@ -323,7 +313,6 @@ func TestPoolGuardsRejectsInvalidInput(t *testing.T) {
 		{name: "no pool", modify: func(in *PoolGuardInput) { in.Pool = nil }, wantErr: "PoolGuardInput.Pool is nil"},
 		{name: "no MachinePool", modify: func(in *PoolGuardInput) { in.MachinePool = nil }, wantErr: "PoolGuardInput.MachinePool is nil"},
 		{name: "no IBMCloudManagedCluster", modify: func(in *PoolGuardInput) { in.InfraCluster = nil }, wantErr: "PoolGuardInput.InfraCluster is nil"},
-		{name: "unknown distribution", modify: func(in *PoolGuardInput) { in.Distribution = "EKS" }, wantErr: `PoolGuardInput.Distribution is "EKS"`},
 		{name: "no poolName", modify: func(in *PoolGuardInput) { in.Pool.Spec.PoolName = "" }, wantErr: "IBMCloudManagedMachinePool pool-a has no spec.poolName"},
 		{name: "no zones", modify: func(in *PoolGuardInput) { in.Pool.Spec.Zones = nil }, wantErr: "IBMCloudManagedMachinePool pool-a has no spec.zones"},
 		{

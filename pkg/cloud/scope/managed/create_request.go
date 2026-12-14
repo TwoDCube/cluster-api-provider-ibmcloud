@@ -440,11 +440,12 @@ func ovnSubnetOverlaps(zone infrav1.ResolvedZone, infraName string) []string {
 }
 
 // usesOVNKubernetes reports whether the cluster of cp runs, or is created with, the OVN-Kubernetes network plugin:
-// spec.openShift.networkPlugin OVNKubernetes, or IBM reporting it (status.networkPlugin), which also covers a cluster
-// whose spec omits the plugin when IBM's default changes. cp is the control plane.
+// spec.networkPlugin OVNKubernetes, or IBM reporting it (status.networkPlugin), which also covers a cluster whose spec
+// omits the plugin when IBM's default changes. It does not look at the distribution: the ranges OVN-Kubernetes uses are
+// a property of the plugin, whichever distribution IBM offers it for. Both values are compared with isOVNKubernetes,
+// whatever their case. cp is the control plane.
 func usesOVNKubernetes(cp *controlplanev1.IBMCloudManagedControlPlane) bool {
-	return cp.Spec.OpenShift.NetworkPlugin == controlplanev1.NetworkPluginOVNKubernetes ||
-		cp.Status.NetworkPlugin == kubernetesservice.NetworkPluginOVNKubernetes
+	return isOVNKubernetes(string(cp.Spec.NetworkPlugin)) || isOVNKubernetes(cp.Status.NetworkPlugin)
 }
 
 // createRequestSecurityGroups returns the securityGroupIDs of the request: the IDs the InfraCluster resolved for

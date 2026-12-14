@@ -225,7 +225,7 @@ func (s *MachinePoolScope) ReconcileNormal(ctx context.Context) Outcome {
 		return outcome
 	}
 	guards, err := PoolGuards(PoolGuardInput{Pool: s.Pool, MachinePool: s.MachinePool, InfraCluster: s.InfraCluster,
-		Distribution: s.ControlPlane.Spec.Distribution, ClusterPools: s.clusterPools})
+		ClusterPools: s.clusterPools})
 	if err != nil {
 		return Transient(fmt.Errorf("checking %s: %w", s.objectName(), err))
 	}
@@ -1114,7 +1114,7 @@ func (s *MachinePoolScope) ibmProblemOn(report func(reason, message string), cli
 		return Terminal(reason, message)
 	case kubernetesservice.ClassBadRequest:
 		message := fmt.Sprintf("IBM Cloud refused the request (%s) while %s; check %s of %s; the controller log has "+
-			"IBM's description", answer, action, s.checkedSpecFields(), s.objectName())
+			"IBM's description", answer, action, s.checkedSpecFields(op), s.objectName())
 		report(reason, message)
 		return Terminal(reason, message)
 	case kubernetesservice.ClassNotFound:
@@ -1266,12 +1266,22 @@ func listZones(zones []string) string {
 	return "zones " + strings.Join(zones, ", ")
 }
 
-// checkedSpecFields names the spec fields of the pool that a 400 answer asks to check: spec.flavor and spec.zones, and
+// checkedSpecFields names the spec fields of the pool that a 400 answer asks to check: spec.flavor and spec.zones;
 // spec.operatingSystem when it is set, because IBM validates the operating system too (CAPIBM does not list IBM's
-// values).
-func (s *MachinePoolScope) checkedSpecFields() string {
+// values); and, for IBM's answer to the pool's create, spec.entitlement when it is set, because which clusters accept
+// an entitlement is IBM's offer (OpenShift pools today), which CAPIBM does not check, so on a cluster IBM does not
+// offer it for, IBM's refusal of the create is the first word on it. The entitlement is sent only with the create, so
+// no other answer names it.
+//
+// Parameters:
+//   - op is the operation IBM refused.
+func (s *MachinePoolScope) checkedSpecFields(op kubernetesservice.Operation) string {
+	fields := []string{"spec.flavor", "spec.zones"}
 	if s.Pool.Spec.OperatingSystem != "" {
-		return "spec.flavor, spec.zones and spec.operatingSystem"
+		fields = append(fields, "spec.operatingSystem")
 	}
-	return "spec.flavor and spec.zones"
+	if op == kubernetesservice.OpCreateWorkerPool && s.Pool.Spec.Entitlement != "" {
+		fields = append(fields, "spec.entitlement")
+	}
+	return joinWords(fields)
 }
