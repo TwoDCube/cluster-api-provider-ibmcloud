@@ -144,7 +144,6 @@ var managedMachinePoolConditionCatalogue = []conditionCatalogue{
 			infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyUnknownZoneReason,
 			infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyReplicasNotDivisibleByZonesReason,
 			infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyZeroReplicasNotSupportedReason,
-			infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyInvalidForDistributionReason,
 			infrav1.IBMCloudManagedMachinePoolWorkerPoolReadySubnetOverlapsNetworkPluginReason,
 			infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyPoolNameConflictReason,
 			infrav1.IBMCloudManagedMachinePoolWorkerPoolReadyPoolConflictReason,

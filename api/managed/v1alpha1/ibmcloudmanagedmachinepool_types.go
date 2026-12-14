@@ -56,7 +56,9 @@ const (
 	SurgeCycleAnnotation = "ibmcloudmanagedmachinepool.infrastructure.cluster.x-k8s.io/surge-cycle"
 )
 
-// Entitlement marks an OpenShift pool as covered by an existing OpenShift licence (Cloud Pak).
+// Entitlement marks a pool as covered by an existing OpenShift licence (Cloud Pak). Its value is CAPIBM's name for IBM's
+// entitlement (OCPEntitled for IBM's ocp_entitled). Which clusters accept it is IBM's offer, which CAPIBM does not check
+// (spec.entitlement).
 // +kubebuilder:validation:Enum=OCPEntitled
 type Entitlement string
 
@@ -154,8 +156,14 @@ type IBMCloudManagedMachinePoolSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self.size() == oldSelf.size() && self.all(z, oldSelf.exists(o, o.name == z.name))",message="zones are immutable in v1alpha1"
 	Zones []WorkerPoolZone `json:"zones,omitempty"`
 
-	// entitlement is OCPEntitled for OpenShift pools covered by a Cloud Pak licence; omitted means none.
-	// OpenShift only (controller guard). Immutable.
+	// entitlement is OCPEntitled, CAPIBM's name for IBM's entitlement ocp_entitled, for a pool whose workers an existing
+	// OpenShift licence (Cloud Pak) covers; omitted means none. Which clusters accept it is IBM's offer (today IBM offers
+	// it for OpenShift pools), and CAPIBM does not check it: CAPIBM sends it to IBM whenever it is set, for either
+	// distribution, and IBM's refusal is reported as any refusal of the pool's create: on WorkerPoolReady (IBMAPIError,
+	// naming spec.entitlement among the fields to check) for a pool CAPIBM adds to the cluster, on the control plane's
+	// IBMClusterProvisioned (InvalidConfiguration, naming spec.entitlement among the settings IBM checks only at create,
+	// with the IBMCreateRefused event) for the spec.creation WithCluster pool. Immutable: IBM sets it only when it
+	// creates the pool.
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="entitlement is immutable"
 	Entitlement Entitlement `json:"entitlement,omitempty"`

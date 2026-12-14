@@ -140,10 +140,6 @@ const (
 	// pools are not allowed.
 	IBMCloudManagedMachinePoolWorkerPoolReadyZeroReplicasNotSupportedReason = "ZeroReplicasNotSupported"
 
-	// IBMCloudManagedMachinePoolWorkerPoolReadyInvalidForDistributionReason surfaces for a setting the cluster's
-	// distribution does not support, such as entitlement on a Kubernetes cluster.
-	IBMCloudManagedMachinePoolWorkerPoolReadyInvalidForDistributionReason = "InvalidForDistribution"
-
 	// IBMCloudManagedMachinePoolWorkerPoolReadySubnetOverlapsNetworkPluginReason surfaces when the pool would put workers on
 	// a zone subnet that overlaps a range the cluster's network plugin uses (OVN-Kubernetes on IBM Cloud: 100.64.0.0/16,
 	// 100.88.0.0/16 and 169.254.64.0/18), where pod networking to and from those workers fails; CAPIBM does not create
