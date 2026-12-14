@@ -66,6 +66,27 @@ func TestCreateClusterCompatKeys(t *testing.T) {
 		}`))
 	})
 
+	// Which distribution accepts a network plugin, registry storage or an entitlement is IBM's offer: CreateCluster
+	// checks only the form of each and sends it as it is, also on a Kubernetes version and with a plugin name IBM does not
+	// document today, so that IBM's answer decides.
+	t.Run("an IKS request carries a plugin IBM does not document, registry storage and an entitlement as they are", func(t *testing.T) {
+		g := NewWithT(t)
+		fake := newFakeIKS(t, reply(http.StatusCreated, []byte(`{"clusterID":"`+testIKSClusterID+`"}`)))
+		service, _ := newTestService(t, fake)
+		req := iksCreateRequest()
+		req.COSInstanceCRN = testCOSCRN
+		req.DefaultWorkerPoolEntitlement = entitlementOCPEntitled
+		req.NetworkPlugin = "Cilium"
+		_, err := service.CreateCluster(context.Background(), req)
+		g.Expect(err).ToNot(HaveOccurred())
+		var body map[string]any
+		g.Expect(json.Unmarshal(fake.last(t).Body, &body)).To(Succeed())
+		g.Expect(body).To(HaveKeyWithValue("kubeVersion", req.KubeVersion))
+		g.Expect(body).To(HaveKeyWithValue("networkPlugin", "Cilium"))
+		g.Expect(body).To(HaveKeyWithValue("cosInstanceCRN", testCOSCRN))
+		g.Expect(body).To(HaveKeyWithValue("defaultWorkerPoolEntitlement", entitlementOCPEntitled))
+	})
+
 	t.Run("protection enabled is sent as false, and unset optional keys are left out", func(t *testing.T) {
 		g := NewWithT(t)
 		fake := newFakeIKS(t, reply(http.StatusCreated, []byte(`{"clusterID":"`+testIKSClusterID+`"}`)))

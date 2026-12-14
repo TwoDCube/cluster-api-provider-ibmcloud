@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -797,8 +798,15 @@ func TestCreateCluster(t *testing.T) {
 		{name: "empty resource group", mutate: func(r *CreateClusterRequest) { r.ResourceGroupID = "" }, messages: []string{"ResourceGroupID is empty", "X-Auth-Resource-Group"}},
 		{name: "empty version", mutate: func(r *CreateClusterRequest) { r.KubeVersion = "" }, messages: []string{`KubeVersion is empty; pass a minor such as "1.36"`}},
 		{name: "unknown entitlement", mutate: func(r *CreateClusterRequest) { r.DefaultWorkerPoolEntitlement = "cloud_pak" }, messages: []string{`DefaultWorkerPoolEntitlement "cloud_pak" is not supported`}},
-		{name: "unknown network plugin", mutate: func(r *CreateClusterRequest) { r.NetworkPlugin = "ovn" },
-			messages: []string{`NetworkPlugin "ovn" is not supported; pass "" (IBM's default), "Calico" or "OVNKubernetes"`}},
+		// Only the form of the network plugin is checked: IBM decides which plugins it offers (a name IBM does not document
+		// is sent, TestCreateClusterCompatKeys).
+		{name: "network plugin with a separator", mutate: func(r *CreateClusterRequest) { r.NetworkPlugin = "OVN-Kubernetes" },
+			messages: []string{`NetworkPlugin "OVN-Kubernetes" is not an IBM network plugin name; pass at most 32 letters and ` +
+				`digits starting with a letter, for example "Calico" or "OVNKubernetes", or "" for IBM's default`}},
+		{name: "network plugin starting with a digit", mutate: func(r *CreateClusterRequest) { r.NetworkPlugin = "1Calico" },
+			messages: []string{`NetworkPlugin "1Calico" is not an IBM network plugin name`}},
+		{name: "network plugin longer than the API allows", mutate: func(r *CreateClusterRequest) { r.NetworkPlugin = strings.Repeat("C", 33) },
+			messages: []string{"is not an IBM network plugin name; pass at most 32 letters and digits"}},
 		{
 			name:     "five security groups",
 			mutate:   func(r *CreateClusterRequest) { r.SecurityGroupIDs = []string{"sg-1", "sg-2", "sg-3", "sg-4", "sg-5"} },

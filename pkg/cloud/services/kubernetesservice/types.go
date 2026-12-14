@@ -124,17 +124,26 @@ const (
 	OutboundTrafficProtectionDisabled = "disabled"
 )
 
-// The container network plugins IBM accepts for createCluster's networkPlugin: IBM's CLI documents "Accepted values:
-// Calico, OVNKubernetes" for the same choice (`ibmcloud ks cluster create vpc-gen2 --cni`, cli-ks-plugin-v2.md, docs of
-// 2026-11-10), and OVN-Kubernetes needs OpenShift 4.20 or later with RHCOS workers (IBM docs openshift cni.md, last
-// updated 2026-11-10). IBM's getCluster answers networkPlugin "Calico" for clusters created without the field (observed on
-// IBM Cloud).
+// The container network plugins IBM documents for createCluster's networkPlugin today: IBM's CLI documents "Accepted
+// values: Calico, OVNKubernetes" for the same choice (`ibmcloud ks cluster create vpc-gen2 --cni`, cli-ks-plugin-v2.md,
+// docs of 2026-11-10), and IBM offers OVN-Kubernetes on OpenShift 4.20 and later with RHCOS workers (IBM docs openshift
+// cni.md, last updated 2026-11-10). IBM's getCluster answers networkPlugin "Calico" for clusters created without the
+// field (observed on IBM Cloud). CreateCluster sends any value of the right form (networkPluginForm): which plugin IBM
+// offers where is IBM's to decide, and the constants only name the values CAPIBM compares against.
 const (
-	// NetworkPluginCalico is Calico, IBM's default.
+	// NetworkPluginCalico is Calico, IBM's default today.
 	NetworkPluginCalico = "Calico"
-	// NetworkPluginOVNKubernetes is OVN-Kubernetes (OpenShift 4.20 and later, RHCOS workers only).
+	// NetworkPluginOVNKubernetes is OVN-Kubernetes (offered today on OpenShift 4.20 and later with RHCOS workers).
 	NetworkPluginOVNKubernetes = "OVNKubernetes"
 )
+
+// networkPluginForm is the form of IBM's network plugin names, for example Calico or OVNKubernetes: a letter, then
+// letters and digits. IBMCloudManagedControlPlane spec.networkPlugin has the same pattern, so a value the API server
+// admitted always passes. IBM validates the name itself.
+var networkPluginForm = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*$`)
+
+// maxNetworkPluginLength is the MaxLength of IBMCloudManagedControlPlane spec.networkPlugin.
+const maxNetworkPluginLength = 32
 
 // MaxClusterSecurityGroups is how many security groups createCluster's securityGroupIDs may name: IBM applies at most
 // five security groups to a worker, its own kube-<clusterID> group included ("A total of five security groups can be
@@ -158,10 +167,12 @@ type CreateClusterRequest struct {
 	PodSubnet string
 	// ServiceSubnet is the service CIDR; "" lets IBM choose its default.
 	ServiceSubnet string
-	// COSInstanceCRN is the Cloud Object Storage instance that backs the ROKS internal registry. ROKS on VPC requires
-	// it (IBM refuses the create with E7278 without it; enforced by CEL); "" for IKS.
+	// COSInstanceCRN is the Cloud Object Storage instance that backs the cluster's internal registry; "" sends none.
+	// IBM requires it for a ROKS cluster on VPC today (it refuses the create with E7278 without it); which
+	// distribution accepts it is IBM's to decide, so CreateCluster sends it whenever it is set.
 	COSInstanceCRN string
-	// DefaultWorkerPoolEntitlement is "" or "ocp_entitled" (ROKS with an OpenShift entitlement).
+	// DefaultWorkerPoolEntitlement is "" or "ocp_entitled" (an initial pool covered by an existing OpenShift licence;
+	// IBM offers it for OpenShift pools today).
 	DefaultWorkerPoolEntitlement string
 	// OutboundTrafficProtectionDisabled creates the cluster without IBM's outbound traffic protection, so that its workers
 	// reach public destinations through the public gateways of their subnets. Always sent, as
@@ -171,8 +182,9 @@ type CreateClusterRequest struct {
 	// SecurityGroupIDs are up to MaxClusterSecurityGroups IDs of VPC security groups that IBM applies to every worker of
 	// the cluster, next to its own kube-<clusterID> group. Sent only when set; IBM cannot change them after the create.
 	SecurityGroupIDs []string
-	// NetworkPlugin is the container network plugin of a ROKS cluster, NetworkPluginCalico or
-	// NetworkPluginOVNKubernetes; "" lets IBM choose its default (Calico). Sent only when set.
+	// NetworkPlugin is the container network plugin of the cluster in IBM's name for it, for example
+	// NetworkPluginCalico or NetworkPluginOVNKubernetes; "" lets IBM choose its default (Calico today). Sent only when
+	// set, whatever the distribution; only its form is checked (networkPluginForm), and IBM decides about the value.
 	NetworkPlugin string
 	// WorkerPool is the cluster's initial worker pool. Required.
 	WorkerPool InitialWorkerPool
@@ -543,7 +555,7 @@ type Worker struct {
 }
 
 // entitlementOCPEntitled is the one worker-pool entitlement besides none: the customer brings its own OpenShift
-// license (ROKS only).
+// license (IBM offers it for OpenShift pools today; which clusters accept it is IBM's to decide).
 const entitlementOCPEntitled = "ocp_entitled"
 
 // validate checks r before CreateCluster sends it. The error names every missing or malformed field and the accepted
@@ -562,11 +574,8 @@ func (r CreateClusterRequest) validate() error {
 	if r.DefaultWorkerPoolEntitlement != "" && r.DefaultWorkerPoolEntitlement != entitlementOCPEntitled {
 		problems = append(problems, fmt.Sprintf("DefaultWorkerPoolEntitlement %q is not supported; pass \"\" or %q", r.DefaultWorkerPoolEntitlement, entitlementOCPEntitled))
 	}
-	switch r.NetworkPlugin {
-	case "", NetworkPluginCalico, NetworkPluginOVNKubernetes:
-	default:
-		problems = append(problems, fmt.Sprintf("NetworkPlugin %q is not supported; pass \"\" (IBM's default), %q or %q",
-			r.NetworkPlugin, NetworkPluginCalico, NetworkPluginOVNKubernetes))
+	if problem := networkPluginProblem(r.NetworkPlugin); problem != "" {
+		problems = append(problems, problem)
 	}
 	problems = append(problems, securityGroupProblems(r.SecurityGroupIDs)...)
 	problems = append(problems, r.WorkerPool.problems()...)
@@ -666,6 +675,22 @@ const maxOperatingSystemLength = 32
 
 // operatingSystemProblem returns what is wrong with an operating system name, with the accepted form, or "" when it is
 // fine. Only the form is checked: IBM's list of operating systems changes with its releases, and IBM refuses a name it
+// networkPluginProblem returns what is wrong with the network plugin name of a create request, with the accepted form,
+// or "" when it is fine. "" is fine: it sends none, and IBM picks its default. Only the form is checked: which plugins
+// IBM offers, and for which distribution, version and workers, changes with IBM's releases, and IBM decides what happens
+// to a plugin it does not offer (whether it refuses or ignores one is not verified).
+//
+// Parameters:
+//   - value is the name.
+func networkPluginProblem(value string) string {
+	if value == "" || (len(value) <= maxNetworkPluginLength && networkPluginForm.MatchString(value)) {
+		return ""
+	}
+	return fmt.Sprintf(`NetworkPlugin %q is not an IBM network plugin name; pass at most %d letters and digits starting `+
+		`with a letter, for example %q or %q, or "" for IBM's default`, value, maxNetworkPluginLength, NetworkPluginCalico,
+		NetworkPluginOVNKubernetes)
+}
+
 // does not offer.
 //
 // Parameters:
